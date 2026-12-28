@@ -322,6 +322,27 @@ func Test_Handler_LimitsSentCopies(t *testing.T) {
 	}
 }
 
+// Nothing sends the response of a handler that goes on after a timeout response, and nothing may ever close it. A copy takes
+// no room for it, but is kept for the next request.
+func Test_Handler_TimedOutSendsNoCopy(t *testing.T) {
+	t.Parallel()
+	kept := newCopies(maxKept)
+	handler := newHandler(testFS(t, testRoot(t, map[string]string{"page.html": testPage})), kept)
+	late := func(ctx *fasthttp.RequestCtx) { ctx.TimeoutError("late"); handler(ctx) }
+	for range 2 {
+		serve(late, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")
+		require.Zero(t, kept.busy.Load())
+		require.Len(t, kept.entries, 1)
+		for _, e := range kept.entries {
+			require.NotNil(t, e.body)
+			require.Zero(t, e.body.sent)
+		}
+	}
+	resp := serve(handler, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")
+	require.Equal(t, "gzip", string(resp.Header.ContentEncoding()))
+	require.Equal(t, testPage, decoded(t, resp))
+}
+
 // A copy is made once for the content it is made of, also when the file server opens the file for every request or
 // the file is written again with the same content.
 func Test_Handler_KeepsCopy(t *testing.T) {

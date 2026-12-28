@@ -199,6 +199,9 @@ func (s *server) serve(ctx *fasthttp.RequestCtx) {
 // copy is of: the file server may still have the file open that this one replaced. The copy is read, not handed over:
 // it is sent again. Without room for it, the file goes out as it is stored.
 func (s *server) send(ctx *fasthttp.RequestCtx, v *version, name, appDate string) {
+	if ctx.LastTimeoutErrorResponse() != nil {
+		return // this response is not sent, and may never be closed, which would give the room of the copy back
+	}
 	var body *sending
 	if !ctx.IsHead() {
 		if body = s.copies.send(v.body); body == nil {
