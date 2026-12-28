@@ -121,6 +121,70 @@ func Test_CookieBinder_Bind_ExactName(t *testing.T) {
 	}
 }
 
+// Test_CookieBinder_Bind_Splitting_CaseTwins pins that EnableSplitting splits
+// only slice fields under ExactNames, preserving comma-containing scalar values
+// when case-twin tags or promoted fields share a case-folded name.
+func Test_CookieBinder_Bind_Splitting_CaseTwins(t *testing.T) {
+	t.Parallel()
+	b := &CookieBinding{EnableSplitting: true}
+
+	t.Run("slice first then scalar", func(t *testing.T) {
+		t.Parallel()
+		type sliceFirst struct { //nolint:govet // fieldalignment: slice must precede scalar to test declaration order; betteralign:ignore
+			IDs []string `cookie:"ids"`
+			ID  string   `cookie:"IDS"`
+		}
+		var out sliceFirst
+		req := acquireRequest(t)
+		req.Header.Set(fasthttp.HeaderCookie, "ids=a,b; IDS=c,d")
+		require.NoError(t, b.Bind(req, &out))
+		require.Equal(t, []string{"a", "b"}, out.IDs)
+		require.Equal(t, "c,d", out.ID)
+	})
+
+	t.Run("scalar first then slice", func(t *testing.T) {
+		t.Parallel()
+		var out struct {
+			ID  string   `cookie:"IDS"`
+			IDs []string `cookie:"ids"`
+		}
+		req := acquireRequest(t)
+		req.Header.Set(fasthttp.HeaderCookie, "ids=a,b; IDS=c,d")
+		require.NoError(t, b.Bind(req, &out))
+		require.Equal(t, []string{"a", "b"}, out.IDs)
+		require.Equal(t, "c,d", out.ID)
+	})
+
+	t.Run("promoted tag beside outer twin", func(t *testing.T) {
+		t.Parallel()
+		type inner struct {
+			ID string `cookie:"ID"`
+		}
+		var out struct {
+			inner
+			IDs []string `cookie:"id"`
+		}
+		req := acquireRequest(t)
+		req.Header.Set(fasthttp.HeaderCookie, "id=a,b; ID=c,d")
+		require.NoError(t, b.Bind(req, &out))
+		require.Equal(t, []string{"a", "b"}, out.IDs)
+		require.Equal(t, "c,d", out.ID)
+	})
+
+	t.Run("untagged field beside tagged twin", func(t *testing.T) {
+		t.Parallel()
+		var out struct {
+			Token  string
+			Tokens []string `cookie:"TOKEN"`
+		}
+		req := acquireRequest(t)
+		req.Header.Set(fasthttp.HeaderCookie, "token=a,b; TOKEN=c,d")
+		require.NoError(t, b.Bind(req, &out))
+		require.Equal(t, "a,b", out.Token)
+		require.Equal(t, []string{"c", "d"}, out.Tokens)
+	})
+}
+
 func Benchmark_CookieBinder_Bind(b *testing.B) {
 	b.ReportAllocs()
 

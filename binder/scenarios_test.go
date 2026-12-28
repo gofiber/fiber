@@ -247,3 +247,67 @@ func Test_FormSources_OptionalIDParam(t *testing.T) {
 		{name: "id zero", input: "id=0", want: OptionalIDParam{IDPtr: new(int64(0))}},
 	})
 }
+
+// Test_FormSources_Splitting_CaseTwins pins that EnableSplitting splits slices
+// and preserves commas in scalars when field names differ only in case,
+// including promoted and nested fields, across query, urlencoded and multipart forms.
+func Test_FormSources_Splitting_CaseTwins(t *testing.T) {
+	t.Parallel()
+	type sliceFirst struct { //nolint:govet // fieldalignment: slice must precede scalar to test declaration order; betteralign:ignore
+		IDs []string `form:"ids" query:"ids"`
+		ID  string   `form:"IDS" query:"IDS"`
+	}
+	type scalarFirst struct {
+		ID  string   `form:"IDS" query:"IDS"`
+		IDs []string `form:"ids" query:"ids"`
+	}
+	type left struct {
+		Tags []string `form:"tags" query:"tags"`
+	}
+	type right struct {
+		Tag string `form:"TAGS" query:"TAGS"`
+	}
+	type promoted struct {
+		right
+		left
+	}
+	type sliceBox struct {
+		Val []string `form:"v" query:"v"`
+	}
+	type scalarBox struct {
+		Val string `form:"v" query:"v"`
+	}
+	type nested struct {
+		IN scalarBox `form:"IN" query:"IN"`
+		In sliceBox  `form:"in" query:"in"`
+	}
+
+	for _, src := range formSources {
+		t.Run(src.name, func(t *testing.T) {
+			t.Parallel()
+			var sf sliceFirst
+			require.NoError(t, src.bind(t, "ids=a,b&IDS=c,d", true, &sf))
+			require.Equal(t, sliceFirst{IDs: []string{"a", "b"}, ID: "c,d"}, sf)
+
+			var sc scalarFirst
+			require.NoError(t, src.bind(t, "ids=a,b&IDS=c,d", true, &sc))
+			require.Equal(t, scalarFirst{ID: "c,d", IDs: []string{"a", "b"}}, sc)
+
+			var fallback sliceFirst
+			require.NoError(t, src.bind(t, "Ids=a,b", true, &fallback))
+			require.Equal(t, sliceFirst{IDs: []string{"a", "b"}}, fallback)
+
+			var fallbackScalar scalarFirst
+			require.NoError(t, src.bind(t, "Ids=c,d", true, &fallbackScalar))
+			require.Equal(t, scalarFirst{ID: "c,d"}, fallbackScalar)
+
+			var pr promoted
+			require.NoError(t, src.bind(t, "tags=a,b&TAGS=c,d", true, &pr))
+			require.Equal(t, promoted{left: left{Tags: []string{"a", "b"}}, right: right{Tag: "c,d"}}, pr)
+
+			var ns nested
+			require.NoError(t, src.bind(t, "in.v=a,b&IN.v=c,d", true, &ns))
+			require.Equal(t, nested{In: sliceBox{Val: []string{"a", "b"}}, IN: scalarBox{Val: "c,d"}}, ns)
+		})
+	}
+}

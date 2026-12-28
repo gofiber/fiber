@@ -449,8 +449,9 @@ func Test_EqualFieldType_EmbeddedStruct(t *testing.T) {
 		Names []string `query:"names"`
 	}
 	type Other struct {
-		Title string   `query:"title"`
-		Other []string `query:"other"`
+		Title     string   `query:"title"`
+		Other     []string `query:"other"`
+		OtherTags []string `query:"other_tags"`
 	}
 	type unexported struct {
 		Scalar string `query:"scalar"`
@@ -475,7 +476,11 @@ func Test_EqualFieldType_EmbeddedStruct(t *testing.T) {
 	require.True(t, equalFieldType(&req, reflect.Slice, "names", "query"))
 	require.True(t, equalFieldType(&req, reflect.Slice, "embedded.names", "query"))
 	require.True(t, equalFieldType(&req, reflect.Slice, "other.other", "query"))
-	require.True(t, equalFieldType(&req, reflect.Slice, "other", "query"))
+	require.True(t, equalFieldType(&req, reflect.Slice, "other_tags", "query"))
+	require.True(t, equalFieldType(&req, reflect.Slice, "other.other_tags", "query"))
+	// Under non-exact binders, an embedded struct's own alias shadows a promoted field of the same name.
+	require.False(t, equalFieldType(&req, reflect.Slice, "other", "query"))
+	require.True(t, equalFieldType(&req, reflect.Struct, "other", "query"))
 	require.True(t, equalFieldType(&req, reflect.Slice, "hidden", "query"))
 	require.True(t, equalFieldType(&req, reflect.Slice, "unexported.hidden", "query"))
 	require.True(t, equalFieldType(&req, reflect.Slice, "ptr_tags", "query"))
@@ -573,6 +578,282 @@ func Test_EqualFieldType_WholeDecodedEmbedding(t *testing.T) {
 		require.True(t, equalFieldType(out, reflect.String, "note", "query"))
 		require.False(t, equalFieldType(out, reflect.Slice, "note", "query"))
 	}
+
+	var named struct {
+		Note WholeNote `query:"note"`
+	}
+	require.False(t, equalFieldType(&named, reflect.Slice, "note.tags", "query"))
+}
+
+func Test_EqualFieldType_CaseTwins(t *testing.T) {
+	t.Parallel()
+	t.Run("declaration order", func(t *testing.T) {
+		t.Parallel()
+		type sliceFirst struct { //nolint:govet // fieldalignment: slice must precede scalar to test declaration order; betteralign:ignore
+			IDs []string `query:"ids"`
+			ID  string   `query:"IDS"`
+		}
+		var sf sliceFirst
+		require.True(t, equalFieldType(&sf, reflect.Slice, "ids", "query"))
+		require.False(t, equalFieldType(&sf, reflect.Slice, "IDS", "query"))
+		require.True(t, equalFieldType(&sf, reflect.String, "IDS", "query"))
+		require.True(t, equalFieldType(&sf, reflect.Slice, "Ids", "query"))
+
+		var scalarFirst struct {
+			ID  string   `query:"IDS"`
+			IDs []string `query:"ids"`
+		}
+		require.True(t, equalFieldType(&scalarFirst, reflect.Slice, "ids", "query"))
+		require.False(t, equalFieldType(&scalarFirst, reflect.Slice, "IDS", "query"))
+		require.True(t, equalFieldType(&scalarFirst, reflect.String, "IDS", "query"))
+		require.False(t, equalFieldType(&scalarFirst, reflect.Slice, "Ids", "query"))
+		require.True(t, equalFieldType(&scalarFirst, reflect.String, "Ids", "query"))
+	})
+
+	t.Run("duplicate tags keep first", func(t *testing.T) {
+		t.Parallel()
+		var scalarFirst struct {
+			First  string   `query:"id"`
+			Second []string `query:"id"`
+		}
+		require.False(t, equalFieldType(&scalarFirst, reflect.Slice, "id", "query"))
+		require.True(t, equalFieldType(&scalarFirst, reflect.String, "id", "query"))
+
+		var withTwin struct {
+			First  string   `query:"x"`
+			Second []string `query:"X"`
+			Third  int      `query:"X"`
+		}
+		require.False(t, equalFieldType(&withTwin, reflect.Slice, "x", "query"))
+		require.True(t, equalFieldType(&withTwin, reflect.Slice, "X", "query"))
+	})
+
+	t.Run("untagged names", func(t *testing.T) {
+		t.Parallel()
+		type untagged struct { //nolint:govet // fieldalignment: slice must precede scalar to test declaration order; betteralign:ignore
+			Name []string
+			NAME string
+		}
+		var dst untagged
+		require.True(t, equalFieldType(&dst, reflect.Slice, "Name", "query"))
+		require.False(t, equalFieldType(&dst, reflect.Slice, "NAME", "query"))
+		require.True(t, equalFieldType(&dst, reflect.String, "NAME", "query"))
+		require.True(t, equalFieldType(&dst, reflect.Slice, "name", "query"))
+	})
+
+	t.Run("nested structs slices and maps", func(t *testing.T) {
+		t.Parallel()
+		type sliceBox struct {
+			Val []string `query:"v"`
+		}
+		type scalarBox struct {
+			Val string `query:"v"`
+		}
+		type point struct {
+			Up  string   `query:"X"`
+			Low []string `query:"x"`
+		}
+		var req struct {
+			Meta  map[string][]string `query:"meta"`
+			META  map[string]string   `query:"META"`
+			In    *sliceBox           `query:"in"`
+			IN    *scalarBox          `query:"IN"`
+			Items []point             `query:"items"`
+		}
+		require.True(t, equalFieldType(&req, reflect.Slice, "in.v", "query"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "IN.v", "query"))
+		require.True(t, equalFieldType(&req, reflect.Slice, "In.v", "query"))
+		require.True(t, equalFieldType(&req, reflect.Slice, "items.0.x", "query"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "items.0.X", "query"))
+		require.True(t, equalFieldType(&req, reflect.Slice, "meta.k", "query"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "META.k", "query"))
+		require.True(t, equalFieldType(&req, reflect.Slice, "Meta.k", "query"))
+	})
+
+	t.Run("promoted case twins", func(t *testing.T) {
+		t.Parallel()
+		type left struct {
+			Tags []string `query:"tags"`
+		}
+		type right struct {
+			Tag string `query:"TAGS"`
+		}
+		var req struct {
+			right
+			left
+		}
+		require.True(t, equalFieldType(&req, reflect.Slice, "tags", "query"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "TAGS", "query"))
+		require.True(t, equalFieldType(&req, reflect.String, "TAGS", "query"))
+
+		// Outer field shadows a promoted twin in any case under non-exact binders.
+		var shadowed struct {
+			Tag string `query:"TAGS"`
+			left
+		}
+		require.False(t, equalFieldType(&shadowed, reflect.Slice, "tags", "query"))
+		require.True(t, equalFieldType(&shadowed, reflect.String, "tags", "query"))
+		require.True(t, equalFieldType(&shadowed, reflect.Slice, "left.tags", "query"))
+
+		// Deeper clashing twins are shadowed by a shallower field in every spelling.
+		type deep struct {
+			right
+			left
+		}
+		type flat struct {
+			Flat string `query:"Tags"`
+		}
+		var shallower struct {
+			flat
+			deep
+		}
+		for _, key := range []string{"tags", "TAGS", "Tags"} {
+			require.False(t, equalFieldType(&shallower, reflect.Slice, key, "query"), key)
+			require.True(t, equalFieldType(&shallower, reflect.String, key, "query"), key)
+		}
+
+		// Two non-clashing promoted twins at different depths are neither promoted.
+		type halfDeep struct{ left }
+		var diffDepth struct {
+			flat
+			halfDeep
+		}
+		require.False(t, equalFieldType(&diffDepth, reflect.Slice, "tags", "query"))
+		require.False(t, equalFieldType(&diffDepth, reflect.String, "Tags", "query"))
+	})
+
+	t.Run("embedded struct declared before own field", func(t *testing.T) {
+		t.Parallel()
+		type Auth struct {
+			Tags []string `cookie:"tags" query:"tags"`
+		}
+		type Inner struct {
+			Tags string `cookie:"tags" query:"tags"`
+		}
+		var req struct {
+			*Auth
+			Field Inner `cookie:"auth" query:"auth"`
+		}
+		// Without ExactNames, the earlier embedded struct wins "auth".
+		require.True(t, equalFieldType(&req, reflect.Slice, "auth.tags", "query"))
+		// Under ExactNames (cookie), embedded structs are skipped, so Field wins.
+		require.False(t, equalFieldType(&req, reflect.Slice, "auth.tags", "cookie"))
+		require.True(t, equalFieldType(&req, reflect.String, "auth.tags", "cookie"))
+	})
+}
+
+func Test_EqualFieldType_CookieExactNames(t *testing.T) {
+	t.Parallel()
+	t.Run("tagged exact and untagged folded", func(t *testing.T) {
+		t.Parallel()
+		var req struct {
+			IDs  []string `cookie:"ids"`
+			Tags []string
+		}
+		require.True(t, equalFieldType(&req, reflect.Slice, "ids", "cookie"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "IDS", "cookie"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "Ids", "cookie"))
+		require.True(t, equalFieldType(&req, reflect.Slice, "tags", "cookie"))
+		require.True(t, equalFieldType(&req, reflect.Slice, "TAGS", "cookie"))
+		require.True(t, equalFieldType(&req, reflect.Slice, "Tags", "cookie"))
+	})
+
+	t.Run("promoted tag beside outer case twin", func(t *testing.T) {
+		t.Parallel()
+		type inner struct {
+			ID string `cookie:"ID"`
+		}
+		var req struct {
+			inner
+			IDs []string `cookie:"id"`
+		}
+		require.True(t, equalFieldType(&req, reflect.Slice, "id", "cookie"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "ID", "cookie"))
+		require.True(t, equalFieldType(&req, reflect.String, "ID", "cookie"))
+
+		// Promoted tag comes before an untagged Go name spelled like it.
+		type promotedTag struct {
+			Tags []string `cookie:"Tag"`
+		}
+		var untaggedTwins struct {
+			TAG string
+			Tag string
+			promotedTag
+		}
+		require.True(t, equalFieldType(&untaggedTwins, reflect.Slice, "Tag", "cookie"))
+		require.False(t, equalFieldType(&untaggedTwins, reflect.Slice, "TAG", "cookie"))
+		require.False(t, equalFieldType(&untaggedTwins, reflect.Slice, "tag", "cookie"))
+	})
+
+	t.Run("untagged beside tagged twin", func(t *testing.T) {
+		t.Parallel()
+		type nested struct {
+			Items []string `cookie:"items"`
+		}
+		var req struct {
+			Tag    string `cookie:"tag"`
+			Name   string
+			TAG    []string
+			Names  []string `cookie:"NAME"`
+			Nested nested   `cookie:"nested"`
+		}
+		require.False(t, equalFieldType(&req, reflect.Slice, "tag", "cookie"))
+		require.True(t, equalFieldType(&req, reflect.Slice, "TAG", "cookie"))
+		// "Tag" folds to "tag" which is claimed by the tagged scalar; it stays refused
+		// even though Nested holds a slice.
+		require.False(t, equalFieldType(&req, reflect.Slice, "Tag", "cookie"))
+		require.False(t, equalFieldType(&req, reflect.String, "Tag", "cookie"))
+
+		require.True(t, equalFieldType(&req, reflect.Slice, "NAME", "cookie"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "name", "cookie"))
+		require.True(t, equalFieldType(&req, reflect.String, "Name", "cookie"))
+	})
+
+	t.Run("embedded struct ignored under ExactNames", func(t *testing.T) {
+		t.Parallel()
+		type CookieAuth struct {
+			Tags []string `cookie:"__Host-tags"`
+		}
+		type Other struct {
+			Other []string `cookie:"other"`
+		}
+		var req struct {
+			*Other
+			Name string `cookie:"name"`
+			CookieAuth
+		}
+		require.True(t, equalFieldType(&req, reflect.Slice, "__Host-tags", "cookie"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "__host-tags", "cookie"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "CookieAuth.__Host-tags", "cookie"))
+		require.False(t, equalFieldType(&req, reflect.Slice, "cookieauth.__Host-tags", "cookie"))
+		// Embedded Other does not shadow promoted Other.Other under ExactNames.
+		require.True(t, equalFieldType(&req, reflect.Slice, "other", "cookie"))
+		// Leading zero in slice index is refused by ExactNames.
+		type item struct {
+			Tags []string `cookie:"tags"`
+		}
+		var list struct {
+			Items []item `cookie:"items"`
+		}
+		require.True(t, equalFieldType(&list, reflect.Slice, "items.0.tags", "cookie"))
+		require.False(t, equalFieldType(&list, reflect.Slice, "items.00.tags", "cookie"))
+	})
+
+	t.Run("long mixed-case tag", func(t *testing.T) {
+		t.Parallel()
+		longTag := strings.Repeat("Ab", 40)
+		typ := reflect.StructOf([]reflect.StructField{{
+			Name: "Tags",
+			Type: reflect.TypeFor[[]string](),
+			Tag:  reflect.StructTag(`cookie:"` + longTag + `" query:"` + longTag + `"`),
+		}})
+		dst := reflect.New(typ).Interface()
+		require.True(t, equalFieldType(dst, reflect.Slice, longTag, "cookie"))
+		require.False(t, equalFieldType(dst, reflect.Slice, strings.ToLower(longTag), "cookie"))
+		require.False(t, equalFieldType(dst, reflect.Slice, strings.ToUpper(longTag), "cookie"))
+		require.True(t, equalFieldType(dst, reflect.Slice, strings.ToLower(longTag), "query"))
+		require.True(t, equalFieldType(dst, reflect.Slice, strings.ToUpper(longTag), "query"))
+	})
 }
 
 func Test_EqualFieldType_RecursiveType(t *testing.T) {
@@ -687,6 +968,7 @@ func Test_fieldName(t *testing.T) {
 	t.Parallel()
 	type Tagged struct {
 		Plain    string   `query:"plain"`
+		Mixed    string   `query:"MixedTag"`
 		Ignored  string   `query:"-"`
 		Options  []string `query:"opts,default:a|b"`
 		OnlyOpts []string `query:",default:a|b"`
@@ -694,20 +976,28 @@ func Test_fieldName(t *testing.T) {
 	}
 	typ := reflect.TypeFor[Tagged]()
 
-	cases := map[string]string{
-		"Plain":    "plain",
-		"Options":  "opts",
-		"OnlyOpts": "onlyopts", // no alias: the Go field name is matched case-insensitively, like schema
-		"Untagged": "untagged",
-		"Ignored":  "-",
+	cases := map[string]struct {
+		alias  string
+		tagged bool
+	}{
+		"Plain":    {alias: "plain", tagged: true},
+		"Mixed":    {alias: "MixedTag", tagged: true},
+		"Options":  {alias: "opts", tagged: true},
+		"OnlyOpts": {alias: "OnlyOpts", tagged: false}, // no alias: falls back to Go field name
+		"Untagged": {alias: "Untagged", tagged: false},
+		"Ignored":  {alias: "-", tagged: true},
 	}
 	for goName, want := range cases {
 		f, ok := typ.FieldByName(goName)
 		require.True(t, ok)
-		require.Equal(t, want, fieldName(&f, "query"))
+		alias, tagged := fieldName(&f, "query")
+		require.Equal(t, want.alias, alias)
+		require.Equal(t, want.tagged, tagged)
 	}
 
-	require.Empty(t, fieldName(nil, "query"))
+	alias, tagged := fieldName(nil, "query")
+	require.Empty(t, alias)
+	require.False(t, tagged)
 }
 
 func Benchmark_equalFieldType(b *testing.B) {
@@ -729,7 +1019,7 @@ func Benchmark_equalFieldType(b *testing.B) {
 	}
 }
 
-func Test_FieldInfo_ResolveKindsAgreesWithResolve(t *testing.T) {
+func Test_FieldInfo_Resolve(t *testing.T) {
 	t.Parallel()
 	type Inner struct {
 		Name string `query:"name"`
@@ -744,28 +1034,22 @@ func Test_FieldInfo_ResolveKindsAgreesWithResolve(t *testing.T) {
 
 	info := buildFieldInfo(reflect.TypeFor[Sample](), "query")
 
-	for name, kind := range info.kinds {
-		typ, resolved := info.resolve(name, false)
-		if kind == reflect.Invalid {
-			require.False(t, resolved, "name=%q", name)
-			continue
-		}
+	for name, want := range info.fields {
+		got, resolved := info.resolve(name)
 		require.True(t, resolved, "name=%q", name)
-		require.Equal(t, kind, typ.Kind(), "name=%q", name)
+		require.Equal(t, want, got, "name=%q", name)
 	}
 
-	for _, names := range []map[string]reflect.Type{info.fields, info.embedded} {
-		for name := range names {
-			require.Contains(t, info.kinds, name)
-		}
-	}
-	for name := range info.promoted {
-		require.Contains(t, info.kinds, name)
-	}
-	require.Contains(t, info.kinds, "tags")
-	require.Equal(t, reflect.Invalid, info.kinds["tags"], "an ambiguous alias stays unresolvable")
-	require.Equal(t, reflect.Slice, info.kinds["labels"])
-	require.Equal(t, reflect.Struct, info.kinds["inner"])
+	_, resolved := info.resolve("tags")
+	require.False(t, resolved, "an ambiguous alias stays unresolvable")
+
+	labels, ok := info.resolve("labels")
+	require.True(t, ok)
+	require.Equal(t, reflect.Slice, labels.typ.Kind())
+
+	inner, ok := info.resolve("inner")
+	require.True(t, ok)
+	require.Equal(t, reflect.Struct, inner.typ.Kind())
 }
 
 type walkInner struct {
@@ -871,6 +1155,95 @@ func Test_CollectPromoted_MutualEmbedding(t *testing.T) {
 	unexportedOut := mutualOuter{mutualInner: mutualInner{mutualOuter: nil}}
 	require.True(t, equalFieldType(&unexportedOut, reflect.Slice, "names", "query"))
 	require.False(t, equalFieldType(&unexportedOut, reflect.Bool, "names", "query"))
+}
+
+type CycleDemoteA struct {
+	*CycleDemoteB
+	CycleDemoteC
+}
+
+type CycleDemoteB struct {
+	*CycleDemoteA
+	IDs []string `query:"ids"`
+}
+
+type CycleDemoteC struct {
+	ID string `query:"IDS"`
+}
+
+type NonCycleEmbedB struct {
+	IDs []string `query:"ids"`
+}
+
+type NonCycleEmbedA struct {
+	*NonCycleEmbedB
+	CycleDemoteC
+}
+
+func Test_Bind_CycleDemotedEmbeddedAndNonRecursive(t *testing.T) {
+	t.Parallel()
+	b := &QueryBinding{EnableSplitting: true}
+
+	// *CycleDemoteB reaches CycleDemoteA, so gofiber/schema demotes *CycleDemoteB
+	// to a named field and resolves "ids" case-insensitively to scalar CycleDemoteC.ID.
+	var cyclic CycleDemoteA
+	require.NoError(t, b.Bind(newQueryRequest(t, "ids=c,d"), &cyclic))
+	require.Equal(t, "c,d", cyclic.ID)
+	require.Nil(t, cyclic.CycleDemoteB)
+	require.False(t, equalFieldType(&cyclic, reflect.Slice, "ids", "query"))
+
+	// Non-recursive *NonCycleEmbedB is still promoted, wins exact namesake "ids", and splits.
+	var nonCyclic NonCycleEmbedA
+	require.NoError(t, b.Bind(newQueryRequest(t, "ids=c,d"), &nonCyclic))
+	require.NotNil(t, nonCyclic.NonCycleEmbedB)
+	require.Equal(t, []string{"c", "d"}, nonCyclic.IDs)
+	require.True(t, equalFieldType(&nonCyclic, reflect.Slice, "ids", "query"))
+}
+
+func Test_Bind_UnsupportedFieldDoesNotShadowSupported(t *testing.T) {
+	t.Parallel()
+	b := &QueryBinding{EnableSplitting: true}
+
+	var out struct {
+		Ignored chan int `query:"ids"`
+		IDs     []string `query:"ids"`
+	}
+	require.NoError(t, b.Bind(newQueryRequest(t, "ids=a,b"), &out))
+	require.Equal(t, []string{"a", "b"}, out.IDs)
+	require.True(t, equalFieldType(&out, reflect.Slice, "ids", "query"))
+}
+
+// conventions:ignore parallel: mutates global SetParserDecoder
+func Test_Bind_CustomConverterFieldNotExcluded(t *testing.T) {
+	type customChan chan string
+
+	t.Cleanup(func() {
+		SetParserDecoder(ParserConfig{IgnoreUnknownKeys: true, ZeroEmpty: true})
+	})
+	SetParserDecoder(ParserConfig{
+		IgnoreUnknownKeys: true,
+		ZeroEmpty:         true,
+		ParserType: []ParserType{
+			{
+				CustomType: customChan(nil),
+				Converter: func(v string) reflect.Value {
+					ch := make(customChan, 1)
+					ch <- v
+					return reflect.ValueOf(ch)
+				},
+			},
+		},
+	})
+
+	b := &QueryBinding{EnableSplitting: true}
+	var out struct {
+		First customChan `query:"ids"`
+		IDs   []string   `query:"ids"`
+	}
+	require.NoError(t, b.Bind(newQueryRequest(t, "ids=a,b"), &out))
+	require.NotNil(t, out.First)
+	require.Equal(t, "a,b", <-out.First)
+	require.Empty(t, out.IDs)
 }
 
 // Test_BindData_AlternatingKeys pins that keys whose values alternate cost
