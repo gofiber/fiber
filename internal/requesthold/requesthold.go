@@ -1,13 +1,13 @@
 // Package requesthold keeps the fasthttp.RequestCtx of a request out of reuse for as long as the net/http
 // handler adapted for it runs.
 //
-// fasthttpadaptor builds the *http.Request with copies of the strings of the RequestCtx (method, URL, host, every
-// header key and value), but with a body that reads its buffer and a context that reads its user values as they are
-// when asked. It runs the handler in a goroutine, and once the handler flushes the response it returns, without
-// waiting for the handler. When the client leaves, the server closes the response stream, takes the RequestCtx back
-// and the next request overwrites its buffers while the handler still runs: its r.Body and r.Context().Value then
-// answer for another request. A net/http server never does that to a handler. The adaptor is in fasthttp and cannot be
-// changed from here.
+// fasthttpadaptor runs the handler in a goroutine, and once the handler flushes the response it returns, without waiting
+// for the handler. When the client leaves, the server closes the response stream, takes the RequestCtx back and the next
+// request overwrites its buffers while the handler still runs. The *http.Request is made for that: its strings are
+// copies, and its body is one from the flush on. What the Fiber handlers left in c.Locals is not: a string of theirs,
+// such as one c.Get returned, is a view of those buffers and would read as a part of another request, and an io.Closer
+// would be closed under the handler. A net/http server never does that to a handler. The adaptor is in fasthttp and
+// cannot be changed from here.
 //
 // The handler returned by NewFastHTTPHandler registers a hold in the user values of the RequestCtx. fasthttp
 // closes the user values of a request when it resets it for the next one, which happens after the
@@ -19,12 +19,13 @@
 // so a handler that hijacked the connection is waited for as well.
 //
 // The hold covers the call of the handler. A goroutine the handler leaves running after it returned, such as the
-// one http.TimeoutHandler runs the wrapped handler in once it has answered 503, is not waited for: it reads a
-// RequestCtx that may already serve the next request, as it did before the hold.
+// one http.TimeoutHandler runs the wrapped handler in once it has answered 503, is not waited for: its read of the
+// body fails, and a view it reads out of c.Locals may be a part of the next request by then.
 //
 // The handler's request does not have fasthttpadaptor's context either, but a Context: the user values of the
 // request as they were when the handler started, then the values of c.Context(), which the caller hands over with
-// Offer together with the path values and the pattern of the route. It ends when the handler returns.
+// Offer together with the path values and the pattern of the route. It ends when the handler returns, or before that
+// once the handler flushed a response without a body (see NewFastHTTPHandler).
 package requesthold
 
 import (
@@ -131,6 +132,11 @@ func first(ctx *fasthttp.RequestCtx, hd *hold) {
 // Fiber handlers in front of it set on the response (see carriedHeader). A panic of h that has not flushed is
 // answered for with an error the offer's Failure returns, rather than going on, and one of an h that hijacked the
 // connection ends with h (see Context.recordPanic).
+//
+// Once an h flushed a response without a body, as to a HEAD request, its context ends and what it writes or flushes from
+// then on fails. fasthttpadaptor has the server wait for h before it reads the next request of the connection, but drops
+// the writes to a HEAD without an error, as net/http does, and cancels its own context alone, which h does not have: an
+// h that streams would hold the connection for good.
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	adapted := fasthttpadaptor.NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// fasthttpadaptor hands the RequestCtx over under RequestCtxKey in the request's context.
@@ -184,6 +190,10 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				_ = ctx.Response.CloseBodyStream() //nolint:errcheck // the connection is the handler's
 				return
 			}
+			if offered && ctx.Response.IsBodyStream() && sendsNoBody(ctx) {
+				hc.writer.bodiless.Store(true) // first: the handler may write as soon as its context ends
+				hc.end()
+			}
 			// A streamed response leaves the handler running: the hold stays until fasthttp closes it. Otherwise the
 			// handler returned before the adaptor did, or never started. A hold this call found registered belongs
 			// to an earlier adaptation of the request, whose handler may still run whatever this one answered: only
@@ -202,6 +212,14 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	}
 }
 
+// sendsNoBody reports whether the server sends the response on ctx without its body, as fasthttpadaptor asks when a
+// handler flushes it.
+func sendsNoBody(ctx *fasthttp.RequestCtx) bool {
+	status := ctx.Response.StatusCode()
+	return ctx.IsHead() || ctx.Response.SkipBody || status < fasthttp.StatusOK ||
+		status == fasthttp.StatusNoContent || status == fasthttp.StatusNotModified
+}
+
 // watchedWriter is the writer a handler adapted by NewFastHTTPHandler is given: fasthttpadaptor's, which it records a
 // hijack of. It has the optional methods of fasthttpadaptor's writer, and no Unwrap, so that the handler takes the
 // connection over through its Hijack, whether it asserts http.Hijacker or asks http.ResponseController.
@@ -211,6 +229,7 @@ type watchedWriter struct {
 	carried  carriedHeader // the header the Fiber handlers in front left on the response
 	hijacked atomic.Bool   // the handler took the connection over
 	ended    atomic.Bool   // the handler returned or panicked: the response is no longer its to flush
+	bodiless atomic.Bool   // the response was flushed and has no body: nothing the handler still writes is sent
 }
 
 // tookOver reports whether the handler took the connection over, which is when fasthttpadaptor reads the RequestCtx
@@ -238,25 +257,44 @@ func (w *watchedWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
-// Write writes as fasthttpadaptor's writer does. The first one starts the response.
+// Write writes as fasthttpadaptor's writer does, except to a response that went out without a body. The first one starts
+// the response.
 func (w *watchedWriter) Write(p []byte) (int, error) {
+	if w.bodiless.Load() {
+		return 0, http.ErrBodyNotAllowed
+	}
 	w.carried.started(w.ResponseWriter.Header())
 	return w.ResponseWriter.Write(p) //nolint:wrapcheck // the adaptor's own
 }
 
-// Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on. Once the handler
-// returned or panicked it does nothing: a first flush there races with the close of that writer, and then waits for a
-// stream forever or starts one that never ends. That is asked after settle, which waits for a panic, a hijack or a
-// return that came first.
+// errorFlusher is how fasthttpadaptor's writer is flushed.
+type errorFlusher interface {
+	FlushError() error
+}
+
+// Flush is FlushError for a handler that asserts http.Flusher, which has no way to tell of an error.
 func (w *watchedWriter) Flush() {
-	flusher, ok := w.ResponseWriter.(http.Flusher)
+	_ = w.FlushError() //nolint:errcheck // see above
+}
+
+// FlushError flushes as fasthttpadaptor's writer does, which streams the response from the first flush on. It fails once
+// the server has given up the stream, as it does when the client left, or sent the response without a body;
+// http.ResponseController hands the error on. Once the handler returned or panicked it does nothing: a first flush there
+// races with the close of that writer, and then waits for a stream forever or starts one that never ends. That is asked
+// after settle, which waits for a panic, a hijack or a return that came first.
+func (w *watchedWriter) FlushError() error {
+	if w.bodiless.Load() {
+		return http.ErrBodyNotAllowed
+	}
+	flusher, ok := w.ResponseWriter.(errorFlusher)
 	if !ok {
-		return
+		return http.ErrNotSupported
 	}
 	w.carried.settle(w.ResponseWriter.Header(), flusher)
-	if !w.ended.Load() {
-		flusher.Flush() // does nothing more when that was the first flush
+	if w.ended.Load() {
+		return nil
 	}
+	return flusher.FlushError() // the adaptor's own; does nothing more when that was the first flush
 }
 
 // Hijack hands the connection over as fasthttpadaptor's writer does, and records that it did. A hijack that fails is

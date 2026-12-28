@@ -32,7 +32,7 @@ type carriedHeader struct {
 type headerLine struct {
 	name, value string
 	kept        bool // the handler left the field alone: it stays on the response as it is
-	trailer     bool // the handler named the field in Trailer: fasthttpadaptor sends it, with its value at the end
+	trailer     bool // the handler named the field in Trailer: fasthttpadaptor sends it, and its last value after the body
 }
 
 // carry gives the handler the fields of resp. It runs before the handler does.
@@ -146,7 +146,7 @@ func (h *carriedHeader) fixed(name string) bool {
 //
 // settled is held across that flush, which waits for that goroutine alone: nothing else can have let it go on, as what
 // does so uses settled first, and it needs nothing of the handler to start the stream.
-func (h *carriedHeader) settle(adapted http.Header, flusher http.Flusher) bool {
+func (h *carriedHeader) settle(adapted http.Header, flusher errorFlusher) bool {
 	first := false
 	h.settled.Do(func() {
 		first = true
@@ -157,7 +157,7 @@ func (h *carriedHeader) settle(adapted http.Header, flusher http.Flusher) bool {
 			}
 		}
 		if flusher != nil {
-			flusher.Flush()
+			_ = flusher.FlushError() //nolint:errcheck // the caller asks again
 		}
 	})
 	return first

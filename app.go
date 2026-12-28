@@ -2157,7 +2157,7 @@ func (s *refusedStream) Read(p []byte) (int, error) {
 			if s.to.AddTrailerBytes(key) != nil {
 				continue
 			}
-			for _, value := range s.from.PeekAll(string(key)) {
+			for _, value := range s.from.PeekAllTrailer(string(key)) {
 				s.to.AddBytesV(string(key), value)
 			}
 		}

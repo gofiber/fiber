@@ -1,6 +1,7 @@
 package adaptor
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -468,6 +469,49 @@ func Test_HTTPHandler_RequestContextEndsWithTheHandler(t *testing.T) {
 
 				require.NoError(t, app.Shutdown())
 				require.ErrorIs(t, apptest.Recv(t, contexts, 10*time.Second).Err(), context.Canceled)
+			})
+		}
+	}
+}
+
+// Test_HTTPHandler_RequestContextEndsWithAFlushWithoutBody pins that a handler that flushed a response without a body is
+// told to stop, by its request context and by the error of what it goes on writing: the server waits for it before it
+// reads the next request of the connection, so a stream of events would hold both for good.
+func Test_HTTPHandler_RequestContextEndsWithAFlushWithoutBody(t *testing.T) {
+	t.Parallel()
+	for how, register := range adaptedRegistrations {
+		for _, tc := range []struct {
+			method string
+			status int
+		}{
+			{method: fiber.MethodHead, status: fiber.StatusOK},
+			{method: fiber.MethodGet, status: fiber.StatusNoContent},
+			{method: fiber.MethodGet, status: fiber.StatusNotModified},
+		} {
+			t.Run(fmt.Sprintf("%s/%s %d", how, tc.method, tc.status), func(t *testing.T) {
+				t.Parallel()
+				ended := make(chan error, 1)
+				app := fiber.New()
+				register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+					rc := http.NewResponseController(w)
+					assert.NoError(t, rc.Flush())
+					<-r.Context().Done()
+					_, err := io.WriteString(w, "data: tick\n\n")
+					assert.ErrorIs(t, err, http.ErrBodyNotAllowed)
+					assert.ErrorIs(t, rc.Flush(), http.ErrBodyNotAllowed)
+					ended <- r.Context().Err()
+				}))
+				conn := apptest.Dial(t, apptest.Serve(t, app))
+				br := bufio.NewReader(conn)
+				for range 2 {
+					_, err := io.WriteString(conn, tc.method+" /stream/a HTTP/1.1\r\nHost: example.com\r\n\r\n")
+					require.NoError(t, err)
+					require.ErrorIs(t, apptest.Recv(t, ended, 5*time.Second, "the handler was not told to stop"), context.Canceled)
+					resp, err := http.ReadResponse(br, &http.Request{Method: tc.method})
+					require.NoError(t, err)
+					require.Equal(t, tc.status, resp.StatusCode)
+				}
 			})
 		}
 	}

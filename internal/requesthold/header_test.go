@@ -31,7 +31,10 @@ func (w *steppedWriter) Header() http.Header {
 	return w.header
 }
 
-func (w *steppedWriter) Flush() { w.flush() }
+func (w *steppedWriter) FlushError() error {
+	w.flush()
+	return nil
+}
 
 func (w *steppedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.hijack()
