@@ -3015,6 +3015,12 @@ func Test_Proxy_StalledUploadEndsAtTheBound(t *testing.T) {
 		"Balancer with a client of the caller's": Balancer(Config{Client: &fasthttp.LBClient{
 			Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: addr}}, Timeout: timeout,
 		}}),
+		"Balancer whose ModifyRequest bounds the request": Balancer(Config{
+			Servers: []string{upstream}, Timeout: time.Hour, ModifyRequest: func(c fiber.Ctx) error {
+				c.Request().SetTimeout(timeout)
+				return nil
+			},
+		}),
 		// The deadline is on the connection, so it also ends a read that reaches the upload through another stream.
 		"Balancer whose ModifyRequest wraps the upload": Balancer(Config{
 			Servers: []string{upstream}, Timeout: timeout, ModifyRequest: func(c fiber.Ctx) error {
