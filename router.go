@@ -1048,7 +1048,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 				scan.init(detectionPath, head, pathSlashes)
 				scanReady = true
 			}
-			if scan.endpoint(tree, filter, path, values, &pathPrint) >= 0 {
+			if scan.endpoint(tree, filter, 0, path, values, &pathPrint) >= 0 {
 				exists = true
 				c.Append(HeaderAllow, methods[i])
 			}

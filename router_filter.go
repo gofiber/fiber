@@ -295,14 +295,15 @@ func (s *routeScan) skip(f *bucketFilter, i, first int, pathPrint *uint64) int {
 }
 
 // endpoint walks tree, a bucket that f filters, for the first endpoint (a
-// non-use route) matching the request, as the scans deciding between 404 and
-// 405 walk the other methods' buckets, and the SkipUnmatchedRoutes lookahead an
-// indexed one. It returns the endpoint's index, with its parameters written to
-// values, or -1 when there is none. pathPrint is as for skip.
-func (s *routeScan) endpoint(tree []*Route, f *bucketFilter, path string, values *[maxParams]string, pathPrint *uint64) int {
+// non-use route) at or after from that matches the request, as the scans
+// deciding between 404 and 405 walk the other methods' buckets, and the
+// SkipUnmatchedRoutes lookahead an indexed one. It returns the endpoint's
+// index, with its parameters written to values, or -1 when there is none.
+// pathPrint is as for skip.
+func (s *routeScan) endpoint(tree []*Route, f *bucketFilter, from int, path string, values *[maxParams]string, pathPrint *uint64) int {
 	s.index = nil // a new walk, from the front of its lists
-	for i := 0; ; i++ {
-		if i = s.skip(f, i, 0, pathPrint); i >= len(tree) {
+	for i := from; ; i++ {
+		if i = s.skip(f, i, from, pathPrint); i >= len(tree) {
 			return -1
 		}
 		route := tree[i]

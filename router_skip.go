@@ -287,7 +287,7 @@ func (app *App) skipCandidate(
 	}
 	var pathPrint uint64 // an indexed bucket has no fingerprints to compare
 	tree, filter := app.treeIndex[method].lookup(treeHash)
-	return scan.endpoint(tree, filter, path, values, &pathPrint)
+	return scan.endpoint(tree, filter, cands[inlineCandidates-1].idx+1, path, values, &pathPrint) // behind those tested above
 }
 
 // emitSkip answers the skipped 404/405 via the error handler. Takes *DefaultCtx so
@@ -418,7 +418,7 @@ func (app *App) methodNotAllowed(
 				scan = &lateScan
 				scan.init(detectionPath, head, pathSlashes)
 			}
-			if scan.endpoint(tree, filter, path, &c.values, &c.pathPrint) >= 0 {
+			if scan.endpoint(tree, filter, 0, path, &c.values, &c.pathPrint) >= 0 {
 				exists = true
 				if prune {
 					allow |= uint64(1) << i

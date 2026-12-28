@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,6 +104,34 @@ func Test_SegIndex_OnlyWhereItHelps(t *testing.T) {
 			require.Equal(t, tc.depth, filter.index.depth)
 			require.Len(t, filter.index.fixed, tc.n)
 		})
+	}
+}
+
+// countingConstraint refuses every value and counts how often it is asked.
+type countingConstraint struct{ calls *int }
+
+func (countingConstraint) Name() string { return "counting" }
+
+func (c countingConstraint) Execute(string, ...string) bool {
+	*c.calls++
+	return false
+}
+
+// The SkipUnmatchedRoutes lookahead tests the first routes of an indexed bucket
+// ahead of the index, which must not go through them again.
+func Test_SegIndex_LookaheadMatchesOnce(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	app := New(Config{SkipUnmatchedRoutes: true, DisableHeadAutoRegister: true})
+	app.RegisterCustomConstraint(countingConstraint{calls: &calls})
+	app.Use(func(c Ctx) error { return c.Next() })
+	for i := range segIndexMinBucket {
+		app.Get("/api/v1/res"+strconv.Itoa(i)+"/:id<counting>", testEmptyHandler)
+	}
+	for i := range segIndexMinBucket {
+		calls = 0
+		apptest.Expect(t, app, "/api/v1/res"+strconv.Itoa(i)+"/42", StatusNotFound)
+		require.Equal(t, 1, calls, "res%d", i)
 	}
 }
 
