@@ -6840,12 +6840,14 @@ func Test_Ctx_SendFile(t *testing.T) {
 
 	t.Run("download keeps the filename of an earlier attachment", func(t *testing.T) {
 		t.Parallel()
-		for _, tc := range []struct{ name, earlier, want string }{
+		for _, tc := range []struct{ name, earlier, added, want string }{
 			{name: "attachment", earlier: `attachment; filename="invoice-7.pdf"`, want: `attachment; filename="invoice-7.pdf"`},
 			{name: "upper case", earlier: `ATTACHMENT; filename="invoice-7.pdf"`, want: `ATTACHMENT; filename="invoice-7.pdf"`},
 			{name: "space before the parameters", earlier: `attachment ; filename="invoice-7.pdf"`, want: `attachment ; filename="invoice-7.pdf"`},
 			{name: "inline", earlier: `inline; filename="invoice-7.pdf"`, want: "attachment"},
 			{name: "longer type", earlier: `attachment-foo; filename="invoice-7.pdf"`, want: "attachment"},
+			{name: "attachment before inline", earlier: `attachment; filename="invoice-7.pdf"`, added: "inline", want: `attachment; filename="invoice-7.pdf"`},
+			{name: "inline before attachment", earlier: "inline", added: `attachment; filename="invoice-7.pdf"`, want: `attachment; filename="invoice-7.pdf"`},
 		} {
 			for _, header := range []string{HeaderContentDisposition, "content-disposition"} {
 				t.Run(tc.name+" in "+header, func(t *testing.T) {
@@ -6855,6 +6857,9 @@ func Test_Ctx_SendFile(t *testing.T) {
 						c.Response().Header.DisableNormalizing()
 					}
 					c.Set(header, tc.earlier)
+					if tc.added != "" {
+						c.Res().Add(header, tc.added)
+					}
 
 					require.NoError(t, c.SendFile("ctx.go", SendFile{Download: true}))
 					var got []string

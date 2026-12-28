@@ -1684,10 +1684,15 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	finalStatus := response.StatusCode()
 
 	// Only a served file is an attachment; the header must not leak onto an error such as 416.
-	if cfg.Download && finalStatus >= StatusOK && finalStatus < StatusMultipleChoices &&
-		!isAttachment(fieldname.First(&response.Header, HeaderContentDisposition, false)) {
+	if cfg.Download && finalStatus >= StatusOK && finalStatus < StatusMultipleChoices {
+		disposition := "attachment"
+		for k, v := range response.Header.All() {
+			if utils.EqualFold(utils.UnsafeString(k), HeaderContentDisposition) && isAttachment(v) {
+				disposition = string(v)
+			}
+		}
 		fieldname.DelOthers(&response.Header, HeaderContentDisposition)
-		r.Attachment()
+		r.setCanonical(HeaderContentDisposition, disposition)
 	}
 
 	// A 412 or a 416 the file server answered refuses the If-Match, the If-Unmodified-Since or the Range of this
