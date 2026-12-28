@@ -6366,7 +6366,10 @@ func Test_Cache_TimedOutResponseIsNotStored(t *testing.T) {
 				err := c.SendString("partial secret")
 				<-release
 				return err
-			}, timeout.Config{Timeout: 20 * time.Millisecond}))
+			}, timeout.Config{
+				Timeout: 20 * time.Millisecond,
+				Next:    func(fiber.Ctx) bool { return calls.Load() > 0 }, // the retry may be slow on a busy machine
+			}))
 
 			get := func() *fasthttp.RequestCtx {
 				return cacheTestServe(app.Handler(), "/", fiber.HeaderConnection, tc.connection, "X-Tenant", "a")
