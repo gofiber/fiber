@@ -336,7 +336,14 @@ func growBody(buf []byte, declared, limit int64) []byte {
 // single-valued entries share one []string backing array, so the whole
 // copy-back costs two allocations no matter how many headers the response
 // carries.
+//
+// What net/http code in front set in dst goes out next to the fields of src, except for a field that holds a single
+// value, which src replaces as a net/http handler would: a sender must not send one twice (RFC 9110 Section 5.3).
 func copyResponseHeaders(dst http.Header, src *fasthttp.ResponseHeader) {
+	if len(dst[fiber.HeaderContentType]) > 0 {
+		src.SetNoDefaultContentType(true) // the default is none the app chose, so the type set in front stays
+	}
+
 	bufPtr, ok := headerScratchPool.Get().(*[]byte)
 	if !ok {
 		panic(errors.New("failed to type-assert to *[]byte"))
@@ -386,7 +393,7 @@ func copyResponseHeaders(dst http.Header, src *fasthttp.ResponseHeader) {
 		val := packed[off : off+len(v)]
 		off += len(v)
 
-		if existing, found := dst[key]; found {
+		if existing, found := dst[key]; found && !isSingleValue(key) {
 			dst[key] = append(existing, val)
 			continue
 		}
@@ -401,6 +408,21 @@ func copyResponseHeaders(dst http.Header, src *fasthttp.ResponseHeader) {
 		i := len(vals)
 		vals = append(vals, val)
 		dst[key] = vals[i : i+1 : i+1]
+	}
+}
+
+// isSingleValue reports whether the response field key, in canonical spelling, holds one value and is no list.
+func isSingleValue(key string) bool {
+	switch key {
+	case "Etag", // as net/http spells it
+		fiber.HeaderAccessControlAllowCredentials, fiber.HeaderAccessControlAllowOrigin,
+		fiber.HeaderAccessControlMaxAge, fiber.HeaderAge, fiber.HeaderContentDisposition, fiber.HeaderContentLength,
+		fiber.HeaderContentLocation, fiber.HeaderContentRange, fiber.HeaderContentType, fiber.HeaderDate,
+		fiber.HeaderExpires, fiber.HeaderLastModified, fiber.HeaderLocation, fiber.HeaderRetryAfter,
+		fiber.HeaderServer, fiber.HeaderStrictTransportSecurity:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1464,6 +1486,11 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 				aliased = append(aliased, key)
 				continue
 			}
+			// Add keeps the last Connection line alone, and a proxy behind the app has to remove what each of them
+			// names (RFC 9110 Section 7.6.1).
+			if len(vals) > 1 && key == fiber.HeaderConnection {
+				vals = []string{strings.Join(vals, ", ")}
+			}
 			// A canonical name is new to the request, so Add appends it without Set's scan of the
 			// stored lines. The names fasthttp derives or stores specially (Content-Type, User-Agent,
 			// Cookie, ...) reach the same special handling through Add as through Set, and fasthttp's
@@ -1566,8 +1593,14 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			}
 		}
 		copyResponseHeaders(w.Header(), &resp.Header)
-		if bodyStream == nil && trailersNeedChunks(r, resp) {
+		// A 204 has none either (RFC 9110 Section 8.6), which net/http sees to on HTTP/1.1 only.
+		if resp.StatusCode() == fiber.StatusNoContent || (bodyStream == nil && trailersNeedChunks(r, resp)) {
 			w.Header().Del("Content-Length")
+		}
+		// net/http closes the connection for a first Connection line that is "close" and nothing else, and a server
+		// that sends the option has to close it (RFC 9112 Section 9.6).
+		if conn := w.Header()[fiber.HeaderConnection]; resp.Header.ConnectionClose() && len(conn) > 0 && conn[0] != "close" {
+			w.Header()[fiber.HeaderConnection] = append([]string{"close"}, conn...)
 		}
 		w.WriteHeader(resp.StatusCode())
 
