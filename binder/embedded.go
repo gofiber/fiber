@@ -67,8 +67,8 @@ func nestedByName(fields []nestedField, name string) (reflect.Type, bool) {
 	return first, found
 }
 
-// nestedIn returns the fields of struct t, those of t itself before the ones that are promoted. A promoted field gives
-// way to one above it that has its name in any case.
+// nestedIn returns the fields of struct t that a key may lead through, those of t itself before the ones that are
+// promoted. A promoted field gives way to one above it that has its name in any case.
 func nestedIn(t reflect.Type, aliasTag string) []nestedField {
 	if fields, ok := nestedFields.Load(nestedKey{t, aliasTag}); ok {
 		return fields.([]nestedField) //nolint:errcheck,forcetypeassert // nothing else is stored
@@ -81,7 +81,7 @@ func nestedIn(t reflect.Type, aliasTag string) []nestedField {
 			for i := range holder.NumField() {
 				f := holder.Field(i)
 				name, field := fieldAlias(&f, aliasTag), unwrapType(f.Type)
-				if name == "-" {
+				if name == "-" || !leadsOn(field) {
 					continue
 				}
 				if f.Anonymous && field.Kind() == reflect.Struct && !decodesWhole(field) &&
@@ -98,6 +98,14 @@ func nestedIn(t reflect.Type, aliasTag string) []nestedField {
 	}
 	nestedFields.Store(nestedKey{t, aliasTag}, fields)
 	return fields
+}
+
+// leadsOn reports whether a key may go on behind the name of a field of type t: into a struct, a map or a list of them.
+func leadsOn(t reflect.Type) bool {
+	if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+		t = unwrapType(t.Elem())
+	}
+	return t.Kind() == reflect.Struct || t.Kind() == reflect.Map
 }
 
 // leadsTo reports whether a struct of type t holds one of type target. Through an embedded pointer that leads back to

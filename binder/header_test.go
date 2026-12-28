@@ -106,6 +106,10 @@ func Test_HeaderBinder_Bind_Promoted(t *testing.T) {
 		First named `header:"Owner" respHeader:"Owner"`
 		Owners
 	}
+	type unread struct {
+		First chan int `header:"Owner" respHeader:"Owner"` // takes no name, as nothing is read into it
+		Owners
+	}
 	type beside struct {
 		Tenant
 		Other named `header:"tenant" respHeader:"tenant"` //nolint:tagliatelle // as above
@@ -134,6 +138,7 @@ func Test_HeaderBinder_Bind_Promoted(t *testing.T) {
 		{name: "Owner.Tenant.X-Tenant-Id", want: &inCase{}},
 		{name: "OWNER.Tenant.X-Tenant-Id", want: &inCase{}},
 		{name: "owner.Tenant.X-Tenant-Id", want: &above{First: named{id}}},
+		{name: "owner.Tenant.X-Tenant-Id", want: &unread{}},
 		{name: "tenant.X-Tenant-Id", want: &beside{}},
 		{name: "Tenant.X-Tenant-Id", want: &hidden{}},
 		{name: "X-Tenant-Id", want: &pointer{&id}},
