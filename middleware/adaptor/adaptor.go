@@ -1174,6 +1174,44 @@ func routedRequestURI(r *http.Request) string {
 	return r.RequestURI
 }
 
+// hasAmbiguousDots reports whether net/http may resolve the dot segments of the path of target to another path than Fiber
+// does, which decodes them and keeps empty segments. http.ServeMux takes one spelled with an escape for a name, and any
+// for a CONNECT request, whose path it does not clean. URL.Path holds an escaped slash as a slash and path.Clean drops
+// empty segments first, so a ".." behind either removes another segment there.
+func hasAmbiguousDots(target string, connect bool) bool { //nolint:revive // connect is what the request is, no mode
+	path, _, _ := strings.Cut(target, "?")
+	if strings.IndexByte(path, '%') < 0 && !strings.Contains(path, "/.") {
+		return false
+	}
+	name, dots := 0, 0 // the bytes of the segment, decoded, and how many of them are dots
+	spelled := connect // the segment holds an escaped dot, or begins or ends at an escaped slash
+	uneven := false    // an empty segment or an escaped slash came before
+	for i := 1; i <= len(path); i++ {
+		c, escaped := byte('/'), false // the end of path ends the last segment as a slash does
+		if i < len(path) {
+			c = path[i]
+		}
+		if c == '%' && i+2 < len(path) && isHex(path[i+1]) && isHex(path[i+2]) {
+			c, escaped = fromHex(path[i+1])<<4|fromHex(path[i+2]), true
+			i += 2
+		}
+		spelled = spelled || escaped && (c == '.' || c == '/')
+		if c != '/' {
+			name++
+			if c == '.' {
+				dots++
+			}
+			continue
+		}
+		if name == dots && (dots == 1 && spelled || dots == 2 && (spelled || uneven)) {
+			return true
+		}
+		uneven = uneven || escaped || name == 0
+		name, dots, spelled = 0, 0, escaped || connect
+	}
+	return false
+}
+
 // hasOpaqueTarget reports whether net/http read r's request line as an opaque URL, such as "http:admin/users",
 // which leaves URL.Path empty and is no request target (RFC 9112 Section 3.2). CONNECT may carry its authority there.
 func hasOpaqueTarget(r *http.Request) bool {
@@ -1285,8 +1323,11 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		}()
 
 		// Refused as fasthttp's server refuses them: a target without a path, and a host its URI parser rejects,
-		// which the next SetRequestURI (the proxy middleware, c.SendFile) would read as the path "/".
-		if hasOpaqueTarget(r) || (r.Host != "" && pctx.uri.Parse(utils.UnsafeBytes(r.Host), rootTarget) != nil) {
+		// which the next SetRequestURI (the proxy middleware, c.SendFile) would read as the path "/". So is a path whose
+		// dot segments a handler in front may have read as another path.
+		target := routedRequestURI(r)
+		if hasOpaqueTarget(r) || hasAmbiguousDots(target, r.Method == http.MethodConnect) ||
+			(r.Host != "" && pctx.uri.Parse(utils.UnsafeBytes(r.Host), rootTarget) != nil) {
 			http.Error(w, utils.StatusMessage(fiber.StatusBadRequest), fiber.StatusBadRequest)
 			return
 		}
@@ -1367,7 +1408,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			bodyLength = n
 		}
 		// net/http reads no fragment in a request line, where fasthttp would end the path or the query.
-		req.SetRequestURI(strings.ReplaceAll(routedRequestURI(r), "#", "%23"))
+		req.SetRequestURI(strings.ReplaceAll(target, "#", "%23"))
 		req.SetHost(r.Host)
 		req.Header.SetHost(r.Host)
 		// Propagate the real protocol version so protocol-dependent behavior

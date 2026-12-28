@@ -820,6 +820,66 @@ func Test_FiberHandler_RoutesAHashAsNetHTTPReadsIt(t *testing.T) {
 	})
 }
 
+// Test_FiberHandler_DotSegments pins that a path is routed only if net/http resolves its dot segments as Fiber does, so that
+// a handler in front picks its requests by the path Fiber routes. http.ServeMux takes an escaped dot segment for a name,
+// and any for a CONNECT request, and path.Clean drops empty segments first and reads a URL.Path that holds "%2F" as "/".
+func Test_FiberHandler_DotSegments(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error { return c.SendString(c.Path()) })
+	h := FiberApp(app)
+	for _, tc := range []struct {
+		method, target, routed string // routed is empty for a request answered with 400
+	}{
+		{target: "/a/../b", routed: "/b"},
+		{target: "/a/./b/.", routed: "/a/b/"},
+		{target: "/../../a", routed: "/a"},
+		{target: "/a/../b//c", routed: "/b//c"},
+		{target: "/a%2Fb/./c", routed: "/a%2Fb/c"},
+		{target: "/a%23/../b", routed: "/b"},
+		{target: "/..a/.b/c../...", routed: "/..a/.b/c../..."},
+		{target: "/%2ea/b%2e%2e/%2e%2e%2e", routed: "/.a/b../..."},
+		{target: "/a?next=/x/%2e%2e//..", routed: "/a"},
+		{method: fiber.MethodConnect, target: "/a//.b", routed: "/a//.b"},
+
+		{target: "/a/%2e%2e/b"},
+		{target: "/a/%2E./b"},
+		{target: "/a/.%2e"},
+		{target: "/%2e/b"},
+		{target: "/b%2F.."},
+		{target: "/b%2f../c"},
+		{target: "/a/..%2Fb"},
+		{target: "/a/.%2Fb"},
+		{target: "/a//../b"},
+		{target: "//../b"},
+		{target: "/b/c////../../.."},
+		{target: "/a/b%2Fc/../../d"},
+		{method: fiber.MethodConnect, target: "/a/../b"},
+		{method: fiber.MethodConnect, target: "/a/."},
+	} {
+		req := apptest.Req(fiber.MethodGet, tc.target)
+		if tc.method != "" {
+			req.Method = tc.method
+		}
+		rec := adaptorTestServe(h, req)
+		if tc.routed == "" {
+			require.Equal(t, http.StatusBadRequest, rec.Code, tc.target)
+			continue
+		}
+		require.Equal(t, http.StatusOK, rec.Code, tc.target)
+		require.Equal(t, tc.routed, rec.Body.String(), tc.target)
+	}
+
+	t.Run("rewritten URL", func(t *testing.T) {
+		t.Parallel()
+		stripped := http.StripPrefix("/api", h)
+		rec := adaptorTestServe(stripped, apptest.Req(fiber.MethodGet, "/api/a/../b"))
+		require.Equal(t, "/b", rec.Body.String())
+		rec = adaptorTestServe(stripped, apptest.Req(fiber.MethodGet, "/api/a/%2e%2e/b"))
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+}
+
 // Test_HTTPMiddleware_ServesEscapedSlash pins the documented way to serve a
 // name holding "%2F", which HTTPHandler answers with 404: a net/http handler
 // wrapped as a middleware that does not call next reads it, escaped slash
