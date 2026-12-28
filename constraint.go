@@ -209,7 +209,12 @@ type customConstraintWrapper struct {
 }
 
 func (w *customConstraintWrapper) Analyze(args []string) ([]any, error) {
-	parsedArgs := parseConstraintArgs(args)
+	parsedArgs := args
+	// A regex pattern keeps the text as written, including backslashes and
+	// commas, like the built-in regex constraint.
+	if !utils.EqualFold(w.CustomConstraint.Name(), ConstraintRegex) {
+		parsedArgs = parseConstraintArgs(args)
+	}
 	if analyzer, ok := w.CustomConstraint.(ConstraintAnalyzer); ok && w.deferred != nil {
 		stub := &deferredConstraint{analyzer: analyzer, args: parsedArgs}
 		*w.deferred = append(*w.deferred, stub)

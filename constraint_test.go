@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -290,6 +291,37 @@ func Test_CustomConstraintWrapper_ExecuteKeepsLegacyArgsWithAnalyzer(t *testing.
 	c := newConstraint(handler, "customRole", []string{"admin"})
 	require.True(t, c.matchConstraint("admin"))
 	require.False(t, c.matchConstraint("guest"))
+}
+
+type customRegexConstraint struct {
+	args []string
+}
+
+func (*customRegexConstraint) Name() string { return ConstraintRegex }
+func (c *customRegexConstraint) Execute(param string, args ...string) bool {
+	c.args = args
+	if len(args) != 1 {
+		return false
+	}
+	re, err := regexp.Compile(args[0])
+	return err == nil && re.MatchString(param)
+}
+
+// A custom regex constraint overrides the built-in one and receives the pattern
+// exactly as written, without splitting on commas or removing backslashes.
+func Test_CustomConstraint_RegexKeepsPattern(t *testing.T) {
+	t.Parallel()
+	custom := &customRegexConstraint{}
+	app := New()
+	app.RegisterCustomConstraint(custom)
+	app.Get(`/num/:id<regex(^\d+$)>`, func(c Ctx) error { return c.SendString(c.Params("id")) })
+	app.Get(`/letters/:id<regex(^[a,b]+$)>`, func(c Ctx) error { return c.SendString(c.Params("id")) })
+
+	apptest.ExpectBody(t, app, apptest.Req(MethodGet, "/num/12"), StatusOK, "12")
+	require.Equal(t, []string{`^\d+$`}, custom.args)
+	apptest.Expect(t, app, apptest.Req(MethodGet, "/num/ab"), StatusNotFound)
+	apptest.ExpectBody(t, app, apptest.Req(MethodGet, "/letters/ab,ba"), StatusOK, "ab,ba")
+	require.Equal(t, []string{`^[a,b]+$`}, custom.args)
 }
 
 func Test_resolveConstraintName_UnicodeFolding(t *testing.T) {
