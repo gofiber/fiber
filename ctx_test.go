@@ -47,6 +47,7 @@ import (
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/shamaton/msgpack/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
@@ -1202,6 +1203,32 @@ func Test_Ctx_Body_StreamedBodyLimit(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+// Goroutines of a handler may read a streamed body at once, whatever has put it, or another one, into the request.
+func Test_Ctx_BodyRaw_StreamedBodyReadAtOnce(t *testing.T) {
+	t.Parallel()
+	for name, put := range map[string]func(c Ctx) error{
+		"by Bind":     func(c Ctx) error { return c.Bind().Form(&struct{}{}) },
+		"by fasthttp": func(c Ctx) error { c.Request().SetBodyString("a=b"); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetContentType(MIMEApplicationForm)
+			fctx.Request.SetBodyStream(strings.NewReader("a=b"), 3)
+			c := apptest.CtxFor(t, New(), fctx)
+			require.NoError(t, put(c))
+
+			var wg sync.WaitGroup
+			var read [2]string
+			for i := range read {
+				wg.Go(func() { read[i] = string(c.BodyRaw()) })
+			}
+			wg.Wait()
+			require.Equal(t, [2]string{"a=b", "a=b"}, read)
 		})
 	}
 }
@@ -5786,6 +5813,20 @@ func Benchmark_Ctx_Endpoint(b *testing.B) {
 	require.NotNil(b, route)
 }
 
+// Benchmark_Ctx_Endpoint_SharedPrefix looks ahead in a bucket of 100 resources.
+func Benchmark_Ctx_Endpoint_SharedPrefix(b *testing.B) {
+	app := sharedPrefixApp()
+	app.startupProcess()
+	c := acquireDefaultCtxForRouterBenchmark(b, app, routerBenchCtx(MethodGet, "/api/v1/res99/42"))
+
+	var route *Route
+	b.ReportAllocs()
+	for b.Loop() {
+		route = c.Endpoint()
+	}
+	require.NotNil(b, route)
+}
+
 // serverErrorHandler replays the chain for protocol-level errors with
 // shouldSkipNonUseRoutes set, and next() then runs no endpoint at all.
 func Test_Ctx_Endpoint_NilWhenNoEndpointCanRun(t *testing.T) {
@@ -5830,6 +5871,12 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 	// and the sweep has to notice if it ever stops doing so.
 	app.Use("/repos", func(c Ctx) error { return c.Next() })
 	registerDummyRoutes(app)
+	// An indexed bucket, in which a Domain route declines ahead of each route that runs.
+	for i := range segIndexMinBucket {
+		path := "/api/v1/res" + strconv.Itoa(i) + "/:id"
+		app.Domain("www.example.com").Get(path, testEmptyHandler)
+		app.Get(path, testEmptyHandler)
+	}
 	// Record what really ran, from inside the endpoint's own chain position.
 	for _, r := range app.stack {
 		for _, route := range r {
@@ -5844,8 +5891,11 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 		}
 	}
 
-	for i := range routesFixture.TestRoutes {
-		tr := routesFixture.TestRoutes[i]
+	requests := slices.Clone(routesFixture.TestRoutes)
+	for _, i := range []int{0, 1, segIndexMinBucket - 1, segIndexMinBucket} {
+		requests = append(requests, testRoute{Method: MethodGet, Path: "/api/v1/res" + strconv.Itoa(i) + "/42"})
+	}
+	for _, tr := range requests {
 		predicted, actual = nil, nil
 
 		req := httptest.NewRequest(tr.Method, tr.Path, http.NoBody)
@@ -5857,6 +5907,8 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 			"%s %s: look-ahead named %v but %v ran", tr.Method, tr.Path,
 			routeName(predicted), routeName(actual))
 	}
+	_, filter := routerTestBucket(app, MethodGet, "/ap")
+	require.NotNil(t, filter.index, "the look-ahead must have gone through a segIndex")
 }
 
 func routeName(r *Route) any {
@@ -11393,6 +11445,31 @@ func Test_Ctx_SendFile_StructAroundUncomparableFS(t *testing.T) {
 	require.Empty(t, sendFileCache(app))
 }
 
+// The first requests for a file share the handler that one of them makes, and with it the compressed copy.
+func Test_Ctx_SendFile_FirstRequestsShareHandler(t *testing.T) {
+	t.Parallel()
+	files := fstest.MapFS{"hello.txt": &fstest.MapFile{Data: []byte("hello")}}
+	for range 50 {
+		app := New()
+		app.Get("/", func(c Ctx) error { return c.SendFile("hello.txt", SendFile{FS: files, Compress: true}) })
+		app.Handler()
+		start := make(chan struct{})
+		var requests sync.WaitGroup
+		for range 8 {
+			requests.Go(func() {
+				<-start
+				resp, err := app.Test(httptest.NewRequest(MethodGet, "/", http.NoBody))
+				if assert.NoError(t, err) {
+					assert.Equal(t, StatusOK, resp.StatusCode)
+				}
+			})
+		}
+		close(start)
+		requests.Wait()
+		require.Len(t, sendFileCache(app), 1)
+	}
+}
+
 func Test_Ctx_SendFile_FreshConfigPerCallDoesNotGrowHandlerCache(t *testing.T) {
 	t.Parallel()
 	files := fstest.MapFS{"public/hello.txt": &fstest.MapFile{Data: []byte("hello")}}
@@ -11629,7 +11706,8 @@ func Test_Ctx_Body_With_Compression_TooManyCodings(t *testing.T) {
 	}
 }
 
-// Body and BodyRaw results alias the request body buffer, so decoding must not hand it back to the pool.
+// Body and BodyRaw results alias the request body, so decoding must leave it in place, and no result may alias the
+// request a chain is decoded on, which goes back to the pool.
 func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 	t.Parallel()
 	plain := []byte("john=doe")
@@ -11646,7 +11724,6 @@ func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 		{encoding: "gzip, gzip", sent: gzipLayers(t, plain, 2), want: plain},
 		{encoding: "unknown, gzip", sent: gzipLayers(t, plain, 1), want: []byte(ErrUnsupportedMediaType.Error())},
 	} {
-		// A bare RequestCtx does not keep its body buffer, like ReduceMemoryUsage or the adaptor.
 		c := app.AcquireCtx(&fasthttp.RequestCtx{})
 		c.Request().Header.Set(HeaderContentEncoding, tc.encoding)
 		c.Request().SetBody(tc.sent)

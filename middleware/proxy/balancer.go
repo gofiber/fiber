@@ -10,6 +10,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/schemehost"
+	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/tlshandshake"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
@@ -230,7 +231,7 @@ func Balancer(config ...Config) fiber.Handler {
 		defer hold.end()
 		sent := lbc.Do(req, upstream)
 		hold.release()
-		if err := adoptUpstreamResponse(res, upstream, sent, connect, policy, streamLimit, keepHeaders...); err != nil {
+		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, streamLimit, keepHeaders...); err != nil {
 			return err
 		}
 
@@ -304,6 +305,7 @@ func newHostClient(u *url.URL, cfg *Config, policy SecurityPolicy) *fasthttp.Hos
 
 		// A negative value is the caller's choice of no bound, which fasthttp reads as zero.
 		MaxResponseBodySize: max(cfg.MaxResponseBodySize, 0),
+		Transport:           sizedstream.Transport{},
 	}
 	// Validate the resolved IP at dial time so DNS rebinding cannot swap in a private address.
 	// fasthttp dials through DialTimeout when it is set and Dial otherwise, so both are guarded.

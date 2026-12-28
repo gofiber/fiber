@@ -63,6 +63,7 @@ var snapshotPool = sync.Pool{New: func() any { return new(snapshot) }}
 // mechanism.
 func New(h fiber.Handler, config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
+	wiretarget.UseTimeouts()
 
 	return handlerinfo.Describe(func(ctx fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(ctx) {
@@ -110,6 +111,9 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			snap = takeSnapshot(ctx.RequestCtx())
 			defer snap.release()
 		}
+
+		// Taken before the handler runs, which may write the locals once it was given up on.
+		watch := wiretarget.TimeoutWatchOf(ctx.RequestCtx())
 
 		// Channel for handler result, fiber.ErrInternalServerError after a panic
 		done := make(chan error, 1)
@@ -163,7 +167,9 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			// Reclamation is scheduled so the abandoned fiber.Ctx is returned to
 			// the pool once the handler goroutine finishes, instead of leaking.
 			outer.GiveUp()
-			return handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
+			err := handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
+			watch.GiveUp(ctx.RequestCtx().LastTimeoutErrorResponse().StatusCode())
+			return err
 		}
 	}, &handlerinfo.Info{MediaType: fiber.MIMETextPlainCharsetUTF8}) // an error that OnTimeout returns is sent as text too
 }

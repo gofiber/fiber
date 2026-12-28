@@ -1048,7 +1048,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 				scan.init(detectionPath, head, pathSlashes)
 				scanReady = true
 			}
-			if scan.endpoint(tree, filter, path, values, &pathPrint) {
+			if scan.endpoint(tree, filter, 0, path, values, &pathPrint) >= 0 {
 				exists = true
 				c.Append(HeaderAllow, methods[i])
 			}
@@ -1128,6 +1128,9 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	}
 
 	_, err := app.next(ctx)
+	if ctx.timeouts != nil {
+		err = ctx.leaveTimedOut(err)
+	}
 	if err != nil {
 		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
@@ -1189,6 +1192,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	}
 
 	_, err := app.nextCustom(ctx)
+	err = ctx.leaveTimedOut(err)
 	if err != nil {
 		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
@@ -1276,6 +1280,7 @@ func dropStreamedTrailers(req *fasthttp.Request) {
 		return
 	}
 	req.SetBodyStream(&trailerDropReader{r: req.BodyStream(), req: req}, -1)
+	req.KeepBodyBuffer = true // the stream took the buffer along, see DefaultCtx.Reset
 }
 
 type trailerDropReader struct {
@@ -1667,8 +1672,9 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 				app.addRoute(m, &r, merge)
 			}
 		} else {
-			// Add route to stack
-			app.addRoute(method, &route, merge)
+			// Add route to stack; as a copy, so that only what a stack keeps is allocated
+			r := route
+			app.addRoute(method, &r, merge)
 		}
 	}
 

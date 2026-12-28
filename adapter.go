@@ -270,8 +270,11 @@ func abandonTimedOut(c Ctx) error {
 	abandoned := c.IsAbandoned()
 	answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
 	if ok && (abandoned || !answer.Mu.TryLock()) {
+		run := wiretarget.TimeoutRunOf(c.RequestCtx())
 		if answer.Foreign(c.RequestCtx()) {
-			wiretarget.TimeoutRunOf(c.RequestCtx()).GiveUp()
+			run.GiveUp()
+		} else if answer.Sent() {
+			run.Doubt()
 		}
 		return nil
 	}
@@ -287,6 +290,7 @@ func abandonTimedOut(c Ctx) error {
 	// Nothing tells when the handler is done, so c is left to the garbage collector, as fasthttp leaves the RequestCtx.
 	c.Abandon()
 	wiretarget.TimeoutRunOf(c.RequestCtx()).GiveUp()
+	c.timeoutWatch().GiveUp(resp.StatusCode()) // there is none in a process without a timeout.New
 	return NewError(resp.StatusCode())
 }
 

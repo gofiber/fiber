@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/sizedstream"
 )
 
 // errExchangeCanceled ends an exchange whose caller's context is done, canceled or
@@ -100,14 +102,14 @@ func lowestConn(conn net.Conn) net.Conn {
 // client.New. A request under a context that can end has its connection closed
 // when the context is done, so the exchange ends at the transport and not only at
 // the caller; every other request, and one whose response is streamed, goes
-// through fasthttp's own transport unchanged.
+// through fasthttp's own transport, which sizedstream.Transport wraps.
 type cancelTransport struct{}
 
 // RoundTrip implements fasthttp.RoundTripper.
 func (cancelTransport) RoundTrip(hc *fasthttp.HostClient, req *fasthttp.Request, resp *fasthttp.Response) (bool, error) {
 	watch, ok := req.UserValue(cancelKey{}).(*cancelContext)
 	if !ok || resp.StreamBody {
-		return fasthttp.DefaultTransport.RoundTrip(hc, req, resp)
+		return sizedstream.Transport{}.RoundTrip(hc, req, resp)
 	}
 	return roundTripCancelable(watch, hc, req, resp)
 }
@@ -205,7 +207,7 @@ func roundTripCancelable(watch *cancelContext, hc *fasthttp.HostClient, req *fas
 	}
 
 	br := hc.AcquireReader(conn)
-	err = resp.ReadLimitBody(br, hc.MaxResponseBodySize)
+	err = sizedstream.ReadLimitBody(resp, br, hc.MaxResponseBodySize)
 	surplus := hasSurplus(br)
 	hc.ReleaseReader(br)
 	if err != nil {

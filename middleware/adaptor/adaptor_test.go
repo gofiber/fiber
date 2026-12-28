@@ -2339,6 +2339,7 @@ func Test_pooledCtx_reset(t *testing.T) {
 			noop.reset(remote, local)
 			require.Equal(t, local, conn.LocalAddr())
 			p.fctx.Init2(conn, disabledLogger, true)
+			p.fctx.Request.KeepBodyBuffer, p.fctx.Response.KeepBodyBuffer = true, true // as a Fiber context sets them
 			value := &resetValue{fctx: &p.fctx}
 			p.fctx.SetUserValue("value", value)
 			p.fctx.Request.SetBodyString("request")
@@ -2352,9 +2353,9 @@ func Test_pooledCtx_reset(t *testing.T) {
 			require.True(t, value.sawResponse, "the response was reset before the values of its request were closed")
 			require.Equal(t, overTLS, value.sawState)
 			require.Nil(t, p.fctx.UserValue("value"))
-			require.Empty(t, p.fctx.Request.Body())
+			require.Nil(t, p.fctx.Request.Body(), "it keeps the buffer")
 			require.Zero(t, p.fctx.Request.Header.Len())
-			require.Empty(t, p.fctx.Response.Body())
+			require.Nil(t, p.fctx.Response.Body(), "it keeps the buffer")
 			require.Empty(t, p.fctx.Response.Header.Peek("X-Response"))
 			require.Nil(t, noop.remoteAddr)
 			require.Nil(t, noop.localAddr)

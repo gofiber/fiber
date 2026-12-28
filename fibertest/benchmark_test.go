@@ -706,15 +706,17 @@ func Test_Benchmark_StreamRequestBody(t *testing.T) {
 	payload := func() io.Reader { return strings.NewReader("payload") }
 	for _, method := range []string{fiber.MethodGet, fiber.MethodPost} {
 		for _, tc := range []struct {
-			body   func() io.Reader
-			name   string
-			want   string
-			expect bool
+			body     func() io.Reader
+			name     string
+			want     string
+			expect   bool
+			byServer bool // the app sets it on its server alone
 		}{
 			{name: "no length", body: func() io.Reader { return nil }, want: "no stream"},
 			{name: "empty body", body: func() io.Reader { return strings.NewReader("") }, want: "stream="},
 			{name: "sized body", body: payload, want: "stream=payload"},
 			{name: "expect continue", body: payload, want: "stream=payload", expect: true},
+			{name: "set on the server", body: payload, want: "stream=payload", byServer: true},
 		} {
 			req := func() *http.Request {
 				req := httptest.NewRequest(method, "/", tc.body())
@@ -726,7 +728,8 @@ func Test_Benchmark_StreamRequestBody(t *testing.T) {
 			for _, mode := range benchModes {
 				t.Run(method+" "+tc.name+"/"+mode.name, func(t *testing.T) {
 					t.Parallel()
-					app := fiber.New(fiber.Config{StreamRequestBody: true})
+					app := fiber.New(fiber.Config{StreamRequestBody: !tc.byServer})
+					app.Server().StreamRequestBody = true
 					app.All("/", func(c fiber.Ctx) error {
 						if !c.Request().IsBodyStream() {
 							return c.SendString("no stream")

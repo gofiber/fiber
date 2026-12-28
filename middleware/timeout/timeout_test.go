@@ -1012,6 +1012,31 @@ func Test_Timeout_NestedInnerFirst(t *testing.T) {
 	releaseAndAwaitReclaim(t, c, release, "ctx was not reclaimed after both goroutines finished")
 }
 
+// An app that a handler given up on by an inner timeout has called goes on as if nothing happened: it is not in front of
+// that timeout, and under -race, asking for the answer is a race with it.
+func Test_Timeout_NestedInnerFirst_CalledApp(t *testing.T) {
+	t.Parallel()
+	served := make(chan error, 1)
+	called := fiber.New()
+	called.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		if c.IsAbandoned() {
+			t.Error("the app was abandoned by a timeout in front of it")
+		}
+		served <- err
+		return err
+	})
+	// Nothing the test does releases the handler: that would order the two for the race detector.
+	called.Get("/", func(fiber.Ctx) error { time.Sleep(200 * time.Millisecond); return nil })
+	handler := called.Handler()
+	app := fiber.New()
+	app.Use(outerTimeout(Config{Timeout: time.Hour}))
+	app.Get("/", New(func(c fiber.Ctx) error { handler(c.RequestCtx()); return nil }, Config{Timeout: 10 * time.Millisecond}))
+
+	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	require.NoError(t, apptest.Recv(t, served, 5*time.Second))
+}
+
 func Test_Timeout_EnclosingDeadlineRunsInline(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

@@ -845,8 +845,8 @@ func Test_OpenAPI_FilePartIsNoParameter(t *testing.T) {
 
 // Page is embedded below under the name of one of its own fields.
 type Page struct {
-	Page int `query:"page" form:"page" cookie:"page"`
-	Size int `query:"size" form:"size" cookie:"size"`
+	Page int `query:"page" form:"page" cookie:"page" header:"Page"`
+	Size int `query:"size" form:"size" cookie:"size" header:"Size"`
 }
 
 type pageWrap struct{ Page }
@@ -863,7 +863,7 @@ type embedsPageTwice struct {
 
 // tagsPage embeds Page under a tag of its own, which still promotes its fields.
 type tagsPage struct {
-	Page `query:"p" form:"p" cookie:"p"`
+	Page `query:"p" form:"p" cookie:"p" header:"P"`
 	filterSize
 }
 
@@ -873,8 +873,8 @@ type hidesPage struct {
 }
 
 type filterSize struct {
-	Size int `query:"size" form:"size" cookie:"size"`
-	Skip int `query:"skip" form:"skip" cookie:"skip"`
+	Size int `query:"size" form:"size" cookie:"size" header:"Size"`
+	Skip int `query:"skip" form:"skip" cookie:"skip" header:"Skip"`
 }
 
 // The binder also reads an embedded struct under its type's name, which hides a field of that name inside it. The
@@ -920,13 +920,22 @@ func Test_OpenAPI_EmbeddedStructNamedLikeItsField(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, bound.Page.Page)
 
-	// The cookie binder reads the fields of an embedded struct, but not the struct under a name.
-	params, _ = paramsOf(t, ParamInCookie, "/x", tagsPage{})
-	require.NotContains(t, params, "cookie:p.page")
-	require.Contains(t, params, "cookie:page")
-	tagged, err := bindFrom[tagsPage](t, "cookie", "page", "1", "p.page", "2")
-	require.NoError(t, err)
-	require.Equal(t, 1, tagged.Page.Page)
+	// The cookie and header binders read the fields of an embedded struct, but not the struct under a name.
+	type filtered struct {
+		Filter tagsPage `cookie:"filter" header:"Filter"`
+	}
+	for in, want := range map[ParamLocation][]string{
+		ParamInCookie: {"cookie:page", "cookie:skip", "filter.page"},
+		ParamInHeader: {"header:Page", "header:Skip", "Filter.Page"},
+	} {
+		params, _ = paramsOf(t, in, "/x", tagsPage{})
+		require.ElementsMatch(t, want[:2], rfKeys(params))
+		tagged, err := bindFrom[tagsPage](t, string(in), "page", "1", "p.page", "2")
+		require.NoError(t, err)
+		require.Equal(t, 1, tagged.Page.Page)
+		name, _ := clientFieldPath("filtered.Filter.Page.Page", reflect.TypeFor[filtered](), tagJSON, fieldSources{"0": string(in)})
+		require.Equal(t, want[2], name)
+	}
 
 	// A typed route binds each field on its own, so it still has the parameter and the form field.
 	app := fiber.New()

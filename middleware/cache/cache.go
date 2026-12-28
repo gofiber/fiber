@@ -30,6 +30,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/precondition"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -295,6 +296,10 @@ func leftToETag(c fiber.Ctx, canonical bool, body []byte) bool {
 func New(config ...Config) fiber.Handler {
 	// Set default config
 	cfg := configDefault(config...)
+	storable := requesthold.Everything
+	if cfg.MaxBytes > 0 {
+		storable = requesthold.Whole(min(cfg.MaxBytes, math.MaxInt))
+	}
 
 	type evictionCandidate struct {
 		key      string
@@ -1343,6 +1348,7 @@ func New(config ...Config) fiber.Handler {
 
 		run := wiretarget.TimeoutRunOf(c.RequestCtx())
 		// Continue stack, return err to Fiber if exist
+		storable.Ask(c.RequestCtx()) // a larger response is not stored, and need not be in memory
 		if err := c.Next(); err != nil {
 			// A handler that returns the refusal (fiber.ErrUnauthorized) writes no status.
 			if scope.entry && errorRefusesCredential(err) {
@@ -1505,7 +1511,7 @@ func New(config ...Config) fiber.Handler {
 		// that delivers other than it declares is passed on unstored.
 		if c.Response().IsBodyStream() {
 			if length := c.Response().Header.ContentLength(); length < 0 || (cfg.MaxBytes > 0 && uint(length) > cfg.MaxBytes) ||
-				!sizedstream.Read(c.Response(), length) {
+				!sizedstream.Read(c.RequestCtx(), length) {
 				markUnreachable()
 				return nil
 			}
