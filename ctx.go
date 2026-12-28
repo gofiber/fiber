@@ -81,6 +81,7 @@ type DefaultCtx struct {
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
+	isBehindTimeout        bool                         // The request came with the answer of a timeout.New, as in a nested app
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
 	pathSwapped            bool                         // A Path override took pathSpare in this request
@@ -372,10 +373,20 @@ func (c *DefaultCtx) Next() error {
 	// Increment handler index
 	c.indexHandler++
 
+	var answer *wiretarget.TimeoutAnswer
+	if c.isUserContextSet || c.isBehindTimeout {
+		answer = c.timeoutAnswer()
+	}
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
 		err := c.route.Handlers[c.indexHandler](c.ctxForHandlers())
-		if err == nil && !c.isAbandoned.Load() && c.isNextDone {
+		if c.isAbandoned.Load() {
+			return err
+		}
+		if c.timedOut(answer) {
+			return c.giveUp(err)
+		}
+		if err == nil && c.isNextDone {
 			c.nextOK()
 		}
 		return err
@@ -383,18 +394,7 @@ func (c *DefaultCtx) Next() error {
 
 	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
 	defer c.nextDone()                      // also when a handler panics
-	if c.handlerCtx != nil {
-		matched, err := c.app.nextCustom(c.handlerCtx)
-		if err == nil || !matched {
-			c.nextOK()
-		}
-		return err
-	}
-	matched, err := c.app.next(c)
-	if err == nil || !matched {
-		c.nextOK()
-	}
-	return err
+	return c.nextRoute(answer)
 }
 
 // RestartRouting instead of going to the next handler. This may be useful after
@@ -409,14 +409,26 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.firstMatchIndex = -1
 	c.isNextDone, c.isNextOK = false, false
 	defer c.nextDone()
+	return c.nextRoute(c.timeoutAnswer())
+}
+
+// nextRoute runs the next route that matches, for Next and RestartRouting.
+func (c *DefaultCtx) nextRoute(answer *wiretarget.TimeoutAnswer) error {
+	var (
+		matched bool
+		err     error
+	)
 	if c.handlerCtx != nil {
-		matched, err := c.app.nextCustom(c.handlerCtx)
-		if err == nil || !matched {
-			c.nextOK()
-		}
+		matched, err = c.app.nextCustom(c.handlerCtx)
+	} else {
+		matched, err = c.app.next(c)
+	}
+	if c.isAbandoned.Load() {
 		return err
 	}
-	matched, err := c.app.next(c)
+	if c.timedOut(answer) {
+		return c.giveUp(err)
+	}
 	if err == nil || !matched {
 		c.nextOK()
 	}
@@ -942,6 +954,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.isNextDone, c.isNextOK = false, false
 	c.sentHead = false
 	c.pathSwapped = false
+	c.isBehindTimeout = wiretarget.TimeoutAnswerOf(fctx) != nil
 	if c.isIPAsked.Load() {
 		c.isIPAsked.Store(false)
 	}
@@ -1248,6 +1261,33 @@ func (c *DefaultCtx) nextOK() {
 	if !c.isAbandoned.Load() {
 		c.isNextOK = true
 	}
+}
+
+// timeoutAnswer returns the answer of a timeout.New that runs the handlers of c on a goroutine of its own and may answer
+// the request meanwhile, or nil without one. Ask before a handler runs (see wiretarget.TimeoutAnswerOf).
+func (c *DefaultCtx) timeoutAnswer() *wiretarget.TimeoutAnswer {
+	if !c.isUserContextSet && !c.isBehindTimeout { // timeout.New sets a context
+		return nil
+	}
+	return wiretarget.TimeoutAnswerOf(c.fasthttp)
+}
+
+// timedOut reports whether a handler that a handler of c called on the request, as one of a nested app, answered with a
+// timeout response and may still use the request. Behind a timeout.New, answer has to say so first: that one can be
+// writing the response on its own goroutine. An abandoned c needs no asking: whoever abandoned it told the middleware.
+func (c *DefaultCtx) timedOut(answer *wiretarget.TimeoutAnswer) bool {
+	return (answer == nil || answer.GaveUp()) && c.fasthttp.LastTimeoutErrorResponse() != nil
+}
+
+// giveUp leaves c to such a handler, as abandonTimedOut does for one that is a route handler, and returns err, or
+// without one the status of the timeout response.
+func (c *DefaultCtx) giveUp(err error) error {
+	status := c.fasthttp.LastTimeoutErrorResponse().StatusCode()
+	c.Abandon()
+	if err != nil {
+		return err
+	}
+	return NewError(status)
 }
 
 // runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.

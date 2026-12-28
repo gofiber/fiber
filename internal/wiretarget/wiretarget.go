@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/ipv6host"
@@ -30,9 +31,48 @@ type Ctx[App any] interface {
 
 type timeoutAnswerKey struct{}
 
-// TimeoutAnswerKey is the request local under which timeout.New leaves the *sync.Mutex it holds while it
-// answers a request that timed out.
+// TimeoutAnswerKey is the request local under which timeout.New leaves the *TimeoutAnswer of the request.
 var TimeoutAnswerKey any = timeoutAnswerKey{}
+
+// TimeoutAnswer is what the timeout.New of a request share with the handlers behind the first of them, which run on a
+// goroutine of their own while that one may answer the request.
+type TimeoutAnswer struct {
+	Mu     sync.Mutex // held by a timeout.New while it answers
+	gaveUp atomic.Bool
+}
+
+// CtxCopyOmits leaves the answer out of a copy of the request (see fiber.CopyCtx): a timeout.New that runs on the copy
+// answers for the copy alone.
+func (*TimeoutAnswer) CtxCopyOmits() bool { return true }
+
+// usesTimeouts is set once timeout.New was called, which spares the requests of any other process the lookup below.
+var usesTimeouts atomic.Bool
+
+// UseTimeouts has TimeoutAnswerOf look for an answer. timeout.New calls it.
+func UseTimeouts() { usesTimeouts.Store(true) }
+
+// TimeoutAnswerOf returns the answer of the timeout.New in front, or nil if there is none. Ask before a handler runs:
+// one that was given up on may write the locals this reads.
+func TimeoutAnswerOf(ctx *fasthttp.RequestCtx) *TimeoutAnswer {
+	if !usesTimeouts.Load() {
+		return nil
+	}
+	return findTimeoutAnswer(ctx)
+}
+
+func findTimeoutAnswer(ctx *fasthttp.RequestCtx) *TimeoutAnswer {
+	answer, ok := ctx.UserValue(TimeoutAnswerKey).(*TimeoutAnswer)
+	if !ok {
+		return nil
+	}
+	return answer
+}
+
+// GiveUp records that one of those handlers was given up on, and may still run on the request.
+func (a *TimeoutAnswer) GiveUp() { a.gaveUp.Store(true) }
+
+// GaveUp reports whether GiveUp was called.
+func (a *TimeoutAnswer) GaveUp() bool { return a.gaveUp.Load() }
 
 type timeoutHeaderKey struct{}
 
@@ -283,11 +323,11 @@ func restoreNative[App any](c Ctx[App], original string, saved *fasthttp.URI) {
 	// timeout.New writes the timeout response on another goroutine while it holds this mutex, so the read and
 	// the write of the line below are ordered with its answer by the lock. A lock it holds means it is
 	// answering for the request now.
-	if mu, ok := c.Locals(TimeoutAnswerKey).(*sync.Mutex); ok {
-		if !mu.TryLock() {
+	if answer, ok := c.Locals(TimeoutAnswerKey).(*TimeoutAnswer); ok {
+		if !answer.Mu.TryLock() {
 			return
 		}
-		defer mu.Unlock()
+		defer answer.Mu.Unlock()
 	}
 	// fasthttp.TimeoutHandler answers on this goroutine, so there is nothing to order with.
 	rctx := c.RequestCtx()
