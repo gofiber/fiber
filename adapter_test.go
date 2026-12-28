@@ -1280,18 +1280,18 @@ func Test_HTTPHandler_Direct_RestoresRequestLine(t *testing.T) {
 func Test_abandonTimedOut(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
+		wantErr  error
 		name     string
 		answered bool // the timeout.New in front has answered
 		locked   bool // it is answering now
 		gaveUp   bool // the fasthttp handler answered with a timeout response of its own
 		want     bool
-		wantErr  bool
 	}{
 		{name: "neither gave up"},
 		{name: "handler done behind an answered timeout", answered: true},
 		{name: "handler given up behind an answered timeout", answered: true, gaveUp: true, want: true},
 		{name: "timeout answering now", locked: true, want: true},
-		{name: "only the handler given up", gaveUp: true, want: true, wantErr: true},
+		{name: "only the handler given up", gaveUp: true, want: true, wantErr: NewError(StatusRequestTimeout)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1312,10 +1312,9 @@ func Test_abandonTimedOut(t *testing.T) {
 				c.RequestCtx().TimeoutErrorWithCode("handler", StatusRequestTimeout)
 			}
 
-			err := abandonTimedOut(c)
-			require.Equal(t, tc.wantErr, err != nil)
+			require.Equal(t, tc.wantErr, abandonTimedOut(c))
 			require.Equal(t, tc.want, run.GaveUp(c.IsAbandoned(), c.RequestCtx()))
-			require.Equal(t, tc.answered || tc.wantErr, c.IsAbandoned())
+			require.Equal(t, tc.answered || tc.wantErr != nil, c.IsAbandoned())
 		})
 	}
 }
