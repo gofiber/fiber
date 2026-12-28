@@ -159,8 +159,8 @@ func (k *CtxCopy) Release() {
 type copiedCtx struct {
 	tls  tlsCopyConn
 	conn copyConn
-	keys []any // scratch of release
 	fctx fasthttp.RequestCtx
+	keys []any // scratch of release
 }
 
 // copiedCtxPool holds the copiedCtx of the Ctxs that were given back. It has no New: Ctx makes one when it is empty.
@@ -173,6 +173,7 @@ func (cc *copiedCtx) release(app *App, c CustomCtx) {
 	case !c.IsAbandoned():
 		// The response first, while the Ctx is still the handler's: closing its body stream may read the Ctx and its
 		// Locals, as the OnDiscard of an sse stream does, and store a Local, which is then taken off with the others.
+		fctx.Response.KeepBodyBuffer = false // see DefaultCtx.Reset
 		fctx.Response.Reset()
 	case fctx.LastTimeoutErrorResponse() == nil:
 		// No server sends the response of a copy, so only here is its body stream closed: an sse stream, whose handler
@@ -196,6 +197,7 @@ func (cc *copiedCtx) release(app *App, c CustomCtx) {
 		fctx.Request.RemoveMultipartFormFiles()
 		return
 	}
+	fctx.Request.KeepBodyBuffer = false
 	fctx.Request.Reset()
 	cc.conn = copyConn{}
 	cc.tls = tlsCopyConn{}

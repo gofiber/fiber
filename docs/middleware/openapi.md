@@ -66,11 +66,12 @@ app.Use(openapi.New())
 ![Swagger UI page served by the OpenAPI middleware, listing the documented operations grouped by tag](./img/openapi-swagger-ui.png)
 
 Undocumented routes still get a summary from the handler name, a tag from the
-group and `application/json` responses. The helpers below refine these defaults;
-see [Behavior and defaults](#behavior-and-defaults).
+group or the path and `application/json` responses. The helpers below refine
+these defaults; see [Behavior and defaults](#behavior-and-defaults).
 
 The document is built on the first request, cached, and rebuilt without a
-restart when the route table changes.
+restart when the route table changes or when a route reaches the date on which
+its [`deprecation`](./deprecation.md) middleware deprecates it.
 
 ### Document metadata
 
@@ -339,10 +340,11 @@ The model provides:
   finds under one name, any but a cookie's in any case, only the one it fills is
   documented: a struct's own field, the first of them, before one an embedded
   struct promotes, and none when two of its embedded structs promote the name,
-  at any depth. Except for cookies, `Bind` also reads an embedded struct under
-  its type's name or the name in its tag, so `struct{ Page }` hides a `page`
-  field inside `Page`. An embedded pointer that leads back to its own struct is
-  read only under that name. The fields of an embedded pointer to an unexported
+  at any depth. Except for cookies, an embedded struct takes its type's name or
+  the name in its tag, so `struct{ Page }` hides a `page` field inside `Page`.
+  `Bind` also reads the fields of the struct under that name, but not from
+  headers. An embedded pointer that leads back to its own struct is read only
+  under that name. The fields of an embedded pointer to an unexported
   struct (`struct{ *page }`) are left out, since `Bind` cannot allocate that
   struct and ignores them. A field is required when a `validate` rule or its tag's
   `required` option (`query:"page,required"`) makes `Bind` reject a request
@@ -975,13 +977,28 @@ events of the same type, as a sent value could not name its event.
 
 `openapi.ProblemErrorHandler` answers every error with an
 [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details document
-(`application/problem+json`), and `ProblemDetails` documents error responses with
-its schema. Set both, since the document cannot see which handler the app uses:
+(`application/problem+json`), and the OpenAPI document describes error responses
+with the matching schema:
 
 ```go
 app := fiber.New(fiber.Config{ErrorHandler: openapi.ProblemErrorHandler})
-app.Use(openapi.New(openapi.Config{ProblemDetails: true}))
+app.Use(openapi.New())
 ```
+
+Some middleware answers a request itself, and those responses never reach the
+error handler. The `401` of `keyauth`, `basicauth` and `contrib/jwt` and the
+`429` of `limiter` are plain text, so they are documented as text. If you set a
+handler of your own (`ErrorHandler`, `Unauthorized` or `LimitReached`), it can
+return an error for the app to answer, so they are documented as problem
+details. The `503` of `timeout` is documented as both: it is text when the
+middleware gives up on the handler, and problem details when the handler returns
+a timeout error in time.
+
+Set `ProblemDetails` if the middleware cannot see that your app writes problem
+details, for example because your own error handler calls `ProblemErrorHandler`.
+Every error response is then described with the schema. The error handler of a
+mounted app is not checked. Declare the errors on that app's routes, or in
+`Defaults`.
 
 `ProblemDetails` makes an unset `ErrorSchema` `openapi.Problem{}` (the `Problem`
 component) and an unset `ErrorProduces` `application/problem+json`, even with
@@ -1115,22 +1132,23 @@ none, as a typed route does. For a struct with a
 the sources the tag lists, which are all it binds, and nothing for a tag it
 rejects, as it then fails every request.
 
-What the route declares and what its handlers bind add up, location by
-location: a bound header does not hide a header the route declares. When both
-document a parameter of the same name and location, the route's own declaration
+What the route declares and what its handlers bind add up, location by location:
+a bound header does not hide a header the route declares. When both document a
+parameter of the same name and location, the route's own declaration
 (`Parameter`, `AddParameter`, `Params` or a typed route's request) wins, then
 the parameters of [recognized middleware](#recognized-middleware), then the
-binds, and `Defaults` last. Among the binds, a later one replaces an earlier
-one. A route keeps its binds in the order they were first learned, which can
-differ from the order of its handlers: a bind a later request reaches first
-comes after the binds learned before it, even when its handler runs first. A
-struct the route binds twice the same way is kept once, where it was first
-learned: with handlers that bind `A`, `B` and then `A` again, `B` wins a clash.
-A header's name matches in any case, as HTTP compares header names, so a bound
-`X-Tenant` and a declared `x-tenant` are one parameter, under the winner's
-spelling; the names of the other locations match as written. The request body is
-one schema: the route's own body wins, else the first body its handlers bind,
-those of the `Use` handlers in front of it first.
+binds, and `Defaults` last. A parameter that `PathItems` declares for the path
+wins over binds and over what a recognized middleware reads. Among the binds, a
+later one replaces an earlier one. A route keeps its binds in the order they
+were first learned, which can differ from the order of its handlers: a bind a
+later request reaches first comes after the binds learned before it, even when
+its handler runs first. A struct the route binds twice the same way is kept
+once, where it was first learned: with handlers that bind `A`, `B` and then `A`
+again, `B` wins a clash. A header's name matches in any case, as HTTP compares
+header names, so a bound `X-Tenant` and a declared `x-tenant` are one parameter,
+under the winner's spelling; the names of the other locations match as written.
+The request body is one schema: the route's own body wins, else the first body
+its handlers bind, those of the `Use` handlers in front of it first.
 
 The binds of a `Use` handler apply to every route its prefix covers, at a
 segment boundary: `app.Use("/api", mw)` documents the binds of `mw` on
@@ -1302,8 +1320,9 @@ YAML is not generated; convert the JSON with any tool.
 `Transform` receives the finished document as a generic map before encoding;
 change it in place, or return an error to fail the request. It runs on a fresh
 copy for every build, with numbers as `json.Number`. A failed build is cached
-like a successful one: until the route table changes, every request fails with
-the same error and `Transform` does not run again.
+like a successful one: every request fails with the same error, and `Transform`
+does not run again until the route table changes or another route in the document
+becomes [deprecated](./deprecation.md).
 
 ```go
 app.Use(openapi.New(openapi.Config{
@@ -1519,9 +1538,13 @@ Anything a route sets explicitly wins over these defaults.
 - Tags: from the enclosing group, the last segment of its name
   (`Name("users.")` tags `users`), or else the last static segment of its
   prefix, skipping parameters and version markers (`/api/v1/users` tags
-  `users`). The innermost group wins, and a route on the app itself gets no
-  tag. `DisableGroupTags` turns this off. Tags in use are declared at the top
-  level automatically.
+  `users`). The innermost group wins. A route without a group tag, such as one
+  registered on the app itself, is tagged with the first static segment of its
+  path that is not `api` or a version, so `/users/:id` gets the tag `users`.
+  This needs another operation that shares the segment, or an entry for it in
+  `Tags`. `DisablePathTags` turns off the tags from paths, and
+  `DisableGroupTags` those from groups as well. Tags in use are declared at the
+  top level automatically.
 - Media types: a response without one documents `DefaultProduces`, and a
   request body the route's `Consumes`, then `DefaultConsumes`. A status without
   a body (`1xx`, `204`, `205`, `304`) gets no content, and a request body is
@@ -1540,8 +1563,9 @@ Anything a route sets explicitly wins over these defaults.
   `DisableValidationResponses` leaves that one in. A `400` that a `Defaults`
   entry documents replaces that one, but not a validator's or a strict route's.
 - Error bodies: inferred error responses use `ErrorProduces` and
-  `ErrorSchema`, which should match your app's error handler
-  (`ProblemDetails` matches `ProblemErrorHandler`).
+  `ErrorSchema`, which should match your app's error handler. If that is
+  `ProblemErrorHandler`, problem details are documented automatically.
+- Title: the app's `AppName`, or `Fiber API` if it has none.
 - Not Acceptable: a typed route with several `WithProduces` media types gets
   a `406`.
 
@@ -1552,28 +1576,42 @@ on a prefix that covers its path, documents itself:
 
 | Middleware | `InferMiddleware` name | Adds to the operation |
 |:-----------|:-----------------------|:----------------------|
-| `keyauth`, `gofiber/contrib/v3/jwt` | `MiddlewareKeyAuth`, `MiddlewareJWT` | a `bearerAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
+| `keyauth` | `MiddlewareKeyAuth` | a scheme and a requirement for each source of its extractor, any one of which is enough, and a `401` with `WWW-Authenticate` |
+| `gofiber/contrib/v3/jwt` | `MiddlewareJWT` | a `bearerAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
 | `basicauth` | `MiddlewareBasicAuth` | a `basicAuth` requirement and scheme, and a `401` with `WWW-Authenticate` |
-| `csrf` | `MiddlewareCSRF` | a required `X-Csrf-Token` header and a `403`, on unsafe methods |
-| `limiter` | `MiddlewareLimiter` | the `X-RateLimit-*` headers on `2xx` responses, and a `429` with `Retry-After` (`DisableRateLimitHeaders` drops the headers, `Retry-After` included, and keeps the `429`) |
-| `requestid` | `MiddlewareRequestID` | the `X-Request-ID` response header |
+| `csrf` | `MiddlewareCSRF` | on unsafe methods, a `403` and the header, query parameter or cookie it reads its token from, which is required if it is the only source; `NewCrossOriginProtection` needs no token, so it only adds the `403` |
+| `limiter` | `MiddlewareLimiter` | the `X-RateLimit-*` headers on `2xx` responses and a `429` with `Retry-After`; if the limiter's `DisableHeaders` or the config's `DisableRateLimitHeaders` is set, only the `429` |
+| `requestid` | `MiddlewareRequestID` | the header it sets |
 | `etag` | `MiddlewareETag` | an `ETag` header on the `200`, and a `304` on `GET` and `HEAD` |
-| `cache` | `MiddlewareCache` | the `X-Cache` response header |
-| `idempotency` | `MiddlewareIdempotency` | an optional `Idempotency-Key` header, on unsafe methods |
-| `session` | `MiddlewareSession` | an optional `session_id` cookie and the `Set-Cookie` response header |
-| `responsetime` | `MiddlewareResponseTime` | the `X-Response-Time` response header |
+| `cache` | `MiddlewareCache` | the header with the cache status |
+| `idempotency` | `MiddlewareIdempotency` | on unsafe methods, the header it reads its key from and its `ReplayHeader`; with `RequireKey`, the header is required and a `400` is added |
+| `session` | `MiddlewareSession` | the cookie, header or query parameter it reads the session ID from, and the `Set-Cookie` or other header it sends the ID back in |
+| `responsetime` | `MiddlewareResponseTime` | the header it sets |
 | `cors` | `MiddlewareCORS` | the `Access-Control-Allow-Origin` response header |
 | `compress` | `MiddlewareCompress` | the `Content-Encoding` response header |
 | `timeout` | `MiddlewareTimeout` | a `503` |
 | `recover` | `MiddlewareRecover` | a `500` |
 | `earlydata` | `MiddlewareEarlyData` | a `425 Too Early`, on unsafe methods |
 | `ipfilter` | `MiddlewareIPFilter` | a `403` |
-| `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` answers, as the handler of a route |
+| `healthcheck` | `MiddlewareHealthcheck` | its `200` and `503` responses in its `ResponseFormat`, when it is the handler of a route |
+| `deprecation` | `MiddlewareDeprecation` | `deprecated` once the `Deprecation` date has passed, and those of the `Deprecation`, `Sunset` and `Link` headers that it is configured to send |
+| `paginate` | `MiddlewarePaginate` | the query parameters it reads, with their names and defaults (and their bounds, with `Strict`), a `400`, and the `Link` header if `LinkHeader` is set |
 
-- Custom names: a middleware's configuration cannot be read from its handler,
-  so if yours differs from the defaults above, repeat it in the config:
-  `KeyAuthLookup` (a key read from a header, a query parameter or a cookie
-  becomes an `apiKeyAuth` scheme), `CSRFHeader`, `RateLimitHeaders` or
+- Settings: each middleware is documented the way it was configured. Routes
+  behind differently configured instances show different settings, and a route
+  behind two instances shows what both of them do.
+- API keys: a `keyauth` that reads `extractors.FromHeader("X-API-Key")` becomes
+  an `apiKeyAuth` scheme for that header. One that accepts a bearer token or
+  that header, through an extractor chain, gives two requirements, either of
+  which is enough. If the app reads more than one API key, each scheme is named
+  after its header, parameter or cookie, such as `apiKeyAuth_X-Admin-Key`. To
+  choose the name yourself, declare a scheme for the same key in
+  `SecuritySchemes`. OpenAPI has no scheme for a key that is read from a form, a
+  path parameter or a custom extractor, so such a route only documents the
+  `401`. Give it a `Security`.
+- Other names: if a proxy in front renames a header, set the new name in the
+  config. It then applies to every route the middleware is on. The settings are
+  `KeyAuthLookup`, `CSRFHeader`, `RateLimitHeaders` or
   `DisableRateLimitHeaders`, `RequestIDHeader`, `CacheHeader`,
   `IdempotencyKeyHeader`, `SessionLookup`, `ResponseTimeHeader` and
   `HealthcheckProduces`.
@@ -1623,8 +1661,8 @@ on a prefix that covers its path, documents itself:
   }}}))
   ```
 
-  A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 46
-  entries (64 minus the 18 middleware recognized by default), and `New` panics
+  A `MiddlewareDoc` can also add `Parameters`. `Middleware` holds at most 44
+  entries (64 minus the 20 middleware recognized by default), and `New` panics
   on more, on an entry without a `Handler`, or on two entries whose handlers the
   same constructor built, since only one could ever be recognized.
 
@@ -1701,7 +1739,7 @@ on a prefix that covers its path, documents itself:
   - a `Tag.Parent` that names no other tag of `Tags`, or parents that lead back
     to the tag;
   - a nil key in `TypeSchemas`;
-  - more than 46 `Middleware` entries, or one without a `Handler`;
+  - more than 44 `Middleware` entries, or one without a `Handler`;
   - a `KeyAuthLookup` whose `In` is not `header`, `query` or `cookie`, or a
     `SessionLookup` whose `In` is not `cookie` or `header`, or either with an
     empty `Name`;
@@ -1715,7 +1753,7 @@ on a prefix that covers its path, documents itself:
 | Property | Type | Description | Default |
 |:---|:---|:---|:---|
 | Next | `func(fiber.Ctx) bool` | Skips the middleware when it returns `true`. | `nil` |
-| Title | `string` | Document title. | `"Fiber API"` |
+| Title | `string` | Document title. | the app's `AppName`, else `"Fiber API"` |
 | Version | `string` | API version. | `"1.0.0"` |
 | Description | `string` | API description. | `""` |
 | ServerURL | `string` | Server URL; `Servers` takes precedence. | `""` |
@@ -1743,18 +1781,18 @@ on a prefix that covers its path, documents itself:
 | DefaultConsumes | `string` | Media type of a request body that declares none. | `"application/json"` |
 | ErrorProduces | `string` | Media type of inferred error responses. | `"text/plain; charset=utf-8"`, or `"application/json"` when `ErrorSchema` is set, or `"application/problem+json"` with `ProblemDetails` |
 | ErrorSchema | `any` | Schema, or Go value, of those error responses. | `nil` |
-| ProblemDetails | `bool` | Documents error responses as RFC 9457 problem details: an unset `ErrorSchema` becomes `Problem{}` and an unset `ErrorProduces` `application/problem+json`. Pair it with `ProblemErrorHandler`. | `false` |
+| ProblemDetails | `bool` | Documents error responses as RFC 9457 problem details: an unset `ErrorSchema` becomes `Problem{}` and an unset `ErrorProduces` `application/problem+json`. Pair it with an error handler that calls `ProblemErrorHandler`. | `false`, or `true` if the app's `ErrorHandler` is `ProblemErrorHandler` |
 | DisableDefaultMediaTypes | `bool` | Keeps an empty `DefaultProduces`, `DefaultConsumes` or `ErrorProduces` empty, so a response or body without a media type has no content. Set `ErrorProduces` yourself for `ErrorSchema` to apply. | `false` |
 | DisableMiddlewareInference | `bool` | Stops documenting recognized middleware. | `false` |
 | DisableValidationResponses | `bool` | Stops documenting the `400` of a `StructValidator`; a typed route, and a route whose handlers bind with auto handling, still document the `400` of a request that does not bind. | `false` |
-| RequestIDHeader | `string` | Header the `requestid` middleware sets. | `"X-Request-ID"` |
-| CacheHeader | `string` | Header the `cache` middleware sets. | `"X-Cache"` |
-| CSRFHeader | `string` | Header the `csrf` middleware reads its token from. | `"X-Csrf-Token"` |
-| IdempotencyKeyHeader | `string` | Header the `idempotency` middleware reads its key from. | `"Idempotency-Key"` |
-| SessionLookup | `*APIKeyLookup` | Where `session` keeps its ID: `In` is `cookie` or `header`. | `nil` (a `session_id` cookie) |
-| HealthcheckProduces | `string` | Media type of the `healthcheck` answer. | `"text/plain; charset=utf-8"` |
-| ResponseTimeHeader | `string` | Header the `responsetime` middleware sets. | `"X-Response-Time"` |
-| KeyAuthLookup | `*APIKeyLookup` | Where `keyauth` reads its key: `In` is `header`, `query` or `cookie`. | `nil` (a bearer token) |
+| RequestIDHeader | `string` | Header the `requestid` middleware sets. | the middleware's own, else `"X-Request-ID"` |
+| CacheHeader | `string` | Header the `cache` middleware sets. | the middleware's own, else `"X-Cache"` |
+| CSRFHeader | `string` | Header the `csrf` middleware reads its token from. | the middleware's own, else `"X-Csrf-Token"` |
+| IdempotencyKeyHeader | `string` | Header the `idempotency` middleware reads its key from. | the middleware's own, else `"Idempotency-Key"` |
+| SessionLookup | `*APIKeyLookup` | Where `session` keeps its ID: `In` is `cookie` or `header`. | `nil` (where the middleware keeps it) |
+| HealthcheckProduces | `string` | Media type of the `healthcheck` answer. | the middleware's own, else `"text/plain; charset=utf-8"` |
+| ResponseTimeHeader | `string` | Header the `responsetime` middleware sets. | the middleware's own, else `"X-Response-Time"` |
+| KeyAuthLookup | `*APIKeyLookup` | Where `keyauth` reads its key: `In` is `header`, `query` or `cookie`. | `nil` (where the middleware reads it) |
 | InferMiddleware | `func(*fiber.Route, string) bool` | Returns `false` to leave a recognized middleware off a route. | `nil` |
 | Middleware | `[]MiddlewareDoc` | Describes middleware of your own. | `nil` |
 | Filter | `func(*fiber.Route) bool` | Keeps a route when it returns `true`. | `nil` |
@@ -1769,8 +1807,9 @@ on a prefix that covers its path, documents itself:
 | SchemaName | `func(reflect.Type) string` | Names a model's component; `""` keeps the default. | `nil` |
 | DocumentGetBodies | `bool` | Documents `GET` and `HEAD` request bodies. | `false` |
 | RateLimitHeaders | `RateLimitHeaders` | Headers the `limiter` middleware sets. | `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` |
-| DisableRateLimitHeaders | `bool` | Stops documenting the limiter headers; the `429` stays. | `false` |
-| DisableGroupTags | `bool` | Stops tagging routes from their group. | `false` |
+| DisableRateLimitHeaders | `bool` | Stops documenting the limiter headers; the `429` stays. | `false` (the middleware's own `DisableHeaders` decides) |
+| DisableGroupTags | `bool` | Stops tagging routes after their group, and after their path. | `false` |
+| DisablePathTags | `bool` | Stops tagging routes after their path only. | `false` |
 | DisableHandlerSummaries | `bool` | Stops deriving summaries from handler names. | `false` |
 
 Fields marked 3.1+ or 3.2 are left out of older documents, as are `Server.Name`
@@ -1791,23 +1830,16 @@ middleware serves only the document, so the UI page needs its own registration.
 
 ```go
 var ConfigDefault = Config{
-    Title:                "Fiber API",
-    Version:              "1.0.0",
-    Path:                 "/openapi.json",
-    UIPath:               "/swagger",
-    OpenAPIVersion:       "3.1.0",
-    SwaggerStylesURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css",
-    SwaggerBundleURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js",
-    SwaggerPresetURL:     "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js",
-    DefaultProduces:      "application/json",
-    DefaultConsumes:      "application/json",
-    ErrorProduces:        "text/plain; charset=utf-8",
-    RequestIDHeader:      "X-Request-ID",
-    CacheHeader:          "X-Cache",
-    CSRFHeader:           "X-Csrf-Token",
-    IdempotencyKeyHeader: "Idempotency-Key",
-    ResponseTimeHeader:   "X-Response-Time",
-    HealthcheckProduces:  "text/plain; charset=utf-8",
+    Version:          "1.0.0",
+    Path:             "/openapi.json",
+    UIPath:           "/swagger",
+    OpenAPIVersion:   "3.1.0",
+    SwaggerStylesURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css",
+    SwaggerBundleURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js",
+    SwaggerPresetURL: "https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-standalone-preset.js",
+    DefaultProduces:  "application/json",
+    DefaultConsumes:  "application/json",
+    ErrorProduces:    "text/plain; charset=utf-8",
     RateLimitHeaders: RateLimitHeaders{
         Limit:     "X-RateLimit-Limit",
         Remaining: "X-RateLimit-Remaining",
@@ -1815,6 +1847,9 @@ var ConfigDefault = Config{
     },
 }
 ```
+
+`Title` and the header names of recognized middleware are empty here, because
+the document takes them from the app and from the middleware.
 
 A field left at its zero value falls back to its default, so an empty string
 never means "disable", except that `DisableDefaultMediaTypes` keeps an empty

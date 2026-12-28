@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
@@ -339,6 +340,20 @@ func Test_Session_NewWithStore(t *testing.T) {
 
 	ctx = sessionTestRequest(t, h, fiber.MethodGet, "", fiber.StatusOK, sessionTestCookie("session_id", token))
 	require.Equal(t, "value="+token, string(ctx.Response.Body()))
+}
+
+// Test_Session_NewWithStore_IsCollected pins that what the OpenAPI middleware can look up about the middleware does not
+// keep a store that refers back to it.
+func Test_Session_NewWithStore_IsCollected(t *testing.T) {
+	t.Parallel()
+	created := func() weak.Pointer[Store] {
+		var handler fiber.Handler
+		handler, store := NewWithStore(Config{
+			Extractor: extractors.FromCustom("own", func(c fiber.Ctx) (string, error) { return "", handler(c) }),
+		})
+		return weak.Make(store)
+	}()
+	require.Eventually(t, func() bool { runtime.GC(); return created.Value() == nil }, 10*time.Second, 10*time.Millisecond)
 }
 
 func Test_Session_FromSession(t *testing.T) {
@@ -680,21 +695,28 @@ func Test_Session_Save_After_Handler_Cancel(t *testing.T) {
 }
 
 // Test_Session_FromContext_RetainedContext covers a context kept past the end of
-// its request, which PassLocalsToContext exists to allow: a goroutine started by
-// the handler holds c.Context() and looks the session up later. The lookup used
-// to return the pooled *Middleware that request had released, and once another
-// request acquired it that goroutine read and wrote the other request's session.
+// its request, as PassLocalsToContext exists to allow and as a net/http handler can
+// do with that of its request: a goroutine started by the handler holds the context
+// and looks the session up later. The lookup used to return the pooled *Middleware
+// that request had released, and once another request acquired it that goroutine read
+// and wrote the other request's session.
 func Test_Session_FromContext_RetainedContext(t *testing.T) {
 	t.Parallel()
-	for _, pass := range []bool{true, false} {
-		name := "default"
-		if pass {
-			name = "PassLocalsToContext"
-		}
-
+	for name, tc := range map[string]struct {
+		retain func(c fiber.Ctx) (context.Context, error) // nil for a net/http handler
+		pass   bool
+	}{
+		"default":             {retain: func(c fiber.Ctx) (context.Context, error) { return c.Context(), nil }},
+		"PassLocalsToContext": {retain: func(c fiber.Ctx) (context.Context, error) { return c.Context(), nil }, pass: true},
+		"net/http handler":    {},
+		"ConvertRequest": {retain: func(c fiber.Ctx) (context.Context, error) {
+			req, err := adaptor.ConvertRequest(c, false)
+			return req.Context(), err
+		}},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			app := fiber.New(fiber.Config{PassLocalsToContext: pass})
+			app := fiber.New(fiber.Config{PassLocalsToContext: tc.pass})
 			app.Use(New())
 
 			// app.Test finishes a request before it returns, so these are written by
@@ -705,11 +727,19 @@ func Test_Session_FromContext_RetainedContext(t *testing.T) {
 				current  *Middleware
 				staleID  string
 			)
-			app.Get("/a", func(c fiber.Ctx) error {
-				FromContext(c).Set("user", "alice")
-				retained = c.Context()
-				return c.SendString("a")
-			})
+			if tc.retain == nil {
+				app.Get("/a", func(_ http.ResponseWriter, r *http.Request) {
+					FromContext(r.Context()).Set("user", "alice")
+					retained = r.Context()
+				})
+			} else {
+				app.Get("/a", func(c fiber.Ctx) error {
+					FromContext(c).Set("user", "alice")
+					var err error
+					retained, err = tc.retain(c)
+					return err
+				})
+			}
 			app.Get("/b", func(c fiber.Ctx) error {
 				current = FromContext(c)
 				current.Set("user", "bob")

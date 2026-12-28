@@ -19,8 +19,11 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/unsent"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -246,7 +249,7 @@ func New(config ...Config) fiber.Handler {
 		return false, nil
 	}
 
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -381,10 +384,18 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
+		run := wiretarget.TimeoutRunOf(c.RequestCtx())
 		// Execute the request handler
+		requesthold.Everything.Ask(c.RequestCtx()) // a response is stored whatever its size
 		if err := c.Next(); err != nil {
 			// If the request handler returned an error, return it and skip idempotency
 			return err
+		}
+
+		// Its response is unfinished, also when a middleware in between answered the error.
+		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+			return nil
 		}
 
 		// A dropped or hijacked connection is sent nothing, so there is no answer to replay.
@@ -395,7 +406,7 @@ func New(config ...Config) fiber.Handler {
 		// Body reads a stream to its end, maybe never, and keeps a read error as the body. One that
 		// declares no length or more than maxStoredStream, or delivers other than it declares, goes out unrecorded.
 		if c.Response().IsBodyStream() {
-			if n := c.Response().Header.ContentLength(); n < 0 || n > maxStoredStream || !sizedstream.Read(c.Response(), n) {
+			if n := c.Response().Header.ContentLength(); n < 0 || n > maxStoredStream || !sizedstream.Read(c.RequestCtx(), n) {
 				return nil
 			}
 		}
@@ -457,7 +468,7 @@ func New(config ...Config) fiber.Handler {
 		_ = ctxlocal.Set(c, localsKeyWasPutToCache, true)
 
 		return nil
-	}
+	}, &handlerinfo.Info{Header: cfg.KeyHeader, ReplayHeader: cfg.ReplayHeader, RequireKey: cfg.RequireKey})
 }
 
 func acquireHeldKeys() *heldKeys {

@@ -177,7 +177,8 @@ func Test_HTTPHandler_ResponseHeaderSetInFront_AfterFlush(t *testing.T) {
 }
 
 // Test_HTTPHandler_ResponseHeaderSetInFront_Trailer pins that a field set in front that the handler names in Trailer is
-// sent once: after the body, or in the header of a response that cannot carry trailers.
+// sent as net/http sends it: in the header as it was when the response started, and, where the response can carry
+// trailers, after the body as it was at the end.
 func Test_HTTPHandler_ResponseHeaderSetInFront_Trailer(t *testing.T) {
 	t.Parallel()
 	testCases := []struct {
@@ -214,18 +215,19 @@ func Test_HTTPHandler_ResponseHeaderSetInFront_Trailer(t *testing.T) {
 						if flusher, ok := w.(http.Flusher); ok && flush {
 							flusher.Flush()
 						}
+						w.Header().Set("X-Front", "b")
 						_, err = w.Write([]byte("k"))
 						assert.NoError(t, err)
 					}))
 					req := apptest.Req(fiber.MethodGet, "/stream/a")
 					req.ProtoMinor = tc.minor
 					resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, "ok")
-					inHeader, inTrailer := []string{"a"}, []string(nil)
+					require.Equal(t, []string{"a"}, resp.Header.Values("X-Front"))
 					if tc.trailer {
-						inHeader, inTrailer = inTrailer, inHeader
+						require.Equal(t, []string{"b"}, resp.Trailer.Values("X-Front"))
+					} else {
+						require.Empty(t, resp.Trailer)
 					}
-					require.Equal(t, inHeader, resp.Header.Values("X-Front"))
-					require.Equal(t, inTrailer, resp.Trailer.Values("X-Front"))
 				})
 			}
 		}

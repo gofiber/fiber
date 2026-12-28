@@ -117,6 +117,11 @@ type App struct {
 	headerHook func(*fasthttp.RequestHeader) fasthttp.RequestConfig
 	// connStateHook is the ConnState callback hookConnState installed, as headerHook
 	connStateHook func(net.Conn, fasthttp.ConnState)
+	// bodyHook, expectHook and errorHook are the Handler, the ExpectHandler and the ErrorHandler hookRequestBody
+	// installed, as headerHook
+	bodyHook   fasthttp.RequestHandler
+	expectHook func(*fasthttp.RequestCtx) int
+	errorHook  func(*fasthttp.RequestCtx, error)
 	// runs are the runs of Listen, Listener and the prefork processes that have not
 	// returned yet (see gracefulRun); every shutdown drains them. Guarded by mutex.
 	runs map[*gracefulRun]struct{}
@@ -160,6 +165,10 @@ type App struct {
 	// holdsAutoHead is set once an automatic HEAD route was placed in the stack: until
 	// then there is none for a HEAD registration to replace (pruneAutoHeadRouteLocked).
 	holdsAutoHead bool
+	// readsBody is set once hookRequestBody has the server stream request bodies for the app to read
+	readsBody bool
+	// limitsBody is set once a HeaderReceived callback of the application may set the body limit of a request
+	limitsBody bool
 	// sendfilesMutex is a mutex used for sendfile operations
 	sendfilesMutex sync.RWMutex
 	mutex          sync.Mutex
@@ -362,6 +371,7 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// The amount of time allowed to read the full request including body.
 	// It is reset after the request handler has returned.
 	// The connection's read deadline is reset when the connection opens.
+	// A new connection that sends nothing until then is closed without a response.
 	//
 	// Default: unlimited
 	ReadTimeout time.Duration `json:"read_timeout"`
@@ -432,6 +442,7 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	DisableKeepalive bool `json:"disable_keepalive"`
 
 	// When set to true, causes the default date header to be excluded from the response.
+	// A Date that a handler sets is sent then; the default one replaces it otherwise.
 	//
 	// Default: false
 	DisableDefaultDate bool `json:"disable_default_date"`
@@ -1909,6 +1920,9 @@ func (app *App) Test(req *http.Request, config ...TestConfig) (*http.Response, e
 	}
 
 	// Check for errors
+	if err == nil {
+		err = conn.refusal()
+	}
 	if err != nil && !errors.Is(err, fasthttp.ErrGetOnly) && !errors.Is(err, errTestConnClosed) {
 		return nil, err
 	}
@@ -2157,7 +2171,7 @@ func (s *refusedStream) Read(p []byte) (int, error) {
 			if s.to.AddTrailerBytes(key) != nil {
 				continue
 			}
-			for _, value := range s.from.PeekAll(string(key)) {
+			for _, value := range s.from.PeekAllTrailer(string(key)) {
 				s.to.AddBytesV(string(key), value)
 			}
 		}
@@ -2253,7 +2267,7 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	c.setSkipNonUseRoutes(true)
 	// A method GETOnly refuses is not replayed: a Use handler that ends the chain would carry it out.
 	methodRefused := app.getOnlyRefuses(fctx)
-	// The trailers are dropped as the request handlers drop them, or a header the chain sets is filed with them.
+	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names.
 	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
 		// What the chain leaves is no response for the URL. The mark stays until the reset, which waits
 		// for a flushed net/http handler that still reads the user values.
@@ -2371,7 +2385,7 @@ type subAppTwins struct {
 // again at close. A callback set since is wrapped in turn, or it would replace
 // the hook for good; the hook itself is left alone. The caller holds app.mutex.
 func (app *App) hookConnState() {
-	if app.server == nil || sameConnStateFunc(app.server.ConnState, app.connStateHook) {
+	if app.server == nil || sameFunc(app.server.ConnState, app.connStateHook) {
 		return
 	}
 	user := app.server.ConnState
@@ -2403,6 +2417,7 @@ func (app *App) hookConnState() {
 func (app *App) hookServer() {
 	app.mutex.Lock()
 	app.hookConnState()
+	app.hookRequestBody()
 	app.mutex.Unlock()
 
 	app.hookHeaderReceived()
@@ -2424,17 +2439,28 @@ func (app *App) hookHeaderReceived() {
 		return
 	}
 	user := app.server.HeaderReceived
-	app.headerHook = func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
+	if user != nil && !app.limitsBody {
+		app.limitsBody = true
+	}
+	var hook func(*fasthttp.RequestHeader) fasthttp.RequestConfig
+	hook = func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
 		if bothFramingFields(header) {
 			header.SetConnectionClose()
 		}
-		if user != nil {
-			return user(header)
-		}
 		// The zero value keeps the server's own limits and timeouts.
-		return fasthttp.RequestConfig{}
+		var config fasthttp.RequestConfig
+		if user != nil {
+			config = user(header)
+		}
+		// Not in the hook of an earlier start, which the callback may still call: the limit it returns would be taken
+		// for one the application has set.
+		if app.readsBody && sameFunc(hook, app.headerHook) {
+			app.limitBody(header, &config)
+		}
+		return config
 	}
-	app.server.HeaderReceived = app.headerHook
+	app.headerHook = hook
+	app.server.HeaderReceived = hook
 }
 
 // Run onListen hooks. If they return an error, panic.

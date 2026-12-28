@@ -7,6 +7,7 @@ import (
 	"math"
 	"mime/multipart"
 
+	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -82,6 +83,6 @@ func readsMultipartStream(req *fasthttp.Request, err error) bool {
 	if errors.Is(err, fasthttp.ErrNoMultipartForm) {
 		return false
 	}
-	encoding := req.Header.Peek(fasthttp.HeaderContentEncoding)
-	return len(encoding) == 0 || utils.EqualFold(utils.UnsafeString(encoding), "gzip")
+	encoding := req.Header.ContentEncoding()
+	return len(encoding) == 0 || mediatype.IsGzip(utils.UnsafeString(encoding))
 }
