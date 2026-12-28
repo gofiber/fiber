@@ -955,6 +955,31 @@ func (b bareFS) Open(name string) (fs.File, error) {
 	return struct{ fs.File }{file}, nil
 }
 
+// eofFS opens files whose ReadAt reports io.EOF along with the last bytes, as an io.ReaderAt may.
+type eofFS struct{ fs.FS }
+
+func (e eofFS) Open(name string) (fs.File, error) {
+	file, err := e.FS.Open(name)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the error of the file system it stands for
+	}
+	return struct {
+		fs.File
+		io.ReaderAt
+		io.Seeker
+	}{file, eofReader(testPage), strings.NewReader(testPage)}, nil
+}
+
+type eofReader string
+
+func (r eofReader) ReadAt(p []byte, off int64) (int, error) {
+	n := copy(p, r[min(off, int64(len(r))):])
+	if off+int64(n) >= int64(len(r)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
 // A caller's fs.FS is served like a directory on disk: the index of its root is compressed as well, and a listing. A file
 // of it is compressed without a ReadAt of its own, and goes out as it is stored if it cannot seek either.
 func Test_Handler_FSLikeDisk(t *testing.T) {
@@ -968,6 +993,7 @@ func Test_Handler_FSLikeDisk(t *testing.T) {
 		"listing":           {fsys: fsys, path: "/docs/", encoding: "gzip", want: `class="file">page.html</a>`},
 		"no ReadAt":         {fsys: bareFS{FS: fsys, seek: true}, path: "/docs/page.html", encoding: "gzip", want: testPage},
 		"no Seek":           {fsys: bareFS{FS: fsys}, path: "/docs/page.html", want: testPage},
+		"io.EOF at the end": {fsys: eofFS{fsys}, path: "/docs/page.html", encoding: "gzip", want: testPage},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

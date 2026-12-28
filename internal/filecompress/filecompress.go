@@ -286,6 +286,14 @@ func holds(file io.ReaderAt, length int64, sum uint64) bool {
 	return err == nil && now.Sum64() == sum
 }
 
+// readStart fills p with what file starts with. An io.ReaderAt may report io.EOF along with the last bytes of a file.
+func readStart(file io.ReaderAt, p []byte) error {
+	if n, err := file.ReadAt(p, 0); n < len(p) {
+		return fmt.Errorf("filecompress: %w", err)
+	}
+	return nil
+}
+
 // read gives v the compressed copy of file, which v.info describes, or the one of last if the file holds what that was
 // made of. It gives v none for a file that is not worth compressing, and returns an error for one that cannot be
 // compressed now.
@@ -300,8 +308,8 @@ func (s *server) read(file io.ReaderAt, v, last *version, to *encoding) error {
 		return nil
 	}
 	sample := make([]byte, min(length, sampleSize))
-	if _, err := file.ReadAt(sample, 0); err != nil {
-		return fmt.Errorf("filecompress: %w", err)
+	if err := readStart(file, sample); err != nil {
+		return err
 	}
 	zipped := fasthttp.AppendGzipBytesLevel(nil, sample, fasthttp.CompressDefaultCompression)
 	if float64(len(zipped)) >= maxRatio*float64(len(sample)) {
@@ -313,8 +321,8 @@ func (s *server) read(file io.ReaderAt, v, last *version, to *encoding) error {
 		return errBusy
 	}
 	content := make([]byte, length)
-	if _, err := file.ReadAt(content, 0); err != nil {
-		return fmt.Errorf("filecompress: %w", err)
+	if err := readStart(file, content); err != nil {
+		return err
 	}
 	v.body, v.sum = bytes.Clone(to.compress(nil, content, to.level)), maphash.Bytes(contentSeed, content)
 	return nil
