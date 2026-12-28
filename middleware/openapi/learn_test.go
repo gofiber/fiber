@@ -738,25 +738,41 @@ func Test_learnedStore_ClonesTheMediaType(t *testing.T) {
 	require.Equal(t, uint64(1), store.revision.Load(), "a media type in another case is the same")
 }
 
-// Test_OpenAPI_LearnKnownAnswerAllocatesNothing compares a request with and without Learn. It stays sequential:
-// testing.AllocsPerRun panics in a parallel test.
-func Test_OpenAPI_LearnKnownAnswerAllocatesNothing(t *testing.T) {
+// Test_OpenAPI_LearnKnownRequestAllocatesNothing compares a request that has nothing new to learn with and without Learn.
+// It stays sequential: testing.AllocsPerRun panics in a parallel test.
+func Test_OpenAPI_LearnKnownRequestAllocatesNothing(t *testing.T) {
+	answer := func(value any) fiber.Handler {
+		return func(c fiber.Ctx) error { return c.Status(fiber.StatusCreated).JSON(value) }
+	}
 	for _, tc := range []struct {
-		value any
-		name  string
-	}{{name: "a struct", value: &learnUser{}}, {name: "a map", value: fiber.Map{"data": &learnUser{}, "n": 1}}} {
+		handler fiber.Handler
+		name    string
+	}{
+		{name: "answers a struct", handler: answer(&learnUser{})},
+		{name: "answers a map", handler: answer(fiber.Map{"data": &learnUser{}, "n": 1})},
+		{name: "reads", handler: learnReading(func(c fiber.Ctx) {
+			c.Query("page")
+			fiber.Params[int](c, "id")
+			c.Get("X-Tenant")
+			c.Get("User-Agent")
+			c.Cookies("theme")
+		})},
+	} {
 		allocs := func(app *fiber.App) float64 {
-			app.Get("/x", func(c fiber.Ctx) error { return c.Status(fiber.StatusCreated).JSON(tc.value) })
+			app.Get("/x/:id", tc.handler)
 			handler, fctx := app.Handler(), &fasthttp.RequestCtx{}
-			fctx.Request.SetRequestURI("/x")
+			fctx.Request.SetRequestURI("/x/7?page=2")
 			serve := func() { handler(fctx); fctx.ResetUserValues() }
 			serve()
-			return apptest.FewestAllocs(200, 1, serve) // an average would round what sync.Pool drops under the race detector
+			learned := learnedRevision(app)
+			fewest := apptest.FewestAllocs(200, 1, serve) // an average would round what sync.Pool drops under the race detector
+			require.Equal(t, learned, learnedRevision(app), tc.name)
+			return fewest
 		}
 		plain, learning := fiber.New(), fiber.New()
 		Learn(learning)
 		require.InDelta(t, allocs(plain), allocs(learning), 0.5, tc.name)
-		require.Equal(t, uint64(1), learnedRevision(learning))
+		require.NotZero(t, learnedRevision(learning), tc.name)
 	}
 }
 
