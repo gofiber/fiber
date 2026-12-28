@@ -27,6 +27,11 @@ func Test_Parse(t *testing.T) {
 		{name: "weak prefix only", tag: `W/`, weak: true},
 		// The weak indicator is case-sensitive per RFC 9110 Section 8.8.3.
 		{name: "lowercase weak indicator", tag: `w/"abc"`},
+		// etagc excludes DQUOTE, SP and controls (RFC 9110 Section 8.8.3).
+		{name: "quote inside opaque-tag", tag: `"a"b"`},
+		{name: "space inside opaque-tag", tag: `"a b"`},
+		{name: "control inside opaque-tag", tag: "\"a\x01b\""},
+		{name: "obs-text inside opaque-tag", tag: "\"a\x80b\"", value: "a\x80b", ok: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -50,6 +55,7 @@ func Test_Match(t *testing.T) {
 	require.False(t, Match(``, `"a"`))
 	require.False(t, Match(`"a"`, ``))
 	require.False(t, Match(`W/`, `"a"`))
+	require.False(t, Match(`"a b"`, `"a b"`))
 }
 
 func Test_MatchStrong(t *testing.T) {

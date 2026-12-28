@@ -26,7 +26,14 @@ func Parse(t string) (value string, weak, ok bool) { //nolint:nonamedreturns // 
 	if len(t) < 2 || t[0] != '"' || t[len(t)-1] != '"' {
 		return "", weak, false
 	}
-	return t[1 : len(t)-1], weak, true
+	value = t[1 : len(t)-1]
+	// etagc is %x21 / %x23-7E / obs-text: no DQUOTE, SP or controls.
+	for i := range len(value) {
+		if c := value[i]; c != 0x21 && (c < 0x23 || c == 0x7f) {
+			return "", weak, false
+		}
+	}
+	return value, weak, true
 }
 
 // Match performs a weak comparison of entity tags according to
