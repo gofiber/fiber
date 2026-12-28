@@ -153,8 +153,11 @@ func New(config ...Config) fiber.Handler {
 			// content is that of neither the 200 nor, on a HEAD answered without the content, the GET, and may not
 			// be sent (RFC 9110 Section 8.6).
 			if (c.Res().StatusCode() == fiber.StatusNotModified || namesContentOfGet(c)) && wouldEncode(c) {
-				c.Response().Header.Del(fiber.HeaderContentLength)
-				describeEncoded(c)
+				if encodesNamed(&c.Response().Header) {
+					c.Response().Header.Del(fiber.HeaderContentLength)
+					dropDigests(c)
+				}
+				weakenTag(c)
 			}
 			appendVaryAcceptEncoding(c)
 			return nil
@@ -176,7 +179,8 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		if c.GetRespHeader(fiber.HeaderContentEncoding) != "" {
-			describeEncoded(c)
+			dropDigests(c)
+			weakenTag(c)
 		}
 
 		appendVaryAcceptEncoding(c)
@@ -208,20 +212,30 @@ func wouldEncodeRequest(c fiber.Ctx) bool {
 // handler of net/http and an upstream do, and fasthttp would encode that content on a GET.
 func namesContentOfGet(c fiber.Ctx) bool {
 	respHeader := &c.Response().Header
-	return c.Method() == fiber.MethodHead && !c.Res().Written() &&
-		respHeader.ContentLength() >= minEncodedLen && encodesType(respHeader.ContentType())
+	return c.Method() == fiber.MethodHead && !c.Res().Written() && respHeader.ContentLength() > 0 && encodesNamed(respHeader)
 }
 
-// describeEncoded corrects the fields that describe the unencoded content of a response that is encoded, or that stands
-// for one that is: it drops the digests of the bytes that are not sent (RFC 9530 Sections 2 and 3) and weakens the tag.
-func describeEncoded(c fiber.Ctx) {
-	// Whatever case the handler spelled the names in under DisableHeaderNormalizing: field names are
-	// case-insensitive (RFC 9110 Section 5.1).
+// encodesNamed reports whether fasthttp would encode the content that the length and the type in h name. One that is
+// not there rules nothing out.
+func encodesNamed(h *fasthttp.ResponseHeader) bool {
+	length := h.ContentLength()
+	return (length <= 0 || length >= minEncodedLen) && encodesType(h.ContentType())
+}
+
+// digestFields are the digests of the bytes that are sent (RFC 9530 Sections 2 and 3).
+var digestFields = []string{"Content-Digest", "Repr-Digest"}
+
+// dropDigests removes the digests of the unencoded content, in any spelling and from the trailer section too.
+func dropDigests(c fiber.Ctx) {
 	respHeader := &c.Response().Header
-	canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
-	fieldname.Del(respHeader, "Content-Digest", canonical)
-	fieldname.Del(respHeader, "Repr-Digest", canonical)
-	weakenTag(c, canonical)
+	if headerlookup.Canonical(c) && fieldname.Canonical(respHeader) && !fieldname.HasTrailers(respHeader) {
+		// DelSet allocates.
+		for _, name := range digestFields {
+			respHeader.Del(name)
+		}
+		return
+	}
+	fieldname.DelSet(respHeader, digestFields)
 }
 
 // weakenTag makes a strong ETag of the response weak. The tag names the unencoded bytes, so it is no strong
@@ -229,8 +243,11 @@ func describeEncoded(c fiber.Ctx) {
 // behind this one, judged the request's conditions against it: a tag made anew of the encoded bytes would be one
 // that the conditions of the next request are never compared with. Weak, it still matches there under the weak
 // comparison of If-None-Match (Section 13.1.2), as nginx leaves it when it compresses.
-func weakenTag(c fiber.Ctx, canonical bool) { //nolint:revive // flag-parameter: canonical is a property of the header store
+func weakenTag(c fiber.Ctx) {
+	// Whatever case the handler spelled the name in under DisableHeaderNormalizing: field names are
+	// case-insensitive (RFC 9110 Section 5.1).
 	respHeader := &c.Response().Header
+	canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
 	tag := strongTag(respHeader, canonical)
 	if len(tag) == 0 {
 		return

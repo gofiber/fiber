@@ -458,6 +458,8 @@ func Test_Compress_NoContent_ContentLength(t *testing.T) {
 	}{
 		{name: "HEAD", method: fiber.MethodHead, contentType: "text/plain", length: "2400", encoding: "gzip", wantETag: `W/"abc"`, status: fiber.StatusOK},
 		{name: "304", method: fiber.MethodGet, contentType: "text/plain", length: "2400", encoding: "gzip", wantETag: `W/"abc"`, status: fiber.StatusNotModified},
+		{name: "304, type not encoded", method: fiber.MethodGet, contentType: "image/png", length: "2400", encoding: "gzip", wantLength: "2400", wantETag: `W/"abc"`, status: fiber.StatusNotModified},
+		{name: "304, too short to encode", method: fiber.MethodGet, contentType: "text/plain", length: "199", encoding: "gzip", wantLength: "199", wantETag: `W/"abc"`, status: fiber.StatusNotModified},
 		{name: "HEAD, no coding accepted", method: fiber.MethodHead, contentType: "text/plain", length: "2400", wantLength: "2400", wantETag: `"abc"`, status: fiber.StatusOK},
 		{name: "HEAD, type not encoded", method: fiber.MethodHead, contentType: "image/png", length: "2400", encoding: "gzip", wantLength: "2400", wantETag: `"abc"`, status: fiber.StatusOK},
 		{name: "HEAD, too short to encode", method: fiber.MethodHead, contentType: "text/plain", length: "199", encoding: "gzip", wantLength: "199", wantETag: `"abc"`, status: fiber.StatusOK},
@@ -500,6 +502,29 @@ func Test_Compress_Digest(t *testing.T) {
 				require.Equal(t, want, resp.Header.Get("Repr-Digest"))
 			})
 		}
+	}
+}
+
+// A digest in the trailer section goes as well, in the spelling it was announced in.
+func Test_Compress_Digest_Trailer(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"Repr-Digest", "repr-digest"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+			app.Use(New())
+			app.Get("/", func(c fiber.Ctx) error {
+				if err := c.Response().Header.AddTrailer(name); err != nil {
+					return err
+				}
+				c.Response().Header.Set(name, "sha-256=:AAAA=:")
+				return compressTestSendReadme(c)
+			})
+			resp := compressTestGet(t, app, "gzip")
+			require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
+			require.NotEmpty(t, apptest.Body(t, resp))
+			require.Empty(t, resp.Trailer.Get("Repr-Digest"))
+		})
 	}
 }
 
