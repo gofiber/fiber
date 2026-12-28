@@ -310,7 +310,7 @@ func Test_DropResponseTrailers(t *testing.T) {
 			wantLines: []string{"header"},
 		},
 		{
-			// fasthttp manages Date itself and ignores one added as a header: the line is put back another way.
+			// fasthttp keeps a single Date: the line's, not the trailer's.
 			name: "date line beside a date trailer", raw: status + "Date: Mon, 01 Jan 2024 00:00:00 GMT\r\nTrailer: Date\r\n" +
 				chunked + "Date: Tue, 02 Jan 2024 00:00:00 GMT\r\n\r\n",
 			kept: map[string]string{fasthttp.HeaderDate: "Mon, 01 Jan 2024 00:00:00 GMT"},

@@ -65,9 +65,8 @@ func HasTrailers(h Peeker) bool {
 	return len(h.PeekTrailerKeys()) > 0
 }
 
-// DropTrailers discards a request's trailer section and the names announced for it (RFC 9112 §7.1.2):
-// fasthttp files a later Set or Add under such a name with that section, out of the header readers' reach.
-// It reports false, leaving h as it is, for more than MaxTrailers names.
+// DropTrailers discards a request's trailer section and the names announced for it (RFC 9112 §7.1.2), under which
+// no header is read, see InTrailer. It reports false, leaving h as it is, for more than MaxTrailers names.
 func DropTrailers(h *fasthttp.RequestHeader) bool {
 	keys := h.PeekTrailerKeys()
 	if len(keys) == 0 {
@@ -118,8 +117,8 @@ type trailerDeleter interface {
 }
 
 // dropTrailerKeys deletes the announced names, puts the kept lines back and deletes Trailer, in that order: a line
-// added while its name is still announced is filed with the section, which unannouncing returns to the header
-// section whatever the name, where fasthttp would drop a Date added as a header once its name is not announced.
+// added under a name that was announced in code is filed with the section, which unannouncing returns to the header
+// section.
 func dropTrailerKeys(h trailerDeleter, keys [][]byte, kept []string) {
 	for _, key := range keys {
 		h.DelBytes(key)
@@ -211,7 +210,8 @@ func ClearTrailers(req *fasthttp.Request) bool {
 }
 
 // InTrailer reports whether name is a field of a request's trailer section. A header line under such a name is not
-// read: it may be the client's, with the Set meant to replace it filed with the section. A response's line still is.
+// read: it may be the client's, with the Set meant to replace it filed with the section, as fasthttp files one under a
+// name announced in code. A response's line still is.
 func InTrailer(h *fasthttp.RequestHeader, name string) bool {
 	for _, key := range h.PeekTrailerKeys() {
 		if utils.EqualFold(utils.UnsafeString(key), name) {

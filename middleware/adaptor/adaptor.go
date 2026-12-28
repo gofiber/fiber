@@ -164,9 +164,9 @@ type pooledCtx struct {
 	conn     noopConn
 	tlsConn  tlsNoopConn
 	lr       io.LimitedReader
+	fctx     fasthttp.RequestCtx
 	received []byte
 	uri      fasthttp.URI
-	fctx     fasthttp.RequestCtx
 	probe    [1]byte // takes the read that reports the end of a body, see readDeclared
 }
 

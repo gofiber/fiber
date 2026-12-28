@@ -1880,7 +1880,7 @@ func Test_Cache_NonCanonicalResponseNamesAreNotDuplicated(t *testing.T) {
 		{"age", "0"},
 		{"etag", `"v1"`},
 		{"expires", "Wed, 21 Oct 2099 07:28:00 GMT"},
-		{"date", "Wed, 21 Oct 2020 07:28:00 GMT"},
+		{"date", time.Now().UTC().Format(http.TimeFormat)},
 	}
 	single := []string{
 		fiber.HeaderCacheControl, fiber.HeaderAge, fiber.HeaderETag, fiber.HeaderExpires, fiber.HeaderDate,
