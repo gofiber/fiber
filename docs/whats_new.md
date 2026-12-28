@@ -1016,7 +1016,9 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   server does not know and one with a method other than `GET` (a `HEAD` or `POST` with a `Range` used to get `206`).
   The unit is case-insensitive (`Bytes=0-4` used to get `416`). `If-Range` was ignored, so a resumed download was
   spliced onto a file that had changed; the range is now served only when the date in `If-Range` is exactly the file's
-  `Last-Modified` (and at least two seconds old), and the whole file is sent otherwise.
+  `Last-Modified` (and at least two seconds old), and the whole file is sent otherwise. The static middleware with
+  `Compress` takes no date there: the compressed file has the same one, so a client that resumed it was sent bytes of
+  the uncompressed file. Set a strong `ETag` in front of it to let clients resume a file that goes out uncompressed.
 - **SendFile() and the static middleware, with `MaxAge`**: The header is now `Cache-Control: max-age=<MaxAge>`, without
   `public`, and it is set only when the response has no `Cache-Control` yet, so a guard's `private, no-store` is kept.
   `public` let a shared cache, the [cache](./middleware/cache.md) middleware included, store a file sent with a cookie.

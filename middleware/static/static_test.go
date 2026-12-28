@@ -3067,6 +3067,50 @@ func Test_Static_ByteRange_StaleIfRangeIsCompressed(t *testing.T) {
 	}
 }
 
+// Test_Static_ByteRange_CompressIgnoresIfRangeDate pins that no range is served for a date in If-Range under Compress:
+// the compressed file and the one as stored share the date, so it is no strong validator, and a client that resumed the
+// one would be sent bytes of the other (RFC 9110 Sections 8.8.1 and 13.1.5). An ETag set ahead still resumes the latter.
+func Test_Static_ByteRange_CompressIgnoresIfRangeDate(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	path := filepath.Join(root, "app.js")
+	content := strings.Repeat("compressible ", 1000)
+	modified := time.Now().Add(-time.Hour)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	require.NoError(t, os.Chtimes(path, modified, modified))
+	date := modified.UTC().Format(http.TimeFormat)
+
+	for _, tc := range []struct {
+		name     string
+		ifRange  string
+		accept   string
+		encoding string
+		compress bool
+		status   int
+	}{
+		{name: "date, gzip accepted", compress: true, ifRange: date, accept: "gzip", status: 200, encoding: "gzip"},
+		{name: "date, no coding accepted", compress: true, ifRange: date, status: 200},
+		{name: "date, never compressed", ifRange: date, accept: "gzip", status: 206},
+		{name: "tag", compress: true, ifRange: `"v1"`, accept: "gzip", status: 206},
+		{name: "no condition", compress: true, accept: "gzip", status: 206},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderETag, `"v1"`)
+				return c.Next()
+			}, New(root, Config{Compress: tc.compress, ByteRange: true}))
+
+			resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/app.js",
+				apptest.WithHeader(fiber.HeaderRange, "bytes=30-"),
+				apptest.WithHeaderIf(fiber.HeaderIfRange, tc.ifRange),
+				apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, tc.accept)), tc.status)
+			require.Equal(t, tc.encoding, resp.Header.Get(fiber.HeaderContentEncoding))
+		})
+	}
+}
+
 func Test_Static_NonGetMethod_PassesThrough(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
