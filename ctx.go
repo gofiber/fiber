@@ -430,7 +430,7 @@ func (c *DefaultCtx) nextKeepingParams() error {
 		values = kept[:]
 	}
 	matched, err := c.nextRoute()
-	if !matched {
+	if !matched && !c.isAbandoned.Load() { // others may read the values by now, as in nextDone
 		copy(c.values[:], values)
 	}
 	return err
