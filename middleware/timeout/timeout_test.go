@@ -704,6 +704,27 @@ func Test_Timeout_CalledApp_ClosesTheRequestOnce(t *testing.T) {
 	}
 }
 
+// A context that no app serves, as the one adaptor.FiberHandler runs a handler on, is not abandoned when an app that the
+// handler calls times out. Its release may then be what ends the request, which it no longer reads by then.
+func Test_Timeout_CalledApp_ReleaseEndsTheRequest(t *testing.T) {
+	t.Parallel()
+	contexts, closed, inner := make(chan fiber.Ctx, 1), make(chan struct{}), make(chan struct{})
+	called := fiber.New()
+	called.Get("/", New(func(c fiber.Ctx) error { contexts <- c; <-inner; return nil }, Config{Timeout: 10 * time.Millisecond}))
+
+	app, fctx := fiber.New(), new(fasthttp.RequestCtx)
+	fctx.Request.SetRequestURI("/")
+	c := app.AcquireCtx(fctx)
+	c.Locals("resource", closerFunc(func() { close(closed) }))
+	called.Handler()(fctx)
+	require.False(t, c.IsAbandoned())
+	close(inner)
+	apptest.Recv(t, contexts, 5*time.Second)
+	time.Sleep(50 * time.Millisecond) // the called app is done with the request
+	app.ReleaseCtx(c)
+	apptest.Recv(t, closed, 5*time.Second, "the request was not closed")
+}
+
 // A fasthttp route handler that gave up on the request with a timeout response of its own still runs on it, so a
 // timeout.New that times out before it answered neither answers over that response nor closes or resets the request
 // under it: whether the handler gave up first or while OnTimeout ran, and for an enclosing timeout.New too.

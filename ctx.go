@@ -1056,13 +1056,14 @@ func (c *DefaultCtx) release() {
 		}
 		c.isUserContextSet = false
 	}
-	if c.timeouts != nil && !c.timeouts.Leave(c.fasthttp) {
-		c.timeouts = nil
-	}
 	c.route = nil
 	if c.fasthttp != nil && requesthold.Held(c.fasthttp) {
 		// The handler that still runs may have what c.Path and c.Params returned, in a local say: views of these.
 		c.path, c.pathSpare = nil, nil
+	}
+	// The last use of the request: it may be closed on another goroutine from here on.
+	if c.timeouts != nil && !c.timeouts.Leave(c.fasthttp) {
+		c.timeouts = nil
 	}
 	c.fasthttp = nil
 	if c.bind != nil {
