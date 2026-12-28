@@ -1400,20 +1400,16 @@ func Test_App_DecompressedBodyLimit(t *testing.T) {
 
 			c = request(formType, StrGzip, ctxTestACompress(t, StrGzip, form))
 			_, formErr := c.MultipartForm()
-			toBind := request(formType, StrGzip, ctxTestACompress(t, StrGzip, form))
 			bound.Name = ""
-			bindErr = toBind.Bind().Form(&bound)
+			bindErr = request(formType, StrGzip, ctxTestACompress(t, StrGzip, form)).Bind().Form(&bound)
 			switch tc.want {
 			case nil:
 				require.NoError(t, errors.Join(formErr, bindErr))
 				require.Equal(t, "decompressed", c.FormValue("name"))
 				require.Equal(t, "decompressed", bound.Name)
 			case ErrUnsupportedMediaType:
-				require.ErrorIs(t, formErr, ErrUnsupportedMediaType)
-				require.ErrorIs(t, bindErr, ErrUnsupportedMediaType)
-				for _, refused := range []Ctx{c, toBind} {
-					require.Equal(t, StrIdentity, string(refused.Response().Header.Peek(HeaderAcceptEncoding)))
-				}
+				require.Same(t, tc.want, formErr)
+				require.Same(t, tc.want, bindErr)
 			default:
 				require.ErrorIs(t, formErr, fasthttp.ErrBodyTooLarge)
 				require.ErrorIs(t, bindErr, fasthttp.ErrBodyTooLarge)

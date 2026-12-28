@@ -47,6 +47,16 @@ func (app *App) acceptsContentCodings() string {
 	return acceptedContentCodings
 }
 
+// isCompressed reports whether the Content-Encoding of a request names any coding but identity.
+func isCompressed(header *fasthttp.RequestHeader) bool {
+	for coding := range headerlist.All(utils.UnsafeString(peekJoinedRequestHeader(header, HeaderContentEncoding))) {
+		if !utils.EqualFold(coding, StrIdentity) {
+			return true
+		}
+	}
+	return false
+}
+
 // Ranks of the headers Scheme reads, lowest first.
 const (
 	schemeRankNone = iota
@@ -1371,18 +1381,26 @@ func (r *DefaultReq) MultipartForm() (*multipart.Form, error) {
 		mediatype.NormalizeRequestContentType(&r.c.fasthttp.Request.Header)
 	}
 	if !mediatype.FormCodingAgrees(&r.c.fasthttp.Request.Header) {
-		return nil, ErrUnsupportedMediaType
+		return nil, refuseForm(r.c)
 	}
 
 	limit := r.c.app.config.BodyLimit
 	if mediatype.IsCompressedForm(&r.c.fasthttp.Request.Header) {
 		limit = r.c.app.config.DecompressedBodyLimit
 		if limit < 0 {
-			r.c.Set(HeaderAcceptEncoding, r.c.app.acceptsContentCodings())
-			return nil, ErrUnsupportedMediaType
+			return nil, refuseForm(r.c)
 		}
 	}
 	return bodystream.MultipartForm(&r.c.fasthttp.Request, limit)
+}
+
+// refuseForm returns the error for a form whose Content-Encoding is not undone. If the app takes no compressed body, it
+// says so in the response.
+func refuseForm(c *DefaultCtx) error {
+	if c.app.config.DecompressedBodyLimit < 0 && isCompressed(&c.fasthttp.Request.Header) {
+		c.Set(HeaderAcceptEncoding, c.app.acceptsContentCodings())
+	}
+	return ErrUnsupportedMediaType
 }
 
 // OriginalURL contains the original request URL.
