@@ -95,6 +95,10 @@ func Test_Proxy_UpstreamBodyReadFailure(t *testing.T) {
 			require.Equal(t, "hello", string(got))
 			res.SetBodyString(io.EOF.Error())
 			require.False(t, whole.failureStands(&res), "the end of a body is no failure")
+
+			// As a client of the caller's own can stream it.
+			_, err = (&upstreamBody{Reader: iotest.ErrReader(io.ErrClosedPipe), limit: limit}).Read(make([]byte, 8))
+			require.ErrorIs(t, err, io.ErrClosedPipe, "the time of the exchange did not close it")
 		})
 	}
 }

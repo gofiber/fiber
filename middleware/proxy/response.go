@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -133,6 +134,7 @@ type upstreamBody struct {
 	err      error       // the failure of a read, a body past its limit included, which the reads after it return too
 	limit    int64
 	read     int64
+	timedOut atomic.Bool // timer went off
 }
 
 // endAfter closes the connection to the upstream when bound, the time the exchange had, has passed again and the body
@@ -144,6 +146,7 @@ func (b *upstreamBody) endAfter(bound time.Duration) {
 	// What fasthttp's client streams can be closed at any time, also while it is read.
 	if stream, ok := b.Reader.(fasthttp.ReadCloserWithError); ok && bound > 0 {
 		b.timer = time.AfterFunc(bound, func() {
+			b.timedOut.Store(true)
 			_ = stream.CloseWithError(fasthttp.ErrTimeout) //nolint:errcheck // always nil
 		})
 	}
@@ -166,8 +169,8 @@ func (b *upstreamBody) Read(p []byte) (int, error) {
 		return n - 1, b.err
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
-		if errors.Is(err, io.ErrClosedPipe) {
-			err = fasthttp.ErrTimeout // closed by endAfter
+		if errors.Is(err, io.ErrClosedPipe) && b.timedOut.Load() {
+			err = fasthttp.ErrTimeout
 		}
 		// Kept with or without a limit: fasthttp's Body hands the caller the error's text, not the error.
 		b.err = err
