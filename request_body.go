@@ -12,13 +12,16 @@ import (
 
 const (
 	// bodyLimitField is the header field that carries the body limit a HeaderReceived callback of the application sets
-	// for a request from limitBody to readBody, since fasthttp has no other place for it. limitBody removes one the
-	// client sent, and the app never sees it.
+	// for a request from limitBody to expectBody or readBody, since fasthttp has no other place for it. limitBody removes
+	// one the client sent, and the app never sees it.
 	bodyLimitField = "Fiber-Body-Limit"
 
 	// expectContinue is the Expect value that has the server ask its ExpectHandler before it reads a body.
 	expectContinue = "100-continue"
 )
+
+// bodyLimitKey is the user value that carries the limit on from expectBody, whose callbacks would see the field.
+type bodyLimitKey struct{}
 
 // hookRequestBody has the server hand over each request body as a stream, which readBody reads into memory before the
 // app gets the request. The server's own read reserves the length a client declares, up to BodyLimit, before any of it
@@ -53,7 +56,7 @@ func (app *App) hookRequestBody() {
 	}
 	if user := server.ErrorHandler; user != nil && !sameFunc(user, app.errorHook) {
 		app.errorHook = func(fctx *fasthttp.RequestCtx, err error) {
-			app.takeBodyLimit(&fctx.Request.Header)
+			app.takeBodyLimit(fctx)
 			user(fctx, err)
 		}
 		server.ErrorHandler = app.errorHook
@@ -103,11 +106,15 @@ func (app *App) bodyLimit(header *fasthttp.RequestHeader) int {
 	return fasthttp.DefaultMaxRequestBodySize
 }
 
-// takeBodyLimit is bodyLimit, and removes the field that holds what limitBody has noted.
-func (app *App) takeBodyLimit(header *fasthttp.RequestHeader) int {
-	limit := app.bodyLimit(header)
+// takeBodyLimit returns the body limit of a request, and removes what limitBody and expectBody have noted of it.
+func (app *App) takeBodyLimit(fctx *fasthttp.RequestCtx) int {
+	limit := app.bodyLimit(&fctx.Request.Header)
 	if app.limitsBody {
-		header.Del(bodyLimitField)
+		fctx.Request.Header.Del(bodyLimitField)
+		if noted, ok := fctx.UserValue(bodyLimitKey{}).(int); ok {
+			fctx.RemoveUserValue(bodyLimitKey{})
+			return noted
+		}
 	}
 	return limit
 }
@@ -116,7 +123,10 @@ func (app *App) takeBodyLimit(header *fasthttp.RequestHeader) int {
 // body limitBody has found over the limit. user is the ExpectHandler of the application, or nil.
 func (app *App) expectBody(fctx *fasthttp.RequestCtx, user func(*fasthttp.RequestCtx) int) int {
 	header := &fctx.Request.Header
-	limit := app.takeBodyLimit(header)
+	limit := app.takeBodyLimit(fctx)
+	if app.limitsBody {
+		fctx.SetUserValue(bodyLimitKey{}, limit) // for readBody, and for the hook of an earlier start that user calls
+	}
 	if !hasHeaderField(header.RawHeaders(), HeaderExpect) {
 		header.Del(HeaderExpect) // limitBody set it
 	} else if user != nil {
@@ -130,16 +140,13 @@ func (app *App) expectBody(fctx *fasthttp.RequestCtx, user func(*fasthttp.Reques
 		app.refuseBody(fctx, fasthttp.ErrBodyTooLarge)
 		return fctx.Response.StatusCode()
 	}
-	if app.limitsBody {
-		header.Set(bodyLimitField, utils.FormatInt(int64(limit))) // for readBody
-	}
 	return StatusContinue
 }
 
 // readBody reads the body of a request into memory and reports whether the app gets the request: one whose body cannot
 // be read is answered here.
 func (app *App) readBody(fctx *fasthttp.RequestCtx) bool {
-	limit := app.takeBodyLimit(&fctx.Request.Header)
+	limit := app.takeBodyLimit(fctx)
 	if fctx.Request.IsBodyStream() {
 		if err := sizedstream.Receive(&fctx.Request, limit); err != nil {
 			app.refuseBody(fctx, err)

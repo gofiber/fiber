@@ -494,6 +494,27 @@ func Test_App_RequestBody_LimitIsNoField(t *testing.T) {
 	}
 }
 
+// A callback may call the one that was set before it, which since an earlier start is Fiber's own.
+func Test_App_RequestBody_LimitForEarlierHook(t *testing.T) {
+	t.Parallel()
+	app := New(Config{BodyLimit: 4})
+	app.Post("/", func(c Ctx) error { return c.Send(c.Body()) })
+	server := app.Server()
+	server.HeaderReceived = func(*fasthttp.RequestHeader) fasthttp.RequestConfig {
+		return fasthttp.RequestConfig{MaxRequestBodySize: 5}
+	}
+	app.startupProcess()
+	app.hookServer()
+	earlier := server.ExpectHandler
+	server.ExpectHandler = func(fctx *fasthttp.RequestCtx) int { return earlier(fctx) }
+	app.hookServer()
+	for length, answer := range map[string]string{"5": "\r\n\r\nHTTP/1.1 200 OK", "6": "HTTP/1.1 413 "} {
+		conn := apptest.NewSlowConn("POST / HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\nContent-Length: " + length + "\r\n\r\nhello")
+		_ = server.ServeConn(conn) //nolint:errcheck // the answer tells
+		require.Contains(t, conn.Written(), answer)
+	}
+}
+
 func Test_App_RequestBody_NoServerErrorHandler(t *testing.T) {
 	t.Parallel()
 	app := New(Config{BodyLimit: 4})
