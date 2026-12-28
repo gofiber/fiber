@@ -1339,7 +1339,7 @@ Make copies or use the [**`Immutable`**](./fiber.md#immutable) setting instead. 
 
 ### BodyRaw
 
-Returns the raw request body. Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body larger than the app [BodyLimit](./fiber.md#bodylimit) sets `413 Request Entity Too Large` while no response body was written, and the returned slice holds the error message instead of request data. A streamed body whose read fails, also one with a declared length, returns the read error's message the same way, without the `413`, and the [body binders](./bind.md) fail with that error. A connection the client closes early ends the stream without an error, so the body is then shorter than declared.
+Returns the raw request body. Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body larger than the app [BodyLimit](./fiber.md#bodylimit) sets `413 Request Entity Too Large` while no response body was written, and the returned slice holds the error message instead of request data. A streamed body whose read fails, also one with a declared length, returns the read error's message the same way, without the `413`, and the [body binders](./bind.md) fail with that error. That includes a body the client breaks off before its declared length, which fails with `io.ErrUnexpectedEOF`, as a chunked one does.
 
 ```go title="Signature"
 func (c fiber.Ctx) BodyRaw() []byte
@@ -1395,19 +1395,14 @@ app.Post("/upload", func(c fiber.Ctx) error {
   defer tmp.Close()
 
   // BodyLimit does not apply to the stream, so cap it here. Reading one byte
-  // past the cap tells a body at the cap from a longer one.
+  // past the cap tells a body at the cap from a longer one. The copy fails with
+  // io.ErrUnexpectedEOF when the client breaks the upload off.
   written, err := io.Copy(tmp, io.LimitReader(stream, maxUpload+1))
   if err != nil {
     return err
   }
   if written > maxUpload {
     return c.Error(fiber.StatusRequestEntityTooLarge)
-  }
-  // A client that hangs up early ends the stream without an error when the
-  // body has a declared length, so check that all of it arrived (a chunked
-  // body declares none, and breaking one off fails the copy above)
-  if n := c.ContentLength(); n >= 0 && written != int64(n) {
-    return fiber.ErrBadRequest
   }
   if err := tmp.Close(); err != nil {
     return err
@@ -2948,7 +2943,7 @@ Appends the given value to the response header field as a **new field line**, le
 This differs from [`Append`](#append), which folds values into a single comma-separated line: headers whose values may themselves contain commas, such as `WWW-Authenticate` and `Link`, have to be sent as separate lines to stay unambiguous (RFC 9110, Section 5.3).
 
 :::caution
-`Add` does not append for most of the headers fasthttp stores in a slot of their own: `Content-Type`, `Content-Encoding`, `Content-Length`, `Connection` and `Server` are **replaced**, and `Transfer-Encoding` and `Date` are **ignored** because fasthttp writes them itself. Use [`Set`](#set) for those. `Set-Cookie` is slotted too but does repeat, so `Add` appends a line; prefer [`Cookie`](#cookie), which builds the field value for you. `Trailer` accumulates as well: each `Add` extends the set of announced trailer fields.
+`Add` does not append for most of the headers fasthttp stores in a slot of their own: `Content-Type`, `Content-Encoding`, `Content-Length`, `Connection`, `Server` and `Date` are **replaced**, and `Transfer-Encoding` is **ignored** because fasthttp writes it itself. Use [`Set`](#set) for those. A `Date` you set can be read back, but Fiber's server sends its own in its place unless [`DisableDefaultDate`](./fiber.md#disabledefaultdate) is set. `Set-Cookie` is slotted too but does repeat, so `Add` appends a line; prefer [`Cookie`](#cookie), which builds the field value for you. `Trailer` accumulates as well: each `Add` extends the set of announced trailer fields.
 :::
 
 ```go title="Signature"
@@ -3916,7 +3911,9 @@ See [Enabling HTTP/2](../guide/reverse-proxy#enabling-http2) for instructions on
 
 For requests that are not HTTP/1.1 (e.g. HTTP/1.0), no interim `103` response is
 sent (RFC 9110 forbids sending 1xx responses to HTTP/1.0 clients), but the
-`Link` headers are still included in the final response.
+`Link` headers are still included in the final response. Once the
+[timeout middleware](../middleware/timeout.md) has answered for the handler,
+nothing is sent and `fasthttp.ErrTimeout` is returned.
 
 :::caution
 Interim responses need Fiber's own server. When the app is mounted into
