@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1233,6 +1234,8 @@ func Test_Integration_ReplacedUploadIsReadToItsEnd(t *testing.T) {
 func Test_Integration_SSEBehindAHandler_KeepsParamsInLocals(t *testing.T) {
 	t.Parallel()
 	release, read := make(chan struct{}), make(chan any, 1)
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
 	nested := fiber.New()
 	nested.Get("/stream/:id", sse.New(sse.Config{Handler: func(c fiber.Ctx, _ *sse.Stream) error {
 		<-release
@@ -1260,6 +1263,6 @@ func Test_Integration_SSEBehindAHandler_KeepsParamsInLocals(t *testing.T) {
 	for range 50 { // they take the contexts of the app from its pool
 		send(others, "/other/second", "second")
 	}
-	close(release)
+	finish()
 	require.Equal(t, "first", apptest.Recv(t, read, 5*time.Second))
 }
