@@ -158,33 +158,41 @@ type TimeoutWatch struct {
 	front  *TimeoutWatch // of the context whose handler called the app of this one, or nil
 	status atomic.Int32  // of the timeout response, 0 while there is none
 	left   atomic.Bool   // the context is done with the request
+	shared atomic.Bool   // the watch is in front of another one
 }
 
 // CtxCopyOmits leaves the watch out of a copy of the request (see fiber.CopyCtx): the request does not wait for a
 // handler that runs on the copy.
 func (*TimeoutWatch) CtxCopyOmits() bool { return true }
 
-// usesTimeouts is set once timeout.New was called. A watch costs a request an allocation, which any other process is spared.
+// usesTimeouts is set once timeout.New was called. Any other process is spared the watches.
 var usesTimeouts atomic.Bool
 
 // UseTimeouts has WatchTimeouts watch. timeout.New calls it.
 func UseTimeouts() { usesTimeouts.Store(true) }
 
-// WatchTimeouts returns a watch for a context that starts to serve ctx, or nil in a process without a timeout.New.
-func WatchTimeouts(ctx *fasthttp.RequestCtx) *TimeoutWatch {
+// WatchTimeouts returns a watch for a context that starts to serve ctx, or nil in a process without a timeout.New. It is
+// last, the one the context has kept of a request before (see Leave), if that is not nil.
+func WatchTimeouts(ctx *fasthttp.RequestCtx, last *TimeoutWatch) *TimeoutWatch {
 	if !usesTimeouts.Load() {
 		return nil
 	}
-	return newTimeoutWatch(ctx)
+	return startTimeoutWatch(ctx, last)
 }
 
-// newTimeoutWatch is WatchTimeouts in a process that uses timeouts, apart so that the check is inlined.
-func newTimeoutWatch(ctx *fasthttp.RequestCtx) *TimeoutWatch {
+// startTimeoutWatch is WatchTimeouts in a process that uses timeouts, apart so that the check is inlined.
+func startTimeoutWatch(ctx *fasthttp.RequestCtx, w *TimeoutWatch) *TimeoutWatch {
 	front := TimeoutWatchOf(ctx)
-	for front != nil && front.left.Load() { // of an app the same handler called before
+	for front != nil && (front == w || front.left.Load()) { // of a Reset before, or of an app the same handler called
 		front = front.front
 	}
-	w := &TimeoutWatch{front: front}
+	if front != nil {
+		front.shared.Store(true)
+	}
+	if w == nil || w.shared.Load() || w.status.Load() != 0 {
+		w = new(TimeoutWatch)
+	}
+	w.front = front
 	ctx.SetUserValue(timeoutWatchKey{}, w)
 	return w
 }
@@ -207,8 +215,18 @@ func (w *TimeoutWatch) GiveUp(status int) {
 	}
 }
 
-// Leave records that the context of w is done with the request, so that a later one does not take it for one in front.
-func (w *TimeoutWatch) Leave() { w.left.Store(true) }
+// Leave records that the context of w is done with ctx, so that a later one does not take it for one in front. It
+// reports whether the context may keep w for its next request, which most do and so allocate none: not if w is or was
+// part of a chain or a handler was given up on, as others may have it then. Of an abandoned context, whose request may
+// be over, ctx is nil.
+func (w *TimeoutWatch) Leave(ctx *fasthttp.RequestCtx) bool {
+	if ctx == nil || w.front != nil || w.shared.Load() || w.status.Load() != 0 {
+		w.left.Store(true)
+		return false
+	}
+	ctx.RemoveUserValue(timeoutWatchKey{})
+	return true
+}
 
 // Status returns the status of the timeout response of a handler that was given up on, or 0.
 func (w *TimeoutWatch) Status() int { return int(w.status.Load()) }

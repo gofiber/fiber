@@ -648,10 +648,14 @@ type Ctx interface {
 	// IsFromUnixSocket returns true if the request arrived over a Unix domain socket.
 	IsFromUnixSocket() bool
 	// rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
-	// failed, where getBody returns its text. It answers nothing. Goroutines of a handler may ask either for a streamed body
-	// at once, so both hold the mutex for one. Any other body is spared that, as every app would pay for it.
+	// failed, where getBody returns its text. It answers nothing.
 	rawBody() ([]byte, error)
 	getBody() []byte
+	// streamedBody returns a body that came as a stream, which buffer reads first if nobody has. Goroutines of a handler may
+	// ask for it at once. Any other body is spared the lock, as every app would pay for it.
+	streamedBody(buffer func(*DefaultReq) error) ([]byte, error)
+	// bufferBody reads a streamed body into memory, up to BodyLimit.
+	bufferBody() error
 	// bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.
 	bufferBodyStream() error
 	// Append the specified value to the HTTP response header field.

@@ -81,7 +81,7 @@ type DefaultCtx struct {
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
 	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
 	isBodyStreamed         atomic.Bool                  // The body came as a stream, and nobody has asked for it since
-	bodyMutex              sync.Mutex                   // Held while a body that came as a stream is read, see DefaultReq.rawBody
+	bodyMutex              sync.Mutex                   // Held while a body that came as a stream is read, see DefaultReq.streamedBody
 	hadBodyStream          bool                         // The request came with its body as a stream
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
@@ -1006,7 +1006,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.isNextDone, c.isNextOK = false, false
 	c.sentHead = false
 	c.pathSwapped = false
-	c.timeouts = wiretarget.WatchTimeouts(fctx)
+	c.timeouts = wiretarget.WatchTimeouts(fctx, c.timeouts)
 	if c.isIPAsked.Load() {
 		c.isIPAsked.Store(false)
 	}
@@ -1048,8 +1048,7 @@ func (c *DefaultCtx) release() {
 		}
 		c.isUserContextSet = false
 	}
-	if c.timeouts != nil {
-		c.timeouts.Leave()
+	if c.timeouts != nil && !c.timeouts.Leave(c.fasthttp) {
 		c.timeouts = nil
 	}
 	c.route = nil
@@ -1130,6 +1129,10 @@ func (c *DefaultCtx) ForceRelease() {
 }
 
 func (c *DefaultCtx) releaseAbandoned() {
+	if c.timeouts != nil {
+		c.timeouts.Leave(nil)
+		c.timeouts = nil
+	}
 	// Promoted to a custom ctx, c is only its embedded DefaultCtx: pool the ctx the app built.
 	if c.handlerCtx != nil {
 		c.app.ReleaseCtx(c.handlerCtx)
