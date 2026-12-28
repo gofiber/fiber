@@ -189,13 +189,16 @@ func sentByClients(name string) bool {
 // is read there counts as read by the application.
 var hostingDirs = [...]string{"adaptor", "openapi", "skip", "sse", "timeout"}
 
-// settledHandlers tells which handlers of a route are recognized middleware or other middleware of Fiber. What they
-// read is documented from their settings, or it is not part of the API, as with a logger.
-func settledHandlers(route *fiber.Route) []bool {
-	handlers := route.InnerHandlers()
+// settledHandlers tells which handlers are recognized middleware or other middleware of Fiber, or a combine group of
+// nothing else. What they read is documented from their settings, or it is not part of the API, as with a logger.
+func settledHandlers(handlers []fiber.Handler) []bool {
 	settled := make([]bool, len(handlers))
 	for i, handler := range handlers {
 		file := siteOf(handler).file
+		if group, ok := groupOf(handler, file); ok {
+			settled[i] = !slices.Contains(settledHandlers(group.Handlers), false)
+			continue
+		}
 		if path, ok := strings.CutPrefix(file, fiberRoot()+"/middleware/"); ok {
 			dir, _, _ := strings.Cut(path, "/")
 			settled[i] = !slices.Contains(hostingDirs[:], dir) || path == "openapi/openapi.go" // where New makes its handler

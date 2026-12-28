@@ -1254,7 +1254,8 @@ These reads are not learned:
 
 - reads after `c.Next()` has returned, and reads in the app's `ErrorHandler`;
 - reads by Fiber's own middleware, such as the logger. A handler of yours that
-  runs inside `timeout`, `skip`, `sse` or `adaptor` is learned as usual;
+  runs inside `timeout`, `skip`, `sse`, `adaptor` or `combine` is learned as
+  usual;
 - the header extractors of the [`extractors`](../guide/extractors.md) package,
   and methods that return every value, such as `c.Queries()`;
 - form values that a `Use` handler reads, such as a method override, because

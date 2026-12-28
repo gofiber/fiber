@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
@@ -121,6 +122,9 @@ func (m *member) Res() fiber.Res {
 	m.res = memberRes{Res: m.Ctx.Res(), m: m}
 	return &m.res
 }
+
+// Wrapped returns the context inside, so that openapi.Learn sees what handlers read with functions like fiber.Query.
+func (m *member) Wrapped(requestwatch.Token) fiber.Ctx { return m.Ctx }
 
 // memberRes is the Res of a member.
 type memberRes struct {
