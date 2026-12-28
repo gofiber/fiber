@@ -7,10 +7,9 @@ import (
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
-	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/utils/v2"
-	"github.com/valyala/fasthttp"
 )
 
 const (
@@ -87,8 +86,7 @@ func (cfg *Config) skipsHit(c fiber.Ctx, err error) bool {
 		return false
 	}
 	statusCode := getEffectiveStatusCode(c, err)
-	// A timed-out request is judged by the timeout response alone: its abandoned handler may still write c.
-	if timeoutResponse(c) == nil && unsent.NoFinal(c.RequestCtx(), statusCode) {
+	if answer.Of(c.IsAbandoned(), c.RequestCtx()).NoFinal(statusCode) {
 		return false
 	}
 	return (cfg.SkipSuccessfulRequests && statusCode < fiber.StatusBadRequest) ||
@@ -105,11 +103,11 @@ func (cfg *Config) skipsRefusal(c fiber.Ctx, err error) bool {
 	// A plain error replaces the provisional 429 reject set with a 500 for the
 	// client, so it is judged as a 500, not as the limiter's own refusal.
 	var fiberErr *fiber.Error
-	if !nilerror.IsNil(err) && !errors.As(err, &fiberErr) && timeoutResponse(c) == nil {
+	after := answer.Of(c.IsAbandoned(), c.RequestCtx())
+	if !nilerror.IsNil(err) && !errors.As(err, &fiberErr) && !after.TimedOut() {
 		statusCode = fiber.StatusInternalServerError
 	}
-	// A timed-out request is judged by the timeout response alone: its abandoned handler may still write c.
-	if timeoutResponse(c) == nil && unsent.NoFinal(c.RequestCtx(), statusCode) {
+	if after.NoFinal(statusCode) {
 		return false
 	}
 	return statusCode == fiber.StatusTooManyRequests ||
@@ -143,7 +141,7 @@ func setRetryAfter(c fiber.Ctx, retryAfter uint64) {
 
 // setRateLimitHeaders clamps remaining: blocked requests keep their hit, so it can go negative.
 func (cfg *Config) setRateLimitHeaders(c fiber.Ctx, maxRequests, remaining int, resetInSec uint64) {
-	if cfg.DisableHeaders || timeoutResponse(c) != nil {
+	if cfg.DisableHeaders || answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 		return
 	}
 	if _, ok := c.(*fiber.DefaultCtx); !ok {
@@ -163,24 +161,16 @@ func (cfg *Config) setRateLimitHeaders(c fiber.Ctx, maxRequests, remaining int, 
 	h.SetBytesV(xRateLimitReset, utils.AppendUint(buf[:0], resetInSec))
 }
 
-// timeoutResponse returns what fasthttp sends for a request timeout.New gave up on, or nil.
-// IsAbandoned goes first: its atomic load orders the read after the timeout middleware's write.
-func timeoutResponse(c fiber.Ctx) *fasthttp.Response {
-	if !c.IsAbandoned() {
-		return nil
-	}
-	return c.RequestCtx().LastTimeoutErrorResponse()
-}
-
 func errPersist(err error) error {
 	return fmt.Errorf("limiter: failed to persist state: %w", err)
 }
 
-// getEffectiveStatusCode returns the status the Skip* options judge: a plain error
-// counts as a 500 unless an error status is already set.
+// getEffectiveStatusCode returns the status the Skip* options judge: that of the timeout
+// response if there is one, as the handler may still write c. A plain error counts as a
+// 500 unless an error status is already set.
 func getEffectiveStatusCode(c fiber.Ctx, err error) int {
-	if resp := timeoutResponse(c); resp != nil {
-		return resp.StatusCode()
+	if after := answer.Of(c.IsAbandoned(), c.RequestCtx()); after.TimedOut() {
+		return after.Response().StatusCode()
 	}
 	if nilerror.IsNil(err) {
 		return c.Res().StatusCode()

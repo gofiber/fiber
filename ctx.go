@@ -541,7 +541,7 @@ func (c *DefaultCtx) ViewBind(vars Map) error {
 func (c *DefaultCtx) Route() *Route {
 	if c.route == nil {
 		// Cold path kept out of line so Route stays within the inlining budget.
-		return c.routeFallback()
+		return routeFallback(c)
 	}
 	return c.route
 }
@@ -550,9 +550,12 @@ func (c *DefaultCtx) Route() *Route {
 // Its Method field is resolved like c.Method() (including the raw-header
 // fallback for unregistered methods) so Route and Method always agree.
 // Never inlined: inlining it would push Route over the inlining budget.
+// It is a package-level function (not a method) to stay off the generated Ctx
+// interface: what ifacemaker writes for a method with a directive depends on
+// the Go version it was built with.
 //
 //go:noinline
-func (c *DefaultCtx) routeFallback() *Route {
+func routeFallback(c *DefaultCtx) *Route {
 	return &Route{
 		path:     c.pathOriginal,
 		Path:     c.pathOriginal,

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cache"
@@ -1173,6 +1174,59 @@ func Test_Compress_FlushedHandlerPanics(t *testing.T) {
 	}
 }
 
+// The response of a handler that is done after the deadline of a timeout.New in front is encoded, as cache and
+// idempotency store it. One that a handler may still write to is left alone.
+func Test_Compress_BehindTimeout(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 4000)
+	send := func(c fiber.Ctx) error { return c.SendString(body) }
+	stream := func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(body), len(body)) }
+	native := fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString(body) })
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	runsOn := fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, time.Millisecond, "late")
+	nativeGivenUp := fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) { native(ctx); runsOn(ctx) })
+	giveUp := func(c fiber.Ctx) error { c.RequestCtx().TimeoutError("late"); return send(c) }
+	for _, tc := range []struct {
+		handler        any
+		name, encoding string
+		noTimeout      bool // there is no timeout.New in front
+	}{
+		{name: "handler done", handler: send, encoding: "gzip"},
+		{name: "stream", handler: stream}, // encoded, it would have no length and not be stored
+		{name: "fasthttp handler done", handler: native, encoding: "gzip"},
+		{name: "fasthttp handler that was given up on", handler: nativeGivenUp},
+		{name: "handler that gave up", handler: giveUp},
+		{name: "handler that gave up without a timeout in front", handler: giveUp, noTimeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			left := make(chan [2]string, 1)
+			app := fiber.New()
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				err := c.Next()
+				content, decodeErr := c.Response().BodyUncompressed()
+				require.NoError(t, decodeErr)
+				left <- [2]string{string(c.Response().Header.ContentEncoding()), string(content)}
+				return err
+			}, timeout.Config{
+				Timeout: time.Millisecond,
+				Next:    func(fiber.Ctx) bool { return tc.noTimeout },
+			}), New(), func(c fiber.Ctx) error {
+				for !tc.noTimeout && !c.IsAbandoned() { // until the timeout has answered
+					time.Sleep(time.Millisecond)
+				}
+				return c.Next()
+			}, tc.handler)
+
+			fctx := benchRequest("gzip")
+			fctx.Init2(nil, nil, true) // a fasthttp.TimeoutHandler needs a server
+			app.Handler()(fctx)
+			require.Equal(t, [2]string{tc.encoding, body}, apptest.Recv(t, left, 5*time.Second))
+		})
+	}
+}
+
 func Test_Compress_KeepsRequestHeaderOrder(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1265,23 +1319,7 @@ func Test_Compress_Cache_Control_No_Transform(t *testing.T) {
 	}
 }
 
-// A handler timeout.New gave up on still owns the response, also when a middleware in between answers its error.
-func Test_Compress_LeavesTimedOutResponse(t *testing.T) {
+func Test_Compress_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	app := fiber.New()
-	app.Use(New(), func(c fiber.Ctx) error {
-		_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach the middleware in front
-		return nil
-	})
-	ctxCh, release := make(chan fiber.Ctx, 1), make(chan struct{})
-	defer close(release)
-	app.Get("/", timeout.New(func(c fiber.Ctx) error {
-		err := c.SendString("partial")
-		ctxCh <- c
-		<-release
-		return err
-	}, timeout.Config{Timeout: 20 * time.Millisecond}))
-
-	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
-	require.Empty(t, (<-ctxCh).GetRespHeader(fiber.HeaderVary), "the timed-out handler still owns the response")
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New() }, Changes: fiber.HeaderVary})
 }

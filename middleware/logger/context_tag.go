@@ -63,7 +63,7 @@ func RegisterContextTag(name string, extract func(ctx any) string) {
 
 	MustRegisterTag(name, func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
 		// extract reads Locals the timed-out handler may still change: like ${locals:}, log nothing.
-		if data.timeoutResp != nil {
+		if data.answer.TimedOut() {
 			return 0, nil
 		}
 		v := extract(c)

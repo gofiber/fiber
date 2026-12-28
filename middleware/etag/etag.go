@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	internaletag "github.com/gofiber/fiber/v3/internal/etag"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/freshness"
@@ -14,14 +15,16 @@ import (
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
-	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
 )
 
 // maxTagLen is the maximum length of a weak ETag: W/"<10-digit len>-<10-digit crc32>".
 const maxTagLen = 25
 
-var crc32q = newCRCTable(0xD5828281)
+// crc32q computes the checksum in a tag. hash/crc32 is fast only for the IEEE and
+// Castagnoli polynomials, and another polynomial here would change every tag.
+var crc32q = simd.NewCRC32(0xD5828281)
 
 // Generate returns a strong ETag for body.
 func Generate(body []byte) []byte {
@@ -50,7 +53,7 @@ func appendTag(dst, body []byte, weak bool) []byte { //nolint:revive // flag-par
 	dst = append(dst, '"')
 	dst = appendUint(dst, uint32(len(body))) // #nosec G115 -- length checked by caller
 	dst = append(dst, '-')
-	dst = appendUint(dst, crc32q.checksum(body))
+	dst = appendUint(dst, crc32q.Checksum(body))
 	return append(dst, '"')
 }
 
@@ -76,7 +79,7 @@ func New(config ...Config) fiber.Handler {
 			precondition.Defer(c.RequestCtx())
 		}
 
-		run := wiretarget.TimeoutRunOf(c.RequestCtx())
+		before := answer.Before(c.RequestCtx())
 		requesthold.Everything.Ask(c.RequestCtx()) // the tag is made of the whole response
 
 		// Return err if next handler returns one
@@ -84,8 +87,8 @@ func New(config ...Config) fiber.Handler {
 			return err
 		}
 
-		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+		// A handler timeout.New gave up on may still write the response.
+		if before.After(c.IsAbandoned()).Unfinished() {
 			return nil
 		}
 

@@ -21,6 +21,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -1292,9 +1293,9 @@ func Test_Adapter_HTTP_LargeResponse_HTTP10(t *testing.T) {
 	conn := apptest.Dial(t, apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true}))
 	_, err := io.WriteString(conn, "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
 	require.NoError(t, err)
-	answer, err := io.ReadAll(conn)
+	reply, err := io.ReadAll(conn)
 	require.NoError(t, err)
-	header, body, _ := strings.Cut(string(answer), "\r\n\r\n")
+	header, body, _ := strings.Cut(string(reply), "\r\n\r\n")
 	require.Contains(t, header, "Content-Length: "+strconv.Itoa(size))
 	require.NotContains(t, header, HeaderTransferEncoding)
 	require.Len(t, body, size)
@@ -1316,9 +1317,9 @@ func Test_Adapter_FastHTTP_TimedOutHandlerKeepsTheRequest(t *testing.T) {
 	conn := apptest.Dial(t, ln)
 	_, err := io.WriteString(conn, "GET /%70ub/x?q=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
 	require.NoError(t, err)
-	answer, err := io.ReadAll(conn)
+	reply, err := io.ReadAll(conn)
 	require.NoError(t, err)
-	require.Contains(t, string(answer), "408 Request Timeout")
+	require.Contains(t, string(reply), "408 Request Timeout")
 	require.Equal(t, "/pub/x", apptest.Recv(t, read, 5*time.Second))
 }
 
@@ -1356,9 +1357,9 @@ func Test_Adapter_FastHTTP_TimedOutHandlerIsAbandoned(t *testing.T) {
 			conn := apptest.Dial(t, apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true}))
 			_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
 			require.NoError(t, err)
-			answer, err := io.ReadAll(conn)
+			reply, err := io.ReadAll(conn)
 			require.NoError(t, err)
-			require.Contains(t, string(answer), "408 Request Timeout")
+			require.Contains(t, string(reply), "408 Request Timeout")
 			got := apptest.Recv(t, seen, 5*time.Second)
 			require.True(t, got.abandoned)
 			require.Equal(t, NewError(StatusRequestTimeout), got.err)
@@ -1436,28 +1437,28 @@ func Test_abandonTimedOut(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			c := apptest.CtxFor(t, New(), &fasthttp.RequestCtx{})
-			answer, run := new(wiretarget.TimeoutAnswer), new(wiretarget.TimeoutRun)
-			c.Locals(wiretarget.TimeoutRunKey, run)
+			inFront := new(wiretarget.TimeoutAnswer)
 			if tc.abandoned {
 				c.Abandon()
 			} else {
-				c.Locals(wiretarget.TimeoutAnswerKey, answer)
+				c.Locals(wiretarget.TimeoutAnswerKey, inFront)
 			}
-			front := wiretarget.TimeoutInFrontOf(c.RequestCtx())
+			c.Locals(answer.RunKey, new(answer.Run))
+			before, front := answer.Before(c.RequestCtx()), wiretarget.TimeoutInFrontOf(c.RequestCtx())
 			if tc.answered {
-				answer.Set(c.RequestCtx(), &fasthttp.Response{})
+				inFront.Set(c.RequestCtx(), &fasthttp.Response{})
 				c.Abandon()
 			}
 			if tc.locked {
-				answer.Mu.Lock()
-				defer answer.Mu.Unlock()
+				inFront.Mu.Lock()
+				defer inFront.Mu.Unlock()
 			}
 			if tc.gaveUp {
 				c.RequestCtx().TimeoutErrorWithCode("handler", StatusRequestTimeout)
 			}
 
 			require.Equal(t, tc.wantErr, abandonTimedOut(c, front))
-			require.Equal(t, tc.want, run.GaveUp(c.IsAbandoned(), c.RequestCtx()))
+			require.Equal(t, tc.want, before.After(c.IsAbandoned()).Unfinished())
 			require.Equal(t, tc.answered || tc.abandoned || tc.wantErr != nil, c.IsAbandoned())
 		})
 	}

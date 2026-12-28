@@ -260,7 +260,9 @@ func isNilViews(views any) bool {
 }
 
 // Config is a struct holding the server settings.
-type Config struct { //nolint:govet // Aligning the struct fields is not necessary. betteralign:ignore
+//
+//nolint:govet // Aligning the struct fields is not necessary.
+type Config struct { // betteralign:ignore - see above
 	// Enables the "Server: value" HTTP header.
 	//
 	// Default: ""

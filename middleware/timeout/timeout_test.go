@@ -22,9 +22,9 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
-	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 )
 
@@ -757,9 +757,9 @@ func Test_Timeout_CalledApp_BehindTimeoutHandler(t *testing.T) {
 			app := fiber.New()
 			app.Use(outerTimeout(Config{Timeout: time.Hour}), func(c fiber.Ctx) error {
 				c.Locals("resource", closerFunc(func() { closed.Add(1) }))
-				run := wiretarget.TimeoutRunOf(c.RequestCtx())
+				before := answer.Before(c.RequestCtx())
 				err := c.Next()
-				gaveUp = run.GaveUp(c.IsAbandoned(), c.RequestCtx())
+				gaveUp = before.After(c.IsAbandoned()).Unfinished()
 				return err
 			})
 			app.Get("/", fasthttp.TimeoutHandler(called.Handler(), tc.limit, "late"))
@@ -917,10 +917,10 @@ func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 				return c.Next()
 			}, outerTimeout(Config{Timeout: tc.timeout}), func(c fiber.Ctx) error {
 				c.Locals("resource", closerFunc(func() { closed.Add(1) }))
-				run := wiretarget.TimeoutRunOf(c.RequestCtx())
+				before := answer.Before(c.RequestCtx())
 				err := c.Next()
 				time.Sleep(tc.after)
-				seen <- outcome{gaveUp: run.GaveUp(c.IsAbandoned(), c.RequestCtx()), closed: closed.Load()}
+				seen <- outcome{gaveUp: before.After(c.IsAbandoned()).Unfinished(), closed: closed.Load()}
 				return err
 			})
 			app.Get("/", fasthttp.TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
@@ -1859,9 +1859,9 @@ func Test_Timeout_FastHTTPRouteHandlerReturnsWhileTheAnswerIsWritten(t *testing.
 	conn := apptest.Dial(t, ln)
 	_, err := io.WriteString(conn, "GET /%70ub/x?q=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
 	require.NoError(t, err)
-	answer, err := io.ReadAll(conn)
+	response, err := io.ReadAll(conn)
 	require.NoError(t, err)
-	require.Contains(t, string(answer), "503 Service Unavailable")
+	require.Contains(t, string(response), "503 Service Unavailable")
 }
 
 // fasthttp panics releasing a refused request's RequestCtx that holds a timeout response, so a timeout.New registered
@@ -1880,9 +1880,9 @@ func Test_Timeout_RefusedRequest(t *testing.T) {
 	conn := apptest.Dial(t, ln)
 	_, err := io.WriteString(conn, "GET /slow HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99999999\r\n\r\n")
 	require.NoError(t, err)
-	answer, err := io.ReadAll(conn)
+	response, err := io.ReadAll(conn)
 	require.NoError(t, err)
-	require.Contains(t, string(answer), "503 Service Unavailable")
+	require.Contains(t, string(response), "503 Service Unavailable")
 	require.ErrorIs(t, apptest.Recv(t, timedOut, time.Second, "the handler did not time out"), context.DeadlineExceeded)
 }
 
@@ -1918,7 +1918,7 @@ func Test_Timeout_CopyCtx(t *testing.T) {
 // readCounter is a watcher that counts the reads by name. It looks for the endpoint of a request, as openapi.Learn does.
 type readCounter struct{ atomic.Int64 }
 
-func (*readCounter) Bind(fiber.Ctx, int, fiber.BindData)             {}
+func (*readCounter) Bind(fiber.Ctx, int, requestwatch.Bind)          {}
 func (r *readCounter) Read(c fiber.Ctx, _ requestwatch.Read)         { c.Endpoint(); r.Add(1) }
 func (*readCounter) Encode(c fiber.Ctx, _ any, _ *requestwatch.Note) { c.Endpoint() }
 func (*readCounter) Respond(c fiber.Ctx, _ *requestwatch.Note)       { c.Endpoint() }
@@ -1930,7 +1930,7 @@ func Test_Timeout_WatchedWhileTheHandlerRunsOn(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	var reads readCounter
-	requestwatch.Attach[fiber.Ctx, fiber.BindData](app, &reads)
+	requestwatch.Attach[fiber.Ctx](app, &reads)
 	running := make(chan struct{})
 	readLate := func(c fiber.Ctx) {
 		for range 20 {
@@ -1970,7 +1970,7 @@ func Test_Timeout_WatchedWhileRoutingGoesOn(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			app, done := fiber.New(), make(chan struct{})
-			requestwatch.Attach[fiber.Ctx, fiber.BindData](app, &readCounter{})
+			requestwatch.Attach[fiber.Ctx](app, &readCounter{})
 			app.Use("/slow", func(c fiber.Ctx) error {
 				if c.Next() != nil {
 					return routeOn(c)

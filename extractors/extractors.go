@@ -38,6 +38,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
 )
 
 // Source represents the type of source from which an API key is extracted.
@@ -922,33 +923,23 @@ func Chain(extractors ...Extractor) Extractor {
 	}
 }
 
-// token68Chars marks the bytes token68 allows before padding: ALPHA, DIGIT and
+// token68Chars holds the bytes token68 allows before padding: ALPHA, DIGIT and
 // "-._~+/" (RFC 7235 Section 2.1). "=" is only valid as trailing padding, which
-// the scan handles separately.
-var token68Chars = [256]bool{
-	'-': true, '.': true, '_': true, '~': true, '+': true, '/': true,
-	'0': true, '1': true, '2': true, '3': true, '4': true, '5': true, '6': true, '7': true, '8': true, '9': true,
-	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true, 'G': true, 'H': true, 'I': true, 'J': true,
-	'K': true, 'L': true, 'M': true, 'N': true, 'O': true, 'P': true, 'Q': true, 'R': true, 'S': true, 'T': true,
-	'U': true, 'V': true, 'W': true, 'X': true, 'Y': true, 'Z': true,
-	'a': true, 'b': true, 'c': true, 'd': true, 'e': true, 'f': true, 'g': true, 'h': true, 'i': true, 'j': true,
-	'k': true, 'l': true, 'm': true, 'n': true, 'o': true, 'p': true, 'q': true, 'r': true, 's': true, 't': true,
-	'u': true, 'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
-}
+// isValidToken68 handles separately.
+var token68Chars = simd.NewByteSet(func(c byte) bool {
+	return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') ||
+		strings.IndexByte("-._~+/", c) >= 0
+})
 
 // isValidToken68 checks if a string is a valid token68 per RFC 7235/9110: one
 // or more token68 characters, then optional "=" padding, and nothing after it.
-//
-// NOTE: a swar.MatchRangeMask rewrite benchmarked 16% slower than a scalar
-// loop. The table is the other direction and does pay, halving the scan on a
-// JWT-sized credential against the range-compare switch it replaced.
 func isValidToken68(token string) bool {
 	if token == "" || token[0] == '=' {
 		return false // Empty, or starting with padding
 	}
-	i := 0
-	for i < len(token) && token68Chars[token[i]] {
-		i++
+	i := utils.IndexNotIn(token, token68Chars)
+	if i < 0 {
+		return true
 	}
 	// Whatever stopped the scan must be padding, and so must the rest.
 	for ; i < len(token); i++ {

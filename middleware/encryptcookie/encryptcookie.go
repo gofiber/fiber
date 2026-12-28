@@ -7,6 +7,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -37,13 +38,13 @@ func New(config ...Config) fiber.Handler {
 		}
 		ctxlocal.Set(c, wiretarget.TimeoutHeaderKey, pass)
 
-		run := wiretarget.TimeoutRunOf(c.RequestCtx())
+		before := answer.Before(c.RequestCtx())
 
 		// Deferred, so the response a recover in front sends after a panic is encrypted too.
 		defer func() {
 			// A handler that was given up on may still write the response. One that is done, but behind a timeout.New that
 			// answered, may have its response stored by a middleware in between.
-			if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+			if before.After(c.IsAbandoned()).Unfinished() {
 				return
 			}
 			if encErr := encrypt(&c.Response().Header); encErr != nil {

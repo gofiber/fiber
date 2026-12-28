@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
-	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
@@ -83,7 +83,7 @@ func (s *learnedStore) Respond(c fiber.Ctx, note *requestwatch.Note) {
 	switch {
 	case seen.status < 100 || seen.status > 599:
 		return
-	case unsent.Is(c.RequestCtx()) && seen.status != fiber.StatusSwitchingProtocols:
+	case answer.Of(c.IsAbandoned(), c.RequestCtx()).Unsent() && seen.status != fiber.StatusSwitchingProtocols:
 		return // the answer of a handler that took over the connection is unknown, except for an upgrade, such as to a WebSocket
 	case !seen.own && (seen.status < 300 || seen.status == fiber.StatusNotModified):
 		return // the Use handler sent a file or a page of its own, or a copy of an earlier answer of the route

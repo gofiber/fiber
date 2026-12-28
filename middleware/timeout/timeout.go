@@ -11,6 +11,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -101,8 +102,8 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			_ = ctxlocal.Set(ctx, requestKey, req)
 			_ = ctxlocal.Set(ctx, wiretarget.TimeoutAnswerKey, &req.answer)
 		}
-		outer, run := wiretarget.TimeoutRunOf(ctx.RequestCtx()), new(wiretarget.TimeoutRun)
-		_ = ctxlocal.Set(ctx, wiretarget.TimeoutRunKey, run)
+		outer, run := answer.RunOf(ctx.RequestCtx()), new(answer.Run)
+		_ = ctxlocal.Set(ctx, answer.RunKey, run)
 		// The deadline enclosingFiresFirst judged, not a later time.Now().
 		tCtx, cancel := context.WithDeadline(parent, deadline)
 		ctx.SetContext(tCtx)
@@ -159,7 +160,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 				// the context and the locals.
 				return err
 			}
-			_ = ctxlocal.Set(ctx, wiretarget.TimeoutRunKey, outer)
+			_ = ctxlocal.Set(ctx, answer.RunKey, outer)
 			ctx.SetContext(parent)
 			return handleResult(err, ctx, cfg, snap)
 
