@@ -2062,7 +2062,7 @@ func Test_sameFunc(t *testing.T) {
 	require.False(t, sameFunc(a, b), "closures of one literal are different values")
 	require.False(t, sameFunc(a, nil))
 	require.False(t, sameFunc(nil, a))
-	require.False(t, sameFunc(nil, nil))
+	require.False(t, sameFunc[func()](nil, nil))
 }
 
 func Test_hasHeaderField(t *testing.T) {

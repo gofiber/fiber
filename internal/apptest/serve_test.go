@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -22,6 +23,7 @@ type fakeServer struct {
 	shutdownErr error
 	ln          net.Listener
 	configs     []testConfig
+	linger      time.Duration // how long Listener takes to return once the listener is closed
 	shutdowns   int
 	mu          sync.Mutex
 	early       bool
@@ -37,6 +39,7 @@ func (s *fakeServer) Listener(ln net.Listener, config ...testConfig) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			time.Sleep(s.linger)
 			if s.exitErr != nil {
 				return s.exitErr
 			}
@@ -75,6 +78,19 @@ func Test_Serve(t *testing.T) {
 		require.False(t, fake.failed, fake.output())
 		require.Equal(t, 1, srv.shutdowns, "shut down by the cleanup")
 		require.Equal(t, []testConfig{{timeout: 3}}, srv.configs)
+	})
+
+	// Another shutdown would run the hooks of an app once more, which can dial the closed listener.
+	t.Run("leaves a server alone that the test shut down", func(t *testing.T) {
+		t.Parallel()
+		srv := &fakeServer{linger: 50 * time.Millisecond}
+		fake := &fakeTB{}
+		fake.run(func(tb *fakeTB) {
+			apptest.Serve(tb, srv)
+			require.NoError(tb, srv.Shutdown())
+		})
+		require.False(t, fake.failed, fake.output())
+		require.Equal(t, 1, srv.shutdowns)
 	})
 
 	for _, tc := range []struct {

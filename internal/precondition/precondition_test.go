@@ -3,30 +3,51 @@ package precondition
 import (
 	"bytes"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 )
 
 const modified = "Thu, 02 Jan 2020 03:04:05 GMT"
 
-// addLines adds lines, name and value in turn, to the request header of ctx and returns ctx.
-func addLines(ctx *fasthttp.RequestCtx, lines ...string) *fasthttp.RequestCtx {
+// spellings are the ways a request can spell its field names: as fasthttp files them, or as HTTP/2 and 3 send them,
+// which an app that sets DisableHeaderNormalizing keeps.
+var spellings = map[string]bool{"canonical": true, "lower case": false}
+
+// newRequest returns a context whose request carries lines, name and value in turn, with the names in lower case
+// unless canonical is set.
+func newRequest(canonical bool, lines ...string) *fasthttp.RequestCtx { //nolint:revive // flag-parameter: see Wrap
+	ctx := &fasthttp.RequestCtx{}
+	if !canonical {
+		ctx.Request.Header.DisableNormalizing()
+	}
 	for i := 0; i < len(lines); i += 2 {
-		ctx.Request.Header.Add(lines[i], lines[i+1])
+		name := lines[i]
+		if !canonical {
+			name = strings.ToLower(name)
+		}
+		ctx.Request.Header.Add(name, lines[i+1])
 	}
 	return ctx
+}
+
+// field returns the value of the request field name, in any spelling, as fasthttp's file server reads it.
+func field(ctx *fasthttp.RequestCtx, name string) string {
+	return string(fieldname.First(&ctx.Request.Header, name, false))
 }
 
 func Test_Wrap(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name      string
-		seen      string // the If-Modified-Since the file server is run with
-		lines     []string
-		lowerCase bool // names are stored as the peer sent them
+		name  string
+		seen  string // the If-Modified-Since the file server is run with
+		lines []string
 	}{
 		{name: "neither field"},
 		{name: "date alone", lines: []string{fasthttp.HeaderIfModifiedSince, modified}, seen: modified},
@@ -41,38 +62,24 @@ func Test_Wrap(t *testing.T) {
 		},
 		// A field line without a value names no tag to judge by.
 		{name: "empty tag field and date", lines: []string{fasthttp.HeaderIfNoneMatch, "", fasthttp.HeaderIfModifiedSince, modified}, seen: modified},
-		{
-			name: "tag field as the peer spelled it", lowerCase: true,
-			lines: []string{"if-none-match", `"a"`, fasthttp.HeaderIfModifiedSince, modified},
-		},
-		{
-			name: "date alone, names as the peer spelled them", lowerCase: true,
-			lines: []string{fasthttp.HeaderIfModifiedSince, modified, "accept", "*/*"}, seen: modified,
-		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			ctx := &fasthttp.RequestCtx{}
-			if tc.lowerCase {
-				ctx.Request.Header.DisableNormalizing()
-			}
-			addLines(ctx, tc.lines...)
-			var before fasthttp.RequestHeader
-			ctx.Request.Header.CopyTo(&before)
+		for spelling, canonical := range spellings {
+			t.Run(tc.name+"/"+spelling, func(t *testing.T) {
+				t.Parallel()
+				ctx := newRequest(canonical, tc.lines...)
+				before := ctx.Request.Header.String()
 
-			ran := false
-			Wrap(func(ctx *fasthttp.RequestCtx) {
-				ran = true
-				require.Equal(t, tc.seen, string(ctx.Request.Header.Peek(fasthttp.HeaderIfModifiedSince)))
-			}, !tc.lowerCase)(ctx)
+				ran := false
+				Wrap(func(ctx *fasthttp.RequestCtx) {
+					ran = true
+					require.Equal(t, tc.seen, field(ctx, fasthttp.HeaderIfModifiedSince))
+				}, canonical)(ctx)
 
-			require.True(t, ran)
-			// The rest of the chain reads the request as it arrived.
-			for name, value := range before.All() {
-				require.Contains(t, ctx.Request.Header.PeekAll(string(name)), value, "%s", name)
-			}
-			require.Equal(t, before.Len(), ctx.Request.Header.Len())
-		})
+				require.True(t, ran)
+				// The rest of the chain reads the request as it arrived.
+				require.Equal(t, before, ctx.Request.Header.String())
+			})
+		}
 	}
 }
 
@@ -81,15 +88,14 @@ func Test_Wrap(t *testing.T) {
 func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name      string
-		ahead     string   // the ETag set ahead of the file server
-		method    string   // GET when empty
-		span      string   // the Range, none when empty
-		lines     []string // the If-None-Match lines, sent alone and with an If-Modified-Since that holds
-		status    int      // the status set ahead, 200 when zero
-		want      int
-		missing   bool
-		lowerCase bool
+		name    string
+		ahead   string   // the ETag set ahead of the file server
+		method  string   // GET when empty
+		span    string   // the Range, none when empty
+		lines   []string // the If-None-Match lines, sent alone and with an If-Modified-Since that holds
+		status  int      // the status set ahead, 200 when zero
+		want    int
+		missing bool
 	}{
 		{name: "tag set ahead", ahead: `"a"`, lines: []string{`"a"`}, want: fasthttp.StatusNotModified},
 		{name: "weak, in a list", ahead: `"a"`, lines: []string{`"b", W/"a"`}, want: fasthttp.StatusNotModified},
@@ -99,7 +105,6 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		// The tag comes before the Range (§13.2.2).
 		{name: "range past the end", ahead: `"a"`, lines: []string{`"a"`}, span: "bytes=5-", want: fasthttp.StatusNotModified},
 		{name: "another tag, range past the end", ahead: `"a"`, lines: []string{`"b"`}, span: "bytes=5-", want: fasthttp.StatusRequestedRangeNotSatisfiable},
-		{name: "peer spelling", ahead: `"a"`, lines: []string{`"a"`}, lowerCase: true, want: fasthttp.StatusNotModified},
 		{name: "another tag", ahead: `"a"`, lines: []string{`"b"`}, want: fasthttp.StatusOK},
 		{name: "no tag set ahead", lines: []string{`"a"`}, want: fasthttp.StatusOK},
 		{name: "missing file", ahead: `"a"`, lines: []string{`"a"`}, missing: true, want: fasthttp.StatusNotFound},
@@ -110,49 +115,46 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		// The conditions are about a response that would be successful (§13.2.1).
 		{name: "error status set ahead", ahead: `"a"`, lines: []string{`"a"`}, status: fasthttp.StatusNotFound, want: fasthttp.StatusOK},
 	} {
-		for name, date := range map[string]string{" alone": "", " and date": modified} {
-			t.Run(tc.name+name, func(t *testing.T) {
-				t.Parallel()
-				ctx := &fasthttp.RequestCtx{}
-				if tc.status != 0 {
-					ctx.Response.SetStatusCode(tc.status)
-				}
-				if tc.method != "" {
-					ctx.Request.Header.SetMethod(tc.method)
-				}
-				name := fasthttp.HeaderIfNoneMatch
-				if tc.lowerCase {
-					ctx.Request.Header.DisableNormalizing()
-					name = "if-none-match"
-				}
-				for _, line := range tc.lines {
-					addLines(ctx, name, line)
-				}
-				if date != "" {
-					addLines(ctx, fasthttp.HeaderIfModifiedSince, date)
-				}
-				if tc.span != "" {
-					addLines(ctx, fasthttp.HeaderRange, tc.span)
-				}
-				if tc.ahead != "" {
-					ctx.Response.Header.Set(fasthttp.HeaderETag, tc.ahead)
-				}
+		var lines []string
+		for _, line := range tc.lines {
+			lines = append(lines, fasthttp.HeaderIfNoneMatch, line)
+		}
+		if tc.span != "" {
+			lines = append(lines, fasthttp.HeaderRange, tc.span)
+		}
+		for name, lines := range map[string][]string{
+			"alone": lines, "and date": append(slices.Clone(lines), fasthttp.HeaderIfModifiedSince, modified),
+		} {
+			for spelling, canonical := range spellings {
+				t.Run(tc.name+"/"+name+"/"+spelling, func(t *testing.T) {
+					t.Parallel()
+					ctx := newRequest(canonical, lines...)
+					if tc.status != 0 {
+						ctx.Response.SetStatusCode(tc.status)
+					}
+					if tc.method != "" {
+						ctx.Request.Header.SetMethod(tc.method)
+					}
+					if tc.ahead != "" {
+						ctx.Response.Header.Set(fasthttp.HeaderETag, tc.ahead)
+					}
 
-				Wrap((&fileServer{missing: tc.missing}).serve, !tc.lowerCase)(ctx)
+					Wrap((&fileServer{missing: tc.missing}).serve, canonical)(ctx)
 
-				require.Equal(t, tc.want, ctx.Response.StatusCode())
-				if tc.want == fasthttp.StatusNotModified {
-					require.Empty(t, ctx.Response.Body())
-					require.Equal(t, tc.ahead, string(ctx.Response.Header.Peek(fasthttp.HeaderETag)))
-				}
-			})
+					require.Equal(t, tc.want, ctx.Response.StatusCode())
+					if tc.want == fasthttp.StatusNotModified {
+						require.Empty(t, ctx.Response.Body())
+						require.Equal(t, tc.ahead, string(ctx.Response.Header.Peek(fasthttp.HeaderETag)))
+					}
+				})
+			}
 		}
 	}
 }
 
 func Test_Wrap_RestoresDateAfterPanic(t *testing.T) {
 	t.Parallel()
-	ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfNoneMatch, `"a"`, fasthttp.HeaderIfModifiedSince, modified)
+	ctx := newRequest(true, fasthttp.HeaderIfNoneMatch, `"a"`, fasthttp.HeaderIfModifiedSince, modified)
 
 	require.PanicsWithValue(t, "file server", func() {
 		Wrap(func(*fasthttp.RequestCtx) { panic("file server") }, true)(ctx)
@@ -165,8 +167,9 @@ const (
 	later   = "Fri, 03 Jan 2020 03:04:05 GMT"
 )
 
-// fileServer stands for fasthttp's, as far as the conditions go: it misses a file that is not there, answers 304
-// to an If-Modified-Since that is not before modified, 206 to a Range and 416 to one past the end of the file, and sends the whole file otherwise.
+// fileServer stands for fasthttp's, as far as the conditions go: it misses a file that is not there, answers 412 to
+// an If-Match that names a tag and to an If-Unmodified-Since, 304 to an If-Modified-Since that is not before modified,
+// 206 to a Range and 416 to one past the end of the file, and sends the whole file otherwise.
 type fileServer struct {
 	seen     [][]string // the fields of partial each call was run with
 	missing  bool
@@ -175,19 +178,20 @@ type fileServer struct {
 }
 
 func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
-	header := &ctx.Request.Header
 	var seen []string
 	for _, name := range partial {
-		if len(header.Peek(name)) > 0 {
+		if field(ctx, name) != "" {
 			seen = append(seen, name)
 		}
 	}
 	f.seen = append(f.seen, seen)
 
-	date, err := fasthttp.ParseHTTPDate(header.Peek(fasthttp.HeaderIfModifiedSince))
+	date, err := fasthttp.ParseHTTPDate([]byte(field(ctx, fasthttp.HeaderIfModifiedSince)))
 	switch {
 	case f.missing:
 		ctx.Response.SetStatusCode(fasthttp.StatusNotFound)
+	case strings.Contains(field(ctx, fasthttp.HeaderIfMatch), `"`) || field(ctx, fasthttp.HeaderIfUnmodifiedSince) != "":
+		ctx.Response.SetStatusCode(fasthttp.StatusPreconditionFailed)
 	case err == nil && !date.Before(modifiedAt):
 		ctx.Response.Reset()
 		ctx.Response.SetStatusCode(fasthttp.StatusNotModified)
@@ -203,7 +207,7 @@ func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
 			// As fasthttp's file server does, it streams the file, of the length it declares.
 			ctx.Response.SetBodyStream(bytes.NewReader(nil), 0)
 		}
-		switch string(header.Peek(fasthttp.HeaderRange)) {
+		switch field(ctx, fasthttp.HeaderRange) {
 		case "":
 		case "bytes=5-":
 			ctx.Response.SetStatusCode(fasthttp.StatusRequestedRangeNotSatisfiable)
@@ -232,20 +236,19 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		byRng = fasthttp.HeaderRange
 	)
 	for _, tc := range []struct {
-		name      string
-		method    string
-		tag       string // the ETag set ahead of the file server
-		body      string
-		lines     []string
-		calls     int
-		status    int
-		ahead     int // the status set ahead of the file server
-		missing   bool
-		replaced  bool
-		deferred  bool
-		left      bool // the file is sent and the condition left to the caller, see Left
-		empty     bool // the file has no content
-		lowerCase bool // names are stored as the peer sent them
+		name     string
+		method   string
+		tag      string // the ETag set ahead of the file server
+		body     string
+		lines    []string
+		calls    int
+		status   int
+		ahead    int // the status set ahead of the file server
+		missing  bool
+		replaced bool
+		deferred bool
+		left     bool // the file is sent and the condition left to the caller, see Left
+		empty    bool // the file has no content
 	}{
 		// If-Unmodified-Since, against the date of the file.
 		{name: "date of the file", lines: []string{since, modified}, status: 200, body: "whole", calls: 1},
@@ -288,7 +291,6 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		{name: "a list of dates", lines: []string{since, earlier + ", " + earlier}, status: 200, body: "whole", calls: 1},
 		{name: "earlier date for a file that is not there", lines: []string{since, earlier}, missing: true, status: 404, calls: 1},
 		{name: "earlier date on a HEAD", method: fasthttp.MethodHead, lines: []string{since, earlier}, status: 412, calls: 1},
-		{name: "earlier date as the peer spelled the name", lowerCase: true, lines: []string{"if-unmodified-since", earlier}, status: 412, calls: 1},
 
 		// If-Match, against the entity tag set ahead.
 		{name: "wildcard", lines: []string{match, "*"}, status: 200, body: "whole", calls: 1},
@@ -303,17 +305,16 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		{name: "another tag", tag: `"a"`, lines: []string{match, `"b"`}, status: 412, calls: 1},
 		{name: "weak tag in the field", tag: `"a"`, lines: []string{match, `W/"a"`}, status: 412, calls: 1},
 		{name: "weak tag on the response", tag: `W/"a"`, lines: []string{match, `"a"`}, status: 412, calls: 1},
-		{name: "another tag as the peer spelled the name", lowerCase: true, tag: `"a"`, lines: []string{"if-match", `"b"`}, status: 412, calls: 1},
 
 		// The lines of If-Match are one list: an empty element is skipped, and a wildcard sent twice counts once.
 		{name: "wildcard, then an empty line", lines: []string{match, "*", match, ""}, status: 200, body: "whole", calls: 1},
 		{name: "wildcard on two lines", lines: []string{match, "*", match, "*"}, status: 200, body: "whole", calls: 1},
 		{name: "an empty line, then the wildcard", lines: []string{match, "", match, "*"}, status: 200, body: "whole", calls: 1},
-		{
-			name: "an empty line, then the wildcard, as the peer spelled the name", lowerCase: true,
-			lines: []string{"if-match", "", "if-match", "*"}, status: 200, body: "whole", calls: 1,
-		},
 		{name: "wildcard beside another tag", tag: `"a"`, lines: []string{match, "*", match, `"b"`}, status: 412, calls: 1},
+		{
+			name: "an empty line, then a deferred tag", deferred: true, lines: []string{match, "", match, `"a"`},
+			status: 200, body: "whole", calls: 1, left: true,
+		},
 
 		// If-Unmodified-Since is ignored beside an If-Match, and a line without a value is none.
 		{name: "the tag beside an earlier date", tag: `"a"`, lines: []string{match, `"a"`, since, earlier}, status: 200, body: "whole", calls: 1},
@@ -363,55 +364,51 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		// The conditions are about a GET or HEAD that would succeed.
 		{name: "another method", method: fasthttp.MethodPost, lines: []string{match, `"a"`, since, earlier}, status: 200, body: "whole", calls: 1},
 		{name: "an error status set ahead", ahead: 404, lines: []string{match, `"a"`, since, earlier}, status: 200, body: "whole", calls: 1},
+		{
+			name: "an error status set ahead, a range and a date", ahead: 404,
+			lines: []string{byRng, "bytes=0-3", fasthttp.HeaderIfModifiedSince, modified}, status: 200, body: "whole", calls: 1,
+		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			ctx := &fasthttp.RequestCtx{}
-			if tc.lowerCase {
-				ctx.Request.Header.DisableNormalizing()
-			}
-			if tc.method != "" {
-				ctx.Request.Header.SetMethod(tc.method)
-			}
-			addLines(ctx, tc.lines...)
-			method := string(ctx.Method())
-			var before fasthttp.RequestHeader
-			ctx.Request.Header.CopyTo(&before)
-			ctx.Response.Header.Set(fasthttp.HeaderCacheControl, "private")
-			if tc.tag != "" {
-				ctx.Response.Header.Set(fasthttp.HeaderETag, tc.tag)
-			}
-			if tc.ahead != 0 {
-				ctx.Response.SetStatusCode(tc.ahead)
-			}
-			if tc.deferred {
-				Defer(ctx)
-			}
+		for spelling, canonical := range spellings {
+			t.Run(tc.name+"/"+spelling, func(t *testing.T) {
+				t.Parallel()
+				ctx := newRequest(canonical, tc.lines...)
+				if tc.method != "" {
+					ctx.Request.Header.SetMethod(tc.method)
+				}
+				before := ctx.Request.Header.String()
+				ctx.Response.Header.Set(fasthttp.HeaderCacheControl, "private")
+				if tc.tag != "" {
+					ctx.Response.Header.Set(fasthttp.HeaderETag, tc.tag)
+				}
+				if tc.ahead != 0 {
+					ctx.Response.SetStatusCode(tc.ahead)
+				}
+				if tc.deferred {
+					Defer(ctx)
+				}
 
-			files := &fileServer{missing: tc.missing, replaced: tc.replaced, empty: tc.empty}
-			Wrap(files.serve, !tc.lowerCase)(ctx)
+				files := &fileServer{missing: tc.missing, replaced: tc.replaced, empty: tc.empty}
+				Wrap(files.serve, canonical)(ctx)
 
-			require.Equal(t, tc.status, ctx.Response.StatusCode())
-			require.Equal(t, tc.body, string(ctx.Response.Body()))
-			require.Len(t, files.seen, tc.calls)
-			require.Equal(t, tc.left, Left(ctx))
-			if tc.status == fasthttp.StatusPreconditionFailed {
-				// The refusal says what was set ahead, and nothing of the file.
-				require.Equal(t, "private", string(ctx.Response.Header.Peek(fasthttp.HeaderCacheControl)))
-				require.Equal(t, tc.tag, string(ctx.Response.Header.Peek(fasthttp.HeaderETag)))
-				require.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderLastModified))
-				require.Empty(t, files.seen[0], "the condition is judged by the whole file")
-			}
-			if tc.deferred && tc.tag == "" {
-				require.Empty(t, files.seen[0], "the tag is made of the whole file")
-			}
-			// The rest of the chain reads the request as it arrived.
-			for name, value := range before.All() {
-				require.Contains(t, ctx.Request.Header.PeekAll(string(name)), value, "%s", name)
-			}
-			require.Equal(t, before.Len(), ctx.Request.Header.Len())
-			require.Equal(t, method, string(ctx.Method()))
-		})
+				require.Equal(t, tc.status, ctx.Response.StatusCode())
+				require.Equal(t, tc.body, string(ctx.Response.Body()))
+				require.Len(t, files.seen, tc.calls)
+				require.Equal(t, tc.left, Left(ctx))
+				if tc.status == fasthttp.StatusPreconditionFailed {
+					// The refusal says what was set ahead, and nothing of the file.
+					require.Equal(t, "private", string(ctx.Response.Header.Peek(fasthttp.HeaderCacheControl)))
+					require.Equal(t, tc.tag, string(ctx.Response.Header.Peek(fasthttp.HeaderETag)))
+					require.Empty(t, ctx.Response.Header.Peek(fasthttp.HeaderLastModified))
+					require.Empty(t, files.seen[0], "the condition is judged by the whole file")
+				}
+				if tc.deferred && tc.tag == "" {
+					require.Empty(t, files.seen[0], "the tag is made of the whole file")
+				}
+				// The rest of the chain reads the request as it arrived.
+				require.Equal(t, before, ctx.Request.Header.String())
+			})
+		}
 	}
 }
 
@@ -449,7 +446,7 @@ func Test_Wrap_SendForHead(t *testing.T) {
 
 func Test_Wrap_RestoresMethodAfterPanic(t *testing.T) {
 	t.Parallel()
-	ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfMatch, `"a"`)
+	ctx := newRequest(true, fasthttp.HeaderIfMatch, `"a"`)
 	ctx.Request.Header.SetMethod(fasthttp.MethodHead)
 	Defer(ctx)
 
@@ -461,7 +458,7 @@ func Test_Wrap_RestoresMethodAfterPanic(t *testing.T) {
 
 func Test_Wrap_RestoresRangeAfterPanic(t *testing.T) {
 	t.Parallel()
-	ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfUnmodifiedSince, modified, fasthttp.HeaderRange, "bytes=0-3")
+	ctx := newRequest(true, fasthttp.HeaderIfUnmodifiedSince, modified, fasthttp.HeaderRange, "bytes=0-3")
 
 	require.PanicsWithValue(t, "file server", func() {
 		Wrap(func(*fasthttp.RequestCtx) { panic("file server") }, true)(ctx)
@@ -471,7 +468,7 @@ func Test_Wrap_RestoresRangeAfterPanic(t *testing.T) {
 
 func Test_Wrap_RefusalDropsWhatDescribedAnEarlierBody(t *testing.T) {
 	t.Parallel()
-	ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfUnmodifiedSince, earlier)
+	ctx := newRequest(true, fasthttp.HeaderIfUnmodifiedSince, earlier)
 	ctx.Response.Header.Set(fasthttp.HeaderContentEncoding, "gzip")
 	ctx.Response.Header.Set(fasthttp.HeaderLastModified, earlier)
 	ctx.Response.Header.Set(fasthttp.HeaderVary, fasthttp.HeaderOrigin)
@@ -536,7 +533,7 @@ func Test_Wrap_IfModifiedSinceLaterThanNow(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ctx := addLines(&fasthttp.RequestCtx{}, fasthttp.HeaderIfModifiedSince, tc.date)
+			ctx := newRequest(true, fasthttp.HeaderIfModifiedSince, tc.date)
 
 			Wrap(func(ctx *fasthttp.RequestCtx) {
 				require.Equal(t, tc.seen, string(ctx.Request.Header.Peek(fasthttp.HeaderIfModifiedSince)))

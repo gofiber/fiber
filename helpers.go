@@ -992,13 +992,9 @@ func matchNoCacheToken(s string, i int) bool {
 
 // sameFunc reports whether a is the non-nil callback b, which == cannot say for
 // funcs: it compares the closure each value points to.
-func sameFunc(a, b func(*fasthttp.RequestHeader) fasthttp.RequestConfig) bool {
-	return a != nil && *(*unsafe.Pointer)(unsafe.Pointer(&a)) == *(*unsafe.Pointer)(unsafe.Pointer(&b)) //nolint:gosec // funcs are only comparable to nil
-}
-
-// sameConnStateFunc is sameFunc for a ConnState callback.
-func sameConnStateFunc(a, b func(net.Conn, fasthttp.ConnState)) bool {
-	return a != nil && *(*unsafe.Pointer)(unsafe.Pointer(&a)) == *(*unsafe.Pointer)(unsafe.Pointer(&b)) //nolint:gosec // funcs are only comparable to nil
+func sameFunc[F any](a, b F) bool {
+	closure := func(f *F) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointer(f)) } //nolint:gosec // funcs are only comparable to nil
+	return closure(&a) != nil && closure(&a) == closure(&b)
 }
 
 // bothFramingFields reports whether a request carries Content-Length and
@@ -1038,11 +1034,27 @@ func hasHeaderField(raw []byte, name string) bool {
 var errTestConnClosed = errors.New("testConn is closed")
 
 type testConn struct {
+	refused  error        // why the request was refused, see refuse
 	addr     *net.TCPAddr // made on first use, see address
 	r        bytes.Buffer
 	w        bytes.Buffer
 	isClosed bool
 	sync.Mutex
+}
+
+// refuse keeps the error the app refused the request with, which App.Test returns as it returns the one of a request
+// that the server refuses.
+func (c *testConn) refuse(err error) {
+	c.Lock()
+	defer c.Unlock()
+	c.refused = err
+}
+
+// refusal returns the error the app refused the request with, or nil.
+func (c *testConn) refusal() error {
+	c.Lock()
+	defer c.Unlock()
+	return c.refused
 }
 
 // address returns the address both ends of the connection report. It is the

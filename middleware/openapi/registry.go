@@ -63,10 +63,15 @@ type schemaRegistry struct {
 	// bound remembers the fields a binder fills, per type and tag, and those of the form body of a typed route.
 	bound  map[schemaKey][]reflect.StructField
 	naming func(reflect.Type) string
+	// publishesKey is Config.InferKey for the route whose learned answers are described, or nil.
+	publishesKey func(key string) bool
 	// tag is the struct tag that names the fields being described, of a parameter location or a body format. It is
 	// empty for JSON.
-	tag     string
-	dialect dialect
+	tag string
+	// undecided holds the checks of examples that need a component which is not built yet; unbuilt counts those.
+	undecided []func() bool
+	unbuilt   int
+	dialect   dialect
 	// request is set while a request body is converted: its structs leave out the fields bound from the query,
 	// the path, the headers and the cookies, which are parameters.
 	request bool
@@ -132,6 +137,9 @@ func (reg *schemaRegistry) resolve(schema any) map[string]any {
 // resolveContent resolves the schema of a media type, whose JSON holds the null a nil element of a list or map is
 // written as. A parameter or header value never does, so those resolve without it.
 func (reg *schemaRegistry) resolveContent(schema any) map[string]any {
+	if shape, ok := schema.(*valueShape); ok {
+		return reg.shapeSchema(shape)
+	}
 	if t, ok := reg.formModel(schema); ok {
 		return reg.formSchema(t)
 	}
@@ -162,7 +170,7 @@ func (reg *schemaRegistry) itemSchemas() bool {
 // ref registers a named struct type and returns a reference to it. The name is claimed first so
 // self-referencing types do not recurse; the component is built independent of registration order.
 func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
-	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t), typed: reg.hidesFields(t) || reg.readsArrayAsObject(t)}
+	key := schemaKey{t: t, tag: reg.tagKey(), request: reg.request && reg.requestSpecific(t), strict: reg.strictFor(t), typed: reg.hidesFields(t)}
 	key.parameter = key.request && reg.parameter
 	if hasCustomSchema(t, reg) && len(customSchemaModels(t, reg)) == 0 {
 		key.tag, key.typed = tagJSON, false // the same schema under every tag
@@ -188,7 +196,15 @@ func (reg *schemaRegistry) component(key *schemaKey, describe func() map[string]
 		name = reg.claimName(key.t, key)
 		reg.names[*key] = name
 		reg.schemas[name] = nil // reserve the entry so a recursive reference finds the name taken
+		reg.unbuilt++
 		reg.schemas[name] = describe()
+		reg.unbuilt--
+		if reg.unbuilt == 0 {
+			for _, drop := range reg.undecided {
+				drop()
+			}
+			reg.undecided = nil
+		}
 	}
 	return map[string]any{schemaKeyRef: componentsSchemasRef + name}
 }
@@ -795,6 +811,8 @@ func appendSchemaModels(models []reflect.Type, v any) []reflect.Type {
 		return models
 	case reflect.Type:
 		return append(models, value)
+	case *valueShape:
+		return value.appendTypes(models)
 	}
 	object, ok := asMap(v)
 	if !ok {

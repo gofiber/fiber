@@ -167,7 +167,7 @@ func bodySegment(c fiber.Ctx, normalized bool) ([]byte, bool) { //nolint:revive 
 func preParsedMultipart(c fiber.Ctx) bool {
 	req := c.Request()
 	return req.Header.ContentLength() > 0 && !req.IsBodyStream() && !c.App().Server().DisablePreParseMultipartForm &&
-		len(req.Header.MultipartFormBoundary()) > 0 && len(req.Header.Peek(fiber.HeaderContentEncoding)) == 0
+		len(req.Header.MultipartFormBoundary()) > 0 && len(req.Header.ContentEncoding()) == 0
 }
 
 func namesContentEncoding(header *fasthttp.RequestHeader, normalized bool) bool { //nolint:revive // flag-parameter: normalized is a property of the header store

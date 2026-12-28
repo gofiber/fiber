@@ -170,7 +170,7 @@ func typeSchema(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRegist
 	}
 
 	if t == fileHeaderType {
-		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: "binary"}
+		return map[string]any{schemaKeyType: schemaTypeString, schemaKeyFormat: schemaFormatBinary}
 	}
 
 	if t == jsonNumberType {
@@ -372,7 +372,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 	visited = markVisited(visited, t)
 	defer delete(visited, t)
 	tagKey, decoded := reg.tagKey(), reg.bindersDecode()
-	asArray := tagKey == tagCBOR && writtenAsArray(t) && !reg.readsArrayAsObject(t)
+	asArray := tagKey == tagCBOR && writtenAsArray(t)
 	// A type with its own UnmarshalJSON can fill what the decoders cannot.
 	hideUnfillable := reg != nil && reg.request && !implementsMarshaler(t, jsonUnmarshalerType)
 
@@ -474,7 +474,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			}
 		} else {
 			// An encoder always writes a field that is not omitempty, so it is required.
-			candidate.required = validateRequires(field) || (!tagInfo.omit && field.Type.Kind() != reflect.Pointer && !optional)
+			candidate.required = validateRequires(field) || (!tagInfo.omits() && field.Type.Kind() != reflect.Pointer && !optional)
 		}
 		return candidate, true
 	}
@@ -570,7 +570,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 						continue
 					}
 					// An array has the items of an embedded struct whatever its options, as null behind a nil pointer.
-					optional := ref.optional || (tagInfo.omit && !asArray) || field.Type.Kind() == reflect.Pointer
+					optional := ref.optional || (tagInfo.omits() && !asArray) || field.Type.Kind() == reflect.Pointer
 					// A type two embeds reach at one depth is expanded once, counted twice, so the next level does
 					// not grow with every diamond.
 					if k, ok := queued[embeddedType]; ok {
@@ -677,8 +677,8 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			}
 		}
 		schema := reg.tupleSchema(schemas)
-		delete(objectMeta, schemaKeyExample) // it is the JSON object
 		applyObjectMeta(schema, objectMeta)
+		reg.dropMisfit(objectMeta, schema, nil)
 		return schema
 	}
 
@@ -698,6 +698,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 		schema["example"] = objectExample
 	}
 	applyObjectMeta(schema, objectMeta)
+	reg.dropMisfit(objectMeta, schema, objectExample)
 	return schema
 }
 
@@ -712,14 +713,6 @@ func writtenAsArray(t reflect.Type) bool {
 	return slices.ContainsFunc(strings.Split(options, ","), func(option string) bool {
 		return option == "toarray" || option == "toindefarray"
 	})
-}
-
-// readsArrayAsObject reports whether a typed route reads struct t of its request, which cbor writes as an array, from an
-// object: it decodes the request type, and a type with fields bound from elsewhere, into a view without the option. A
-// type with an UnmarshalJSON has no view.
-func (reg *schemaRegistry) readsArrayAsObject(t reflect.Type) bool {
-	return reg.request && reg.typedBody != nil && reg.tagKey() == tagCBOR && writtenAsArray(t) &&
-		!implementsMarshaler(t, jsonUnmarshalerType) && (t == reg.typedBody || reg.requestSpecific(t))
 }
 
 // tupleSchema is the schema of an array with exactly the given items.
@@ -784,13 +777,17 @@ func propertyExample(prop map[string]any, reg *schemaRegistry) (any, bool) {
 }
 
 type jsonTagInfo struct {
-	name     string
-	itemName string // the element name of a list an xml tag wraps ("items>item")
-	omit     bool
-	skip     bool
-	asString bool
-	attr     bool // an xml attribute
+	name      string
+	itemName  string // the element name of a list an xml tag wraps ("items>item")
+	omitEmpty bool
+	omitZero  bool
+	skip      bool
+	asString  bool
+	attr      bool // an xml attribute
 }
+
+// omits reports whether an encoder can leave the field out.
+func (info *jsonTagInfo) omits() bool { return info.omitEmpty || info.omitZero }
 
 // fieldTag is the tag the decoder of key reads a field by. github.com/fxamacker/cbor takes the json tag of a field
 // without a cbor one.
@@ -824,6 +821,9 @@ func parseJSONTag(field *reflect.StructField, key string) jsonTagInfo {
 		return jsonTagInfo{} // encoding/xml flattens an embedded struct whatever its tag says
 	}
 	name, opts, _ := utils.CutByte(tag, ',')
+	if key == tagMsgPack && name == "-" {
+		return jsonTagInfo{skip: true} // whatever follows it, unlike encoding/json, for which "-," is a name
+	}
 	// Unusual names are resolved against the running encoding/json.
 	if key == tagJSON && name != "" && !isPlainJSONTagName(name) {
 		name = effectiveJSONTagName(name)
@@ -839,8 +839,10 @@ func parseJSONTag(field *reflect.StructField, key string) jsonTagInfo {
 		var opt string
 		opt, opts, _ = utils.CutByte(opts, ',')
 		switch opt {
-		case tagOmitEmpty, "omitzero":
-			info.omit = true
+		case tagOmitEmpty:
+			info.omitEmpty = true
+		case "omitzero":
+			info.omitZero = key != tagMsgPack // github.com/shamaton/msgpack has no such option
 		case "string":
 			info.asString = key == tagJSON
 		case "attr":

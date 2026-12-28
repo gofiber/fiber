@@ -23,6 +23,9 @@ func (b *HeaderBinding) Bind(req *fasthttp.Request, out any) error {
 
 	for key, val := range req.Header.All() {
 		k := utils.UnsafeString(key)
+		if throughEmbedded(out, k, b.Name()) {
+			continue
+		}
 		v := utils.UnsafeString(fieldname.Retain(key, val))
 		if err := data.bind(b.Name(), out, k, v, b.EnableSplitting, false); err != nil {
 			return err

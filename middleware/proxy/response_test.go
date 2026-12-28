@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -245,6 +246,37 @@ func Test_Proxy_StreamedBodyBound(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The buffer of an upstream's body grows with what has arrived, so a length it only announces takes no memory.
+func Test_Proxy_ResponseBuffer_GrowsWithData(t *testing.T) {
+	t.Parallel()
+	const target = "http://203.0.113.5/"
+	policy := normalizePolicy(proxyTestAllowPrivatePolicy())
+	for name, send := range map[string]func(fctx *fasthttp.RequestCtx, dial fasthttp.DialFunc) error{
+		"Do": func(fctx *fasthttp.RequestCtx, dial fasthttp.DialFunc) error {
+			action := func(cli *fasthttp.Client, req *fasthttp.Request, resp *fasthttp.Response, _ *url.URL) error {
+				return cli.Do(req, resp)
+			}
+			return doActionWithPolicy(apptest.CtxFor(t, fiber.New(), fctx), target, policy, nil, action, &fasthttp.Client{Dial: dial})
+		},
+		"Balancer": func(fctx *fasthttp.RequestCtx, dial fasthttp.DialFunc) error {
+			cfg := configDefault(Config{Servers: []string{target}})
+			hc := newHostClient(&url.URL{Scheme: "http", Host: "203.0.113.5"}, &cfg, policy)
+			hc.Dial = dial
+			return hc.Do(&fctx.Request, &fctx.Response)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetMethod(fiber.MethodPost)
+			fctx.Request.SetRequestURI(target)
+			conn := apptest.NewSlowConn("HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n" + strings.Repeat("a", 20<<10))
+			require.ErrorIs(t, send(fctx, func(string) (net.Conn, error) { return conn, nil }), io.ErrUnexpectedEOF)
+			require.LessOrEqual(t, conn.MaxRead(), 64<<10)
+		})
 	}
 }
 

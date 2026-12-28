@@ -180,7 +180,8 @@ func (r *benchRun) parseRequest() error {
 		// and reads a multipart form up front unless DisablePreParseMultipartForm is set.
 		s := r.app.Server()
 		preParse := !s.DisablePreParseMultipartForm
-		if s.StreamRequestBody {
+		// A server that Fiber has started streams every body, for Fiber to read it first, and has an ExpectHandler for that.
+		if s.StreamRequestBody && (r.app.Config().StreamRequestBody || s.ExpectHandler == nil) {
 			// Read as the server reads it, so an iteration streams the body when the server would.
 			err = r.tmpl.ContinueReadBodyStream(br, s.MaxRequestBodySize, preParse)
 			r.streams = r.tmpl.IsBodyStream()

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/tlshandshake"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -395,6 +396,9 @@ func guardHostClient(hc *fasthttp.HostClient) error {
 	// validated; a client left normalizing would decode "%2F" into a
 	// separator and merge "//" on the way out, undoing that.
 	hc.DisablePathNormalizing = true
+	if hc.Transport == nil {
+		hc.Transport = sizedstream.Transport{}
+	}
 	return nil
 }
 

@@ -27,6 +27,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -1445,17 +1446,15 @@ func Test_Cache_Security_StreamIsNotBufferedToMeasureIt(t *testing.T) {
 // field lines.
 //
 // The Vary key is built twice per miss: once before the handler runs, and once
-// after, to store under. A handler that reads a cookie triggers collection in
-// between, and collection re-serializes every Cookie line into a single merged
-// entry. Peeking the raw lines on one side of that and the merged entry on the
-// other made the two keys differ, so the entry was stored under a key no lookup
-// would ever produce — every request missed, and each one stranded another
-// entry.
+// after, to store under. The cookies are collected in between, and collection
+// re-serializes every Cookie line into a single merged entry. Peeking the raw
+// lines on one side of that and the merged entry on the other made the two keys
+// differ, so the entry was stored under a key no lookup would ever produce —
+// every request missed, and each one stranded another entry.
 func Test_VaryCookie_KeyIsStableAcrossCookieCollection(t *testing.T) {
 	t.Parallel()
 	wire := cacheTestCWireOf(t, &Config{Expiration: time.Hour}, func(c fiber.Ctx) error {
 		c.Response().Header.Set(fiber.HeaderVary, fiber.HeaderCookie)
-		// Reading a cookie is what forces collection mid-request.
 		return c.SendString("page-for:" + c.Cookies("session"))
 	})
 
@@ -1696,6 +1695,7 @@ func Test_Cache_PreParsedMultipartPassesTheCacheBy(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		method string
+		coded  string // the name of a Content-Encoding, with which fasthttp leaves the form alone
 		server fiber.Config
 		want   [2]string // the X-Cache of two identical requests
 		next   bool      // Next skips the middleware, so only-if-cached reaches the handler
@@ -1704,6 +1704,7 @@ func Test_Cache_PreParsedMultipartPassesTheCacheBy(t *testing.T) {
 		{name: "skipped by Next", method: fiber.MethodGet, next: true, want: [2]string{cacheUnreachable, cacheUnreachable}},
 		{name: "POST", method: fiber.MethodPost, want: [2]string{cacheUnreachable, cacheUnreachable}},
 		{name: "kept as sent", method: fiber.MethodPost, server: fiber.Config{DisablePreParseMultipartForm: true}, want: [2]string{cacheMiss, cacheHit}},
+		{name: "coded", method: fiber.MethodPost, coded: "content-encoding", server: fiber.Config{DisableHeaderNormalizing: true}, want: [2]string{cacheMiss, cacheHit}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1718,6 +1719,9 @@ func Test_Cache_PreParsedMultipartPassesTheCacheBy(t *testing.T) {
 			send := func(cacheControl string) *http.Request {
 				req := httptest.NewRequest(tc.method, "/", strings.NewReader(body))
 				req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=XBOUNDARYX")
+				if tc.coded != "" {
+					req.Header[tc.coded] = []string{"identity"}
+				}
 				if cacheControl != "" {
 					req.Header.Set(fiber.HeaderCacheControl, cacheControl)
 				}
@@ -1877,7 +1881,7 @@ func Test_Cache_NonCanonicalResponseNamesAreNotDuplicated(t *testing.T) {
 		{"age", "0"},
 		{"etag", `"v1"`},
 		{"expires", "Wed, 21 Oct 2099 07:28:00 GMT"},
-		{"date", "Wed, 21 Oct 2020 07:28:00 GMT"},
+		{"date", time.Now().UTC().Format(http.TimeFormat)},
 	}
 	single := []string{
 		fiber.HeaderCacheControl, fiber.HeaderAge, fiber.HeaderETag, fiber.HeaderExpires, fiber.HeaderDate,
@@ -3102,6 +3106,44 @@ func Test_Cache_CookieTheCollectionDropsIsNotStored(t *testing.T) {
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/", fiber.HeaderCookie, `session="a\"b"`), cacheUnreachable, `cookie=session="a\"b"`)
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheMiss, "cookie=")
 		})
+	}
+}
+
+// The key holds the collected cookies, so the handler reads those as well, also on the first request for a page that turns
+// out to vary on them. Otherwise the page an upstream made of lang="de" would be served for lang=de. What middleware in
+// front read of the field stays as it was, also once the handler writes a header.
+func Test_Cache_HandlerReadsTheCookiesOfTheKey(t *testing.T) {
+	t.Parallel()
+	for name, cfg := range map[string]Config{
+		"Vary":         {},
+		"KeyCookies":   {KeyCookies: []string{"lang"}},
+		"KeyHeaders":   {KeyHeaders: []string{fiber.HeaderCookie}},
+		"KeyGenerator": {KeyGenerator: func(c fiber.Ctx) string { return c.OriginalURL() + c.Cookies("lang") }},
+	} {
+		for _, field := range []string{fiber.HeaderCookie, "cookie"} {
+			t.Run(name+"/"+field, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{DisableHeaderNormalizing: field != fiber.HeaderCookie})
+				app.Use(func(c fiber.Ctx) error {
+					kept := c.Get(fiber.HeaderCookie)
+					sent := strings.Clone(kept)
+					defer func() { assert.Equal(t, sent, kept) }()
+					return c.Next()
+				}, New(cfg))
+				app.Get("/", func(c fiber.Ctx) error {
+					c.Request().Header.Set("X-Written", "later")
+					c.Set(fiber.HeaderVary, fiber.HeaderCookie)
+					return c.SendString(fmt.Sprintf("%q", c.GetAll(fiber.HeaderCookie)))
+				})
+				for i, sent := range [][]string{{"a=1", `lang="de"`}, {"a=1", "lang=de"}, {"a=1;lang=de"}, {"a=1; lang=de;"}} {
+					for _, lines := range [][]string{sent, {"a=1; lang=de"}} {
+						req := apptest.Req(fiber.MethodGet, "/?"+strconv.Itoa(i))
+						req.Header[field] = lines
+						apptest.ExpectBody(t, app, req, fiber.StatusOK, `["a=1; lang=de"]`)
+					}
+				}
+			})
+		}
 	}
 }
 
