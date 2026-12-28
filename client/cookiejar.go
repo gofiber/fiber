@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/utils/v2"
 	utilsbytes "github.com/gofiber/utils/v2/bytes"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -201,15 +202,32 @@ func (cj *CookieJar) getByHostAndPath(host, path []byte, secure bool) []*fasthtt
 	return cj.cookiesForRequest(normalizeCookieHost(hostStr), path, secure)
 }
 
-// normalizeCookieHost removes an optional port, unbrackets IPv6 literals, and
-// folds ASCII case for cookie storage and lookup.
+// normalizeCookieHost removes an optional port, unbrackets and canonicalizes
+// IPv6 literals, and folds ASCII case for cookie storage and lookup.
 func normalizeCookieHost(host string) string {
 	if h, _, ok := utils.SplitHostPort(host); ok {
 		host = h
 	} else if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
 		host = host[1 : len(host)-1]
 	}
-	return utilsstrings.ToLower(host)
+	return canonicalizeIPv6Host(utilsstrings.ToLower(host))
+}
+
+// canonicalizeIPv6Host rewrites an IPv6 literal (with or without surrounding
+// brackets) into RFC 5952 / WHATWG canonical form, and returns anything else
+// unchanged. Non-IPv6 hosts return immediately without allocating.
+func canonicalizeIPv6Host(host string) string {
+	if strings.IndexByte(host, ':') < 0 {
+		return host
+	}
+	raw := host
+	if len(raw) >= 2 && raw[0] == '[' && raw[len(raw)-1] == ']' {
+		raw = raw[1 : len(raw)-1]
+	}
+	if addr, ok := ipv6host.Parse(raw); ok {
+		return ipv6host.String(addr, raw)
+	}
+	return host
 }
 
 // getCookiesByHost returns cookies stored for a specific host, removing any that have expired.
@@ -1297,6 +1315,7 @@ func acceptCookieDomain(host, domain string) cookieDomainAcceptance {
 		return cookieDomainAcceptance{domain: host, isHostOnly: true, isOk: true}
 	}
 
+	domain = canonicalizeIPv6Host(domain)
 	if host == domain {
 		if isIPLiteral(domain) || isPublicSuffixDomain(domain) {
 			return cookieDomainAcceptance{domain: host, isHostOnly: true, isOk: true}
