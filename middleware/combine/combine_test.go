@@ -31,6 +31,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/handlergroup"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
@@ -243,6 +244,13 @@ func Test_Contexts(t *testing.T) {
 	t.Parallel()
 	calls := 0
 	methods := combine.Any(refuse("first"), combine.All(pass, combine.All(pass)))
+	// openapi.Learn needs the context that the group got.
+	unwraps := func(c fiber.Ctx) error {
+		wrapper, ok := c.(requestwatch.Wrapper[fiber.Ctx])
+		require.True(t, ok)
+		require.Equal(t, c.Locals("type"), fmt.Sprintf("%T", wrapper.Wrapped(requestwatch.Token{})))
+		return c.Next()
+	}
 	for _, own := range []struct {
 		app   *fiber.App
 		kind  func(customCtx) fiber.CustomCtx
@@ -251,7 +259,7 @@ func Test_Contexts(t *testing.T) {
 		own.app.Get("/", func(c fiber.Ctx) error {
 			calls = 0
 			c.Locals("type", fmt.Sprintf("%T", c))
-			return combine.All(methods, pass)(c)
+			return combine.All(unwraps, methods, pass)(c)
 		}, func(c fiber.Ctx) error {
 			require.Equal(t, c.Locals("type"), fmt.Sprintf("%T", c))
 			require.Equal(t, own.calls, calls, "the Next of a custom context runs once the whole group has passed")
