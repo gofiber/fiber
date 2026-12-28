@@ -1047,6 +1047,7 @@ type wireNames struct {
 	JSONTag string `json:"json_tag,omitempty"`
 	wireBase
 	Num    int       `json:"num" cbor:"n,omitempty" msgpack:"m,omitempty"`
+	Zero   int       `json:"zero" cbor:"o,omitzero" msgpack:"o,omitzero"`
 	Quoted int       `json:"quoted,string"`
 	NoJSON int       `json:"-" cbor:"no_json" msgpack:"-"`
 	Nested wireChild `json:"nested"`
@@ -1090,7 +1091,7 @@ func Test_OpenAPI_CBORAndMsgPackNames(t *testing.T) {
 			require.Equal(t, componentRef(tc.component), requireMap(t, requireMap(t, response[tc.mediaType])["schema"])["items"])
 
 			// The document has the names the encoder of the format writes.
-			data, err := tc.encode(wireNames{Num: 1, JSONTag: "a"})
+			data, err := tc.encode(wireNames{Num: 1, Zero: 1, JSONTag: "a"})
 			require.NoError(t, err)
 			var written map[string]any
 			require.NoError(t, tc.decode(data, &written))
