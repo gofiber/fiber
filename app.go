@@ -2048,6 +2048,9 @@ func (app *App) init() *App {
 // sub fibers by their prefixes and if it finds a match, it uses that
 // error handler. Otherwise, it uses the configured error handler for
 // the app, which if not set is the DefaultErrorHandler.
+//
+// While it runs, ctx.Next returns ErrNotFound instead of running the
+// handlers behind the one that returned err.
 func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	// Once fasthttp holds a timeout response, writes are ignored and the
 	// timed-out handler may still be writing: leave the context alone.
@@ -2055,6 +2058,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		return nil
 	}
 
+	defer ctx.setChainOver(ctx.setChainOver(true))
 	if watching.Load() {
 		defer resumeWatch(ctx, pauseWatch(ctx))
 	}

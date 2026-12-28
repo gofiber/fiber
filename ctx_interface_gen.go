@@ -96,7 +96,8 @@ type Ctx interface {
 	GetRespHeaders() map[string][]string
 	// ClientHelloInfo returns the TLS ClientHelloInfo of the connection this request arrived on, or nil.
 	ClientHelloInfo() *tls.ClientHelloInfo
-	// Next executes the next method in the stack that matches the current route.
+	// Next executes the next method in the stack that matches the current route. An ErrorHandler finds none: it gets
+	// ErrNotFound.
 	Next() error
 	// nextRoute runs the next route that matches the request, and reports whether there is one.
 	nextRoute() (matched bool, err error)
@@ -303,6 +304,9 @@ type Ctx interface {
 	nextDone()
 	// nextOK notes that an error from now on is not one of the last route.
 	nextOK()
+	// setChainOver says whether the chain of handlers has ended, as it has with the error that an ErrorHandler runs for. It
+	// returns what was said before.
+	setChainOver(over bool) bool
 	// timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
 	timeoutWatch() *wiretarget.TimeoutWatch
 	// leaveTimedOut abandons c if a handler that one of c's called on the request, such as the one of a nested app, was given

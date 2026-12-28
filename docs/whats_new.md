@@ -434,6 +434,10 @@ After `c.Path(...)` or `c.Method(...)`, `c.Next()` continues with the routes reg
 
 `c.Method(...)` also sets the new method on the request itself, as `c.Path(...)` sets the path, so a `net/http` or fasthttp handler and the proxy middleware see the method the request was routed with. An override to `HEAD` of a request sent with another method is carried as `GET`, and a request sent as `HEAD` is still answered without a body.
 
+### Next in an error handler
+
+While an `ErrorHandler` runs, `c.Next()` returns `fiber.ErrNotFound`, also for a middleware the `ErrorHandler` calls, such as `static`. Before, it went on with the handlers behind the one that returned the error, and it panicked for a request that matched no route. An `ErrorHandler` that answers with another route sets its path with `c.Path(...)` and calls `c.RestartRouting()`, as before (see [Error handling](./guide/error-handling.md#custom-error-handler)).
+
 ### Trailing slashes
 
 Without `StrictRouting`, a path of slashes alone, such as `//`, is matched as `/`, the way `/about//` is matched as `/about`. Before, it was matched as the empty path, which a root `app.Use` did not cover while a `/*` or `/:name?` route still answered it. A route registered as `//` is the root route now, and `//` also answers a `/` route. `c.Path()` still returns `//`.

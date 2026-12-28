@@ -637,7 +637,7 @@ app.Use("/john", micro)
 
 ### Next
 
-When **Next** is called, it executes the next method in the stack that matches the current route and returns the error that method returned. Return a non-`nil` error from a handler to end the chaining and call the [error handler](../guide/error-handling).
+When **Next** is called, it executes the next method in the stack that matches the current route and returns the error that method returned. Return a non-`nil` error from a handler to end the chaining and call the [error handler](../guide/error-handling), where **Next** finds no further method and returns `fiber.ErrNotFound`.
 
 ```go title="Signature"
 func (c fiber.Ctx) Next() error

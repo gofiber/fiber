@@ -91,6 +91,7 @@ type DefaultCtx struct {
 	pathSwapped            bool                         // A Path override took pathSpare in this request
 	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
 	isNextOK               bool                         // Next has returned without an error, or found no route
+	isChainOver            bool                         // An ErrorHandler runs, for which Next finds no handler
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -372,8 +373,12 @@ func (c *DefaultCtx) ClientHelloInfo() *tls.ClientHelloInfo {
 	return nil
 }
 
-// Next executes the next method in the stack that matches the current route.
+// Next executes the next method in the stack that matches the current route. An ErrorHandler finds none: it gets
+// ErrNotFound.
 func (c *DefaultCtx) Next() error {
+	if c.isChainOver {
+		return ErrNotFound
+	}
 	if c.watched != nil && c.watched.entersNext() {
 		return c.watchedNext()
 	}
@@ -443,6 +448,9 @@ func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
 		return ErrNotImplemented
+	}
+	if c.isChainOver {
+		defer c.setChainOver(c.setChainOver(false))
 	}
 	if c.watched != nil {
 		defer c.watchNextDone(c.watchNext())
@@ -1003,7 +1011,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
-	c.isNextDone, c.isNextOK = false, false
+	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
 	c.sentHead = false
 	c.pathSwapped = false
 	c.timeouts = wiretarget.WatchTimeouts(fctx, c.timeouts)
@@ -1352,6 +1360,17 @@ func (c *DefaultCtx) nextOK() {
 	if !c.isAbandoned.Load() {
 		c.isNextOK = true
 	}
+}
+
+// setChainOver says whether the chain of handlers has ended, as it has with the error that an ErrorHandler runs for. It
+// returns what was said before.
+func (c *DefaultCtx) setChainOver(over bool) bool {
+	if c.isAbandoned.Load() { // the handler a timeout gave up on may still call Next
+		return false
+	}
+	before := c.isChainOver
+	c.isChainOver = over
+	return before
 }
 
 // timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).

@@ -981,6 +981,63 @@ func Test_App_GETOnly_RestartRoutingSkipsRoutes(t *testing.T) {
 	require.Empty(t, ran)
 }
 
+// The chain of handlers has ended with the error, so Next finds none for the ErrorHandler, nor for a middleware that it
+// calls, such as static for a file that is not there.
+func Test_App_ErrorHandler_NextFindsNoHandler(t *testing.T) {
+	t.Parallel()
+	fail := func(Ctx) error { return ErrConflict }
+	behind := func(c Ctx) error { return c.SendString("behind") }
+	for name, register := range map[string]func(app *App){
+		"behind a middleware":              func(app *App) { app.Use("/docs", fail); app.Get("/docs/:page", behind) },
+		"in the same route":                func(app *App) { app.Get("/docs/:page", fail, behind) },
+		"behind a middleware of a sub-app": func(app *App) { app.Use("/docs", New().Use(fail).Get("/:page", behind)) },
+		"for a request without a route":    func(*App) {},
+	} {
+		for _, custom := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, custom ctx %t", name, custom), func(t *testing.T) {
+				t.Parallel()
+				cfg := Config{ErrorHandler: func(c Ctx, _ error) error {
+					for range 2 {
+						if err := c.Next(); !errors.Is(err, ErrNotFound) {
+							return c.SendString(fmt.Sprintf("Next returned %v, body %q", err, c.Response().Body()))
+						}
+					}
+					return c.SendStatus(StatusTeapot)
+				}}
+				app := New(cfg)
+				if custom {
+					app = NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} }, cfg)
+				}
+				register(app)
+				apptest.ExpectBody(t, app, "/docs/intro", StatusTeapot, "I'm a teapot")
+			})
+		}
+	}
+}
+
+// An ErrorHandler can restart the routing, which runs all handlers again, and Next finds none once that is over. A
+// middleware in front that has an error handled, as logger does, goes on where it was.
+func Test_App_ErrorHandler_ChainGoesOn(t *testing.T) {
+	t.Parallel()
+	app := New(Config{ErrorHandler: func(c Ctx, err error) error {
+		if c.Path() != "/old" {
+			return DefaultErrorHandler(c, err)
+		}
+		c.Path("/new")
+		return errors.Join(c.RestartRouting(), c.SendString(fmt.Sprintf("%s, then %v", c.Response().Body(), c.Next())))
+	}})
+	app.Use(func(c Ctx) error { return c.Next() })
+	app.Get("/old", func(Ctx) error { return ErrGone })
+	app.Get("/new", func(c Ctx) error { return c.Next() }, func(c Ctx) error { return c.SendString("new") })
+	app.Get("/new", func(c Ctx) error { return c.SendString("behind") })
+	app.Use("/twice", func(c Ctx) error { return errors.Join(c.App().ErrorHandler(c, c.Next()), c.Next()) })
+	app.Get("/twice", func(Ctx) error { return ErrGone })
+	app.Get("/twice", func(c Ctx) error { return c.SendString("went on") })
+
+	apptest.ExpectBody(t, app, "/old", StatusOK, "new, then Not Found")
+	apptest.ExpectBody(t, app, "/twice", StatusGone, "went on")
+}
+
 // The replay skips a guard registered as a route, and SendStatus keeps a body already written.
 func Test_App_RefusedRequest_ChainBodyIsNotSent(t *testing.T) {
 	t.Parallel()
