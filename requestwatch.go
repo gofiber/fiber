@@ -9,7 +9,7 @@ import (
 )
 
 // requestWatcher is told what the handlers of an app do with its requests. openapi.Learn attaches one.
-type requestWatcher = requestwatch.Watcher[Ctx, BindData]
+type requestWatcher = requestwatch.Watcher[Ctx]
 
 // watching is set once any app has a watcher. Until then, requests only pay for loading it.
 var watching atomic.Bool
@@ -57,7 +57,7 @@ type watchedRequest struct {
 	// isNextDone is set once a Next has returned since the last handler started. In contrast to DefaultCtx.isNextDone,
 	// that includes a Next that stayed within the route.
 	isNextDone bool
-	isPaused   bool // an ErrorHandler or a hook runs, which is not one of the handlers of c.route
+	isPaused   bool // an ErrorHandler runs, which is not one of the handlers of c.route
 	isRoutedOn bool // a handler called Next on the abandoned context
 	isInNext   bool // see entersNext
 }
@@ -151,7 +151,7 @@ func (c *DefaultCtx) runningHandler() (int, bool) {
 }
 
 // watchBind tells the watcher of the app that a handler binds.
-func watchBind(c Ctx, bind BindData) {
+func watchBind(c Ctx, bind requestwatch.Bind) {
 	core := lockWatched(c)
 	if core == nil {
 		return
@@ -235,7 +235,7 @@ func watchResponse(c Ctx) {
 	core.watched.note = requestwatch.Note{} // a context in the pool must not hold on to what was sent
 }
 
-// pauseWatch is called before an ErrorHandler or a hook runs, which is not one of the handlers of c.route. Pass the
+// pauseWatch is called before an ErrorHandler runs, which is not one of the handlers of c.route. Pass the
 // result to resumeWatch afterwards.
 func pauseWatch(c Ctx) (wasPaused bool) { //nolint:nonamedreturns // it reads better named
 	if core := lockWatched(c); core != nil {

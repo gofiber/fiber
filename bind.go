@@ -14,6 +14,7 @@ import (
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/schema"
 	"github.com/valyala/fasthttp"
 )
@@ -45,9 +46,8 @@ type Bind struct {
 	ctx                   Ctx
 	shouldSkipErrHandling bool
 	shouldSkipValidation  bool
-	// shouldSkipReport is set while All binds with the other methods, which then leave the report to All, while Body
-	// runs a custom binder, whose binds are part of the call Body reported, and while the OnBind handlers run, whose
-	// own binds are not reported.
+	// shouldSkipReport is set while All binds with the other methods, which then leave the report to All, and while Body
+	// runs a custom binder, whose binds are part of the call Body reported.
 	shouldSkipReport bool
 	// shouldMergeNested makes All merge nested structs field by field, see MergeNested.
 	shouldMergeNested bool
@@ -62,22 +62,6 @@ const (
 	BindSourceBody       = "body"
 	BindSourceRespHeader = "respHeader"
 )
-
-// BindSourceAll is BindData.Source for a call of All, which binds every source. It is never a BindError.Source:
-// a source that fails within All is named by its own constant.
-const BindSourceAll = "all"
-
-// BindData is what OnBind handlers receive for each call of a Bind method, before it decodes anything.
-type BindData struct {
-	// Out is the value passed to the method.
-	Out any
-	// Source is BindSourceURI, BindSourceQuery, BindSourceHeader, BindSourceCookie, BindSourceBody or BindSourceAll.
-	Source string
-	// MediaType is the media type that JSON, XML, Form, CBOR and MsgPack decode; "" for Body and the other methods.
-	MediaType string
-	// AutoHandling is set when the bind answers its own 400 (WithAutoHandling).
-	AutoHandling bool
-}
 
 // BindError wraps a binding failure with the source and field that failed.
 // Use errors.As(err, &be) to extract it when you need to branch on source
@@ -155,36 +139,14 @@ func (b *Bind) release() {
 	b.shouldMergeNested = false
 }
 
-// report passes the call of a bind method to the OnBind handlers of the app and to its watcher, before the method
-// decodes anything. With neither it costs two atomic loads.
+// report passes the call of a bind method to the watcher of the app, before the method decodes anything.
 func (b *Bind) report(source, mediaType string, out any) {
-	if b.shouldSkipReport {
-		return
-	}
-	if watching.Load() {
-		watchBind(b.ctx, BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling})
-	}
-	if handlers := b.ctx.App().hooks.onBind.Load(); handlers != nil {
-		b.runOnBind(*handlers, source, mediaType, out)
+	if !b.shouldSkipReport && watching.Load() {
+		watchBind(b.ctx, requestwatch.Bind{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling})
 	}
 }
 
-// runOnBind runs the OnBind handlers for one bind. The binds a handler makes on the context it receives are not
-// reported, so a handler that binds does not run itself again. The reports resume when the handlers return, or when
-// one panics, whose panic goes on to the bind's caller.
-func (b *Bind) runOnBind(handlers []OnBindHandler, source, mediaType string, out any) {
-	data := BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling}
-	defer b.resumeReports(b.shouldSkipReport)
-	b.shouldSkipReport = true
-	if watching.Load() {
-		defer resumeWatch(b.ctx, pauseWatch(b.ctx))
-	}
-	for _, handler := range handlers {
-		handler(b.ctx, data)
-	}
-}
-
-// resumeReports puts back the setting runOnBind, All or parseCustom found. They defer this method instead of a
+// resumeReports puts back the setting All or parseCustom found. They defer this method instead of a
 // closure because that is cheaper on their path.
 func (b *Bind) resumeReports(skip bool) {
 	b.shouldSkipReport = skip
@@ -452,7 +414,7 @@ func (b *Bind) JSON(out any) error {
 	return b.json(out)
 }
 
-// json is JSON without the report to the OnBind handlers, for Body, which reports itself.
+// json is JSON without the report, for Body, which reports itself.
 func (b *Bind) json(out any) error { //nolint:revive // confusing-naming: the twin of JSON that Body calls
 	bind := binder.GetFromThePool[*binder.JSONBinding](&binder.JSONBinderPool)
 	bind.JSONDecoder = b.ctx.App().Config().JSONDecoder
@@ -477,7 +439,7 @@ func (b *Bind) CBOR(out any) error {
 	return b.cbor(out)
 }
 
-// cbor is CBOR without the report to the OnBind handlers, for Body, which reports itself.
+// cbor is CBOR without the report, for Body, which reports itself.
 func (b *Bind) cbor(out any) error { //nolint:revive // confusing-naming: the twin of CBOR that Body calls
 	bind := binder.GetFromThePool[*binder.CBORBinding](&binder.CBORBinderPool)
 	bind.CBORDecoder = b.ctx.App().Config().CBORDecoder
@@ -501,7 +463,7 @@ func (b *Bind) XML(out any) error {
 	return b.xml(out)
 }
 
-// xml is XML without the report to the OnBind handlers, for Body, which reports itself.
+// xml is XML without the report, for Body, which reports itself.
 func (b *Bind) xml(out any) error { //nolint:revive // confusing-naming: the twin of XML that Body calls
 	bind := binder.GetFromThePool[*binder.XMLBinding](&binder.XMLBinderPool)
 	bind.XMLDecoder = b.ctx.App().config.XMLDecoder
@@ -528,7 +490,7 @@ func (b *Bind) Form(out any) error {
 	return b.form(out)
 }
 
-// form is Form without the report to the OnBind handlers, for Body, which reports itself.
+// form is Form without the report, for Body, which reports itself.
 func (b *Bind) form(out any) error { //nolint:revive // confusing-naming: the twin of Form that Body calls
 	// The Content-Type is deliberately not normalized here: FormBinding.Bind opens
 	// by doing it itself, so a fold here would be a second pass over the same
@@ -639,7 +601,7 @@ func (b *Bind) MsgPack(out any) error {
 	return b.msgPack(out)
 }
 
-// msgPack is MsgPack without the report to the OnBind handlers, for Body, which reports itself.
+// msgPack is MsgPack without the report, for Body, which reports itself.
 func (b *Bind) msgPack(out any) error { //nolint:revive // confusing-naming: the twin of MsgPack that Body calls
 	bind := binder.GetFromThePool[*binder.MsgPackBinding](&binder.MsgPackBinderPool)
 	bind.MsgPackDecoder = b.ctx.App().Config().MsgPackDecoder
@@ -816,7 +778,7 @@ func (b *Bind) decodesRequestBody(ctype string) bool {
 // A streamed body that cannot be read fails it before Body runs, for a custom context as well: one past BodyLimit
 // with ErrRequestEntityTooLarge in both modes where Body would decode it as JSON, XML, MsgPack or CBOR.
 func (b *Bind) All(out any) error {
-	b.report(BindSourceAll, "", out)
+	b.report(requestwatch.SourceAll, "", out)
 	outVal := reflect.ValueOf(out)
 	if outVal.Kind() != reflect.Pointer || outVal.Elem().Kind() != reflect.Struct {
 		return ErrUnprocessableEntity

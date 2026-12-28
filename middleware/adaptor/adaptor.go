@@ -21,13 +21,13 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
-	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
@@ -1026,8 +1026,8 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 		}
 
 		// A handler timeout.New gave up on may still write the response, and the timeout response closes the
-		// connection by itself; IsAbandoned orders the read.
-		if closeConnection && (!c.IsAbandoned() || c.RequestCtx().LastTimeoutErrorResponse() == nil) {
+		// connection by itself.
+		if closeConnection && !answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 			// The close instruction has to go on the response to have any effect:
 			// fasthttp stores the request flag before calling the handler and never
 			// reads it again, whereas the response flag is what the server consults
@@ -1309,7 +1309,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		fctx := &pctx.fctx
 		// The connection is net/http's, so a hijack here sends no response, whatever flag the handler sets: middleware
 		// must not store or count one.
-		unsent.MarkHijack(fctx)
+		answer.MarkHijack(fctx)
 		defer func() {
 			switch {
 			case fctx.LastTimeoutErrorResponse() != nil || fctx.Hijacked():

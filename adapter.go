@@ -9,6 +9,7 @@ import (
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -268,18 +269,18 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 func abandonTimedOut(c Ctx) error {
 	// In this order, as in wiretarget.restoreNative: a timeout.New in front answers for the request itself.
 	abandoned := c.IsAbandoned()
-	answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
-	if ok && (abandoned || !answer.Mu.TryLock()) {
-		run := wiretarget.TimeoutRunOf(c.RequestCtx())
-		if answer.Foreign(c.RequestCtx()) {
+	inFront, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
+	if ok && (abandoned || !inFront.Mu.TryLock()) {
+		run := answer.RunOf(c.RequestCtx())
+		if inFront.Foreign(c.RequestCtx()) {
 			run.GiveUp()
-		} else if answer.Sent() {
+		} else if inFront.Sent() {
 			run.Doubt()
 		}
 		return nil
 	}
 	if ok {
-		defer answer.Mu.Unlock()
+		defer inFront.Mu.Unlock()
 	} else if abandoned {
 		return nil
 	}
@@ -289,7 +290,7 @@ func abandonTimedOut(c Ctx) error {
 	}
 	// Nothing tells when the handler is done, so c is left to the garbage collector, as fasthttp leaves the RequestCtx.
 	c.Abandon()
-	wiretarget.TimeoutRunOf(c.RequestCtx()).GiveUp()
+	answer.RunOf(c.RequestCtx()).GiveUp()
 	c.timeoutWatch().GiveUp(resp.StatusCode()) // there is none in a process without a timeout.New
 	return NewError(resp.StatusCode())
 }
