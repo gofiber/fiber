@@ -679,7 +679,17 @@ func Test_Challenge(t *testing.T) {
 				Validator:        invalid,
 			},
 			www: `Bearer realm="area \"A\"\\%01", error="invalid_token", ` +
-				`error_description="bad \"token\"\\%02\n", error_uri="https://example.com/docs?q=\"x\""`,
+				`error_description="bad %22token%22%5C%02%0A", error_uri="https://example.com/docs?q=%22x%22"`,
+		},
+		// RFC 6750 section 3 leaves both parameters fewer characters than a quoted string.
+		{
+			name: "Bearer error parameters characters", authorization: "Bearer bad", status: http.StatusUnauthorized,
+			config: Config{
+				Error: ErrorInvalidToken, ErrorDescription: "100% [~]\té\x7f",
+				ErrorURI: `https://example.com/a b/%C3%A9?q=<é>\&r=100%#[~]`, Validator: invalid,
+			},
+			www: bearer + `, error="invalid_token", error_description="100% [~]%09%C3%A9%7F", ` +
+				`error_uri="https://example.com/a%20b/%C3%A9?q=%3C%C3%A9%3E%5C&r=100%25#[~]"`,
 		},
 	}
 
