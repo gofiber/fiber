@@ -173,6 +173,7 @@ func Test_MultipartForm_FailureIsFinal(t *testing.T) {
 		{name: "over the limit", body: "--X\r\nContent-Disposition: form-data; name=\"pad\"\r\n\r\n" + strings.Repeat("x", formLimit) + "\r\n" + form, tooLarge: true},
 		{name: "malformed, within the limit", body: "--X\r\nno colon\r\n\r\n" + strings.Repeat("\r\n", 3000) + form},
 		{name: "bad gzip", body: strings.Repeat("\r\n", 3000) + form, encoding: "gzip"},
+		{name: "bad x-gzip", body: strings.Repeat("\r\n", 3000) + form, encoding: "x-gzip"},
 	} {
 		for _, declared := range []int{-1, len(tc.body)} {
 			var req fasthttp.Request
@@ -194,14 +195,18 @@ func Test_MultipartForm_FailureIsFinal(t *testing.T) {
 
 func Test_MultipartForm_UnreadStreamStaysReadable(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ contentType, encoding string }{
+	for _, tc := range []struct{ contentType, coded string }{
 		{contentType: "text/plain"},
 		{contentType: "multipart/form-data"},
-		{contentType: "multipart/form-data; boundary=X", encoding: "br"},
+		{contentType: "multipart/form-data; boundary=X", coded: fasthttp.HeaderContentEncoding},
+		{contentType: "multipart/form-data; boundary=X", coded: "content-encoding"},
 	} {
 		var req fasthttp.Request
 		req.Header.SetContentType(tc.contentType)
-		req.Header.SetContentEncoding(tc.encoding)
+		if tc.coded != "" {
+			req.Header.DisableNormalizing()
+			req.Header.Set(tc.coded, "br")
+		}
 		req.SetBodyStream(strings.NewReader("body"), -1)
 
 		_, err := MultipartForm(&req, limit)

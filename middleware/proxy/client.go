@@ -105,12 +105,12 @@ func sendable(c fiber.Ctx) bool {
 }
 
 // preParsedForm reports whether the server read the body of c into a form before the handler ran: fasthttp does that
-// for a body of declared length whose Content-Encoding peeks empty, as read here, unless the application turned it off.
+// for a body of declared length without a Content-Encoding, as read here, unless the application turned it off.
 func preParsedForm(c fiber.Ctx) bool {
 	cfg := c.App().Config()
 	h := &c.Request().Header
 	return !cfg.DisablePreParseMultipartForm && !cfg.StreamRequestBody && h.ContentLength() > 0 &&
-		len(h.Peek(fiber.HeaderContentEncoding)) == 0
+		len(h.ContentEncoding()) == 0
 }
 
 func selectClient(globalClient *fasthttp.Client, clients ...*fasthttp.Client) (*fasthttp.Client, error) {

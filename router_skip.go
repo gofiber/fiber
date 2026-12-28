@@ -231,7 +231,7 @@ func (app *App) resolveSkip(methodInt, treeHash, pathSlashes int, detectionPath,
 	scan := routeScan{detectionPath: detectionPath, head: pathHeadWord(detectionPath)}
 
 	// Tier 2: scan this method's parametric candidates.
-	if i, found := app.skipCandidate(b, methodInt, treeHash, pathSlashes, path, values, &scan); found {
+	if i := app.skipCandidate(b, methodInt, treeHash, pathSlashes, path, values, &scan); i >= 0 {
 		return skipResult{decision: skipRunChain, matchIndex: i}
 	}
 
@@ -250,7 +250,7 @@ func (app *App) resolveSkip(methodInt, treeHash, pathSlashes int, detectionPath,
 		if m == methodInt || allow&bit != 0 || b.paramMask&bit == 0 {
 			continue
 		}
-		if _, found := app.skipCandidate(b, m, treeHash, pathSlashes, path, values, &scan); found {
+		if app.skipCandidate(b, m, treeHash, pathSlashes, path, values, &scan) >= 0 {
 			allow |= bit
 		}
 	}
@@ -261,11 +261,12 @@ func (app *App) resolveSkip(methodInt, treeHash, pathSlashes int, detectionPath,
 }
 
 // skipCandidate returns the index of the first parametric endpoint of method that matches the request, in the tree
-// bucket next() scans for treeHash. The static ones are left to staticMethods: resolveSkip only asks about a method
-// that has none for the path, so the static routes a scan of the whole bucket goes through do not match either.
+// bucket next() scans for treeHash, or -1 when there is none. The static ones are left to staticMethods: resolveSkip
+// only asks about a method that has none for the path, so the static routes a scan of the whole bucket goes through do
+// not match either.
 func (app *App) skipCandidate(
 	b *skipBucket, method, treeHash, pathSlashes int, path string, values *[maxParams]string, scan *routeScan,
-) (int, bool) {
+) int {
 	cands := b.cands[method]
 	indexed := b.indexed&(uint64(1)<<method) != 0
 	if indexed {
@@ -274,11 +275,11 @@ func (app *App) skipCandidate(
 	// Leading-byte filter first
 	for _, cand := range cands {
 		if !cand.route.prefixRejects(scan.head) && cand.route.match(scan.detectionPath, path, values, pathSlashes) {
-			return cand.idx, true
+			return cand.idx
 		}
 	}
 	if !indexed {
-		return -1, false
+		return -1
 	}
 
 	if scan.slash == 0 { // init always sets a bit
@@ -376,6 +377,10 @@ func (app *App) appendAllow(c *DefaultCtx, mask uint64) {
 // Allow header, or ErrNotFound when there are none. scan is the route scan
 // next initialized, or nil when it initialized none.
 //
+// It leaves c.indexRoute alone, which is a position in the routes of the
+// request's own method: a middleware can call Next again, and with a position
+// among the routes of another method it could run itself without end.
+//
 // It is kept out of next, whose route scan every request runs, so that next
 // stays as small as that scan needs. It and appendAllow live in this file
 // rather than between next and defaultRequestHandler in router.go: placed
@@ -406,9 +411,6 @@ func (app *App) methodNotAllowed(
 		if prune && routeMethods&(uint64(1)<<i) == 0 {
 			continue
 		}
-		// Reset stack index
-		indexRoute := -1
-
 		tree, filter := app.treeIndex[i].lookup(treeHash)
 		if filter != nil {
 			// A filtered bucket is walked as next walks one
@@ -416,8 +418,7 @@ func (app *App) methodNotAllowed(
 				scan = &lateScan
 				scan.init(detectionPath, head, pathSlashes)
 			}
-			var found bool
-			if indexRoute, found = scan.endpoint(tree, filter, path, &c.values, &c.pathPrint); found {
+			if scan.endpoint(tree, filter, path, &c.values, &c.pathPrint) >= 0 {
 				exists = true
 				if prune {
 					allow |= uint64(1) << i
@@ -425,17 +426,9 @@ func (app *App) methodNotAllowed(
 					c.Append(HeaderAllow, methods[i])
 				}
 			}
-			c.indexRoute = indexRoute
 			continue
 		}
-		// Get stack length
-		lenr := len(tree) - 1
-		// Loop over the route stack starting from previous index
-		for indexRoute < lenr {
-			// Increment route index
-			indexRoute++
-			// Get *Route
-			route := tree[indexRoute]
+		for _, route := range tree {
 			// Skip use routes and routes the leading path bytes already rule out
 			if route.use || route.prefixRejects(head) {
 				continue
@@ -455,7 +448,6 @@ func (app *App) methodNotAllowed(
 				break
 			}
 		}
-		c.indexRoute = indexRoute
 	}
 	if exists {
 		if allow != 0 {

@@ -1022,6 +1022,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 		return false, ErrNotFound
 	}
 
+	// As in methodNotAllowed, which next calls, this leaves the route index alone.
 	exists := false
 	methods := app.config.RequestMethods
 	prune := app.skip.methodMaskValid
@@ -1037,9 +1038,6 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 		if prune && routeMethods&(uint64(1)<<i) == 0 {
 			continue
 		}
-		// Reset stack index
-		indexRoute := -1
-
 		tree, filter := app.treeIndex[i].lookup(treeHash)
 		if filter != nil {
 			// A filtered bucket is walked as the scan above walks one
@@ -1050,22 +1048,13 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 				scan.init(detectionPath, head, pathSlashes)
 				scanReady = true
 			}
-			var found bool
-			if indexRoute, found = scan.endpoint(tree, filter, path, values, &pathPrint); found {
+			if scan.endpoint(tree, filter, path, values, &pathPrint) >= 0 {
 				exists = true
 				c.Append(HeaderAllow, methods[i])
 			}
-			c.setIndexRoute(indexRoute)
 			continue
 		}
-		// Get stack length
-		lenr := len(tree) - 1
-		// Loop over the route stack starting from previous index
-		for indexRoute < lenr {
-			// Increment route index
-			indexRoute++
-			// Get *Route
-			route := tree[indexRoute]
+		for _, route := range tree {
 			// Skip use routes and routes the leading path bytes already rule out
 			if route.use || route.prefixRejects(head) {
 				continue
@@ -1081,7 +1070,6 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 				break
 			}
 		}
-		c.setIndexRoute(indexRoute)
 	}
 	if exists {
 		return false, ErrMethodNotAllowed
@@ -1109,7 +1097,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Before a handler writes a header under a name the client announced as a trailer.
+	// Before a handler reads a header under a name the client announced as a trailer.
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
 		return
@@ -1167,7 +1155,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Before a handler writes a header under a name the client announced as a trailer.
+	// Before a handler reads a header under a name the client announced as a trailer.
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
 		return
@@ -1259,8 +1247,8 @@ func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader, size int) bool {
 	return reflect.TypeOf(upload).Kind() != reflect.Pointer || read != upload
 }
 
-// dropTrailers drops the trailer section a request carries into the handlers, since fasthttp files a later Set or
-// Add under a received trailer name with that section. It reports false for more than fieldname.MaxTrailers names.
+// dropTrailers drops the trailer section a request carries into the handlers, since no header is read under a name
+// it holds, see fieldname.InTrailer. It reports false for more than fieldname.MaxTrailers names.
 func dropTrailers(req *fasthttp.Request) bool {
 	if len(req.Header.PeekTrailerKeys()) == 0 && !req.IsBodyStream() {
 		return true // most requests, without a call into fieldname

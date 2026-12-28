@@ -180,7 +180,7 @@ func responseSetsCookie(h *fasthttp.ResponseHeader, normalized bool) bool { //no
 func collectKeyField(h *fasthttp.RequestHeader, name string) bool {
 	switch {
 	case utils.EqualFold(name, fiber.HeaderCookie):
-		h.Cookie("") // collectCookies; the lookup itself is expected to miss
+		fieldname.CollectCookies(h)
 		return true
 	case utils.EqualFold(name, fiber.HeaderContentType) && mediatype.IsForm(h.ContentType()):
 		// Fold here rather than read whatever arrived: the key is built once before
