@@ -1273,6 +1273,8 @@ With `EnableSplittingOnParsers`, a value whose key is longer than 1,024 bytes is
 
 `Bind().Cookie` and `Bind().All` bind a tagged field from the cookie `c.Cookies` returns for its tag: the first value of a repeated name instead of the last, and only the exact spelling. A cookie that matches the tag only ignoring case, or reaches a promoted field through its embedded struct (`Auth.token`), is no longer bound (with `IgnoreUnknownKeys` off it fails the bind as an unknown key), and the dotted name of a nested field (`auth.token`, `items.0.token`) has to spell every tag as written, with an index in plain digits. A slice field gets the elements of that one cookie. [Learn more](./api/bind.md#cookie).
 
+`Bind().Header` and `Bind().RespHeader`, and with them `Bind().All`, fill a field promoted from an embedded struct only from the header it names, in any case. A header named after the struct as well (`Auth.X-Token` for the `X-Token` of an embedded `Auth`) was read for it too, which is no name `c.Get` knows. [Learn more](./api/bind.md#header).
+
 A multipart form is bound in the sorted order of its part names, so the same part wins on every bind: of the names that give one key (`user.role` and `user[role]`) a field takes the last one's value, a file field the first one's file and a slice those of all, and of the keys that address one field (`role` and `Role`) the one whose first name sorts last wins, of two file keys the one that sorts last (`user.avatar` over `user[Avatar]`, whose key is `user.Avatar`). It used to depend on map order and could differ between two binds of one request. [Learn more](./api/bind.md#form).
 
 <details>

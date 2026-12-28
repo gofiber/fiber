@@ -22,6 +22,9 @@ func (b *RespHeaderBinding) Bind(resp *fasthttp.Response, out any) error {
 
 	for key, val := range resp.Header.All() {
 		k := utils.UnsafeString(key)
+		if throughEmbedded(out, k, b.Name()) {
+			continue
+		}
 		v := utils.UnsafeString(val)
 		if err := data.bind(b.Name(), out, k, v, b.EnableSplitting, false); err != nil {
 			return err

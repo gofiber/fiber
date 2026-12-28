@@ -339,10 +339,11 @@ The model provides:
   finds under one name, any but a cookie's in any case, only the one it fills is
   documented: a struct's own field, the first of them, before one an embedded
   struct promotes, and none when two of its embedded structs promote the name,
-  at any depth. Except for cookies, `Bind` also reads an embedded struct under
-  its type's name or the name in its tag, so `struct{ Page }` hides a `page`
-  field inside `Page`. An embedded pointer that leads back to its own struct is
-  read only under that name. The fields of an embedded pointer to an unexported
+  at any depth. Except for cookies, an embedded struct takes its type's name or
+  the name in its tag, so `struct{ Page }` hides a `page` field inside `Page`.
+  `Bind` also reads the fields of the struct under that name, but not from
+  headers. An embedded pointer that leads back to its own struct is read only
+  under that name. The fields of an embedded pointer to an unexported
   struct (`struct{ *page }`) are left out, since `Bind` cannot allocate that
   struct and ignores them. A field is required when a `validate` rule or its tag's
   `required` option (`query:"page,required"`) makes `Bind` reject a request
