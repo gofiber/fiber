@@ -919,23 +919,104 @@ func Benchmark_Middleware_Request_Cookies_Refused(b *testing.B) {
 
 func Test_Middleware_LeavesTimedOutResponse(t *testing.T) {
 	t.Parallel()
-	ctxCh := make(chan fiber.Ctx, 1)
-	release := make(chan struct{})
-	defer close(release)
-	app := newApp(Config{Key: GenerateKey(32)}, timeout.New(func(c fiber.Ctx) error {
-		c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"})
-		<-c.Context().Done()
-		ctxCh <- c
-		<-release
+	next := func(c fiber.Ctx) error { return c.Next() }
+	swallow := func(c fiber.Ctx) error {
+		_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach encryptcookie
 		return nil
-	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+	}
+	for _, tc := range []struct {
+		front, between fiber.Handler
+		name           string
+	}{
+		{name: "timeout behind", front: next, between: next},
+		{name: "timeout on both sides", front: timeout.New(next, timeout.Config{Timeout: time.Minute}), between: swallow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctxCh := make(chan fiber.Ctx, 1)
+			release := make(chan struct{})
+			defer close(release)
+			app := fiber.New()
+			app.Use(tc.front, New(Config{Key: GenerateKey(32)}), tc.between)
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"})
+				<-c.Context().Done()
+				ctxCh <- c
+				<-release
+				return nil
+			}, timeout.Config{Timeout: 10 * time.Millisecond}))
+
+			apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+			c := <-ctxCh
+			cookie := fasthttp.Cookie{}
+			cookie.SetKey("late")
+			require.True(t, c.Response().Header.Cookie(&cookie))
+			require.Equal(t, "plain", string(cookie.Value()), "the timed-out handler still owns the response")
+		})
+	}
+}
+
+// A fasthttp.TimeoutHandler that gives up after the timeout in front has answered returns no error, and its handler
+// still runs.
+func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
+	t.Parallel()
+	release, returned, answered, found := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan string, 1)
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	answer := sync.OnceFunc(func() { close(answered) })
+	defer answer()
+	app := fiber.New()
+	app.Use(timeout.New(func(c fiber.Ctx) error {
+		defer close(returned)
+		return c.Next()
+	}, timeout.Config{Timeout: 10 * time.Millisecond}), New(Config{Key: GenerateKey(32)}))
+	app.Get("/", func(c fiber.Ctx) error {
+		// Not before the server has sent the timeout response: fasthttp would write its own into the same field.
+		<-answered
+		return c.Next()
+	}, fasthttp.TimeoutHandler(func(fctx *fasthttp.RequestCtx) {
+		var cookie fasthttp.Cookie
+		cookie.SetKey("late")
+		cookie.SetValue("plain")
+		fctx.Response.Header.SetCookie(&cookie)
+		<-release
+		found <- string(fctx.Response.Header.PeekCookie("late"))
+	}, 10*time.Millisecond, "late"))
 
 	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
-	c := <-ctxCh
-	cookie := fasthttp.Cookie{}
-	cookie.SetKey("late")
-	require.True(t, c.Response().Header.Cookie(&cookie))
-	require.Equal(t, "plain", string(cookie.Value()), "the timed-out handler still owns the response")
+	answer()
+	apptest.Recv(t, returned, 5*time.Second)
+	finish()
+	require.Equal(t, "late=plain", apptest.Recv(t, found, 5*time.Second), "the handler still owns the response")
+}
+
+// Behind timeout the timed-out handler is done when c.Next returns, and a middleware in between, such as idempotency,
+// may store its response for a retry.
+func Test_Middleware_EncryptsTimedOutResponseBehindTimeout(t *testing.T) {
+	t.Parallel()
+	key := GenerateKey(32)
+	stored := make(chan string, 1)
+	app := fiber.New()
+	app.Use(timeout.New(func(c fiber.Ctx) error {
+		err := c.Next()
+		stored <- string(c.Response().Header.PeekCookie("late"))
+		return err
+	}, timeout.Config{Timeout: 10 * time.Millisecond}), New(Config{Key: key}))
+	app.Get("/", func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		for !c.IsAbandoned() {
+			time.Sleep(time.Millisecond)
+		}
+		c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"})
+		return nil
+	})
+
+	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	var cookie fasthttp.Cookie
+	require.NoError(t, cookie.Parse(apptest.Recv(t, stored, 5*time.Second)))
+	value, err := DecryptCookie("late", string(cookie.Value()), key)
+	require.NoError(t, err)
+	require.Equal(t, "plain", value)
 }
 
 // Test_KeyedAEAD covers the AEAD the middleware builds once for its key: its

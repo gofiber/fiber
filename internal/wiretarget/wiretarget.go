@@ -58,6 +58,13 @@ func (a *TimeoutAnswer) Foreign(ctx *fasthttp.RequestCtx) bool {
 	return resp != nil && resp != a.response
 }
 
+// Sent reports whether Set left a timeout response, after which fasthttp drops that of a fasthttp.TimeoutHandler.
+func (a *TimeoutAnswer) Sent() bool {
+	a.set.Lock()
+	defer a.set.Unlock()
+	return a.response != nil
+}
+
 // SetBeforeAnswer sets a user value of ctx, unless timeout.New has answered the request: it does so on another goroutine
 // than the handlers behind it run on, and the middleware in front may then read the user values.
 func SetBeforeAnswer(ctx *fasthttp.RequestCtx, key, value any) {
@@ -84,7 +91,9 @@ var TimeoutRunKey any = timeoutRunKey{}
 // TimeoutRun is the handlers one timeout.New runs on a goroutine of its own. When that timeout.New answers, c.Next
 // still returns there only once the handlers behind are done, so their response is finished and the caller's to use.
 type TimeoutRun struct {
-	gaveUp bool // only the goroutine of the run uses it
+	// Only the goroutine of the run uses these.
+	gaveUp bool
+	doubt  bool
 }
 
 // TimeoutRunOf returns the run c.Next is about to be called in, or nil if no timeout.New is in front. Ask before c.Next:
@@ -107,10 +116,20 @@ func (r *TimeoutRun) GiveUp() {
 	}
 }
 
+// Doubt records that a fasthttp handler behind the caller may have been given up on, which nothing tells.
+func (r *TimeoutRun) Doubt() {
+	if r != nil {
+		r.doubt = true
+	}
+}
+
 // Inherit records what inner, a run the caller waited for, did.
 func (r *TimeoutRun) Inherit(inner *TimeoutRun) {
 	if inner.gaveUp {
 		r.GiveUp()
+	}
+	if inner.doubt {
+		r.Doubt()
 	}
 }
 
@@ -121,6 +140,11 @@ func (r *TimeoutRun) GaveUp(abandoned bool, ctx *fasthttp.RequestCtx) bool {
 		return r.gaveUp
 	}
 	return abandoned && ctx.LastTimeoutErrorResponse() != nil
+}
+
+// MayRun is GaveUp, but also true if nothing tells whether a handler behind the caller still runs (see Doubt).
+func (r *TimeoutRun) MayRun(abandoned bool, ctx *fasthttp.RequestCtx) bool {
+	return r.GaveUp(abandoned, ctx) || r != nil && r.doubt
 }
 
 type timeoutHeaderKey struct{}
