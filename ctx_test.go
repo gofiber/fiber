@@ -2276,6 +2276,13 @@ func Test_Ctx_FormValue(t *testing.T) {
 	apptest.ExpectBody(t, app, ctxTestMultipartRequest(ctxTestMultipartField(t, "name", "john")), StatusOK, "john")
 }
 
+// formForwarder is a custom binder that leaves the form to Bind().Form.
+type formForwarder struct{}
+
+func (formForwarder) Name() string               { return "forward" }
+func (formForwarder) MIMETypes() []string        { return nil }
+func (formForwarder) Parse(c Ctx, out any) error { return c.Bind().Form(out) }
+
 // A form past BodyLimit is answered with 413, as any other body is, whichever method the handler reads it with.
 func Test_Ctx_Form_PastBodyLimit(t *testing.T) {
 	t.Parallel()
@@ -2302,6 +2309,10 @@ func Test_Ctx_Form_PastBodyLimit(t *testing.T) {
 				require.Equal(t, StatusRequestEntityTooLarge, c.Response().StatusCode())
 				return err
 			},
+			"Bind().Custom": func(c Ctx) error { return c.Bind().Custom("forward", new(form)) },
+			"Bind().WithAutoHandling().Custom": func(c Ctx) error {
+				return c.Bind().WithAutoHandling().Custom("forward", new(form))
+			},
 			"MultipartForm": func(c Ctx) error { _, err := c.MultipartForm(); return err },
 			"FormFile":      func(c Ctx) error { _, err := c.FormFile("file"); return err },
 		} {
@@ -2311,9 +2322,12 @@ func Test_Ctx_Form_PastBodyLimit(t *testing.T) {
 			t.Run(name+"/"+reader, func(t *testing.T) {
 				t.Parallel()
 				app := New(Config{BodyLimit: limit, StreamRequestBody: tc.coding == ""})
+				app.RegisterCustomBinder(formForwarder{})
 				app.Post("/", func(c Ctx) error {
 					err := read(c)
 					require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+					var bindErr *BindError
+					require.NotErrorAs(t, err, &bindErr)
 					return err
 				})
 				req := httptest.NewRequest(MethodPost, "/", bytes.NewReader(tc.body))

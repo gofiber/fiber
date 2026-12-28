@@ -1365,10 +1365,7 @@ func (r *DefaultReq) MultipartForm() (*multipart.Form, error) {
 	}
 
 	form, err := bodystream.MultipartForm(&r.c.fasthttp.Request, r.c.app.config.BodyLimit)
-	if errors.Is(err, fasthttp.ErrBodyTooLarge) {
-		return nil, formTooLargeError{}
-	}
-	return form, err
+	return form, formError(err)
 }
 
 // OriginalURL contains the original request URL.

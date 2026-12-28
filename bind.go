@@ -249,8 +249,15 @@ func (b *Bind) returnErr(err error) error {
 
 // returnBindErr runs returnErr and, if the result is not a *Error, wraps it in *BindError.
 // Use for binding parse failures; use returnErr directly for Custom and validation errors.
+// A form past BodyLimit is a 413 in both modes.
 func (b *Bind) returnBindErr(err error, source string) error {
 	if retErr := b.returnErr(err); retErr != nil {
+		if errors.Is(err, formTooLargeError{}) {
+			if !b.shouldSkipErrHandling {
+				b.ctx.Status(StatusRequestEntityTooLarge)
+			}
+			return formTooLargeError{}
+		}
 		var fiberErr *Error
 		if errors.As(retErr, &fiberErr) && fiberErr != nil {
 			return fiberErr
@@ -502,22 +509,11 @@ func (b *Bind) form(out any) error { //nolint:revive // confusing-naming: the tw
 
 	defer releasePooledBinder(&binder.FormBinderPool, bind)
 
-	if err := b.returnFormErr(bind.Bind(&b.ctx.RequestCtx().Request, out)); err != nil {
+	if err := b.returnBindErr(formError(bind.Bind(&b.ctx.RequestCtx().Request, out)), BindSourceBody); err != nil {
 		return err
 	}
 
 	return b.validateStruct(out)
-}
-
-// returnFormErr is returnBindErr for the failure to read a form, which is a 413 past BodyLimit.
-func (b *Bind) returnFormErr(err error) error {
-	if !errors.Is(err, fasthttp.ErrBodyTooLarge) {
-		return b.returnBindErr(err, BindSourceBody)
-	}
-	if !b.shouldSkipErrHandling {
-		b.ctx.Status(StatusRequestEntityTooLarge)
-	}
-	return formTooLargeError{}
 }
 
 // URI binds the route parameters into the struct, map[string]string and map[string][]string.
@@ -762,7 +758,7 @@ func (b *Bind) hasBodySource() (bool, error) {
 		if b.decodesRequestBody(bindMediaType(&req.Header)) {
 			return false, b.returnBodyErr(err)
 		}
-		return false, b.returnFormErr(err)
+		return false, b.returnBindErr(formError(err), BindSourceBody)
 	}
 	return len(req.Body()) > 0, nil
 }

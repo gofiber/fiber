@@ -67,6 +67,14 @@ func (formTooLargeError) Unwrap() []error {
 	return []error{ErrRequestEntityTooLarge, fasthttp.ErrBodyTooLarge}
 }
 
+// formError returns err, the failure to read a form, or a formTooLargeError if the form is past BodyLimit.
+func formError(err error) error {
+	if errors.Is(err, fasthttp.ErrBodyTooLarge) {
+		return formTooLargeError{}
+	}
+	return err
+}
+
 // Format errors
 var (
 	// ErrNoHandlers is returned when c.Format is called with no arguments.

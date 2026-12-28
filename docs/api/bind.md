@@ -1038,7 +1038,7 @@ app.Post("/custom", func(c fiber.Ctx) error {
 })
 ```
 
-`Custom` returns `fiber.ErrCustomBinderNotFound` when no binder is registered under `name`. With manual handling, an error returned by `Parse` comes back as a `*BindError` whose `Source` is the binder's name (when the binder is reached through `Body`, the `Source` is `BindSourceBody`). An error that is, or wraps, a `*fiber.Error` is the exception: that `*fiber.Error` comes back as it is, without a `*BindError` around it, and the error that wrapped it is dropped. Return `fiber.NewError(...)` from `Parse` to choose the status of the response. With `WithAutoHandling`, every error from `Parse`, a `*fiber.Error` included, comes back as a `*fiber.Error` with status `400` and the message `Bad request: ...`. The [struct validator](#validation) runs on `dest` after a successful `Parse`.
+`Custom` returns `fiber.ErrCustomBinderNotFound` when no binder is registered under `name`. With manual handling, an error returned by `Parse` comes back as a `*BindError` whose `Source` is the binder's name (when the binder is reached through `Body`, the `Source` is `BindSourceBody`). An error that is, or wraps, a `*fiber.Error` is the exception: that `*fiber.Error` comes back as it is, without a `*BindError` around it, and the error that wrapped it is dropped. Return `fiber.NewError(...)` from `Parse` to choose the status of the response. With `WithAutoHandling`, every error from `Parse`, a `*fiber.Error` included, comes back as a `*fiber.Error` with status `400` and the message `Bad request: ...`. A form past `BodyLimit` that `Parse` hands to [`c.Bind().Form()`](#form) fails as it does there, in both modes. The [struct validator](#validation) runs on `dest` after a successful `Parse`.
 
 ### MIMETypes and Body
 
