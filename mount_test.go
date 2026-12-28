@@ -1778,6 +1778,35 @@ func Test_App_Mount_StrictRouting_RootMiddleware(t *testing.T) {
 	}
 }
 
+func Test_App_Mount_RootWildcardKeepsTrailingSlash(t *testing.T) {
+	t.Parallel()
+	mounts := map[string]func(app, sub *App){
+		"mount":        func(app, sub *App) { app.Use("/", sub) },
+		"group mount":  func(app, sub *App) { app.Group("/").Use(sub) },
+		"nested mount": func(app, sub *App) { app.Use(New().Use(sub)) },
+		"domain mount": func(app, sub *App) { app.Domain("example.com").Use(sub) },
+	}
+	for name, mount := range mounts {
+		for _, pattern := range []string{"/*", "*"} {
+			t.Run(name+" "+pattern, func(t *testing.T) {
+				t.Parallel()
+				handler := func(c Ctx) error { return c.SendString(c.Params("*")) }
+				direct := New()
+				direct.Get(pattern, handler)
+				sub := New()
+				sub.Get(pattern, handler)
+				app := New()
+				mount(app, sub)
+
+				for target, want := range map[string]string{"/": "", "/docs": "docs", "/docs/": "docs/", "/docs/Guide/": "docs/Guide/"} {
+					apptest.ExpectBody(t, direct, target, StatusOK, want)
+					apptest.ExpectBody(t, app, target, StatusOK, want)
+				}
+			})
+		}
+	}
+}
+
 // Test_Mount_RegexHandlerMayCallTheParent checks that the RegexHandler of a mounted app runs outside the parent's
 // router lock when the parent expands the mount, so it may call GetRoutes or RegisterCustomConstraint on it.
 func Test_Mount_RegexHandlerMayCallTheParent(t *testing.T) {
