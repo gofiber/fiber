@@ -650,22 +650,20 @@ func Test_Redirect_WithInput_RepeatedField(t *testing.T) {
 
 	name := OldInputData{Key: "name", Value: "Doe, John"}
 	repeated := []OldInputData{name, {Key: "color", Value: "red"}, {Key: "color", Value: "blue"}}
-	joined := []OldInputData{name, {Key: "color", Value: "red,blue"}}
 
 	for _, tc := range []struct {
 		name  string
 		ctype string
 		query string
 		body  string
-		color string
-		want  []OldInputData
 		split bool
 	}{
-		{name: "query", query: pairs, want: repeated, color: "blue"},
-		{name: "form", ctype: MIMEApplicationForm, body: pairs, want: repeated, color: "blue"},
-		{name: "multipart form", ctype: writer.FormDataContentType(), body: body.String(), want: repeated, color: "blue"},
-		{name: "query with splitting", query: pairs, want: joined, color: "red,blue", split: true},
-		{name: "form with splitting", ctype: MIMEApplicationForm, body: pairs, want: joined, color: "red,blue", split: true},
+		{name: "query", query: pairs},
+		{name: "form", ctype: MIMEApplicationForm, body: pairs},
+		{name: "multipart form", ctype: writer.FormDataContentType(), body: body.String()},
+		{name: "query with splitting", query: pairs, split: true},
+		{name: "form with splitting", ctype: MIMEApplicationForm, body: pairs, split: true},
+		{name: "multipart form with splitting", ctype: writer.FormDataContentType(), body: body.String(), split: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -681,8 +679,8 @@ func Test_Redirect_WithInput_RepeatedField(t *testing.T) {
 			next := apptest.CtxAs[*DefaultCtx](t, app)
 			next.Request().Header.Set(HeaderCookie, c.GetRespHeader(HeaderSetCookie))
 			next.Redirect().parseAndClearFlashMessages()
-			require.ElementsMatch(t, tc.want, next.Redirect().OldInputs())
-			require.Equal(t, tc.color, next.Redirect().OldInput("color").Value)
+			require.ElementsMatch(t, repeated, next.Redirect().OldInputs())
+			require.Equal(t, "blue", next.Redirect().OldInput("color").Value)
 		})
 	}
 }

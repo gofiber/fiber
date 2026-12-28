@@ -243,19 +243,18 @@ func (r *Redirect) WithInput() *Redirect {
 	oldInput := acquireOldInput()
 	defer releaseOldInput(oldInput)
 
+	bind := r.c.Bind()
 	switch ctype {
 	case MIMEApplicationForm, MIMEMultipartForm:
-		_ = r.c.Bind().Form(oldInput) //nolint:errcheck // not needed
+		bind.report(BindSourceBody, MIMEApplicationForm, oldInput)
+		_ = bind.form(oldInput, false) //nolint:errcheck // not needed
 	default:
-		_ = r.c.Bind().Query(oldInput) //nolint:errcheck // not needed
+		bind.report(BindSourceQuery, "", oldInput)
+		_ = bind.query(oldInput, false) //nolint:errcheck // not needed
 	}
 
 	// Add old input data
-	splitting := r.c.app.config.EnableSplittingOnParsers
 	for k, values := range oldInput {
-		if splitting && len(values) > 1 {
-			values = []string{strings.Join(values, ",")}
-		}
 		for _, v := range values {
 			r.messages = append(r.messages, redirectionMsg{
 				key:        k,

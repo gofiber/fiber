@@ -427,8 +427,12 @@ func (b *Bind) Cookie(out any) error {
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) Query(out any) error {
 	b.report(BindSourceQuery, "", out)
+	return b.query(out, b.ctx.App().config.EnableSplittingOnParsers)
+}
+
+func (b *Bind) query(out any, splitting bool) error { //nolint:revive // confusing-naming: the twin of Query that WithInput calls
 	bind := binder.GetFromThePool[*binder.QueryBinding](&binder.QueryBinderPool)
-	bind.EnableSplitting = b.ctx.App().config.EnableSplittingOnParsers
+	bind.EnableSplitting = splitting
 
 	defer releasePooledBinder(&binder.QueryBinderPool, bind)
 
@@ -519,16 +523,16 @@ func (b *Bind) xml(out any) error { //nolint:revive // confusing-naming: the twi
 // Multipart file fields are supported using *multipart.FileHeader, []*multipart.FileHeader, or *[]*multipart.FileHeader.
 func (b *Bind) Form(out any) error {
 	b.report(BindSourceBody, MIMEApplicationForm, out)
-	return b.form(out)
+	return b.form(out, b.ctx.App().config.EnableSplittingOnParsers)
 }
 
-// form is Form without the report to the OnBind handlers, for Body, which reports itself.
-func (b *Bind) form(out any) error { //nolint:revive // confusing-naming: the twin of Form that Body calls
+// form is Form without the report to the OnBind handlers, for Body and WithInput, which report themselves.
+func (b *Bind) form(out any, splitting bool) error { //nolint:revive // confusing-naming: the twin of Form that Body calls
 	// The Content-Type is deliberately not normalized here: FormBinding.Bind opens
 	// by doing it itself, so a fold here would be a second pass over the same
 	// header. Body still folds, because it must read the media type to dispatch.
 	bind := binder.GetFromThePool[*binder.FormBinding](&binder.FormBinderPool)
-	bind.EnableSplitting = b.ctx.App().config.EnableSplittingOnParsers
+	bind.EnableSplitting = splitting
 	bind.MaxBodySize = b.ctx.App().config.BodyLimit
 
 	defer releasePooledBinder(&binder.FormBinderPool, bind)
@@ -685,7 +689,7 @@ func (b *Bind) Body(out any) error {
 	case MIMEApplicationCBOR:
 		return b.cbor(out)
 	case MIMEApplicationForm, MIMEMultipartForm:
-		return b.form(out)
+		return b.form(out, b.ctx.App().config.EnableSplittingOnParsers)
 	}
 
 	// No suitable content type found

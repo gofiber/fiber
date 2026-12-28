@@ -274,7 +274,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 #### OldInputs
 
-Retrieve stored input data. See [WithInput](#withinput). A field submitted more than once, such as a group of checkboxes, has one entry per value, in the order they were sent. With [`EnableSplittingOnParsers`](./fiber.md#enablesplittingonparsers), its values are joined by commas in one entry.
+Retrieve stored input data. See [WithInput](#withinput). A field submitted more than once, such as a group of checkboxes, has one entry per value, in the order they were sent.
 
 ```go title="Signature"
 func (r *Redirect) OldInputs() []OldInputData
