@@ -2725,6 +2725,7 @@ func Test_CacheNotModifiedEndsAnEntryItChanges(t *testing.T) {
 		{name: "restricted, under no-cache", etag: `"a"`, cacheControl: "no-cache", reload: "no-cache", want: cacheMiss},
 		{name: "weak tag", etag: `W/"a"`, cacheControl: "max-age=1", reload: "max-age=0", want: cacheMiss},
 		{name: "another Expires", etag: `"a"`, cacheControl: lifetime, expires: "0", reload: "max-age=0", want: cacheMiss},
+		{name: "empty Expires", etag: `"a"`, cacheControl: lifetime, expires: " ", reload: "max-age=0", want: cacheMiss},
 		{name: "same fields", etag: `"a"`, cacheControl: lifetime, expires: expires, reload: "max-age=0", want: cacheHit},
 		{name: "no fields", etag: `"a"`, reload: "max-age=0", want: cacheHit},
 		{name: "another tag", etag: `"b"`, cacheControl: "no-cache", reload: "max-age=0", want: cacheHit},
@@ -2750,7 +2751,7 @@ func Test_CacheNotModifiedEndsAnEntryItChanges(t *testing.T) {
 						c.Set(fiber.HeaderCacheControl, tc.cacheControl)
 					}
 					if tc.expires != "" {
-						c.Set(fiber.HeaderExpires, tc.expires)
+						c.Set(fiber.HeaderExpires, strings.TrimSpace(tc.expires))
 					}
 					return c.SendStatus(fiber.StatusNotModified)
 				})

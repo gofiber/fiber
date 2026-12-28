@@ -279,9 +279,9 @@ func changesEntry(h *fasthttp.ResponseHeader, e *item) bool {
 		return false
 	}
 	cacheControl := joinedHeader(h, fiber.HeaderCacheControl, canonical)
-	expires := fieldname.First(h, fiber.HeaderExpires, canonical)
+	expires := fieldname.Lines(h, fiber.HeaderExpires, canonical) // an empty line is an expired date, not none
 	return (len(cacheControl) > 0 && !bytes.Equal(cacheControl, e.cacheControl)) ||
-		(len(expires) > 0 && !bytes.Equal(expires, e.expires))
+		(len(expires) > 0 && !bytes.Equal(expires[0], e.expires))
 }
 
 // storableFieldLines copies the lines of each field of h a stored entry can hold, by lower-cased name:

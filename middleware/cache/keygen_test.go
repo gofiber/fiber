@@ -125,6 +125,19 @@ func buildKeygenCtx(tb testing.TB, tc *keygenCase) (fiber.Ctx, *Config) {
 	return c, &cfg
 }
 
+// A field that describes the body is hashed when KeyCredentialHeaders names it, as it is among the key headers.
+func Test_defaultKeyGenerator_HashesCredentialsOfTheBody(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"Content-Encoding", "Content-Type", "Content-Language", "Content-Location"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, _ := buildKeygenCtx(t, &keygenCase{uri: "/", method: fiber.MethodQuery, body: "foo=bar", headers: map[string]string{name: "sekret"}})
+			cfg := configDefault(Config{KeyCredentialHeaders: []string{name}})
+			require.NotContains(t, defaultKeyGenerator(c, &cfg), "sekret")
+		})
+	}
+}
+
 func Benchmark_defaultKeyGenerator(b *testing.B) {
 	cases := []struct{ name, uri string }{
 		{"noquery", "/"},
