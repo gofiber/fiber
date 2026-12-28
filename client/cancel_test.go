@@ -1,10 +1,13 @@
 package client
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -229,6 +232,53 @@ func Test_RoundTripCancelable_ClosesTunnel(t *testing.T) {
 			require.Equal(t, tc.status, resp.StatusCode())
 			resp.Close()
 			apptest.Recv(t, closed, 2*time.Second, "the tunneled connection was not closed")
+		})
+	}
+}
+
+// Test_RoundTripCancelable_ClosesOnSurplus checks that a connection the server sent more than the response on is not
+// used again, as under fasthttp's transport: what is left would be read as the answer to the next request.
+func Test_RoundTripCancelable_ClosesOnSurplus(t *testing.T) {
+	t.Parallel()
+	const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	for name, tc := range map[string]struct {
+		surplus string
+		dials   int32
+	}{
+		"nothing":          {dials: 1},
+		"empty lines":      {surplus: "\r\n\r\n", dials: 1},
+		"another response": {surplus: reply, dials: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var dials atomic.Int32
+			client := New().SetDial(func(string) (net.Conn, error) {
+				dials.Add(1)
+				conn, server := net.Pipe()
+				t.Cleanup(func() { require.NoError(t, server.Close()) })
+				go func() {
+					requests := bufio.NewReader(server)
+					for {
+						if _, err := http.ReadRequest(requests); err != nil {
+							return
+						}
+						if _, err := io.WriteString(server, reply+tc.surplus); err != nil {
+							return
+						}
+					}
+				}()
+				return conn, nil
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			for range 2 {
+				resp, err := client.R().SetContext(ctx).Get("http://example.com/")
+				require.NoError(t, err)
+				require.Equal(t, "ok", resp.String())
+				resp.Close()
+			}
+			require.Equal(t, tc.dials, dials.Load())
 		})
 	}
 }

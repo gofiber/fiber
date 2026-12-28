@@ -364,6 +364,7 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// The amount of time allowed to read the full request including body.
 	// It is reset after the request handler has returned.
 	// The connection's read deadline is reset when the connection opens.
+	// A new connection that sends nothing until then is closed without a response.
 	//
 	// Default: unlimited
 	ReadTimeout time.Duration `json:"read_timeout"`
@@ -434,6 +435,7 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	DisableKeepalive bool `json:"disable_keepalive"`
 
 	// When set to true, causes the default date header to be excluded from the response.
+	// A Date that a handler sets is sent then; the default one replaces it otherwise.
 	//
 	// Default: false
 	DisableDefaultDate bool `json:"disable_default_date"`
@@ -2163,7 +2165,7 @@ func (s *refusedStream) Read(p []byte) (int, error) {
 			if s.to.AddTrailerBytes(key) != nil {
 				continue
 			}
-			for _, value := range s.from.PeekAll(string(key)) {
+			for _, value := range s.from.PeekAllTrailer(string(key)) {
 				s.to.AddBytesV(string(key), value)
 			}
 		}
@@ -2259,7 +2261,7 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	c.setSkipNonUseRoutes(true)
 	// A method GETOnly refuses is not replayed: a Use handler that ends the chain would carry it out.
 	methodRefused := app.getOnlyRefuses(fctx)
-	// The trailers are dropped as the request handlers drop them, or a header the chain sets is filed with them.
+	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names.
 	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
 		// What the chain leaves is no response for the URL. The mark stays until the reset, which waits
 		// for a flushed net/http handler that still reads the user values.

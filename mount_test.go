@@ -2123,8 +2123,8 @@ func Test_Mount_SharedAppStarts(t *testing.T) {
 	}
 }
 
-// Test_Mount_SharedAppMergesApart verifies that a route merged into the copy one app made of a shared
-// sub-app's route stays out of the copy of another. Three registrations leave their slice room for a fourth.
+// Test_Mount_SharedAppMergesApart verifies that a handler one app registers at the path of a shared sub-app's route
+// stays out of its copy of that route, and of the copy of another app.
 func Test_Mount_SharedAppMergesApart(t *testing.T) {
 	t.Parallel()
 	const host = "api.example.com"
@@ -2159,9 +2159,44 @@ func Test_Mount_SharedAppMergesApart(t *testing.T) {
 			apptest.Expect(t, one, apptest.Req(MethodGet, "/p", apptest.WithHost(host)), StatusForbidden)
 			apptest.Expect(t, two, apptest.Req(MethodGet, "/p", apptest.WithHost(host)), StatusOK)
 
-			inner := one.stack[one.methodInt(MethodGet)][0].InnerHandlers()
-			require.Len(t, inner, 4)
-			require.Equal(t, handlerPointer(guard), handlerPointer(inner[3]))
+			routes := one.stack[one.methodInt(MethodGet)]
+			require.Len(t, routes, 2)
+			require.Len(t, routes[0].InnerHandlers(), 3)
+			inner := routes[1].InnerHandlers()
+			require.Len(t, inner, 1)
+			require.Equal(t, handlerPointer(guard), handlerPointer(inner[0]))
+		})
+	}
+}
+
+// Test_App_Mount_ParentRouteAfterStart verifies that a route an app registers at the path of a mounted route runs as
+// its own, also after the start put the mounted routes in its stack: it was merged into the mounted one then.
+func Test_App_Mount_ParentRouteAfterStart(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		handler Handler
+		name    string
+		want    string
+	}{
+		{name: "MountPath", handler: func(c Ctx) error { return c.SendString(c.MountPath()) }},
+		// Not the settings of the app the mounted route is in, but of the one mounted last at the path.
+		{name: "ErrorHandler", want: "b", handler: domainTestBoom},
+		{name: "Views", want: "b", handler: func(c Ctx) error { return c.Render("page", nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, started := range []bool{false, true} {
+				app, a := New(), sharedPathApp("a")
+				a.Post("/x", func(c Ctx) error { return c.Next() })
+				app.Use("/api", a)
+				app.Use("/api", sharedPathApp("b"))
+				if started {
+					app.startupProcess()
+				}
+				app.Post("/api/x", tc.handler)
+				resp := apptest.Do(t, app, apptest.Req(MethodPost, "/api/x"))
+				require.Equal(t, tc.want, apptest.Body(t, resp), "started: %t", started)
+			}
 		})
 	}
 }
