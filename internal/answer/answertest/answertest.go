@@ -4,6 +4,7 @@ package answertest
 import (
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,6 +62,8 @@ func Run(t *testing.T, tc *Case) {
 			t.Parallel()
 			var retry atomic.Bool
 			release, found := make(chan struct{}), make(chan [2][]string, 1)
+			finish := sync.OnceFunc(func() { close(release) })
+			defer finish()
 			app := fiber.New()
 			app.Use(front, tc.New(), func(c fiber.Ctx) error {
 				_ = c.Next() //nolint:errcheck // the error of the timeout does not reach the middleware
@@ -81,7 +84,7 @@ func Run(t *testing.T, tc *Case) {
 			}, timeout.Config{Timeout: deadline, Next: func(fiber.Ctx) bool { return retry.Load() }}))
 
 			apptest.Expect(t, app, apptest.Req(method, "/", opts...), fiber.StatusServiceUnavailable)
-			close(release)
+			finish()
 			responses := apptest.Recv(t, found, wait)
 			retry.Store(true) // not before: the handler may start after its deadline
 			require.Equal(t, responses[0], responses[1], "the timed-out handler still owns the response")
@@ -92,6 +95,8 @@ func Run(t *testing.T, tc *Case) {
 	t.Run("timeout in front", func(t *testing.T) {
 		t.Parallel()
 		release, found := make(chan struct{}), make(chan [2][]string, 1)
+		finish := sync.OnceFunc(func() { close(release) })
+		defer finish()
 		mw := tc.New()
 		var left []string
 		app := fiber.New()
@@ -108,7 +113,7 @@ func Run(t *testing.T, tc *Case) {
 		})
 
 		apptest.Expect(t, app, apptest.Req(method, "/", opts...), fiber.StatusServiceUnavailable)
-		close(release)
+		finish()
 		responses := apptest.Recv(t, found, wait)
 		if tc.Changes == "" {
 			require.Equal(t, responses[0], responses[1])
