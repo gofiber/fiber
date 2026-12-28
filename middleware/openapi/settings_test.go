@@ -394,7 +394,10 @@ func Test_OpenAPI_DeprecationDatePasses(t *testing.T) {
 			break
 		}
 	}
-	require.Eventually(t, func() bool { return deprecated(app, "/soon") }, time.Until(soon)+30*time.Second, 50*time.Millisecond)
+	for !deprecated(app, "/soon") { // not require.Eventually, whose goroutine deprecated cannot fail the test from
+		require.Less(t, time.Since(soon), 30*time.Second)
+		time.Sleep(50 * time.Millisecond)
+	}
 	require.False(t, deprecated(app, "/later"))
 }
 
