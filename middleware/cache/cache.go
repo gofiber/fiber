@@ -1505,7 +1505,7 @@ func New(config ...Config) fiber.Handler {
 		// that delivers other than it declares is passed on unstored.
 		if c.Response().IsBodyStream() {
 			if length := c.Response().Header.ContentLength(); length < 0 || (cfg.MaxBytes > 0 && uint(length) > cfg.MaxBytes) ||
-				!sizedstream.Read(c.Response(), length) {
+				!sizedstream.Read(c.RequestCtx(), length) {
 				markUnreachable()
 				return nil
 			}

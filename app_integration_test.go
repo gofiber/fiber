@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
@@ -27,12 +30,15 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/csrf"
 	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/envvar"
+	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
+	"github.com/gofiber/fiber/v3/middleware/proxy"
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/session"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/valyala/fasthttp"
 )
 
@@ -963,4 +969,156 @@ func Test_Integration_Domain_ReusableSubApp(t *testing.T) {
 
 	integrationDomainBody(t, app, "api1.example.com", "/v1/status", "ok")
 	integrationDomainBody(t, app, "api2.example.com", "/v2/status", "ok")
+}
+
+// answeringClient answers every request a proxy sends through it with itself.
+type answeringClient string
+
+func (a answeringClient) DoDeadline(_ *fasthttp.Request, resp *fasthttp.Response, _ time.Time) error {
+	resp.SetBodyString(string(a))
+	return nil
+}
+
+func (answeringClient) PendingRequests() int { return 0 }
+
+// What a handler holds of a body stays its own until the request ends, also once another body took its place: no other
+// request may be given the buffer before. No server here keeps the buffers between requests, the adaptor's whatever the
+// config.
+func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
+	t.Parallel()
+	const replaced = "replaced"
+	bodyOf := func(c fiber.Ctx) string { return strings.Repeat(c.Get("X-Fill"), 200) } // no shorter one is compressed
+	respond := func(next fiber.Handler) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			if err := c.SendString(bodyOf(c)); err != nil {
+				return err
+			}
+			c.Locals("held", c.Response().Body())
+			return next(c)
+		}
+	}
+	replaceTwice := func(codings ...string) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.Request().ResetBody()
+			c.Request().SetBodyString(bodyOf(c))
+			for _, coding := range codings {
+				c.Request().Header.Set(fiber.HeaderContentEncoding, coding)
+			}
+			c.Locals("held", c.Body())
+			c.Request().SetBodyStream(strings.NewReader(replaced), -1)
+			return nil
+		}
+	}
+	for name, handlers := range map[string][]any{
+		"request": {func(c fiber.Ctx) error {
+			c.Locals("held", c.Request().Body())
+			c.Request().SetBodyStream(strings.NewReader(replaced), -1)
+			return nil
+		}},
+		"request replaced before":               {replaceTwice()},
+		"request replaced before, empty coding": {replaceTwice("")},
+		"request replaced before, identity":     {replaceTwice("identity")},
+		"response":                              {respond(func(c fiber.Ctx) error { return c.JSON(replaced) })},
+		"compress":                              {compress.New(), respond(func(fiber.Ctx) error { return nil })},
+		"etag":                                  {etag.New(), respond(func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(replaced), len(replaced)) })},
+		"proxy": {respond(fiber.Ctx.Next), proxy.Balancer(proxy.Config{
+			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(replaced)}},
+		})},
+	} {
+		for _, server := range []string{"ReduceMemoryUsage", "StreamRequestBody", "chunked StreamRequestBody", "adaptor"} {
+			t.Run(name+"/"+server, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{ReduceMemoryUsage: true, StreamRequestBody: strings.HasSuffix(server, "StreamRequestBody")})
+				request := func(fill string) *http.Request {
+					req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(strings.Repeat(fill, 200)))
+					req.Header.Set("X-Fill", fill)
+					req.Header.Set(fiber.HeaderAcceptEncoding, "gzip")
+					if strings.HasPrefix(server, "chunked") {
+						req.TransferEncoding = []string{"chunked"}
+					}
+					return req
+				}
+				app.Post("/", func(c fiber.Ctx) error {
+					err := c.Next()
+					if c.Get("X-Fill") != "a" {
+						return err
+					}
+					c.RequestCtx().VisitUserValuesAll(func(_, value any) {
+						if _, closes := value.(io.Closer); closes && !ctxcopy.Omits(value) {
+							err = fmt.Errorf("a copy of the request would give back %T as well", value)
+						}
+					})
+					for range 4 {
+						adaptor.FiberApp(app)(httptest.NewRecorder(), request("z"))
+					}
+					return errors.Join(err, c.SendString(string(fiber.Locals[[]byte](c, "held"))))
+				}, handlers...)
+				for range 20 { // under the race detector a pool drops some of the buffers it is given
+					if server != "adaptor" {
+						apptest.ExpectBody(t, app, request("a"), fiber.StatusOK, strings.Repeat("a", 200))
+						continue
+					}
+					w := httptest.NewRecorder()
+					adaptor.FiberApp(app)(w, request("a"))
+					require.Equal(t, strings.Repeat("a", 200), w.Body.String())
+				}
+			})
+		}
+	}
+}
+
+// A handler that timeout.New has given up on runs beside the middleware in front, which may read the Locals. Whatever
+// another middleware behind the timeout replaces the body with, before the deadline or after it, the two do not race.
+func Test_Integration_ReplacedBodyBehindTimeout(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 1000)
+	for name, handlers := range map[string][]any{
+		"compress": {compress.New(), func(c fiber.Ctx) error { return c.SendString(body) }},
+		"etag":     {etag.New(), func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(body), len(body)) }},
+		"proxy": {proxy.Balancer(proxy.Config{
+			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(body)}},
+		})},
+	} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/late=%t", name, late), func(t *testing.T) {
+				t.Parallel()
+				answered, done := make(chan struct{}), make(chan struct{})
+				app := fiber.New()
+				app.Use(func(c fiber.Ctx) error {
+					err := c.Next()
+					c.Locals("read")
+					return err
+				})
+				app.Get("/", timeout.New(func(c fiber.Ctx) error {
+					defer close(done)
+					if late {
+						// Slept, as a signal from in front would put the two in an order for the race detector.
+						<-c.Context().Done()
+						time.Sleep(20 * time.Millisecond)
+					}
+					err := c.Next()
+					<-answered
+					return err
+				}, timeout.Config{Timeout: 20 * time.Millisecond}), handlers...)
+				req := apptest.Req(http.MethodGet, "/", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
+				apptest.Expect(t, app, req, fiber.StatusServiceUnavailable)
+				close(answered)
+				apptest.Recv(t, done, 10*time.Second)
+			})
+		}
+	}
+}
+
+// The server has read the start of a streamed upload into the request's buffer, and the stream reads it from there. A
+// body that takes the place of the upload must not be written over what is still to be read.
+func Test_Integration_ReplacedUploadIsReadToItsEnd(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ReduceMemoryUsage: true, StreamRequestBody: true})
+	app.Post("/", func(c fiber.Ctx) error {
+		c.Request().SetBodyStream(io.MultiReader(strings.NewReader("in front of "), c.Request().BodyStream()), -1)
+		return c.Send(c.Request().Body())
+	})
+	upload := strings.Repeat("the upload ", 1000)
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(upload))
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "in front of "+upload)
 }
