@@ -137,7 +137,6 @@ type Ctx interface {
 	// Its Method field is resolved like c.Method() (including the raw-header
 	// fallback for unregistered methods) so Route and Method always agree.
 	// Never inlined: inlining it would push Route over the inlining budget.
-	//
 	routeFallback() *Route
 	// Endpoint returns the route that will handle this request, without advancing the
 	// handler chain, so global middleware can read its Path or Name before calling
@@ -646,6 +645,11 @@ type Ctx interface {
 	// failed, where getBody returns its text. It answers nothing.
 	rawBody() ([]byte, error)
 	getBody() []byte
+	// streamedBody returns a body that came as a stream, which buffer reads first if nobody has. Goroutines of a handler may
+	// ask for it at once. Any other body is spared the lock, as every app would pay for it.
+	streamedBody(buffer func(*DefaultReq) error) ([]byte, error)
+	// bufferBody reads a streamed body into memory, up to BodyLimit.
+	bufferBody() error
 	// bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.
 	bufferBodyStream() error
 	// Append the specified value to the HTTP response header field.

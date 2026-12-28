@@ -1206,6 +1206,33 @@ func Test_Ctx_Body_StreamedBodyLimit(t *testing.T) {
 	}
 }
 
+// Goroutines of a handler may read a streamed body at once, whatever has put it, or another one, into the request.
+func Test_Ctx_BodyRaw_StreamedBodyReadAtOnce(t *testing.T) {
+	t.Parallel()
+	for name, put := range map[string]func(c Ctx) error{
+		"by Bind":                      func(c Ctx) error { return c.Bind().Form(&struct{}{}) },
+		"by fasthttp":                  func(c Ctx) error { c.Request().SetBodyString("a=b"); return nil },
+		"by the goroutines themselves": func(Ctx) error { return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetContentType(MIMEApplicationForm)
+			fctx.Request.SetBodyStream(strings.NewReader("a=b"), 3)
+			c := apptest.CtxFor(t, New(), fctx)
+			require.NoError(t, put(c))
+
+			var wg sync.WaitGroup
+			var read [2]string
+			for i := range read {
+				wg.Go(func() { read[i] = string(c.BodyRaw()) })
+			}
+			wg.Wait()
+			require.Equal(t, [2]string{"a=b", "a=b"}, read)
+		})
+	}
+}
+
 // A streamed multipart body that failed to parse is left partly read, and no later reader takes the rest for the form or the body.
 func Test_Ctx_MultipartForm_StreamedFailureIsFinal(t *testing.T) {
 	t.Parallel()
@@ -11654,7 +11681,8 @@ func Test_Ctx_Body_With_Compression_TooManyCodings(t *testing.T) {
 	}
 }
 
-// Body and BodyRaw results alias the request body buffer, so decoding must not hand it back to the pool.
+// Body and BodyRaw results alias the request body, so decoding must leave it in place, and no result may alias the
+// request a chain is decoded on, which goes back to the pool.
 func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 	t.Parallel()
 	plain := []byte("john=doe")
@@ -11671,7 +11699,6 @@ func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 		{encoding: "gzip, gzip", sent: gzipLayers(t, plain, 2), want: plain},
 		{encoding: "unknown, gzip", sent: gzipLayers(t, plain, 1), want: []byte(ErrUnsupportedMediaType.Error())},
 	} {
-		// A bare RequestCtx does not keep its body buffer, like ReduceMemoryUsage or the adaptor.
 		c := app.AcquireCtx(&fasthttp.RequestCtx{})
 		c.Request().Header.Set(HeaderContentEncoding, tc.encoding)
 		c.Request().SetBody(tc.sent)

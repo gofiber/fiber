@@ -78,6 +78,9 @@ type DefaultCtx struct {
 	methodInt              int                          // HTTP method INT equivalent
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
 	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
+	isBodyStreamed         atomic.Bool                  // The body came as a stream, and nobody has asked for it since
+	bodyMutex              sync.Mutex                   // Held while a body that came as a stream is read, see DefaultReq.streamedBody
+	hadBodyStream          bool                         // The request came with its body as a stream
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
@@ -972,6 +975,27 @@ func pathNeedsNormalization(normalizedLen int, path string) bool {
 
 // Reset is a method to reset context fields by given request when to use server handlers.
 func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
+	// What c.Body() and c.Response().Body() return is the handler's until it is done. Where fasthttp keeps no buffers
+	// between requests, as with ReduceMemoryUsage or behind the adaptor, replacing a body would otherwise pool its buffer
+	// at once, for another request to write into. Both stay set after the handler, which can outlive the Ctx: whoever
+	// resets the request clears them to get the buffers back, as fasthttp's server does.
+	//
+	// Not yet for a streamed upload: the stream still reads from the buffer what the server had read ahead, so another
+	// body needs another buffer, and fasthttp leaves this one to the stream. keepBody sets it once that is over.
+	//
+	// Only written where it differs, so that goroutines that share one RequestCtx, as the parallel benchmarks of the router
+	// do, go on without waiting for each other.
+	streamed := fctx.Request.IsBodyStream()
+	if fctx.Request.KeepBodyBuffer == streamed {
+		fctx.Request.KeepBodyBuffer = !streamed
+	}
+	if !fctx.Response.KeepBodyBuffer {
+		fctx.Response.KeepBodyBuffer = true
+	}
+	c.hadBodyStream = streamed
+	if streamed {
+		c.isBodyStreamed.Store(true) // left on for a later request, it does no harm
+	}
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0

@@ -144,6 +144,7 @@ func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
 	if err := bodystream.Buffer(request, r.c.app.config.BodyLimit); err != nil {
 		return nil, err
 	}
+	keepBody(r.c)
 	last := len(encodings) - 1
 	body, err := r.decodeContentCoding(request, encodings[last])
 	if err != nil {
@@ -153,8 +154,7 @@ func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
 		return body, nil
 	}
 
-	// Replacing the request body would pool its buffer while Body and BodyRaw
-	// results still alias it (ReduceMemoryUsage, adaptor).
+	// On a request of its own, so that the handler's keeps the body it came with.
 	scratch := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(scratch)
 	for _, encoding := range slices.Backward(encodings[:last]) {
@@ -1892,26 +1892,53 @@ func (r *DefaultReq) IsFromUnixSocket() bool {
 // rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
 // failed, where getBody returns its text. It answers nothing.
 func (r *DefaultReq) rawBody() ([]byte, error) {
-	if r.c.fasthttp.Request.IsBodyStream() {
-		if err := bodystream.Buffer(&r.c.fasthttp.Request, r.c.app.config.BodyLimit); err != nil {
-			return nil, err
-		}
+	if r.c.hadBodyStream || r.c.fasthttp.Request.IsBodyStream() {
+		return r.streamedBody((*DefaultReq).bufferBody)
 	}
 	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
 }
 
 func (r *DefaultReq) getBody() []byte {
-	if r.c.fasthttp.Request.IsBodyStream() {
-		if err := r.bufferBodyStream(); err != nil {
+	if r.c.hadBodyStream || r.c.fasthttp.Request.IsBodyStream() {
+		body, err := r.streamedBody((*DefaultReq).bufferBodyStream)
+		if err != nil {
 			return []byte(err.Error())
 		}
+		return body
 	}
 	return r.c.app.GetBytes(r.c.fasthttp.Request.Body())
 }
 
+// streamedBody returns a body that came as a stream, which buffer reads first if nobody has. Goroutines of a handler may
+// ask for it at once. Any other body is spared the lock, as every app would pay for it.
+func (r *DefaultReq) streamedBody(buffer func(*DefaultReq) error) ([]byte, error) {
+	r.c.bodyMutex.Lock()
+	defer r.c.bodyMutex.Unlock()
+	if r.c.fasthttp.Request.IsBodyStream() {
+		if err := buffer(r); err != nil {
+			return nil, err
+		}
+	}
+	keepBody(r.c)
+	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
+}
+
+// bufferBody reads a streamed body into memory, up to BodyLimit.
+func (r *DefaultReq) bufferBody() error {
+	return bodystream.Buffer(&r.c.fasthttp.Request, r.c.app.config.BodyLimit)
+}
+
+// keepBody has the buffer of the request's body, which is no stream, or none anymore, stay with the request from now on,
+// see DefaultCtx.Reset. Goroutines of a handler may ask for the body at once, so only one of them sets the flag.
+func keepBody(c *DefaultCtx) {
+	if c.isBodyStreamed.Load() && c.isBodyStreamed.CompareAndSwap(true, false) {
+		c.fasthttp.Request.KeepBodyBuffer = true
+	}
+}
+
 // bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.
 func (r *DefaultReq) bufferBodyStream() error {
-	err := bodystream.Buffer(&r.c.fasthttp.Request, r.c.app.config.BodyLimit)
+	err := r.bufferBody()
 	if errors.Is(err, fasthttp.ErrBodyTooLarge) && !r.c.Written() {
 		_ = r.c.DefaultRes.SendStatus(StatusRequestEntityTooLarge) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check
 	}
