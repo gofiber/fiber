@@ -59,7 +59,7 @@ which trip up the patterns below:
   go install mvdan.cc/gofumpt@latest                       # code formatter
   go install github.com/tinylib/msgp@latest                # msgp codegen
   go install github.com/vburenin/ifacemaker@f30b6f9bdbed4b5c4804ec9ba4a04a999525c202  # interface impls
-  go install github.com/dkorunic/betteralign/cmd/betteralign@latest  # struct alignment
+  go install github.com/dkorunic/betteralign/cmd/betteralign@v0.16.3  # struct alignment
   go mod tidy                                              # clean up go.mod & go.sum
   ```
 
@@ -75,7 +75,9 @@ Use `make help` to list all available commands. Common targets include:
 - **test**: run the test suite with `gotestsum`.
 - **longtest**: run the test suite 15 times with shuffling enabled.
 - **tidy**: clean and tidy dependencies.
-- **betteralign**: optimize struct field alignment.
+- **betteralign**: optimize struct field alignment. To keep a deliberate field order, put
+  `//nolint:govet // <reason>` on the line above the type and `// betteralign:ignore - <reason>` on the line
+  of its opening brace, as `Route` in `router.go` does: both are read only at the start of a comment.
 - **generate**: run `go generate` after installing msgp and ifacemaker. On a pull request a maintainer
   can get the same result without a local toolchain by commenting `/generate`, which runs the target
   and pushes the regenerated files onto the branch.

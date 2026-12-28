@@ -57,9 +57,10 @@ tidy:
 	go mod tidy -v
 
 ## betteralign: 📐 Optimize alignment of fields in structs
+# Releases that support Go 1.27 also need it to build; +auto fetches that toolchain when GOVERSION is older.
 .PHONY: betteralign
 betteralign:
-	GOTOOLCHAIN=$(GOVERSION) go run github.com/dkorunic/betteralign/cmd/betteralign@v0.8.0 -test_files -generated_files -apply ./...
+	GOTOOLCHAIN=$(GOVERSION)+auto go run github.com/dkorunic/betteralign/cmd/betteralign@v0.16.3 -test_files -generated_files -apply ./...
 
 ## generate: ⚡️ Generate msgp && interface implementations
 .PHONY: generate

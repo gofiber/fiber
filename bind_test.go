@@ -2694,7 +2694,8 @@ func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
 	t.Run("embedded pointer to the first field of out", func(t *testing.T) {
 		t.Parallel()
 		type Fields struct{ X, Y string }
-		type Req struct { //nolint:govet // fieldalignment: Storage must come first to share the address of Req; betteralign:ignore
+		//nolint:govet // fieldalignment: Storage must come first to share the address of Req
+		type Req struct { // betteralign:ignore - see above
 			Storage Fields `json:"-" query:"-"`
 			*Fields
 		}
