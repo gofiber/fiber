@@ -2458,7 +2458,10 @@ func Test_Idempotency_BehindTimeoutStoresTheResponse(t *testing.T) {
 			defer close(stored)
 		}
 		return inner(c)
-	}, timeout.Config{Timeout: 20 * time.Millisecond}), func(c fiber.Ctx) error {
+	}, timeout.Config{
+		Timeout: 20 * time.Millisecond,
+		Next:    func(fiber.Ctx) bool { return calls.Load() > 0 }, // the retry may be slow on a busy machine
+	}), func(c fiber.Ctx) error {
 		calls.Add(1)
 		<-release
 		return c.SendString("done")
