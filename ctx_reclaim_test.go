@@ -217,6 +217,29 @@ func TestDefaultCtx_ScheduleReclaim_Concurrent(t *testing.T) {
 	ctxExpectReclaimed(t, c, "ctx must be reclaimed once both goroutines have finished")
 }
 
+// A second call can come as soon as the first has made the latch. Its reclaimer must not finish without the first.
+func TestDefaultCtx_ScheduleReclaim_DuringTheFirst(t *testing.T) {
+	t.Parallel()
+	app := New()
+	handlerDone := make(chan struct{})
+	close(handlerDone)
+	for range 1000 {
+		c, ok := app.AcquireCtx(&fasthttp.RequestCtx{}).(*DefaultCtx)
+		require.True(t, ok)
+		first := make(chan struct{})
+		go func() {
+			defer close(first)
+			c.ScheduleReclaim(handlerDone, nil)
+		}()
+		for c.reclaim.Load() == nil {
+			runtime.Gosched()
+		}
+		c.ScheduleReclaim(handlerDone, nil)
+		app.ReleaseCtx(c)
+		<-first
+	}
+}
+
 // TestDefaultCtx_ScheduleReclaim_Cancel verifies the cancel hook fires exactly
 // once when the handler goroutine finishes, and that a nil cancel does not block
 // reclamation.

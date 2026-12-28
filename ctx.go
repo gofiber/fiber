@@ -1184,22 +1184,7 @@ func (c *DefaultCtx) releaseAbandoned() {
 // This method calls Abandon internally, so callers do not need to call Abandon
 // separately. Calling Abandon before ScheduleReclaim is still safe (idempotent).
 func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context.CancelFunc) {
-	// Calls for one request share the latch, so the release signal reaches every
-	// reclaimer and only the last one to finish pools the ctx.
-	latch := c.reclaim.Load()
-	if latch == nil {
-		latch = &reclaimLatch{releasedCh: make(chan struct{}), timeouts: c.timeouts}
-		if latch.timeouts == nil {
-			latch.timeouts = new(wiretarget.TimeoutWatch) // no timeout.New was called when the request came in
-		}
-		if c.reclaim.CompareAndSwap(nil, latch) {
-			fctx, answer := c.fasthttp, c.fasthttp.LastTimeoutErrorResponse()
-			latch.timeouts.Hold(fctx, func(pool []func()) { closeTimedOut(fctx, answer, pool) })
-		} else {
-			latch = c.reclaim.Load()
-		}
-	}
-	latch.owners.Add(1)
+	latch := joinReclaim(c)
 	// Only once armed: a ForceRelease that sees the ctx abandoned must see the reclaim too.
 	c.Abandon()
 
@@ -1216,6 +1201,28 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 			})
 		}
 	}()
+}
+
+// joinReclaim adds a reclaimer to the latch that the calls for one request share, so the release signal reaches every
+// reclaimer and only the last one to finish pools the ctx. The first call makes the latch, and counts before another
+// one can find it: that one's reclaimer would finish without the first, whose hold is not there yet.
+func joinReclaim(c *DefaultCtx) *reclaimLatch {
+	for {
+		if latch := c.reclaim.Load(); latch != nil {
+			latch.owners.Add(1)
+			return latch
+		}
+		latch := &reclaimLatch{releasedCh: make(chan struct{}), timeouts: c.timeouts}
+		if latch.timeouts == nil {
+			latch.timeouts = new(wiretarget.TimeoutWatch) // no timeout.New was called when the request came in
+		}
+		latch.owners.Store(1)
+		if c.reclaim.CompareAndSwap(nil, latch) {
+			fctx, answer := c.fasthttp, c.fasthttp.LastTimeoutErrorResponse()
+			latch.timeouts.Hold(fctx, func(pool []func()) { closeTimedOut(fctx, answer, pool) })
+			return latch
+		}
+	}
 }
 
 // closeTimedOut closes what the request on fctx left open, whose timeout response is answer, and runs pool, which puts
