@@ -2087,6 +2087,8 @@ The new `RequireKey` option refuses a request the middleware applies to that car
 
 The new `ReplayHeader` option names a header, such as `Idempotent-Replayed`, that a replayed response carries with the value `true`, so a client can tell it from a first answer without a middleware of its own reading `IsFromCache`.
 
+With a list in `KeepResponseHeaders`, a replay now also carries the headers RFC 9110 requires with the stored body or status: `Content-Encoding`, `Content-Range`, `WWW-Authenticate`, `Proxy-Authenticate`, `Allow`, `Upgrade` and `Connection`. Before, a list that did not name `Content-Encoding` had a compressed body replayed without it, which the client could not decode.
+
 The new `MaxEntries` option bounds the default in-memory storage to that many responses, dropping the one stored longest ago to make room for another, so a client sending many new keys can no longer grow it without limit; a retry with a dropped key runs the handler again. It panics when set together with `Storage`, which bounds itself.
 
 ### Deprecation
