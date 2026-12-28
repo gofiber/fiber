@@ -252,6 +252,33 @@ func Test_EncryptCookie_Rejects_Swapped_Names(t *testing.T) {
 	require.ErrorContains(t, err, "failed to decrypt ciphertext")
 }
 
+// Flash messages and old input travel in a cookie Fiber reads before the handlers run, when it is still encrypted.
+func Test_Middleware_FlashMessages(t *testing.T) {
+	t.Parallel()
+	key := GenerateKey(32)
+	app := newApp(Config{Key: key}, func(c fiber.Ctx) error {
+		return c.JSON(fiber.Map{"messages": c.Redirect().Messages(), "input": c.Redirect().OldInputs()})
+	})
+	app.Post("/", func(c fiber.Ctx) error { return c.Redirect().With("status", "saved").WithInput().To("/") })
+
+	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/?name=tom"), fiber.StatusSeeOther)
+	require.Len(t, resp.Cookies(), 1)
+	encrypted := resp.Cookies()[0].Value
+	// The ErrorHandler runs after encryptcookie, so a message set there is sent like this.
+	plain, err := DecryptCookie(fiber.FlashCookieName, encrypted, key)
+	require.NoError(t, err)
+
+	h := app.Handler()
+	for name, cookie := range map[string]string{"encrypted": encrypted, "not encrypted": plain} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := serve(t, h, fiber.MethodGet, fiber.FlashCookieName, cookie)
+			require.JSONEq(t, `{"messages":[{"Key":"status","Value":"saved","Level":0}],"input":[{"Key":"name","Value":"tom"}]}`,
+				string(ctx.Response.Body()))
+		})
+	}
+}
+
 func Test_Encrypt_Cookie_Next(t *testing.T) {
 	t.Parallel()
 	app := newApp(Config{Key: GenerateKey(32), Next: func(_ fiber.Ctx) bool { return true }}, setTestCookie)
