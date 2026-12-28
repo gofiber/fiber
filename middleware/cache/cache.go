@@ -1404,16 +1404,14 @@ func New(config ...Config) fiber.Handler {
 		// (RFC 9111 Section 4.3.4). It is ended rather than updated: the next request stores the response anew.
 		if status == fiber.StatusNotModified && entryFound {
 			current, err := manager.get(reqCtx, key)
-			switch {
-			case err == nil:
+			if err == nil {
 				changed := changesEntry(&c.Response().Header, current)
 				manager.release(current)
 				if changed {
 					dropUnlessReplaced()
 				}
-			case !errors.Is(err, errCacheMiss):
-				log.Warnf("cache: failed to read cached response for key %q: %v", maskKey(key), err)
-			default: // gone already
+			} else if !errors.Is(err, errCacheMiss) {
+				log.Warnf("cache: failed to verify cached response for key %q: %v", maskKey(key), err)
 			}
 		}
 

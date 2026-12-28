@@ -2765,6 +2765,28 @@ func Test_CacheNotModifiedEndsAnEntryItChanges(t *testing.T) {
 	}
 }
 
+// A Storage that cannot read the entry a 304 is about does not fail the request.
+func Test_CacheNotModifiedWithAFailingStorage(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	app := fiber.New()
+	app.Use(New(Config{Storage: storage}))
+	app.Get("/", func(c fiber.Ctx) error {
+		if c.Get(fiber.HeaderIfNoneMatch) == "" {
+			return c.SendString("ok")
+		}
+		storage.SetErr(storagetest.OpGet, defaultKey("/"), errors.New("boom"))
+		c.Set(fiber.HeaderCacheControl, "no-cache")
+		return c.SendStatus(fiber.StatusNotModified)
+	})
+
+	cacheTestAExpect(t, app, "/", cacheMiss)
+	reload := cacheTestAGetCC("/", "max-age=0")
+	reload.Header.Set(fiber.HeaderIfNoneMatch, "*")
+	require.Equal(t, fiber.StatusNotModified, cacheTestAExpect(t, app, reload, cacheUnreachable).StatusCode)
+	require.True(t, storage.Holds(defaultKey("/")))
+}
+
 func Test_CacheStoreDoesNotAgeItsOwnResponse(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
