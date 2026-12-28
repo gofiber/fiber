@@ -214,7 +214,7 @@ func (h *carriedHeader) untouched(name string, values []string) bool {
 
 // declaredLength returns the length header declares for the body, or 0 if net/http would send it without one.
 func declaredLength(header http.Header) int {
-	if header.Get(fasthttp.HeaderTransferEncoding) != "" {
+	if te := header.Get(fasthttp.HeaderTransferEncoding); te != "" && te != "identity" {
 		return 0
 	}
 	n, err := strconv.Atoi(header.Get(fasthttp.HeaderContentLength))
