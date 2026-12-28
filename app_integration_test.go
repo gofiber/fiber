@@ -1091,22 +1091,30 @@ func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 			return next(c)
 		}
 	}
+	replaceTwice := func(codings ...string) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.Request().ResetBody()
+			c.Request().SetBodyString(bodyOf(c))
+			for _, coding := range codings {
+				c.Request().Header.Set(fiber.HeaderContentEncoding, coding)
+			}
+			c.Locals("held", c.Body())
+			c.Request().SetBodyStream(strings.NewReader(replaced), -1)
+			return nil
+		}
+	}
 	for name, handlers := range map[string][]any{
 		"request": {func(c fiber.Ctx) error {
 			c.Locals("held", c.Request().Body())
 			c.Request().SetBodyStream(strings.NewReader(replaced), -1)
 			return nil
 		}},
-		"request replaced before": {func(c fiber.Ctx) error {
-			c.Request().ResetBody()
-			c.Request().SetBodyString(bodyOf(c))
-			c.Locals("held", c.Body())
-			c.Request().SetBodyStream(strings.NewReader(replaced), -1)
-			return nil
-		}},
-		"response": {respond(func(c fiber.Ctx) error { return c.JSON(replaced) })},
-		"compress": {compress.New(), respond(func(fiber.Ctx) error { return nil })},
-		"etag":     {etag.New(), respond(func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(replaced), len(replaced)) })},
+		"request replaced before":               {replaceTwice()},
+		"request replaced before, empty coding": {replaceTwice("")},
+		"request replaced before, identity":     {replaceTwice("identity")},
+		"response":                              {respond(func(c fiber.Ctx) error { return c.JSON(replaced) })},
+		"compress":                              {compress.New(), respond(func(fiber.Ctx) error { return nil })},
+		"etag":                                  {etag.New(), respond(func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(replaced), len(replaced)) })},
 		"proxy": {respond(fiber.Ctx.Next), proxy.Balancer(proxy.Config{
 			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(replaced)}},
 		})},
