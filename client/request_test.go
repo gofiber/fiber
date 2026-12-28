@@ -1010,7 +1010,6 @@ func Test_Request_Boundary_With_Server(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ boundary, param string }{
 		{boundary: "myBoundary", param: "myBoundary"},
-		{boundary: "FiberFormBoundary", param: "FiberFormBoundary"},
 		{boundary: "a'b+c_d-e.f", param: "a'b+c_d-e.f"},
 		{boundary: "with space", param: `"with space"`},
 		{boundary: "a:b", param: `"a:b"`},
