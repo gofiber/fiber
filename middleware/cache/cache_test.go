@@ -2713,6 +2713,58 @@ func Test_CacheUpstreamAgeCountsTheResponseDelay(t *testing.T) {
 	require.NotEqual(t, cacheHit, apptest.Do(t, app, "/10").Header.Get("X-Cache"))
 }
 
+// A 304 for the entry found stands for its current header fields (RFC 9111 Section 4.3.4): one that caches the
+// response otherwise ends the entry, while one that repeats it, or is about another response, leaves it.
+func Test_CacheNotModifiedEndsAnEntryItChanges(t *testing.T) {
+	t.Parallel()
+	const lifetime, expires = "max-age=60", "Fri, 31 Dec 2100 00:00:00 GMT"
+	for _, tc := range []struct {
+		name, etag, cacheControl, expires, reload, want string
+	}{
+		{name: "restricted", etag: `"a"`, cacheControl: "no-cache", reload: "max-age=0", want: cacheMiss},
+		{name: "restricted, under no-cache", etag: `"a"`, cacheControl: "no-cache", reload: "no-cache", want: cacheMiss},
+		{name: "weak tag", etag: `W/"a"`, cacheControl: "max-age=1", reload: "max-age=0", want: cacheMiss},
+		{name: "another Expires", etag: `"a"`, cacheControl: lifetime, expires: "0", reload: "max-age=0", want: cacheMiss},
+		{name: "same fields", etag: `"a"`, cacheControl: lifetime, expires: expires, reload: "max-age=0", want: cacheHit},
+		{name: "no fields", etag: `"a"`, reload: "max-age=0", want: cacheHit},
+		{name: "another tag", etag: `"b"`, cacheControl: "no-cache", reload: "max-age=0", want: cacheHit},
+	} {
+		for _, external := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, external %t", tc.name, external), func(t *testing.T) {
+				t.Parallel()
+				cfg := Config{}
+				if external {
+					cfg.Storage = storagetest.New()
+				}
+				app := fiber.New()
+				app.Use(New(cfg))
+				app.Get("/", func(c fiber.Ctx) error {
+					if c.Get(fiber.HeaderIfNoneMatch) == "" {
+						c.Set(fiber.HeaderETag, `"a"`)
+						c.Set(fiber.HeaderCacheControl, lifetime)
+						c.Set(fiber.HeaderExpires, expires)
+						return c.SendString("ok")
+					}
+					c.Set(fiber.HeaderETag, tc.etag)
+					if tc.cacheControl != "" {
+						c.Set(fiber.HeaderCacheControl, tc.cacheControl)
+					}
+					if tc.expires != "" {
+						c.Set(fiber.HeaderExpires, tc.expires)
+					}
+					return c.SendStatus(fiber.StatusNotModified)
+				})
+
+				cacheTestAExpect(t, app, "/", cacheMiss)
+				reload := cacheTestAGetCC("/", tc.reload)
+				reload.Header.Set(fiber.HeaderIfNoneMatch, tc.etag)
+				require.Equal(t, fiber.StatusNotModified, cacheTestAExpect(t, app, reload, cacheUnreachable).StatusCode)
+				cacheTestAExpect(t, app, "/", tc.want)
+			})
+		}
+	}
+}
+
 func Test_CacheStoreDoesNotAgeItsOwnResponse(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

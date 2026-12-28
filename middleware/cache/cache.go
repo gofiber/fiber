@@ -1400,6 +1400,23 @@ func New(config ...Config) fiber.Handler {
 			refusals.forget(reqCtx, recordKey)
 		}
 
+		// A 304 for the entry found carries its current header fields, which the entry must not go on without
+		// (RFC 9111 Section 4.3.4). It is ended rather than updated: the next request stores the response anew.
+		if status == fiber.StatusNotModified && entryFound {
+			current, err := manager.get(reqCtx, key)
+			switch {
+			case err == nil:
+				changed := changesEntry(&c.Response().Header, current)
+				manager.release(current)
+				if changed {
+					dropUnlessReplaced()
+				}
+			case !errors.Is(err, errCacheMiss):
+				log.Warnf("cache: failed to read cached response for key %q: %v", maskKey(key), err)
+			default: // gone already
+			}
+		}
+
 		if _, cacheable := cacheableStatusCodes[status]; !cacheable && !refused {
 			markUnreachable()
 			return nil
