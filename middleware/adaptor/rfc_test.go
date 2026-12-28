@@ -1,6 +1,7 @@
 package adaptor
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -118,5 +119,36 @@ func Test_FiberApp_ClosesWhenConnectionListsClose(t *testing.T) {
 			require.Contains(t, string(answer), "X-Hop")
 			require.Contains(t, string(answer), "close")
 		})
+	}
+}
+
+// RFC 9110 Section 8.4: Content-Encoding lists every coding applied, on however many lines the handler set it, and
+// Section 7.6.1: Connection lists every field for the connection. fasthttp keeps the last line of either.
+func Test_HTTPHandler_KeepsEveryLineOfAList(t *testing.T) {
+	t.Parallel()
+	for _, front := range []string{"", "set"} { // the handler's header is fasthttpadaptor's own if nothing is set in front
+		for _, flush := range []bool{false, true} {
+			t.Run(fmt.Sprintf("front=%q flush=%t", front, flush), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Get("/", func(c fiber.Ctx) error {
+					if front != "" {
+						c.Set("X-Front", front)
+					}
+					return c.Next()
+				}, HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header()[fiber.HeaderContentEncoding] = []string{"gzip", "br"}
+					w.Header()[fiber.HeaderConnection] = []string{"X-One", "X-Two"}
+					_, _ = io.WriteString(w, "coded") //nolint:errcheck // the test reads what arrived
+					if flush {
+						_ = http.NewResponseController(w).Flush() //nolint:errcheck // as above
+					}
+				}))
+				resp := apptest.Do(t, app, "/")
+				require.Equal(t, "coded", apptest.Body(t, resp))
+				require.Equal(t, []string{"gzip, br"}, resp.Header.Values(fiber.HeaderContentEncoding))
+				require.Equal(t, []string{"X-One, X-Two"}, resp.Header.Values(fiber.HeaderConnection))
+			})
+		}
 	}
 }
