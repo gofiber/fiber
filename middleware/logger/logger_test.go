@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/bytebufferpool"
@@ -2019,6 +2020,47 @@ func Test_Logger_EscapesQuotesAndBackslashes(t *testing.T) {
 	var entry map[string]string
 	require.NoError(t, json.Unmarshal(logged.Bytes(), &entry))
 	require.Equal(t, map[string]string{"ua": ua, "referer": referer}, entry)
+}
+
+// JSONFormat and ECSFormat write JSON as RFC 8259 defines it, whatever the request holds.
+func Test_Logger_JSONFormatsWriteValidJSON(t *testing.T) {
+	t.Parallel()
+	proxied := fiber.Config{
+		ProxyHeader: fiber.HeaderXForwardedFor, TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
+	}
+	tests := []struct {
+		name string
+		want string
+		uri  string
+		ip   string
+		cfg  Config
+	}{
+		{name: "section 7 tab", ip: "a\tb", want: `"a\tb"`},
+		{name: "section 8.1 invalid UTF-8", uri: "/caf\xe9", want: "/caf\uFFFD"},
+		{name: "valid UTF-8", uri: "/café", want: "/café"},
+		{name: "section 10 colors", cfg: Config{ForceColors: true}, want: `:200,`},
+	}
+	for name, format := range map[string]string{"JSON": JSONFormat, "ECS": ECSFormat} {
+		for _, tc := range tests {
+			t.Run(name+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := tc.cfg
+				cfg.Format = format
+				app, logged := loggerTestApp(t, &cfg, proxied)
+				app.Get("/*", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf(fiber.HeaderXForwardedFor, tc.ip))
+				if tc.uri != "" {
+					req.URL.Opaque = tc.uri // written to the request line as is
+				}
+				apptest.Expect(t, app, req, fiber.StatusOK)
+				line := logged.String()
+				require.True(t, utf8.ValidString(line), "%q", line)
+				require.True(t, json.Valid([]byte(line)), "%q", line)
+				require.Contains(t, line, tc.want)
+			})
+		}
+	}
 }
 
 // A logger registered in several apps answers an error with the ErrorHandler of the app serving the request.
