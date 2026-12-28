@@ -80,6 +80,19 @@ func Test_Copies_LimitForOldestEntry(t *testing.T) {
 	require.Len(t, oldest.version.Load().body, size, "for the requests that wait for it")
 }
 
+// The copies of a file server that serves one request take no room, but the files it reads count with those of the others.
+func Test_Copies_Own(t *testing.T) {
+	t.Parallel()
+	c := newCopies(maxKept)
+	own := c.own()
+	own.keep(own.entry(key{path: "/page.html"}), &version{content: content{body: make([]byte, 100)}})
+	require.Len(t, own.entries, 1)
+	require.Empty(t, c.entries)
+	require.Zero(t, c.size)
+	own.reading.Add(100)
+	require.Equal(t, int64(100), c.reading.Load())
+}
+
 // The key holds a copy of the path it is given, which lies in a buffer that the next request writes to.
 func Test_Copies_KeyOwnsPath(t *testing.T) {
 	t.Parallel()

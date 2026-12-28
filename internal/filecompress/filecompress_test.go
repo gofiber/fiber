@@ -57,6 +57,12 @@ func testFS(tb testing.TB, root string) *fasthttp.FS {
 	}
 }
 
+// serveFrom makes files serve fsys instead of a directory on disk.
+func serveFrom(fsys fs.FS, files *fasthttp.FS) *fasthttp.FS {
+	files.FS, files.Root, files.AllowEmptyRoot = fsys, "", true
+	return files
+}
+
 // photo returns content of the given length that compression does not make smaller.
 func photo(length int) string {
 	content := make([]byte, length)
@@ -232,25 +238,33 @@ func Test_Handler_AsStored(t *testing.T) {
 // compressed for a later request.
 func Test_Handler_LimitsReading(t *testing.T) {
 	t.Parallel()
-	kept := newCopies(maxKept)
-	handler := newHandler(testFS(t, testRoot(t, map[string]string{"page.html": testPage})), kept)
-	request := func() string {
-		resp := serve(handler, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")
-		require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
-		encoding := string(resp.Header.ContentEncoding())
-		require.Equal(t, testPage, decoded(t, resp))
-		return encoding
-	}
+	for name, files := range map[string]*fasthttp.FS{
+		"disk":  testFS(t, testRoot(t, map[string]string{"page.html": testPage})),
+		"fs.FS": serveFrom(fstest.MapFS{"page.html": {Data: []byte(testPage)}}, testFS(t, "")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kept := newCopies(maxKept)
+			handler := newHandler(files, kept)
+			request := func() string {
+				resp := serve(handler, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")
+				require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
+				encoding := string(resp.Header.ContentEncoding())
+				require.Equal(t, testPage, decoded(t, resp))
+				return encoding
+			}
 
-	others := int64(maxKept - len(testPage) + 1)
-	kept.reading.Add(others)
-	require.Empty(t, request())
-	require.Equal(t, others, kept.reading.Load())
-	kept.reading.Add(-1)
-	require.Equal(t, "gzip", request())
-	require.Equal(t, others-1, kept.reading.Load())
-	kept.reading.Add(1)
-	require.Equal(t, "gzip", request(), "it takes no memory to see that the file is the same")
+			others := int64(maxKept - len(testPage) + 1)
+			kept.reading.Add(others)
+			require.Empty(t, request())
+			require.Equal(t, others, kept.reading.Load())
+			kept.reading.Add(-1)
+			require.Equal(t, "gzip", request())
+			require.Equal(t, others-1, kept.reading.Load())
+			kept.reading.Add(1)
+			require.Equal(t, "gzip", request(), "it takes no memory to see that the file is the same")
+		})
+	}
 }
 
 // A copy is made once for the content it is made of, also when the file server opens the file for every request or
@@ -474,12 +488,25 @@ func Test_Handler_SiblingOfOneApp(t *testing.T) {
 func Test_Handler_CompressesOnce(t *testing.T) {
 	t.Parallel()
 	const requests = 64
-	root := testRoot(t, map[string]string{"page.html": strings.Repeat(testPage, 50)})
-	for name, skipCache := range map[string]bool{"files opened for each request": true, "files kept open": false} {
-		t.Run(name, func(t *testing.T) {
+	page := strings.Repeat(testPage, 50)
+	root, embedded := testRoot(t, map[string]string{"page.html": page}), fstest.MapFS{"page.html": {Data: []byte(page)}}
+	for _, tc := range []struct {
+		fsys      fs.FS
+		name      string
+		skipCache bool
+	}{
+		{name: "files opened for each request", skipCache: true},
+		{name: "files kept open"},
+		{name: "files of an fs.FS opened for each request", fsys: embedded, skipCache: true},
+		{name: "files of an fs.FS kept open", fsys: embedded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			files := testFS(t, root)
-			files.SkipCache = skipCache
+			if tc.fsys != nil {
+				files = serveFrom(tc.fsys, files)
+			}
+			files.SkipCache = tc.skipCache
 			handler := newHandler(files, newCopies(maxKept))
 
 			responses := make([]*fasthttp.Response, requests)
@@ -529,6 +556,26 @@ func Test_Handler_Listing(t *testing.T) {
 			}
 		})
 	}
+}
+
+// listFS is an fs.FS that lists a directory itself, and not through the directory once it is open.
+type listFS struct{ fs.FS }
+
+func (f listFS) Open(name string) (fs.File, error) {
+	file, err := f.FS.Open(name)
+	return struct{ fs.File }{file}, err //nolint:wrapcheck // the error an fs.FS returns
+}
+
+func (f listFS) ReadDir(name string) ([]fs.DirEntry, error) { return fs.ReadDir(f.FS, name) } //nolint:wrapcheck // as above
+
+func Test_Handler_Listing_ReadDirFS(t *testing.T) {
+	t.Parallel()
+	files := &fasthttp.FS{
+		FS: listFS{fstest.MapFS{"docs/page.html": {Data: []byte(testPage)}}}, Compress: true, GenerateIndexPages: true,
+	}
+	resp := serve(newHandler(files, newCopies(maxKept)), fasthttp.MethodGet, "/docs/", testEncoding, "gzip")
+	require.Equal(t, "gzip", string(resp.Header.ContentEncoding()))
+	require.Contains(t, decoded(t, resp), ">page.html</a>")
 }
 
 // countingReader counts how often it is read.
@@ -914,9 +961,81 @@ func (r *recordingFS) Open(name string) (fs.File, error) {
 	return r.FS.Open(name) //nolint:wrapcheck // the error of the file system it stands for
 }
 
-// The files of a caller's fs.FS are compressed by fasthttp, which looks for a copy the app made under the suffixes the
-// app configured, and for none that a former version may have left. A name it looks for instead is no longer than those
-// were, so that no name gets too long for the file system that did not before.
+// bareFS opens files that have the methods of fs.File alone, and Seek if it is set.
+type bareFS struct {
+	fs.FS
+	seek bool
+}
+
+func (b bareFS) Open(name string) (fs.File, error) {
+	file, err := b.FS.Open(name)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the error of the file system it stands for
+	}
+	if seeker, ok := file.(io.Seeker); ok && b.seek {
+		return struct {
+			fs.File
+			io.Seeker
+		}{file, seeker}, nil
+	}
+	return struct{ fs.File }{file}, nil
+}
+
+// eofFS opens files whose ReadAt reports io.EOF along with the last bytes, as an io.ReaderAt may.
+type eofFS struct{ fs.FS }
+
+func (e eofFS) Open(name string) (fs.File, error) {
+	file, err := e.FS.Open(name)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // the error of the file system it stands for
+	}
+	return struct {
+		fs.File
+		io.ReaderAt
+		io.Seeker
+	}{file, eofReader(testPage), strings.NewReader(testPage)}, nil
+}
+
+type eofReader string
+
+func (r eofReader) ReadAt(p []byte, off int64) (int, error) {
+	n := copy(p, r[min(off, int64(len(r))):])
+	if off+int64(n) >= int64(len(r)) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// A caller's fs.FS is served like a directory on disk: the index of its root is compressed as well, and a listing. A file
+// of it is compressed without a ReadAt of its own, and goes out as it is stored if it cannot seek either.
+func Test_Handler_FSLikeDisk(t *testing.T) {
+	t.Parallel()
+	fsys := fstest.MapFS{"index.html": {Data: []byte(testPage)}, "docs/page.html": {Data: []byte(testPage)}}
+	for name, tc := range map[string]struct {
+		fsys                 fs.FS
+		path, encoding, want string
+	}{
+		"index of the root": {fsys: fsys, path: "/", encoding: "gzip", want: testPage},
+		"listing":           {fsys: fsys, path: "/docs/", encoding: "gzip", want: `class="file">page.html</a>`},
+		"no ReadAt":         {fsys: bareFS{FS: fsys, seek: true}, path: "/docs/page.html", encoding: "gzip", want: testPage},
+		"no Seek":           {fsys: bareFS{FS: fsys}, path: "/docs/page.html", want: testPage},
+		"io.EOF at the end": {fsys: eofFS{fsys}, path: "/docs/page.html", encoding: "gzip", want: testPage},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			files := serveFrom(tc.fsys, testFS(t, ""))
+			files.IndexNames, files.GenerateIndexPages = []string{"index.html"}, true
+			resp := serve(newHandler(files, newCopies(maxKept)), fasthttp.MethodGet, tc.path, testEncoding, "gzip")
+			require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
+			require.Equal(t, tc.encoding, string(resp.Header.ContentEncoding()))
+			require.Contains(t, decoded(t, resp), tc.want)
+		})
+	}
+}
+
+// For a file of a caller's fs.FS, a copy the app made is looked for under the suffixes the app configured, and none that a
+// former version may have left. No name that is looked for is longer than those were, so that none gets too long for the
+// file system that did not before.
 func Test_Handler_FS(t *testing.T) {
 	t.Parallel()
 	ready := fasthttp.AppendGzipBytes(nil, []byte("ready"))
@@ -925,10 +1044,9 @@ func Test_Handler_FS(t *testing.T) {
 		"page.html": {Data: []byte(testPage)}, "page.html.gz": {Data: ready},
 		"page.html.fiber.br": planted, "page.html.fasthttp.br": planted, "page.html.fiber.zst": planted,
 	}}
-	files := testFS(t, "")
-	files.FS, files.AllowEmptyRoot = fsys, true
+	files := serveFrom(fsys, testFS(t, ""))
 	files.CompressedFileSuffixes = map[string]string{"gzip": ".gz", "br": ".fiber.br", "zstd": ".fiber.zst"}
-	handler := Handler(files)
+	handler := Handler(files, true)
 
 	for encoding, want := range map[string]string{"gzip": "ready", "br": testPage, "zstd": testPage} {
 		resp := serve(handler, fasthttp.MethodGet, "/page.html", testEncoding, encoding)
@@ -948,7 +1066,7 @@ func Test_Handler_NoCompression(t *testing.T) {
 		"page.html": testPage, "page.html.fiber.gz": "left", "page.html.fasthttp.br": "left", "page.html.gz": "configured",
 	}))
 	files.Compress, files.GenerateIndexPages, files.CompressedFileSuffixes = false, true, map[string]string{"gzip": ".gz"}
-	handler := Handler(files)
+	handler := Handler(files, true)
 
 	resp := serve(handler, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")
 	require.Empty(t, resp.Header.ContentEncoding())
@@ -973,7 +1091,7 @@ func Benchmark_Handler(b *testing.B) {
 	} {
 		files := testFS(b, root)
 		files.SkipCache = bc.skipCache
-		handler := Handler(files)
+		handler := Handler(files, true)
 		b.Run(bc.name, func(b *testing.B) {
 			ctx := &fasthttp.RequestCtx{}
 			ctx.Init(&fasthttp.Request{}, nil, discardLogger{})

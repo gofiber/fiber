@@ -291,6 +291,7 @@ func abandonTimedOut(c Ctx) error {
 	// Nothing tells when the handler is done, so c is left to the garbage collector, as fasthttp leaves the RequestCtx.
 	c.Abandon()
 	answer.RunOf(c.RequestCtx()).GiveUp()
+	c.timeoutWatch().GiveUp(resp.StatusCode()) // there is none in a process without a timeout.New
 	return NewError(resp.StatusCode())
 }
 

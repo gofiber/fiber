@@ -30,6 +30,7 @@ package requesthold
 
 import (
 	"bufio"
+	"math"
 	"net"
 	"net/http"
 	"sync"
@@ -38,9 +39,44 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttpadaptor"
 )
+
+const (
+	// maxHeld is how much of a response body is held in memory until the handler returns. A larger one is streamed, as
+	// if the handler had flushed it there. Its length is not known then, which is what some middleware need to work on
+	// a stream, so it is a size few responses have.
+	maxHeld = 1 << 20
+	// maxHeldDeclared is maxHeld for a response whose length the handler declared, which the stream keeps.
+	maxHeldDeclared = 64 << 10
+)
+
+// Whole is how much of the response body a middleware needs in memory, to store it or to make a tag of it. A net/http
+// handler behind one that asked for it has no response of that size streamed.
+type Whole int64
+
+// Everything is the Whole of a middleware that needs a response of any size.
+var Everything Whole = math.MaxInt64
+
+type wholeKey struct{}
+
+// Ask asks for w of the response to ctx. The most that is asked for counts.
+func (w *Whole) Ask(ctx *fasthttp.RequestCtx) {
+	if wholeOf(ctx) < *w {
+		wiretarget.SetBeforeAnswer(ctx, wholeKey{}, w)
+	}
+}
+
+// wholeOf returns what was asked for of the response to ctx.
+func wholeOf(ctx *fasthttp.RequestCtx) Whole {
+	w, ok := ctx.UserValue(wholeKey{}).(*Whole)
+	if !ok {
+		return 0
+	}
+	return *w
+}
 
 type holdKey struct{}
 
@@ -155,6 +191,14 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		hc := handOver(ctx, r)
 		hc.writer.ResponseWriter = w
 		hc.writer.hold = hd
+		hc.writer.whole, hc.writer.unsized = int64(wholeOf(ctx)), maxHeld
+		if ctx.IsHead() {
+			// The stream ends where it starts, and a middleware that reads the body would send the length of that part.
+			hc.writer.whole = math.MaxInt64
+		}
+		if !ctx.Request.Header.IsHTTP11() {
+			hc.writer.unsized = math.MaxInt64 // the client reads no chunks
+		}
 		defer hc.Release()
 		hc.writer.carried.carry(&ctx.Response.Header)
 		defer func() {
@@ -215,6 +259,10 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			defer func() { hc.contain(recover()) }()
 		}
 		adapted(ctx)
+		if offered && ctx.Response.IsBodyStream() && hc.writer.carried.length > 0 {
+			// fasthttpadaptor leaves the length of a flushed response out, where net/http sends the one declared.
+			ctx.Response.Header.SetContentLength(hc.writer.carried.length)
+		}
 	}
 }
 
@@ -234,6 +282,9 @@ type watchedWriter struct {
 	hold     *hold          // the hold of the request, nil when there is none
 	carried  carriedHeader  // the header the Fiber handlers in front left on the response
 	answered sync.WaitGroup // done once the adaptor returned and bodiless is set if it has to be
+	written  atomic.Int64   // how much of the body the handler wrote
+	whole    int64          // how much of it a middleware in front needs at once, see Whole
+	unsized  int64          // how much of it is held without a declared length, maxHeld if the client reads chunks
 	hijacked atomic.Bool    // the handler took the connection over
 	ended    atomic.Bool    // the handler returned or panicked: the response is no longer its to flush
 	bodiless atomic.Bool    // the response was flushed and has no body: nothing the handler still writes is sent
@@ -264,14 +315,32 @@ func (w *watchedWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
-// Write writes as fasthttpadaptor's writer does, except to a response that went out without a body. The first one starts
-// the response.
+// Write writes as fasthttpadaptor's writer does, which holds the body in memory until the handler flushes or returns,
+// and flushes a body that outgrows maxHeld, or what a middleware in front needs. The first one starts the response. It
+// fails once a response without a body was flushed.
 func (w *watchedWriter) Write(p []byte) (int, error) {
 	if w.bodiless.Load() {
 		return 0, http.ErrBodyNotAllowed
 	}
 	w.carried.started(w.ResponseWriter.Header())
-	return w.ResponseWriter.Write(p) //nolint:wrapcheck // the adaptor's own
+	held := w.unsized
+	if w.carried.length > 0 {
+		held = maxHeldDeclared
+	}
+	held = max(held, w.whole)
+	size := int64(len(p))
+	before := w.written.Add(size) - size
+	if before > held || size <= held-before {
+		return w.ResponseWriter.Write(p) //nolint:wrapcheck // the adaptor's own
+	}
+	room := held - before // for the part of p that is still held; the rest is written to the stream
+	n, err := w.ResponseWriter.Write(p[:room])
+	if err != nil {
+		return n, err //nolint:wrapcheck // the adaptor's own
+	}
+	w.Flush()
+	rest, err := w.Write(p[room:])
+	return n + rest, err
 }
 
 // errorFlusher is how fasthttpadaptor's writer is flushed.

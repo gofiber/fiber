@@ -417,6 +417,8 @@ log.Fatal(app.Listener(ln))
 
 Server returns the underlying [fasthttp server](https://godoc.org/github.com/valyala/fasthttp#Server). Fiber wraps its `ConnState` and `HeaderReceived` callbacks when it starts serving, and keeps calling the ones you set, including ones set in an `OnListen` hook or in `BeforeServeFunc`. Set them before the server serves: a callback assigned while it is serving replaces Fiber's wrapper.
 
+Fiber reads request bodies itself, so that the memory a body takes grows with the data that has arrived and not with the length a client declares. For this it also turns on the server's own `StreamRequestBody` and wraps its `Handler` and `ExpectHandler` when it starts serving, and keeps calling yours; a handler finds the body in memory, held to [`BodyLimit`](#bodylimit) or to the `MaxRequestBodySize` your `HeaderReceived` returned. With [`StreamRequestBody`](#streamrequestbody) in the config, or set on the server before it starts, the body is left to the handler instead.
+
 ```go title="Signature"
 func (app *App) Server() *fasthttp.Server
 ```

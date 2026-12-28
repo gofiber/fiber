@@ -25,6 +25,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/addon/retry"
+	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/crosshost"
 	"github.com/gofiber/fiber/v3/internal/tlstest"
 	"github.com/gofiber/fiber/v3/log"
@@ -1902,30 +1903,24 @@ func Test_Client_MaxResponseBodySize(t *testing.T) {
 		return func(string) (net.Conn, error) { return ln.Dial() }
 	}
 
-	over := defaultMaxResponseBodySize + 1
-	for _, tc := range []struct{ name, response string }{
-		{name: "length", response: "HTTP/1.1 200 OK\r\nContent-Length: " + strconv.Itoa(over) + "\r\n\r\nok"},
-		{
-			name: "chunk size",
-			response: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
-				strconv.FormatInt(int64(over), 16) + "\r\nok",
-		},
-	} {
-		t.Run("a new client refuses a declared "+tc.name+" over the limit", func(t *testing.T) {
-			t.Parallel()
-			client := New().SetDial(answerWith(t, tc.response))
-			require.Equal(t, defaultMaxResponseBodySize, client.MaxResponseBodySize())
+	t.Run("a new client refuses a declared length over the limit", func(t *testing.T) {
+		t.Parallel()
+		over := strconv.Itoa(defaultMaxResponseBodySize + 1)
+		client := New().SetDial(answerWith(t, "HTTP/1.1 200 OK\r\nContent-Length: "+over+"\r\n\r\nok"))
+		require.Equal(t, defaultMaxResponseBodySize, client.MaxResponseBodySize())
 
-			_, err := client.Get("http://example.com/")
-			require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
-		})
-	}
+		_, err := client.Get("http://example.com/")
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	})
 
 	t.Run("the limit can be set and Reset restores it", func(t *testing.T) {
 		t.Parallel()
 		dial := answerWith(t, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
 
 		_, err := New().SetDial(dial).SetMaxResponseBodySize(4).Get("http://example.com/")
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+		chunked := answerWith(t, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+		_, err = New().SetDial(chunked).SetMaxResponseBodySize(4).Get("http://example.com/")
 		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
 
 		client := New().SetDial(dial).SetMaxResponseBodySize(5)
@@ -1955,6 +1950,27 @@ func Test_Client_MaxResponseBodySize(t *testing.T) {
 		require.Equal(t, 7, first.MaxResponseBodySize)
 		require.Equal(t, 7, second.MaxResponseBodySize)
 	})
+}
+
+// The buffer of a body grows with what has arrived, so a length the server only announces takes no memory. With a context
+// that can be canceled, the client makes the exchange itself.
+func Test_Client_ResponseBuffer_GrowsWithData(t *testing.T) {
+	t.Parallel()
+	for name, head := range map[string]string{
+		"length": "Content-Length: 4194304\r\n\r\n",
+		"chunk":  "Transfer-Encoding: chunked\r\n\r\n400000\r\n",
+	} {
+		for kind, config := range map[string]Config{"by fasthttp": {}, "with a context": {Ctx: t.Context()}} {
+			t.Run(name+" "+kind, func(t *testing.T) {
+				t.Parallel()
+				conn := apptest.NewSlowConn("HTTP/1.1 200 OK\r\n" + head + strings.Repeat("a", 20<<10))
+				client := New().SetDial(func(string) (net.Conn, error) { return conn, nil })
+				_, err := client.Post("http://example.com/", config)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				require.LessOrEqual(t, conn.MaxRead(), 64<<10)
+			})
+		}
+	}
 }
 
 func Test_Client_UnparsableCookieAttributesIgnored(t *testing.T) {

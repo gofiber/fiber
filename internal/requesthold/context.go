@@ -421,6 +421,7 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 			c.locals = append(c.locals, local{key: key, value: value})
 		}
 	})
+	ctx.SetUserValue(handedKey{}, true)
 
 	setContext(c, r) //nolint:contextcheck // the request gets a context of its own on purpose, see Context
 	for i, name := range c.names {
@@ -442,6 +443,16 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 		}
 	}
 	r.Pattern = c.pattern
+}
+
+// handedKey is the user value that marks a request whose user values the context of a net/http request holds.
+type handedKey struct{}
+
+// Handed reports whether the context of a net/http request holds the user values of the request on ctx. The handler can
+// keep it past the end of the request, so a value that went back to a pool then would be found in it once it belongs to
+// another request.
+func Handed(ctx *fasthttp.RequestCtx) bool {
+	return ctx.UserValue(handedKey{}) != nil
 }
 
 // setContext makes ctx the context of r in place. It is a frame of its own, gone before handTo goes on to set

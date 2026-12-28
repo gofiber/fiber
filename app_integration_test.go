@@ -740,6 +740,100 @@ func Test_Integration_App_ServerErrorHandler_WithCustomCtx(t *testing.T) {
 }
 
 // integrationDomainGet requests path from app as host, requires the status and returns the response.
+// A handler can call another on the request by itself, such as the one of a nested app, as docs/extra/faq.md does to serve
+// several hosts. If that one times out it goes on using the request, and the middleware in front learns of it as from a
+// timeout.New of its own app: the context is abandoned, and Next returns the status of the timeout response.
+func Test_Integration_TimeoutBehindAHandler(t *testing.T) {
+	t.Parallel()
+	const limit = 20 * time.Millisecond
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	nested := fiber.New()
+	nested.Get("/", timeout.New(func(fiber.Ctx) error { <-release; return nil }, timeout.Config{Timeout: limit}))
+	call := func(h fasthttp.RequestHandler) fiber.Handler {
+		return func(c fiber.Ctx) error { h(c.RequestCtx()); return nil }
+	}
+	next := func(c fiber.Ctx) error { return c.Next() }
+
+	type outcome struct {
+		err       error
+		abandoned bool
+	}
+	for name, tc := range map[string]struct {
+		register func(app *fiber.App, front fiber.Handler)
+		status   int
+		returned int // the status of the error that c.Next() returns, if it is not status
+	}{
+		"nested app": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
+			app.Use(front)
+			app.Use(call(nested.Handler()))
+		}},
+		"nested app on the same route": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
+			app.Use(front, call(nested.Handler()))
+		}},
+		"nested app and an error of the handler": {status: fiber.StatusServiceUnavailable, returned: fiber.StatusTeapot, register: func(app *fiber.App, front fiber.Handler) {
+			app.Use(front, func(c fiber.Ctx) error { nested.Handler()(c.RequestCtx()); return fiber.ErrTeapot })
+		}},
+		"nested app in a nested app": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
+			middle := fiber.New()
+			middle.Use(call(nested.Handler()))
+			app.Use(front, call(middle.Handler()))
+		}},
+		"nested app behind a timeout": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
+			app.Use(timeout.New(next, timeout.Config{Timeout: time.Hour}), front)
+			app.Use(call(nested.Handler()))
+		}},
+		"fasthttp handler of a nested app": {status: fiber.StatusRequestTimeout, register: func(app *fiber.App, front fiber.Handler) {
+			slow := fiber.New()
+			slow.Get("/", fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, limit, "slow"))
+			app.Use(front, call(slow.Handler()))
+		}},
+	} {
+		for kind, newApp := range map[string]func(config ...fiber.Config) *fiber.App{
+			"default": fiber.New,
+			"custom": func(config ...fiber.Config) *fiber.App {
+				return fiber.NewWithCustomCtx(newIntegrationCustomCtx, config...)
+			},
+		} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+				seen := make(chan outcome, 1)
+				app := newApp()
+				tc.register(app, func(c fiber.Ctx) error {
+					err := c.Next()
+					seen <- outcome{err: err, abandoned: c.IsAbandoned()}
+					return nil // as a middleware that answers the error would
+				})
+				apptest.Expect(t, app, "/", tc.status)
+				got := apptest.Recv(t, seen, 5*time.Second)
+				require.True(t, got.abandoned)
+				var fiberErr *fiber.Error
+				require.ErrorAs(t, got.err, &fiberErr)
+				require.Equal(t, cmp.Or(tc.returned, tc.status), fiberErr.Code)
+			})
+		}
+	}
+}
+
+// A fasthttp.TimeoutHandler around an app answers on a goroutine of its own while the app goes on, so the app does not ask
+// the RequestCtx whether a handler timed out: under -race, that is a race with the answer.
+func Test_Integration_AppBehindTimeoutHandler(t *testing.T) {
+	t.Parallel()
+	served := make(chan error, 1)
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		served <- err
+		return err
+	})
+	// Nothing the test does releases the handler: that would order the two for the race detector.
+	app.Get("/", func(fiber.Ctx) error { time.Sleep(200 * time.Millisecond); return nil })
+	app.Server().Handler = fasthttp.TimeoutHandler(app.Handler(), 10*time.Millisecond, "slow")
+
+	apptest.Expect(t, app, "/", fiber.StatusRequestTimeout)
+	require.NoError(t, apptest.Recv(t, served, 5*time.Second))
+}
+
 func integrationDomainGet(t *testing.T, app *fiber.App, host, path string, status int) *http.Response {
 	t.Helper()
 

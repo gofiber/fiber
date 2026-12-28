@@ -3,6 +3,7 @@ package requesthold
 import (
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ type carriedHeader struct {
 	resp    *fasthttp.ResponseHeader
 	own     http.Header  // the header of the handler, nil when nothing was set in front: it works on fasthttpadaptor's
 	lines   []headerLine // the lines set in front, as the handler was given them
+	length  int          // the length the handler declared as it started the response, 0 for none
 	start   sync.Once    // the handler started the response, see started
 	settled sync.Once    // used by what comes first: the first flush, a hijack, the return or the panic, see settle
 	interim atomic.Bool  // the handler sent an interim response and has not asked for its header since
@@ -92,13 +94,14 @@ func (h *carriedHeader) header(adapted http.Header) http.Header {
 	return h.own
 }
 
-// started records what the handler made of the fields set in front as it starts its response, which is when net/http
-// fixes the header. What it does to them later is ignored, but for the value of a trailer field.
+// started records the length the handler declares and what it made of the fields set in front as it starts its response,
+// which is when net/http fixes the header. What it does to them later is ignored, but for the value of a trailer field.
 func (h *carriedHeader) started(adapted http.Header) {
-	if h.own == nil {
-		return
-	}
 	h.start.Do(func() {
+		defer func() { h.length = declaredLength(adapted) }()
+		if h.own == nil {
+			return
+		}
 		// Cleared after an interim response and not asked for since: the lines are kept, see header. They are not put
 		// back into own, which a goroutine of the handler may be reading.
 		cleared := h.interim.Swap(false) && len(h.own) == 0
@@ -150,8 +153,9 @@ func (h *carriedHeader) settle(adapted http.Header, flusher errorFlusher) bool {
 	first := false
 	h.settled.Do(func() {
 		first = true
+		h.started(adapted)
 		if h.own != nil {
-			h.takeOff(adapted)
+			h.takeOff()
 			if flusher == nil {
 				h.pass(adapted) // not on a flush: the handler may be setting its trailers, which returned hands on
 			}
@@ -164,8 +168,7 @@ func (h *carriedHeader) settle(adapted http.Header, flusher errorFlusher) bool {
 }
 
 // takeOff is what settle does to the header of the response.
-func (h *carriedHeader) takeOff(adapted http.Header) {
-	h.started(adapted)
+func (h *carriedHeader) takeOff() {
 	detached := false
 	for _, line := range h.lines {
 		if line.kept {
@@ -207,6 +210,22 @@ func (h *carriedHeader) untouched(name string, values []string) bool {
 		n++
 	}
 	return n == len(values)
+}
+
+// declaredLength returns the length header declares for the body, or 0 if net/http would send it without one.
+func declaredLength(header http.Header) int {
+	length := header[fasthttp.HeaderContentLength]
+	if len(length) == 0 {
+		return 0 // most responses declare none, and Atoi would allocate an error for it
+	}
+	if te := header.Get(fasthttp.HeaderTransferEncoding); te != "" && te != "identity" {
+		return 0
+	}
+	n, err := strconv.Atoi(length[0])
+	if err != nil {
+		return 0
+	}
+	return max(n, 0)
 }
 
 // carried reports whether the handler is given the field name. The others keep to what fasthttpadaptor makes of

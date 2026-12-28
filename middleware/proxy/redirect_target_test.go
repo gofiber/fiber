@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -171,6 +172,13 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 		location string
 		fields   [][2]string
 	}
+	names := func(from, to int) string {
+		list := make([]string, 0, to-from)
+		for i := from; i < to; i++ {
+			list = append(list, "X-Field-"+strconv.Itoa(i))
+		}
+		return strings.Join(list, ", ")
+	}
 	cases := []struct {
 		hops         map[string]hop
 		name         string
@@ -186,7 +194,18 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 			"/final": {fields: [][2]string{{"Cache-Control", "public, max-age=60"}, {"Vary", "accept-encoding, authorization"}}},
 		}, cacheControl: "public, max-age=60, no-store, private", vary: "accept-encoding, authorization, Accept-Language"},
 		{name: "a Vary of *", status: fasthttp.StatusOK, hops: map[string]hop{
-			"/start": {location: "/final", fields: [][2]string{{"Vary", "*"}}},
+			"/start": {location: "/next", fields: [][2]string{{"Vary", "*"}}},
+			"/next":  {location: "/final", fields: [][2]string{{"Vary", "Accept-Language"}}},
+			"/final": {fields: [][2]string{{"Vary", "Accept"}}},
+		}, vary: "*"},
+		{name: "as many Vary names as are carried", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/next", fields: [][2]string{{"Vary", names(0, 40)}}},
+			"/next":  {location: "/final", fields: [][2]string{{"Vary", strings.ToLower(names(20, 64))}}},
+			"/final": {fields: [][2]string{{"Vary", "Accept"}}},
+		}, vary: "Accept, " + names(0, 40) + ", " + strings.ToLower(names(40, 64))},
+		{name: "more Vary names than are carried", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/next", fields: [][2]string{{"Vary", names(0, 40)}}},
+			"/next":  {location: "/final", fields: [][2]string{{"Vary", names(40, 65)}}},
 			"/final": {fields: [][2]string{{"Vary", "Accept"}}},
 		}, vary: "*"},
 		{name: "a redirect that goes back", status: fasthttp.StatusFound, hops: map[string]hop{

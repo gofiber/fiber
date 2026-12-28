@@ -198,3 +198,10 @@ func Test_CarriedHeader_FlushMeetsTrailers(t *testing.T) {
 	hc.writer.carried.returned(w.header)
 	require.Equal(t, http.Header{"X-Front": {"b"}, http.TrailerPrefix + "X-Sum": {"1"}}, w.header)
 }
+
+// Test_DeclaredLength_NoAllocations pins that a response which declares no length, as most do, costs nothing here. It runs
+// alone, as testing.AllocsPerRun requires.
+func Test_DeclaredLength_NoAllocations(t *testing.T) {
+	header := http.Header{"Content-Type": {"text/plain"}}
+	require.Zero(t, testing.AllocsPerRun(100, func() { declaredLength(header) }))
+}

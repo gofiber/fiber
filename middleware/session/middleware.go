@@ -17,6 +17,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/redact"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/middleware/logger"
 	"github.com/valyala/fasthttp"
 )
@@ -364,10 +365,11 @@ func acquireMiddleware() *Middleware {
 // returns the middleware to the pool too, unless something still refers to it.
 //
 // A middleware the request context holds is reset and marked released but not
-// pooled. A goroutine can keep that context, and with it the pointer, past the
-// end of the request; if the object were reused, the next request's session
-// would be reachable through the old context. Dropping it leaves the old
-// pointer pointing at a finished, empty middleware that nothing else uses.
+// pooled, and neither is one that the context of a net/http request holds. A
+// goroutine can keep such a context, and with it the pointer, past the end of the
+// request; if the object were reused, the next request's session would be
+// reachable through the old context. Dropping it leaves the old pointer pointing
+// at a finished, empty middleware that nothing else uses.
 //
 // So is one that other middleware still run inside, since they hold it as their
 // outer, and one whose request has code that outlives the handlers, see
@@ -403,7 +405,7 @@ func releaseMiddleware(m *Middleware) {
 		// with the middleware and the session of the request in hand: neither goes back
 		// to the pool, or that code could find the next request's in its place.
 		abandoned = c != nil && outlivesHandlers(c)
-		drop = m.is(lifeEscaped) || abandoned || m.links.Load() > 0
+		drop = m.is(lifeEscaped) || abandoned || m.links.Load() > 0 || (c != nil && requesthold.Handed(c.RequestCtx()))
 		if drop {
 			// First, so a lookup that races the release finds a middleware that is
 			// visibly gone instead of one that is half reset.
@@ -474,9 +476,10 @@ func outlivesHandlers(c fiber.Ctx) bool {
 // FromContext returns the Middleware from the Fiber context.
 // It accepts fiber.CustomCtx, fiber.Ctx, *fasthttp.RequestCtx, and context.Context.
 //
-// A context kept from c.Context() (with PassLocalsToContext enabled) stops
-// resolving when the request ends: FromContext returns nil for it afterwards,
-// never another request's session. A Ctx built of a fiber.CtxCopy gets nil too.
+// A context kept from c.Context() (with PassLocalsToContext enabled), or the one of
+// a net/http handler's request, stops resolving when the request ends: FromContext
+// returns nil for it afterwards, never another request's session. A Ctx built of a
+// fiber.CtxCopy gets nil too.
 //
 // When several session middleware are registered, FromContext returns the
 // innermost one, the last to run. Use Store.FromContext to reach the middleware

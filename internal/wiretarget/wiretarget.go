@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/ipv6host"
@@ -82,6 +83,89 @@ func SetBeforeAnswer(ctx *fasthttp.RequestCtx, key, value any) {
 
 // CtxCopyOmits keeps the answer out of a CtxCopy, whose own timeout.New answers for it.
 func (*TimeoutAnswer) CtxCopyOmits() bool { return true }
+
+type timeoutWatchKey struct{}
+
+// TimeoutWatch is how a Fiber context learns that a handler which one of its own called on the request, such as the one
+// of a nested app, was given up on after a timeout and may still use the request. Whoever gives a handler up tells the
+// contexts in front of it. LastTimeoutErrorResponse cannot be asked for that: a fasthttp.TimeoutHandler around the app
+// writes it on another goroutine.
+type TimeoutWatch struct {
+	front  *TimeoutWatch // of the context whose handler called the app of this one, or nil
+	status atomic.Int32  // of the timeout response, 0 while there is none
+	left   atomic.Bool   // the context is done with the request
+	shared atomic.Bool   // the watch is in front of another one
+}
+
+// CtxCopyOmits leaves the watch out of a copy of the request (see fiber.CopyCtx): the request does not wait for a
+// handler that runs on the copy.
+func (*TimeoutWatch) CtxCopyOmits() bool { return true }
+
+// usesTimeouts is set once timeout.New was called. Any other process is spared the watches.
+var usesTimeouts atomic.Bool
+
+// UseTimeouts has WatchTimeouts watch. timeout.New calls it.
+func UseTimeouts() { usesTimeouts.Store(true) }
+
+// WatchTimeouts returns a watch for a context that starts to serve ctx, or nil in a process without a timeout.New. It is
+// last, the one the context has kept of a request before (see Leave), if that is not nil.
+func WatchTimeouts(ctx *fasthttp.RequestCtx, last *TimeoutWatch) *TimeoutWatch {
+	if !usesTimeouts.Load() {
+		return nil
+	}
+	return startTimeoutWatch(ctx, last)
+}
+
+// startTimeoutWatch is WatchTimeouts in a process that uses timeouts, apart so that the check is inlined.
+func startTimeoutWatch(ctx *fasthttp.RequestCtx, w *TimeoutWatch) *TimeoutWatch {
+	front := TimeoutWatchOf(ctx)
+	for front != nil && (front == w || front.left.Load()) { // of a Reset before, or of an app the same handler called
+		front = front.front
+	}
+	if front != nil {
+		front.shared.Store(true)
+	}
+	if w == nil || w.shared.Load() || w.status.Load() != 0 {
+		w = new(TimeoutWatch)
+	}
+	w.front = front
+	ctx.SetUserValue(timeoutWatchKey{}, w)
+	return w
+}
+
+// TimeoutWatchOf returns the watch of the context that serves ctx, or nil. Ask before a handler runs: one that was given
+// up on may write the locals this reads.
+func TimeoutWatchOf(ctx *fasthttp.RequestCtx) *TimeoutWatch {
+	w, ok := ctx.UserValue(timeoutWatchKey{}).(*TimeoutWatch)
+	if !ok {
+		return nil
+	}
+	return w
+}
+
+// GiveUp tells the context of w and the ones in front of it that a handler behind them was given up on, and the status
+// of the timeout response.
+func (w *TimeoutWatch) GiveUp(status int) {
+	for ; w != nil; w = w.front {
+		w.status.Store(int32(status)) //nolint:gosec // an HTTP status
+	}
+}
+
+// Leave records that the context of w is done with ctx, so that a later one does not take it for one in front. It
+// reports whether the context may keep w for its next request, which most do and so allocate none: not if w is or was
+// part of a chain or a handler was given up on, as others may have it then. Of an abandoned context, whose request may
+// be over, ctx is nil.
+func (w *TimeoutWatch) Leave(ctx *fasthttp.RequestCtx) bool {
+	if ctx == nil || w.front != nil || w.shared.Load() || w.status.Load() != 0 {
+		w.left.Store(true)
+		return false
+	}
+	ctx.RemoveUserValue(timeoutWatchKey{})
+	return true
+}
+
+// Status returns the status of the timeout response of a handler that was given up on, or 0.
+func (w *TimeoutWatch) Status() int { return int(w.status.Load()) }
 
 type timeoutHeaderKey struct{}
 

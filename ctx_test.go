@@ -47,6 +47,7 @@ import (
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/shamaton/msgpack/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
@@ -11443,6 +11444,31 @@ func Test_Ctx_SendFile_StructAroundUncomparableFS(t *testing.T) {
 		apptest.ExpectBody(t, app, "/", StatusOK, "hello")
 	}
 	require.Empty(t, sendFileCache(app))
+}
+
+// Concurrent first requests for a file share the handler that one of them makes.
+func Test_Ctx_SendFile_FirstRequestsShareHandler(t *testing.T) {
+	t.Parallel()
+	files := fstest.MapFS{"hello.txt": &fstest.MapFile{Data: []byte("hello")}}
+	for range 50 {
+		app := New()
+		app.Get("/", func(c Ctx) error { return c.SendFile("hello.txt", SendFile{FS: files, Compress: true}) })
+		app.Handler()
+		start := make(chan struct{})
+		var requests sync.WaitGroup
+		for range 8 {
+			requests.Go(func() {
+				<-start
+				resp, err := app.Test(httptest.NewRequest(MethodGet, "/", http.NoBody))
+				if assert.NoError(t, err) {
+					assert.Equal(t, StatusOK, resp.StatusCode)
+				}
+			})
+		}
+		close(start)
+		requests.Wait()
+		require.Len(t, sendFileCache(app), 1)
+	}
 }
 
 func Test_Ctx_SendFile_FreshConfigPerCallDoesNotGrowHandlerCache(t *testing.T) {
