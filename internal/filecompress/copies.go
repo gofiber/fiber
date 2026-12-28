@@ -118,7 +118,7 @@ type room struct {
 	order   *list.List   // of the entries, the last one asked for in front
 	busy    atomic.Int64 // the length of the files that are in memory to be compressed, and of the copies that are sent
 	size    int
-	limit   int // of size, and of busy as well
+	limit   int // of size, and of busy for one more file to be compressed: a copy that is kept can always be sent
 	mu      sync.Mutex
 }
 
