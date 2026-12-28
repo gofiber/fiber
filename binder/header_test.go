@@ -60,6 +60,14 @@ type SelfScope struct {
 	Tenant
 }
 
+// RingScope and RingLink embed pointers to each other.
+type RingScope struct {
+	*RingLink
+	Tenant
+}
+
+type RingLink struct{ *RingScope }
+
 // Test_HeaderBinder_Bind_Promoted pins, for the response header as well, that a field promoted from an embedded struct binds from its own header, in any
 // case, and not from one named after the struct as well, which is no name of it for c.Get.
 func Test_HeaderBinder_Bind_Promoted(t *testing.T) {
@@ -81,6 +89,20 @@ func Test_HeaderBinder_Bind_Promoted(t *testing.T) {
 		Other Tenant `header:"Tenant" respHeader:"tenant"`
 		Tenant
 	}
+	type hidden struct {
+		Tenant `header:"-" respHeader:"-"`
+		Name   string `header:"X-Name" respHeader:"x-name"`
+	}
+	type pointer struct{ *Tenant }
+	type named struct{ Tenant Tenant }
+	type inCase struct {
+		First  Scope `header:"Owner" respHeader:"Owner"`
+		Second named `header:"owner" respHeader:"owner"` //nolint:tagliatelle // a name that differs in case only
+	}
+	type beside struct {
+		Tenant
+		Other named `header:"tenant" respHeader:"tenant"` //nolint:tagliatelle // as above
+	}
 	id := Tenant{ID: "a"}
 	for _, tc := range []struct {
 		want any
@@ -101,12 +123,23 @@ func Test_HeaderBinder_Bind_Promoted(t *testing.T) {
 		{name: "Tenant.X-Tenant-Id", want: &after{Other: id}},
 		{name: "SelfScope.X-Tenant-Id", want: &SelfScope{SelfScope: &SelfScope{Tenant: id}}},
 		{name: "SelfScope.Tenant.X-Tenant-Id", want: &SelfScope{}},
+		{name: "owner.Tenant.X-Tenant-Id", want: &inCase{Second: named{id}}},
+		{name: "Owner.Tenant.X-Tenant-Id", want: &inCase{}},
+		{name: "OWNER.Tenant.X-Tenant-Id", want: &inCase{}},
+		{name: "tenant.X-Tenant-Id", want: &beside{}},
+		{name: "Tenant.X-Tenant-Id", want: &hidden{}},
+		{name: "X-Tenant-Id", want: &pointer{&id}},
+		{name: "Tenant.X-Tenant-Id", want: &pointer{&Tenant{}}},
+		{name: "RingLink.X-Tenant-Id", want: &RingScope{}},
+		{name: "RingLink.RingScope.X-Tenant-Id", want: &RingScope{RingLink: &RingLink{&RingScope{Tenant: id}}}},
 		{name: "Tenant.x", want: &map[string]string{"Tenant.x": "a"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var resp fasthttp.Response
 			req := acquireRequest(t)
+			req.Header.DisableNormalizing()
+			resp.Header.DisableNormalizing()
 			req.Header.Set(tc.name, "a")
 			resp.Header.Set(tc.name, "a")
 			out := reflect.New(reflect.TypeOf(tc.want).Elem()).Interface()
