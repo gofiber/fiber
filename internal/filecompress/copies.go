@@ -47,11 +47,25 @@ type entry struct {
 	mu      sync.Mutex // held by the request that reads the file, which the others wait for
 }
 
-// body is a compressed copy. The rest is under the lock of room.
+// body is a compressed copy.
 type body struct {
 	data []byte
-	sent int  // the number of responses that send it
-	kept bool // by an entry
+	// uses is the number of responses that send it, and byEntry more while an entry keeps it. Only then does it change
+	// without the lock of room, by the responses: most send a copy that is kept, and all files share the lock.
+	uses atomic.Int64
+}
+
+// byEntry is more than there are ever responses.
+const byEntry = 1 << 32
+
+// addWhileKept adds n to the uses of b and returns them, unless no entry keeps it.
+func (b *body) addWhileKept(n int64) (uses int64, ok bool) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
+	for uses = b.uses.Load(); uses >= byEntry; uses = b.uses.Load() {
+		if b.uses.CompareAndSwap(uses, uses+n) {
+			return uses + n, true
+		}
+	}
+	return uses, false
 }
 
 // version is a file as it was when a request last looked at it. The date and the length are the ones that the file
@@ -150,18 +164,12 @@ func (r *room) keep(e *entry, v *version) {
 
 // count makes b the copy that e keeps, nil for none.
 func (r *room) count(e *entry, b *body) {
-	if old := e.body; old != nil {
-		old.kept = false
-		if old.sent == 0 {
-			r.size -= len(old.data)
-		}
+	if old := e.body; old != nil && old.uses.Add(-byEntry) == 0 {
+		r.size -= len(old.data)
 	}
 	e.body = b
-	if b != nil {
-		b.kept = true
-		if b.sent == 0 {
-			r.size += len(b.data)
-		}
+	if b != nil && b.uses.Add(byEntry) == byEntry {
+		r.size += len(b.data)
 	}
 }
 
@@ -171,7 +179,7 @@ func (r *room) fit() bool {
 	for at := r.order.Back(); at != nil && r.size > r.limit; {
 		last, ok := at.Value.(*entry)
 		at = at.Prev()
-		if ok && (last.body == nil || last.body.sent == 0) {
+		if ok && (last.body == nil || last.body.uses.Load() == byEntry) {
 			r.count(last, nil)
 			r.order.Remove(last.element)
 			delete(r.entries, last.key)
@@ -190,17 +198,20 @@ type sending struct {
 
 // send returns the body of a response that sends b, or nil if b was dropped and there is no room for it any more.
 func (r *room) send(b *body) *sending {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !b.kept && b.sent == 0 {
-		r.size += len(b.data)
-		if !r.fit() {
-			r.size -= len(b.data)
-			return nil
+	uses, ok := b.addWhileKept(1)
+	if !ok {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if b.uses.Load() == 0 {
+			r.size += len(b.data)
+			if !r.fit() {
+				r.size -= len(b.data)
+				return nil
+			}
 		}
+		uses = b.uses.Add(1)
 	}
-	b.sent++
-	if b.sent == 1 {
+	if uses%byEntry == 1 {
 		r.busy.Add(int64(len(b.data)))
 	}
 	s := &sending{room: r, body: b}
@@ -215,14 +226,16 @@ func (s *sending) Close() error {
 		return nil
 	}
 	s.body = nil
-	s.room.mu.Lock()
-	defer s.room.mu.Unlock()
-	b.sent--
-	if b.sent == 0 {
-		s.room.busy.Add(-int64(len(b.data)))
-		if !b.kept {
+	uses, ok := b.addWhileKept(-1)
+	if !ok {
+		s.room.mu.Lock()
+		defer s.room.mu.Unlock()
+		if uses = b.uses.Add(-1); uses == 0 {
 			s.room.size -= len(b.data)
 		}
+	}
+	if uses%byEntry == 0 {
+		s.room.busy.Add(-int64(len(b.data)))
 	}
 	return nil
 }

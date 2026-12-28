@@ -335,7 +335,7 @@ func Test_Handler_TimedOutSendsNoCopy(t *testing.T) {
 		require.Len(t, kept.entries, 1)
 		for _, e := range kept.entries {
 			require.NotNil(t, e.body)
-			require.Zero(t, e.body.sent)
+			require.Equal(t, int64(byEntry), e.body.uses.Load(), "sent")
 		}
 	}
 	resp := serve(handler, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")

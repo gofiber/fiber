@@ -5,10 +5,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gofiber/utils/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -110,20 +113,21 @@ func Test_Copies_LimitWhileSent(t *testing.T) {
 		require.LessOrEqual(t, kept.size, kept.limit)
 		return b
 	}
+	isKept := func(b *body) bool { return b.uses.Load() >= byEntry }
 	a := add("/a")
 	sendingA := kept.send(a)
 	add("/b")
 	c := add("/c")
 	require.Len(t, kept.entries, 2)
-	require.True(t, a.kept)
-	require.True(t, c.kept, "in place of /b")
+	require.True(t, isKept(a))
+	require.True(t, isKept(c), "in place of /b")
 
 	sendingC := kept.send(c)
 	d := add("/d")
-	require.False(t, d.kept)
+	require.False(t, isKept(d))
 	require.Nil(t, kept.send(d))
 	kept.keep(kept.entry(key{path: "/a"}), &version{}) // /a changed, and is not worth compressing now
-	require.False(t, a.kept)
+	require.False(t, isKept(a))
 	require.Nil(t, kept.send(d), "the former copy is still sent")
 	require.NoError(t, sendingA.Close())
 	sendingD := kept.send(d)
@@ -131,6 +135,42 @@ func Test_Copies_LimitWhileSent(t *testing.T) {
 	require.NoError(t, sendingC.Close())
 	require.NoError(t, sendingD.Close())
 	require.Zero(t, kept.busy.Load())
+}
+
+// Whatever requests do at once, only what is kept is counted in the end.
+func Test_Copies_Concurrent(t *testing.T) {
+	t.Parallel()
+	const size = 1000
+	kept := newCopies(3 * (entryCost + size + len("/0")))
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for n := range 2000 {
+				e := kept.entry(key{path: fmt.Sprintf("/%d", (i+n)%5)})
+				v := e.version.Load()
+				if v == nil || n%7 == 0 { // the file is new, or changed
+					v = &version{content: content{body: &body{data: make([]byte, size)}}}
+					kept.keep(e, v)
+				}
+				if s := kept.send(v.body); s != nil {
+					runtime.Gosched()
+					assert.NoError(t, s.Close())
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	require.Zero(t, kept.busy.Load())
+	counted := 0
+	for k, e := range kept.entries {
+		counted += entryCost + len(k.path)
+		if e.body != nil {
+			counted += size
+			require.Equal(t, int64(byEntry), e.body.uses.Load())
+		}
+	}
+	require.Equal(t, counted, kept.size)
 }
 
 // The key holds a copy of the path it is given, which lies in a buffer that the next request writes to.
