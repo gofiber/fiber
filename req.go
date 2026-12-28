@@ -1907,14 +1907,19 @@ func (r *DefaultReq) rawBody() ([]byte, error) {
 }
 
 func (r *DefaultReq) getBody() []byte {
-	if r.c.hadBodyStream {
-		r.c.bodyMutex.Lock()
-		defer r.c.bodyMutex.Unlock()
+	if r.c.hadBodyStream || r.c.fasthttp.Request.IsBodyStream() {
+		return streamedBody(r)
 	}
-	if r.c.fasthttp.Request.IsBodyStream() {
-		if err := r.bufferBodyStream(); err != nil {
-			return []byte(err.Error())
-		}
+	return r.c.app.GetBytes(r.c.fasthttp.Request.Body())
+}
+
+// streamedBody is getBody for a body that is a stream, or came as one. It is a function of its own because of the defer,
+// which would take as long in getBody as everything else there.
+func streamedBody(r *DefaultReq) []byte {
+	r.c.bodyMutex.Lock()
+	defer r.c.bodyMutex.Unlock()
+	if err := r.bufferBodyStream(); err != nil {
+		return []byte(err.Error())
 	}
 	keepBody(r.c)
 	return r.c.app.GetBytes(r.c.fasthttp.Request.Body())
