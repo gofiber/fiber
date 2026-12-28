@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -137,18 +138,20 @@ func Test_WatchedWriter_FlushMeetsPanic(t *testing.T) {
 // response has no body: what the handler writes next would be dropped without an error.
 func Test_WatchedWriter_FlushWaitsForTheAnswer(t *testing.T) {
 	t.Parallel()
-	hc, _ := steppedContext(&steppedWriter{ResponseWriter: httptest.NewRecorder(), flush: func() {}})
-	hc.writer.answered.Add(1)
-	wrote := make(chan error, 1)
-	go func() {
-		assert.NoError(t, hc.writer.FlushError())
-		_, err := hc.writer.Write([]byte("k"))
-		wrote <- err
-	}()
-	time.Sleep(50 * time.Millisecond)
-	hc.writer.bodiless.Store(true)
-	hc.writer.answered.Done()
-	require.ErrorIs(t, apptest.Recv(t, wrote, 10*time.Second, "the flush did not return"), http.ErrBodyNotAllowed)
+	synctest.Test(t, func(t *testing.T) {
+		hc, _ := steppedContext(&steppedWriter{ResponseWriter: httptest.NewRecorder(), flush: func() {}})
+		hc.writer.answered.Add(1)
+		var err error
+		go func() {
+			assert.NoError(t, hc.writer.FlushError())
+			_, err = hc.writer.Write([]byte("k"))
+		}()
+		synctest.Wait() // the flush is waiting, or the write is done if it does not
+		hc.writer.bodiless.Store(true)
+		hc.writer.answered.Done()
+		synctest.Wait()
+		require.ErrorIs(t, err, http.ErrBodyNotAllowed)
+	})
 }
 
 // Test_CarriedHeader_Owned pins that what the handler was given is its own: Add does not write into the next field, and
