@@ -352,8 +352,8 @@ func (r *DefaultRes) Attachment(filename ...string) {
 }
 
 func isAttachment(disposition []byte) bool {
-	const attachment = "attachment"
-	return len(disposition) >= len(attachment) && utils.EqualFold(disposition[:len(attachment)], []byte(attachment))
+	dispositionType, _, _ := bytes.Cut(disposition, []byte(";"))
+	return bytes.EqualFold(bytes.TrimSpace(dispositionType), []byte("attachment"))
 }
 
 // ClearCookie expires a specific cookie by key on the client side.
@@ -1685,7 +1685,8 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 
 	// Only a served file is an attachment; the header must not leak onto an error such as 416.
 	if cfg.Download && finalStatus >= StatusOK && finalStatus < StatusMultipleChoices &&
-		!isAttachment(response.Header.Peek(HeaderContentDisposition)) {
+		!isAttachment(fieldname.First(&response.Header, HeaderContentDisposition, false)) {
+		fieldname.DelOthers(&response.Header, HeaderContentDisposition)
 		r.Attachment()
 	}
 

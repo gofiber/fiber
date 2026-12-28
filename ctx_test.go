@@ -6843,16 +6843,29 @@ func Test_Ctx_SendFile(t *testing.T) {
 		for _, tc := range []struct{ name, earlier, want string }{
 			{name: "attachment", earlier: `attachment; filename="invoice-7.pdf"`, want: `attachment; filename="invoice-7.pdf"`},
 			{name: "upper case", earlier: `ATTACHMENT; filename="invoice-7.pdf"`, want: `ATTACHMENT; filename="invoice-7.pdf"`},
+			{name: "space before the parameters", earlier: `attachment ; filename="invoice-7.pdf"`, want: `attachment ; filename="invoice-7.pdf"`},
 			{name: "inline", earlier: `inline; filename="invoice-7.pdf"`, want: "attachment"},
+			{name: "longer type", earlier: `attachment-foo; filename="invoice-7.pdf"`, want: "attachment"},
 		} {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				c := apptest.Ctx(t, app)
-				c.Set(HeaderContentDisposition, tc.earlier)
+			for _, header := range []string{HeaderContentDisposition, "content-disposition"} {
+				t.Run(tc.name+" in "+header, func(t *testing.T) {
+					t.Parallel()
+					c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: header != HeaderContentDisposition}))
+					if header != HeaderContentDisposition {
+						c.Response().Header.DisableNormalizing()
+					}
+					c.Set(header, tc.earlier)
 
-				require.NoError(t, c.SendFile("ctx.go", SendFile{Download: true}))
-				require.Equal(t, tc.want, string(c.Response().Header.Peek(HeaderContentDisposition)))
-			})
+					require.NoError(t, c.SendFile("ctx.go", SendFile{Download: true}))
+					var got []string
+					for k, v := range c.Response().Header.All() {
+						if strings.EqualFold(string(k), HeaderContentDisposition) {
+							got = append(got, string(v))
+						}
+					}
+					require.Equal(t, []string{tc.want}, got)
+				})
+			}
 		}
 	})
 
