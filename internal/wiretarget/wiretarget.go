@@ -154,11 +154,23 @@ type timeoutWatchKey struct{}
 // of a nested app, was given up on after a timeout and may still use the request. Whoever gives a handler up tells the
 // contexts in front of it. LastTimeoutErrorResponse cannot be asked for that: a fasthttp.TimeoutHandler around the app
 // writes it on another goroutine.
+//
+// The first watch of a request, the one with none in front, also tells when nothing uses the request any more: once its
+// own context is done with it, whose handlers called all others, and so are the handlers that were given up on (see Hold).
 type TimeoutWatch struct {
-	front  *TimeoutWatch // of the context whose handler called the app of this one, or nil
-	status atomic.Int32  // of the timeout response, 0 while there is none
-	left   atomic.Bool   // the context is done with the request
-	shared atomic.Bool   // the watch is in front of another one
+	front  *TimeoutWatch              // of the context whose handler called the app of this one, or nil
+	end    atomic.Pointer[requestEnd] // of the first watch, once Hold was called
+	status atomic.Int32               // of the timeout response, 0 while there is none
+	left   atomic.Bool                // the context is done with the request
+	shared atomic.Bool                // the watch is in front of another one
+}
+
+// requestEnd waits until nothing uses a request any more.
+type requestEnd struct {
+	run   func(done []func())
+	done  []func() // under mu
+	mu    sync.Mutex
+	users atomic.Int32 // the first context, and each one that called Hold and not Done
 }
 
 // CtxCopyOmits leaves the watch out of a copy of the request (see fiber.CopyCtx): the request does not wait for a
@@ -221,11 +233,48 @@ func (w *TimeoutWatch) GiveUp(status int) {
 // be over, ctx is nil.
 func (w *TimeoutWatch) Leave(ctx *fasthttp.RequestCtx) bool {
 	if ctx == nil || w.front != nil || w.shared.Load() || w.status.Load() != 0 {
-		w.left.Store(true)
+		if end := w.end.Load(); !w.left.Swap(true) && end != nil && end.users.Add(-1) == 0 {
+			go end.run(end.done) // it may take its time, and the timeout response goes out next
+		}
 		return false
 	}
 	ctx.RemoveUserValue(timeoutWatchKey{})
 	return true
+}
+
+// Hold records that handlers of the context of w were given up on and still use the request, until Done is called. Once
+// nothing uses the request any more, run gets what the contexts gave Done: the one of the first Hold, for all of them.
+func (w *TimeoutWatch) Hold(run func(done []func())) {
+	first := w.first()
+	end := first.end.Load()
+	if end == nil {
+		end = &requestEnd{run: run}
+		end.users.Store(1) // the first context
+		if !first.end.CompareAndSwap(nil, end) {
+			end = first.end.Load()
+		}
+	}
+	end.users.Add(1)
+}
+
+// Done records that the context of w, which called Hold, is done with the request.
+func (w *TimeoutWatch) Done(done func()) {
+	end := w.first().end.Load()
+	end.mu.Lock()
+	end.done = append(end.done, done)
+	end.mu.Unlock()
+	w.Leave(nil)
+	if end.users.Add(-1) == 0 {
+		end.run(end.done)
+	}
+}
+
+// first returns the watch of the first context that served the request.
+func (w *TimeoutWatch) first() *TimeoutWatch {
+	for w.front != nil {
+		w = w.front
+	}
+	return w
 }
 
 // Status returns the status of the timeout response of a handler that was given up on, or 0.

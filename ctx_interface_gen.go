@@ -263,7 +263,8 @@ type Ctx interface {
 	// handler has released the context (signaled from ReleaseCtx/releaseDefaultCtx),
 	// which makes the reclamation race-free. If handlerDone never closes — a handler
 	// that never returns — the context is intentionally never reclaimed, because the
-	// handler still owns it.
+	// handler still owns it. A handler can call another app on its request: then both
+	// have to be true for the contexts of all these apps, which share the request.
 	//
 	// It may be called more than once per request, also concurrently, as nested
 	// timeout middlewares do: the context is then reclaimed once every handlerDone is
@@ -273,8 +274,8 @@ type Ctx interface {
 	// separately. Calling Abandon before ScheduleReclaim is still safe (idempotent).
 	ScheduleReclaim(handlerDone <-chan struct{}, cancel context.CancelFunc)
 	// signalReleased records that the request handler is done touching an abandoned,
-	// reclaim-armed context (event b). It is a no-op when reclamation was not armed
-	// and is safe to call multiple times.
+	// reclaim-armed context (event b). Without an armed reclamation it only tells the
+	// contexts that share the request with c. It is safe to call multiple times.
 	signalReleased()
 	renderExtensions(bind any)
 	// Bind You can bind body, cookie, headers etc. into the map, map slice, struct easily by using Binding method.

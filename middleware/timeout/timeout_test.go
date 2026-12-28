@@ -644,6 +644,65 @@ func Test_Timeout_ClosesWhatTheTimedOutRequestLeftOpen(t *testing.T) {
 	}
 }
 
+// An app that a handler calls on its request shares that request with the app in front, each with a context of its own.
+// What the request holds is closed once, when no handler of either app runs any more, and only then do the contexts of
+// the handlers that were given up on go back to their pools.
+func Test_Timeout_CalledApp_ClosesTheRequestOnce(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		front       time.Duration // the timeout of the app in front, 0 for none
+		calledFirst bool          // the handler of the called app is done before the one that called it
+	}{
+		"both time out, the called app is done last":   {front: 250 * time.Millisecond},
+		"both time out, the app in front is done last": {front: 250 * time.Millisecond, calledFirst: true},
+		"the called app times out and is done first":   {calledFirst: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var closed atomic.Int32
+			contexts := make(chan fiber.Ctx, 2)
+			front, inner := make(chan struct{}), make(chan struct{})
+			called := fiber.New()
+			called.Get("/", New(func(c fiber.Ctx) error { contexts <- c; <-inner; return nil }, Config{Timeout: 10 * time.Millisecond}))
+			returned, answered := make(chan struct{}), make(chan struct{})
+			app := fiber.New()
+			app.Get("/", New(func(c fiber.Ctx) error {
+				if tc.front > 0 {
+					contexts <- c
+				}
+				c.Locals("resource", closerFunc(func() { closed.Add(1) }))
+				called.Handler()(c.RequestCtx())
+				close(returned)
+				<-front
+				return nil
+			}, Config{Timeout: tc.front}))
+
+			fctx := new(fasthttp.RequestCtx)
+			fctx.Request.SetRequestURI("/")
+			go func() { defer close(answered); app.Handler()(fctx) }()
+			apptest.Recv(t, returned, 5*time.Second, "the called app did not time out")
+			if tc.front > 0 {
+				apptest.Recv(t, answered, 5*time.Second, "the app in front did not time out")
+			}
+
+			first, last := front, inner
+			if tc.calledFirst {
+				first, last = inner, front
+			}
+			close(first)
+			isClosed := func() bool { return closed.Load() > 0 }
+			require.Never(t, isClosed, 50*time.Millisecond, 5*time.Millisecond, "closed while a handler still runs on the request")
+			close(last)
+			for range len(contexts) {
+				c := <-contexts
+				require.Eventually(t, func() bool { return !c.IsAbandoned() }, time.Second, 5*time.Millisecond, "a context was not reclaimed")
+			}
+			require.Eventually(t, isClosed, time.Second, 5*time.Millisecond)
+			require.Never(t, func() bool { return closed.Load() > 1 }, 30*time.Millisecond, 5*time.Millisecond, "closed twice")
+		})
+	}
+}
+
 // A fasthttp route handler that gave up on the request with a timeout response of its own still runs on it, so a
 // timeout.New that times out before it answered neither answers over that response nor closes or resets the request
 // under it: whether the handler gave up first or while OnTimeout ran, and for an enclosing timeout.New too.

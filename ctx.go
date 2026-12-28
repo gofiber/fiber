@@ -1088,10 +1088,10 @@ func (c *DefaultCtx) release() {
 // the timeout middleware) and stays nil on the common request path, so requests
 // that are not abandoned pay no additional cost.
 type reclaimLatch struct {
-	releasedCh chan struct{}      // closed once the request handler has released the ctx (event b)
-	answer     *fasthttp.Response // the timeout response fasthttp held when the reclaim was armed
-	once       sync.Once          // guards the close-exactly-once of releasedCh
-	owners     atomic.Int32       // reclaimers still waiting; the last one releases the ctx
+	releasedCh chan struct{}            // closed once the request handler has released the ctx (event b)
+	timeouts   *wiretarget.TimeoutWatch // tells when nothing uses the request any more
+	once       sync.Once                // guards the close-exactly-once of releasedCh
+	owners     atomic.Int32             // reclaimers still waiting; the last one is done with the ctx
 }
 
 // Abandon marks this context as abandoned. An abandoned context will not be
@@ -1157,7 +1157,8 @@ func (c *DefaultCtx) releaseAbandoned() {
 // handler has released the context (signaled from ReleaseCtx/releaseDefaultCtx),
 // which makes the reclamation race-free. If handlerDone never closes — a handler
 // that never returns — the context is intentionally never reclaimed, because the
-// handler still owns it.
+// handler still owns it. A handler can call another app on its request: then both
+// have to be true for the contexts of all these apps, which share the request.
 //
 // It may be called more than once per request, also concurrently, as nested
 // timeout middlewares do: the context is then reclaimed once every handlerDone is
@@ -1170,8 +1171,14 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 	// reclaimer and only the last one to finish pools the ctx.
 	latch := c.reclaim.Load()
 	if latch == nil {
-		latch = &reclaimLatch{releasedCh: make(chan struct{}), answer: c.fasthttp.LastTimeoutErrorResponse()}
-		if !c.reclaim.CompareAndSwap(nil, latch) {
+		latch = &reclaimLatch{releasedCh: make(chan struct{}), timeouts: c.timeouts}
+		if latch.timeouts == nil {
+			latch.timeouts = new(wiretarget.TimeoutWatch) // no timeout.New was called when the request came in
+		}
+		if c.reclaim.CompareAndSwap(nil, latch) {
+			fctx, answer := c.fasthttp, c.fasthttp.LastTimeoutErrorResponse()
+			latch.timeouts.Hold(func(pool []func()) { closeTimedOut(fctx, answer, pool) })
+		} else {
 			latch = c.reclaim.Load()
 		}
 	}
@@ -1186,26 +1193,35 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 		}
 		<-latch.releasedCh
 		if latch.owners.Add(-1) == 0 {
-			fctx := c.fasthttp
-			if fctx != nil && fctx.LastTimeoutErrorResponse() != latch.answer {
-				// A fasthttp handler gave up on the request since and still runs on it: leave both to the GC.
-				return
-			}
-			// Before pooling: the Close of the body stream may still use the ctx, as an sse stream's OnDiscard does.
-			// A Close that blocks keeps the ctx out of the pool until it returns.
-			closeTimedOutResponse(fctx)
-			c.isAbandoned.Store(false)
-			c.releaseAbandoned()
-			// After pooling: a value's Close may wait for a goroutine the handler left behind.
-			closeTimedOutRequest(fctx)
+			latch.timeouts.Done(func() {
+				c.isAbandoned.Store(false)
+				c.releaseAbandoned()
+			})
 		}
 	}()
+}
+
+// closeTimedOut closes what the request on fctx left open, whose timeout response is answer, and runs pool, which puts
+// the contexts that were abandoned for it back into their pools. Nothing may use the request any more.
+func closeTimedOut(fctx *fasthttp.RequestCtx, answer *fasthttp.Response, pool []func()) {
+	if fctx.LastTimeoutErrorResponse() != answer {
+		// A fasthttp handler gave up on the request since and still runs on it: leave all of it to the GC.
+		return
+	}
+	// Before pooling: the Close of the body stream may still use a ctx, as an sse stream's OnDiscard does.
+	// A Close that blocks keeps the ctx out of the pool until it returns.
+	closeTimedOutResponse(fctx)
+	for _, release := range pool {
+		release()
+	}
+	// After pooling: a value's Close may wait for a goroutine the handler left behind.
+	closeTimedOutRequest(fctx)
 }
 
 // closeTimedOutResponse closes the body stream of a response fasthttp never sends, as it answered the request with
 // a timeout response, which the reset fasthttp never runs on such a request would close.
 func closeTimedOutResponse(fctx *fasthttp.RequestCtx) {
-	if fctx == nil || fctx.LastTimeoutErrorResponse() == nil {
+	if fctx.LastTimeoutErrorResponse() == nil {
 		return
 	}
 	_ = fctx.Response.CloseBodyStream() //nolint:errcheck // the response is never sent
@@ -1214,7 +1230,7 @@ func closeTimedOutResponse(fctx *fasthttp.RequestCtx) {
 // closeTimedOutRequest closes what else such a request left open, as that reset would: io.Closer user values and
 // multipart temp files.
 func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
-	if fctx == nil || fctx.LastTimeoutErrorResponse() == nil {
+	if fctx.LastTimeoutErrorResponse() == nil {
 		return
 	}
 	if isCopied(fctx) {
@@ -1229,8 +1245,8 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 }
 
 // signalReleased records that the request handler is done touching an abandoned,
-// reclaim-armed context (event b). It is a no-op when reclamation was not armed
-// and is safe to call multiple times.
+// reclaim-armed context (event b). Without an armed reclamation it only tells the
+// contexts that share the request with c. It is safe to call multiple times.
 func (c *DefaultCtx) signalReleased() {
 	if c.watched != nil {
 		c.watched.isReleased.Store(true)
@@ -1239,6 +1255,8 @@ func (c *DefaultCtx) signalReleased() {
 		latch.once.Do(func() {
 			close(latch.releasedCh)
 		})
+	} else if c.timeouts != nil {
+		c.timeouts.Leave(nil)
 	}
 }
 
