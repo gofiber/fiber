@@ -250,6 +250,20 @@ func Test_OpenAPI_LearnInAnyOrder(t *testing.T) {
 			case "word":
 				type code string
 				return c.JSON(code("a"))
+			case "embedded":
+				type Inner struct{ A int }
+				type outer struct{ Inner }
+				return c.JSON(fiber.Map{"outer": outer{}})
+			case "nested":
+				type Inner struct{ A int }
+				type outer struct{ Inner Inner }
+				return c.JSON(fiber.Map{"outer": outer{}})
+			case "names":
+				type table map[string]int
+				return c.JSON(fiber.Map{"table": table{}})
+			case "numbers":
+				type table map[int]int
+				return c.JSON(fiber.Map{"table": table{}})
 			case "v1":
 				type user struct{ One int }
 				return c.JSON(user{}, "application/vnd.acme.v1+json")
@@ -266,9 +280,13 @@ func Test_OpenAPI_LearnInAnyOrder(t *testing.T) {
 		}
 		return string(fetchSpecBody(t, app))
 	}
-	targets := []string{"/x", "/x?orders=1", "/x?kind=text", "/x?kind=one", "/x?kind=two", "/x?kind=both", "/x?kind=number", "/x?kind=word", "/x?kind=v1", "/x?kind=v2"}
+	targets := []string{"/x", "/x?orders=1"}
+	for _, kind := range []string{"text", "one", "two", "both", "number", "word", "embedded", "nested", "names", "numbers", "v1", "v2"} {
+		targets = append(targets, "/x?kind="+kind)
+	}
 	want := document(targets...)
 	require.Contains(t, want, "Optional here", "the later handler binds X-Tenant as tenantHeader does")
+	require.Contains(t, want, `"table":{"anyOf":[`, "the responses stay within the limits, so the order of their types shows")
 	for range targets {
 		targets = append(targets[1:], targets[0])
 		require.JSONEq(t, want, document(targets...), targets)

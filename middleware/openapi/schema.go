@@ -474,7 +474,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 			}
 		} else {
 			// An encoder always writes a field that is not omitempty, so it is required.
-			candidate.required = validateRequires(field) || (!tagInfo.omit && field.Type.Kind() != reflect.Pointer && !optional)
+			candidate.required = validateRequires(field) || (!tagInfo.omits() && field.Type.Kind() != reflect.Pointer && !optional)
 		}
 		return candidate, true
 	}
@@ -570,7 +570,7 @@ func structSchemaOf(t reflect.Type, visited map[reflect.Type]bool, reg *schemaRe
 						continue
 					}
 					// An array has the items of an embedded struct whatever its options, as null behind a nil pointer.
-					optional := ref.optional || (tagInfo.omit && !asArray) || field.Type.Kind() == reflect.Pointer
+					optional := ref.optional || (tagInfo.omits() && !asArray) || field.Type.Kind() == reflect.Pointer
 					// A type two embeds reach at one depth is expanded once, counted twice, so the next level does
 					// not grow with every diamond.
 					if k, ok := queued[embeddedType]; ok {
@@ -777,13 +777,17 @@ func propertyExample(prop map[string]any, reg *schemaRegistry) (any, bool) {
 }
 
 type jsonTagInfo struct {
-	name     string
-	itemName string // the element name of a list an xml tag wraps ("items>item")
-	omit     bool
-	skip     bool
-	asString bool
-	attr     bool // an xml attribute
+	name      string
+	itemName  string // the element name of a list an xml tag wraps ("items>item")
+	omitEmpty bool
+	omitZero  bool
+	skip      bool
+	asString  bool
+	attr      bool // an xml attribute
 }
+
+// omits reports whether an encoder can leave the field out.
+func (info *jsonTagInfo) omits() bool { return info.omitEmpty || info.omitZero }
 
 // fieldTag is the tag the decoder of key reads a field by. github.com/fxamacker/cbor takes the json tag of a field
 // without a cbor one.
@@ -832,8 +836,10 @@ func parseJSONTag(field *reflect.StructField, key string) jsonTagInfo {
 		var opt string
 		opt, opts, _ = utils.CutByte(opts, ',')
 		switch opt {
-		case tagOmitEmpty, "omitzero":
-			info.omit = true
+		case tagOmitEmpty:
+			info.omitEmpty = true
+		case "omitzero":
+			info.omitZero = true
 		case "string":
 			info.asString = key == tagJSON
 		case "attr":

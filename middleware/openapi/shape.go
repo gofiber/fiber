@@ -63,8 +63,22 @@ type shapeKey struct {
 }
 
 type shapeField struct {
-	shape *valueShape
-	path  []int // its index path, because it can be a field of an embedded struct
+	shape     *valueShape
+	path      []int // its index path, because it can be a field of an embedded struct
+	omitEmpty bool  // the options of its tag
+	omitZero  bool
+}
+
+// omitted reports whether the encoder leaves the field out if it has this value.
+func (f *shapeField) omitted(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Map, reflect.Slice:
+		return (f.omitEmpty && v.Len() == 0) || (f.omitZero && v.IsNil())
+	case reflect.Interface, reflect.Pointer:
+		return (f.omitEmpty || f.omitZero) && v.IsNil()
+	default:
+		return f.omitZero && v.IsZero() // a struct is never empty
+	}
 }
 
 // observer adds encoded values to shapes.
@@ -146,7 +160,7 @@ func (o observer) atStruct(shape *valueShape, v reflect.Value, depth int) *value
 	for i := range form.fields {
 		field := form.fields[i]
 		value, ok := fieldAt(v, field.path)
-		if !ok {
+		if !ok || field.omitted(value) {
 			continue
 		}
 		seen := o.at(field.shape, value, depth+1)
@@ -604,6 +618,7 @@ var (
 		reflect.TypeFor[encoding.BinaryMarshaler](), // CBOR
 		reflect.TypeFor[interface{ MarshalCBOR() ([]byte, error) }](),
 	}
+	zeroerType     = reflect.TypeFor[interface{ IsZero() bool }]()
 	untypedFormats = [...]string{tagJSON, tagCBOR, tagMsgPack}
 )
 
@@ -631,7 +646,8 @@ type structFormat struct {
 // untypedFields lists the fields of struct t that hold untyped data, including those of embedded structs. It leaves out
 // the fields that the document hides and those that the encoder of the format of tag does not read, for example because
 // another field takes their name. If the format is not known, it leaves out every field that at least one encoder does
-// not read.
+// not read. It also leaves out a field with omitzero whose type has an IsZero method, because only that method tells
+// whether the encoder has read the value.
 func untypedFields(t reflect.Type, tag string) []shapeField {
 	key := structFormat{typ: t, tag: tag}
 	if known, ok := untypedFieldsOf.Load(key); ok {
@@ -645,9 +661,12 @@ func untypedFields(t reflect.Type, tag string) []shapeField {
 	}
 	var fields []shapeField
 	for _, written := range writtenFields(t, formats[0]) {
-		if untyped(t.FieldByIndex(written.path).Type) && !pathHas(t, written.path, hiddenField) {
-			fields = append(fields, shapeField{path: written.path})
+		field := t.FieldByIndex(written.path)
+		info := parseJSONTag(&field, formats[0])
+		if !untyped(field.Type) || pathHas(t, written.path, hiddenField) || (info.omitZero && implementsMarshaler(field.Type, zeroerType)) {
+			continue
 		}
+		fields = append(fields, shapeField{path: written.path, omitEmpty: info.omitEmpty, omitZero: info.omitZero})
 	}
 	for _, format := range formats[1:] {
 		others := writtenFields(t, format)
@@ -842,7 +861,7 @@ type writtenField struct {
 // writtenFields returns the fields of struct t that the encoder of the format of tag writes. A field of an embedded
 // struct is one of them, unless another field takes its name.
 func writtenFields(t reflect.Type, tag string) []writtenField {
-	encoder := viewDecoder{tag: tag, name: func(field *reflect.StructField) viewName {
+	encoder := viewDecoder{tag: tag, writes: true, name: func(field *reflect.StructField) viewName {
 		info := parseJSONTag(field, tag)
 		if info.skip {
 			return viewName{}
