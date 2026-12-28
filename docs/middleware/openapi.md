@@ -1999,7 +1999,9 @@ on a prefix that covers its path, documents itself:
 - The middleware answers only `GET` and `HEAD`. The document is built on the
   first request, cached, and rebuilt when the route table changes.
 - The document and the UI page carry an `ETag` and `Cache-Control: no-cache`, so
-  clients revalidate and refetch only after a change.
+  clients revalidate and refetch only after a change. An `If-Match` that does not
+  name that `ETag` is answered with `412 Precondition Failed`
+  ([RFC 9110, Section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1)).
 - Generating the document while routes are being registered is safe.
 - `New` validates its config at startup and panics on:
   - an `OpenAPIVersion` that is not a 3.0.x, 3.1.x or 3.2.x release;
