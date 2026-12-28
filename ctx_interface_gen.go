@@ -97,6 +97,13 @@ type Ctx interface {
 	ClientHelloInfo() *tls.ClientHelloInfo
 	// Next executes the next method in the stack that matches the current route.
 	Next() error
+	// nextRoute runs the next route that matches the request, and reports whether there is one. Next has the same steps of
+	// its own, because it runs for every middleware.
+	nextRoute() (matched bool, err error)
+	// nextKeepingParams runs the next route for a c.route that has parameters. A route writes its parameters to c.values even
+	// if it turns out not to match, and so do the routes of other methods that are tried for a 405. If no route runs, c.route
+	// stays, so its parameters get their values back.
+	nextKeepingParams() error
 	// RestartRouting instead of going to the next handler. This may be useful after
 	// changing the request path. Note that handlers might be executed again.
 	RestartRouting() error
