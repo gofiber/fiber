@@ -17,6 +17,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/utils/v2"
+	"github.com/shamaton/msgpack/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -284,6 +285,26 @@ func Test_observe_OmittedFields(t *testing.T) {
 			require.Equal(t, tc.want, sketch(observe(nil, tc.value, tagJSON)))
 		})
 	}
+}
+
+// Test_observe_OmittedFields_MsgPack pins that omitempty leaves out only a zero value there, and omitzero nothing.
+func Test_observe_OmittedFields_MsgPack(t *testing.T) {
+	t.Parallel()
+	type omitting struct {
+		Zero  any         `msgpack:"zero,omitzero"`
+		Any   any         `msgpack:"any,omitempty"`
+		Unset *shapeUnset `msgpack:"unset,omitzero"`
+		Nil   fiber.Map   `msgpack:"nil,omitempty"`
+		Map   fiber.Map   `msgpack:"map,omitempty"`
+		Page  shapePage   `msgpack:"page,omitempty"`
+	}
+	value := omitting{Map: fiber.Map{}, Unset: &shapeUnset{Data: 1}}
+	body, err := msgpack.MarshalAsMap(value)
+	require.NoError(t, err)
+	var sent map[string]any
+	require.NoError(t, msgpack.Unmarshal(body, &sent))
+	require.ElementsMatch(t, []string{"zero", "unset", "map"}, slices.Collect(maps.Keys(sent)))
+	require.Equal(t, "omitting(Zero: null, Any: ?, Unset: shapeUnset(Data: int), Nil: ?, Map: {}, Page: ?)", sketch(observe(nil, value, tagMsgPack)))
 }
 
 // numberedMap has n keys that look like field names.

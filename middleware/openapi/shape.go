@@ -663,7 +663,12 @@ func untypedFields(t reflect.Type, tag string) []shapeField {
 	for _, written := range writtenFields(t, formats[0]) {
 		field := t.FieldByIndex(written.path)
 		info := parseJSONTag(&field, formats[0])
-		if !untyped(field.Type) || pathHas(t, written.path, hiddenField) || (info.omitZero && implementsMarshaler(field.Type, zeroerType)) {
+		asksIsZero := info.omitZero && implementsMarshaler(field.Type, zeroerType)
+		if tag == tagMsgPack {
+			// github.com/shamaton/msgpack has no omitzero, and its omitempty leaves out the zero value.
+			info.omitEmpty, info.omitZero, asksIsZero = false, info.omitEmpty, false
+		}
+		if !untyped(field.Type) || pathHas(t, written.path, hiddenField) || asksIsZero {
 			continue
 		}
 		fields = append(fields, shapeField{path: written.path, omitEmpty: info.omitEmpty, omitZero: info.omitZero})
