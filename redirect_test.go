@@ -676,13 +676,13 @@ func Test_Redirect_release_ZeroesMessages(t *testing.T) {
 	r := AcquireRedirect()
 	r.With("password", "hunter2")
 	r.With("token", "s3cr3t")
-	r.unread = "sealed"
+	r.seen = "sealed"
 	require.Len(t, r.messages, 2)
 
 	full := r.messages[:cap(r.messages)]
 	r.release()
 
-	require.Empty(t, r.unread)
+	require.Empty(t, r.seen)
 	for i := range full {
 		require.Equal(t, redirectionMsg{}, full[i], "index %d survived release", i)
 	}
@@ -1395,6 +1395,8 @@ func Test_Redirect_parseAndClearFlashMessages_UndecodablePayload(t *testing.T) {
 func Test_Redirect_FlashMessages_DecodedByMiddleware(t *testing.T) {
 	t.Parallel()
 	plain := strings.TrimPrefix(redirFlashCookie(t), FlashCookieName+"=")
+	// As long as plain, so that SetCookie rewrites the value in place.
+	sealed := "zz" + plain[2:]
 	tests := []struct {
 		read      func(r *Redirect) any
 		name      string
@@ -1440,7 +1442,7 @@ func Test_Redirect_FlashMessages_DecodedByMiddleware(t *testing.T) {
 			})
 			app.Get("/", func(c Ctx) error { return c.JSON(tc.read(c.Redirect())) })
 
-			resp := apptest.Do(t, app, apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderCookie, FlashCookieName+"=sealed")))
+			resp := apptest.Do(t, app, apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderCookie, FlashCookieName+"="+sealed)))
 			assertFlashCookieCleared(t, resp.Header.Get(HeaderSetCookie))
 			require.JSONEq(t, tc.want, apptest.Body(t, resp))
 		})

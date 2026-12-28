@@ -109,7 +109,7 @@ Place `encryptcookie` before middleware that reads or writes cookies. If you use
 
 Register it before the [cache](./cache.md) middleware as well. `encryptcookie` replaces the request's cookies with their decrypted values, so a response that varies on `Cookie` is stored only when the cache reads the cookies the handler does; behind the cache it is sent with `X-Cache: unreachable`.
 
-The [flash messages and old input](../api/redirect.md#flash-message) of a redirect travel in a cookie as well. Read them behind `encryptcookie`: before it has run, an encrypted cookie reads as empty.
+The [flash messages and old input](../api/redirect.md#flash-message) of a redirect travel in a cookie as well. Read them behind `encryptcookie`: before it has run, an encrypted cookie reads as empty. A message set outside `encryptcookie`, for example in the `ErrorHandler`, is sent unencrypted and dropped on the next request.
 
 The cookies of a response that does not come back through `encryptcookie` the usual way are encrypted too: the response a [recover](./recover.md) middleware in front sends after a panic, and the response `OnTimeout` of a [timeout](./timeout.md) middleware behind `encryptcookie` writes once the handler timed out.
 

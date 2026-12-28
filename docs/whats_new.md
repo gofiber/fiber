@@ -2112,7 +2112,7 @@ A new deprecation middleware marks routes as deprecated. It sends the `Deprecati
 - Custom encryptor and decryptor callbacks now receive the cookie name. The default AES-GCM helpers bind it as additional authenticated data (AAD) so ciphertext cannot be replayed under a different cookie.
 - Every `Set-Cookie` line of a response is encrypted, also when a name repeats or the line was written with `c.Add`, and only its value is replaced, so `Path`, `HttpOnly`, `Secure` and any other attribute are kept as written.
 - The cookies of the response a recover middleware in front sends after a panic, and of the response `OnTimeout` of a timeout middleware behind `encryptcookie` writes, are encrypted as well. Cookies set after it returned, by a recover `PanicHandler` or the app's `ErrorHandler`, are not.
-- Flash messages and old input of a redirect reach the handlers behind `encryptcookie`. They were lost, because Fiber read their cookie only before it was decrypted.
+- Flash messages and old input of a redirect reach the handlers behind `encryptcookie`. They were lost, because Fiber read their cookie only before it was decrypted. A flash cookie that was never encrypted is dropped, like any other cookie.
 - **Breaking change:** Custom encryptor/decryptor hooks now accept the cookie name as their first argument. Update overrides like:
 
   ```go
