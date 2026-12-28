@@ -936,40 +936,6 @@ func Test_Middleware_TimedOutResponse(t *testing.T) {
 	})
 }
 
-// A fasthttp.TimeoutHandler that gives up after the timeout in front has answered returns no error, and its handler
-// still runs.
-func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
-	t.Parallel()
-	release, returned, answered, found := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan string, 1)
-	finish := sync.OnceFunc(func() { close(release) })
-	defer finish()
-	answer := sync.OnceFunc(func() { close(answered) })
-	defer answer()
-	app := fiber.New()
-	app.Use(timeout.New(func(c fiber.Ctx) error {
-		defer close(returned)
-		return c.Next()
-	}, timeout.Config{Timeout: 10 * time.Millisecond}), New(Config{Key: GenerateKey(32)}))
-	app.Get("/", func(c fiber.Ctx) error {
-		// Not before the server has sent the timeout response: fasthttp would write its own into the same field.
-		<-answered
-		return c.Next()
-	}, fasthttp.TimeoutHandler(func(fctx *fasthttp.RequestCtx) {
-		var cookie fasthttp.Cookie
-		cookie.SetKey("late")
-		cookie.SetValue("plain")
-		fctx.Response.Header.SetCookie(&cookie)
-		<-release
-		found <- string(fctx.Response.Header.PeekCookie("late"))
-	}, 10*time.Millisecond, "late"))
-
-	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
-	answer()
-	apptest.Recv(t, returned, 5*time.Second)
-	finish()
-	require.Equal(t, "late=plain", apptest.Recv(t, found, 5*time.Second), "the handler still owns the response")
-}
-
 // Test_KeyedAEAD covers the AEAD the middleware builds once for its key: its
 // output must interoperate with EncryptCookie and DecryptCookie.
 func Test_KeyedAEAD(t *testing.T) {

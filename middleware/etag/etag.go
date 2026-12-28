@@ -88,7 +88,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// A handler timeout.New gave up on may still write the response.
-		if before.After(c.IsAbandoned()).Unfinished() {
+		if before.After(c.IsAbandoned()).MaybeUnfinished() {
 			return nil
 		}
 

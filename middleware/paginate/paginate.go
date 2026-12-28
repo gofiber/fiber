@@ -121,7 +121,7 @@ func run(c fiber.Ctx, cfg *Config, pageInfo *PageInfo) error {
 		return err
 	}
 	// A handler timeout.New gave up on may still write the response.
-	if before.After(c.IsAbandoned()).Unfinished() {
+	if before.After(c.IsAbandoned()).MaybeUnfinished() {
 		return nil
 	}
 	if status := c.Response().StatusCode(); status < fiber.StatusOK || status >= fiber.StatusMultipleChoices {

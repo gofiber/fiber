@@ -72,7 +72,10 @@ timeout.Config{
   first, `OnTimeout` included, the client receives its response and the
   middleware returns a `*fiber.Error` with its status. Give such a handler a
   shorter timeout than the middleware: one that answers after the middleware
-  writes to a request fasthttp has already given up on.
+  writes to a request fasthttp has already given up on. Nothing tells then
+  whether the handler is done, so `cache`, `compress`, `encryptcookie`, `etag`
+  and `paginate` leave the response of any fasthttp route handler alone once
+  the middleware has answered: `cache` does not store it.
 
 :::caution
 `timeout.New` wraps your final handler, so register it per route rather than

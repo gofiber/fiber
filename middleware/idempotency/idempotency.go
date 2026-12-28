@@ -394,7 +394,7 @@ func New(config ...Config) fiber.Handler {
 		// A handler timeout.New gave up on may still write the response, also when a middleware in between answered its
 		// error.
 		after := before.After(c.IsAbandoned())
-		if after.Unfinished() {
+		if after.Unfinished() { // not MaybeUnfinished: a retry would run a fasthttp handler again that is done
 			return nil
 		}
 

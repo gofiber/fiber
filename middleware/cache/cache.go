@@ -1215,7 +1215,7 @@ func New(config ...Config) fiber.Handler {
 				return err
 			}
 			// A handler timeout.New gave up on may still write the response.
-			if before.After(c.IsAbandoned()).Unfinished() {
+			if before.After(c.IsAbandoned()).MaybeUnfinished() {
 				return nil
 			}
 			// Set after the handler: proxy replaces the response headers with the upstream's.
@@ -1364,7 +1364,7 @@ func New(config ...Config) fiber.Handler {
 		// A handler timeout.New gave up on may still write the response, also when a middleware in between answered its
 		// error.
 		after := before.After(c.IsAbandoned())
-		if after.Unfinished() {
+		if after.MaybeUnfinished() {
 			releaseEntry()
 			return nil
 		}

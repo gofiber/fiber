@@ -35,7 +35,8 @@ type Case struct {
 
 // Run sends the request through the middleware in front of a handler that outlives its deadline, with timeout behind
 // the middleware, on both sides of it and in front of it. A handler that was given up on finds its response as it left
-// it, and the next request runs the handler. Under -race it also fails for a middleware that only reads the response.
+// it, also one of a fasthttp.TimeoutHandler, and the next request runs the handler. Under -race it also fails for a
+// middleware that only reads the response.
 func Run(t *testing.T, tc *Case) {
 	t.Helper()
 	method := tc.Method
@@ -126,6 +127,42 @@ func Run(t *testing.T, tc *Case) {
 		if tc.Check != nil {
 			tc.Check(t, strings.TrimPrefix(responses[1][i], tc.Changes+": "))
 		}
+	})
+	// Nothing tells that the fasthttp.TimeoutHandler gave up: fasthttp keeps the response of the timeout in front.
+	t.Run("fasthttp timeout behind an answered timeout", func(t *testing.T) {
+		t.Parallel()
+		answered, release, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		written, found := make(chan []string, 1), make(chan []string, 1)
+		answer, finish := sync.OnceFunc(func() { close(answered) }), sync.OnceFunc(func() { close(release) })
+		defer finish()
+		defer answer()
+		mw := tc.New()
+		var left []string
+		app := fiber.New()
+		app.Use(timeout.New(func(c fiber.Ctx) error {
+			defer close(returned)
+			return mw(c)
+		}, timeout.Config{Timeout: deadline}))
+		app.Add([]string{method}, "/", func(c fiber.Ctx) error {
+			<-answered
+			if tc.Handler != nil {
+				tc.Handler(c)
+			}
+			err := c.Next()
+			left = <-written
+			return err
+		}, fasthttp.TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+			ctx.SetBodyString("partial")
+			written <- lines(&ctx.Response)
+			<-release
+			found <- lines(&ctx.Response)
+		}, deadline, "late"))
+
+		apptest.Expect(t, app, apptest.Req(method, "/", opts...), fiber.StatusServiceUnavailable)
+		answer()
+		apptest.Recv(t, returned, wait)
+		finish()
+		require.Equal(t, left, apptest.Recv(t, found, wait), "the fasthttp handler still owns the response")
 	})
 }
 
