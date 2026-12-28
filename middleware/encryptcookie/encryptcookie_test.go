@@ -916,6 +916,8 @@ func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
 	release, returned, answered, found := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan string, 1)
 	finish := sync.OnceFunc(func() { close(release) })
 	defer finish()
+	answer := sync.OnceFunc(func() { close(answered) })
+	defer answer()
 	app := fiber.New()
 	app.Use(timeout.New(func(c fiber.Ctx) error {
 		defer close(returned)
@@ -935,7 +937,7 @@ func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
 	}, 10*time.Millisecond, "late"))
 
 	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
-	close(answered)
+	answer()
 	apptest.Recv(t, returned, 5*time.Second)
 	finish()
 	require.Equal(t, "late=plain", apptest.Recv(t, found, 5*time.Second), "the handler still owns the response")
