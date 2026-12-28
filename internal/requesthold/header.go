@@ -214,10 +214,14 @@ func (h *carriedHeader) untouched(name string, values []string) bool {
 
 // declaredLength returns the length header declares for the body, or 0 if net/http would send it without one.
 func declaredLength(header http.Header) int {
+	length := header[fasthttp.HeaderContentLength]
+	if len(length) == 0 {
+		return 0 // most responses declare none, and Atoi would allocate an error for it
+	}
 	if te := header.Get(fasthttp.HeaderTransferEncoding); te != "" && te != "identity" {
 		return 0
 	}
-	n, err := strconv.Atoi(header.Get(fasthttp.HeaderContentLength))
+	n, err := strconv.Atoi(length[0])
 	if err != nil {
 		return 0
 	}
