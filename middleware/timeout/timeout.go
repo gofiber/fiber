@@ -31,6 +31,7 @@ type request struct {
 	held     *fasthttp.Response       // the timeout response a fasthttp route handler answered with first, under answer
 	answer   wiretarget.TimeoutAnswer // locked while one of them answers, so only one writes the timeout response
 	answered atomic.Bool              // set once one has started to answer
+	adopted  bool                     // whether answer adopted held, under answer
 }
 
 // CtxCopyOmits leaves it out of a copy of the request (see fiber.CopyCtx): a timeout.New that runs on the copy answers
@@ -168,7 +169,11 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			// the pool once the handler goroutine finishes, instead of leaking.
 			outer.GiveUp()
 			err := handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
-			watch.GiveUp(ctx.RequestCtx().LastTimeoutErrorResponse().StatusCode())
+			fctx := ctx.RequestCtx()
+			if req.answer.Foreign(fctx) {
+				watch.Keep(fctx) // a handler called ctx.TimeoutError, so nothing tells when the request is over
+			}
+			watch.GiveUp(fctx.LastTimeoutErrorResponse().StatusCode())
 			return err
 		}
 	}, &handlerinfo.Info{MediaType: fiber.MIMETextPlainCharsetUTF8}) // an error that OnTimeout returns is sent as text too
@@ -294,13 +299,17 @@ func handleTimeout(
 		}
 	}
 	if held != nil {
-		// That handler still runs on the request: leave the context to the garbage collector, as abandonTimedOut does.
-		// The request too: fasthttp would close it once that handler is done, but the ones in front of it still run here.
-		req.held = held
-		ctx.RequestCtx().TimeoutErrorWithResponse(held)
-		ctx.Abandon()
-		cancel()
-		return fiber.NewError(held.StatusCode())
+		// That handler still runs on the request, and those in front of it still run here.
+		timeoutErr = fiber.NewError(held.StatusCode())
+		if req.held == nil {
+			req.held, req.adopted = held, req.answer.Adopt(ctx.RequestCtx(), held)
+		}
+		if !req.adopted {
+			// Leave the context to the garbage collector, as abandonTimedOut does.
+			ctx.Abandon()
+			cancel()
+			return timeoutErr
+		}
 	}
 
 	// Schedule race-free reclamation of the abandoned context. The context is

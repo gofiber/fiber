@@ -65,14 +65,17 @@ timeout.Config{
   context you abandoned yourself, once you can guarantee that no goroutine
   (including Fiber internals) will touch it anymore.
 
-- A fasthttp route handler behind the middleware that answered with a timeout
-  response of its own (`fasthttp.TimeoutHandler`, `ctx.TimeoutError`) may still
-  run on the request, so the middleware leaves the request and the context to
-  the garbage collector, as fasthttp leaves the request. If the handler answered
-  first, `OnTimeout` included, the client receives its response and the
-  middleware returns a `*fiber.Error` with its status. Give such a handler a
-  shorter timeout than the middleware: one that answers after the middleware
-  writes to a request fasthttp has already given up on.
+- A fasthttp route handler behind the middleware can answer with a timeout
+  response of its own (`fasthttp.TimeoutHandler`, `ctx.TimeoutError`) and still
+  run on the request. If it answers first, `OnTimeout` included, the client
+  receives its response and the middleware returns a `*fiber.Error` with its
+  status. The request and the context are reclaimed once a handler that a
+  `fasthttp.TimeoutHandler` gave up on is done too. Nothing tells when that is
+  for one that called `ctx.TimeoutError`, so the middleware leaves both to the
+  garbage collector then, as fasthttp leaves the request: no `io.Closer` in
+  `Locals` is closed and no temp file of an upload is removed. Give such a
+  handler a shorter timeout than the middleware: one that answers after the
+  middleware writes to a request fasthttp has already given up on.
 
 :::caution
 `timeout.New` wraps your final handler, so register it per route rather than

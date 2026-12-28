@@ -1190,7 +1190,7 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 		}
 		if c.reclaim.CompareAndSwap(nil, latch) {
 			fctx, answer := c.fasthttp, c.fasthttp.LastTimeoutErrorResponse()
-			latch.timeouts.Hold(func(pool []func()) { closeTimedOut(fctx, answer, pool) })
+			latch.timeouts.Hold(fctx, func(pool []func()) { closeTimedOut(fctx, answer, pool) })
 		} else {
 			latch = c.reclaim.Load()
 		}
@@ -1218,7 +1218,7 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 // the contexts that were abandoned for it back into their pools. Nothing may use the request any more.
 func closeTimedOut(fctx *fasthttp.RequestCtx, answer *fasthttp.Response, pool []func()) {
 	if fctx.LastTimeoutErrorResponse() != answer {
-		// A fasthttp handler gave up on the request since and still runs on it: leave all of it to the GC.
+		// A fasthttp handler called ctx.TimeoutError since and may have left anything running: leave all of it to the GC.
 		return
 	}
 	// Before pooling: the Close of the body stream may still use a ctx, as an sse stream's OnDiscard does.

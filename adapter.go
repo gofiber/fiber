@@ -274,7 +274,6 @@ func abandonTimedOut(c Ctx, front wiretarget.TimeoutInFront) error {
 		fctx := c.RequestCtx()
 		if answer.Foreign(fctx) || answer.Sent() && wiretarget.TimeoutHandlerRuns(fctx) {
 			front.Run.GiveUp()
-			c.timeoutWatch().Keep()
 		}
 		return nil
 	}

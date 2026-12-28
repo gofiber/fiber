@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -653,10 +656,16 @@ func Test_Timeout_CalledApp_ClosesTheRequestOnce(t *testing.T) {
 	for name, tc := range map[string]struct {
 		front       time.Duration // the timeout of the app in front, 0 for none
 		calledFirst bool          // the handler of the called app is done before the one that called it
+		early       bool          // and before the app in front times out
+		late        bool          // yet another app runs both in a fasthttp.TimeoutHandler, which gave up before
 	}{
-		"both time out, the called app is done last":   {front: 250 * time.Millisecond},
-		"both time out, the app in front is done last": {front: 250 * time.Millisecond, calledFirst: true},
-		"the called app times out and is done first":   {calledFirst: true},
+		"both time out, the called app is done last":            {front: 250 * time.Millisecond},
+		"both time out, the app in front is done last":          {front: 250 * time.Millisecond, calledFirst: true},
+		"both time out, the called app is done in between":      {front: 250 * time.Millisecond, calledFirst: true, early: true},
+		"both time out late, the called app is done last":       {front: 250 * time.Millisecond, late: true},
+		"both time out late, the app in front is done last":     {front: 250 * time.Millisecond, calledFirst: true, late: true},
+		"both time out late, the called app is done in between": {front: 250 * time.Millisecond, calledFirst: true, early: true, late: true},
+		"the called app times out and is done first":            {calledFirst: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -664,7 +673,7 @@ func Test_Timeout_CalledApp_ClosesTheRequestOnce(t *testing.T) {
 			contexts := make(chan fiber.Ctx, 2)
 			front, inner := make(chan struct{}), make(chan struct{})
 			called := fiber.New()
-			called.Get("/", New(func(c fiber.Ctx) error { contexts <- c; <-inner; return nil }, Config{Timeout: 10 * time.Millisecond}))
+			called.Get("/", New(func(c fiber.Ctx) error { contexts <- c; <-inner; return nil }, Config{Timeout: 50 * time.Millisecond}))
 			returned, answered := make(chan struct{}), make(chan struct{})
 			app := fiber.New()
 			app.Get("/", New(func(c fiber.Ctx) error {
@@ -678,24 +687,40 @@ func Test_Timeout_CalledApp_ClosesTheRequestOnce(t *testing.T) {
 				return nil
 			}, Config{Timeout: tc.front}))
 
-			fctx := new(fasthttp.RequestCtx)
-			fctx.Request.SetRequestURI("/")
-			go func() { defer close(answered); app.Handler()(fctx) }()
-			apptest.Recv(t, returned, 5*time.Second, "the called app did not time out")
-			if tc.front > 0 {
-				apptest.Recv(t, answered, 5*time.Second, "the app in front did not time out")
+			served := app
+			if tc.late {
+				served = fiber.New()
+				served.Get("/", fasthttp.TimeoutHandler(app.Handler(), 5*time.Millisecond, "late"))
 			}
-
+			fctx := new(fasthttp.RequestCtx)
+			fctx.Init(new(fasthttp.Request), nil, nil)
+			fctx.Request.SetRequestURI("/")
+			go func() { defer close(answered); served.Handler()(fctx) }()
 			first, last := front, inner
 			if tc.calledFirst {
 				first, last = inner, front
 			}
-			close(first)
-			isClosed := func() bool { return closed.Load() > 0 }
-			require.Never(t, isClosed, 50*time.Millisecond, 5*time.Millisecond, "closed while a handler still runs on the request")
-			close(last)
+			apptest.Recv(t, returned, 5*time.Second, "the called app did not time out")
+			if tc.early {
+				close(first)
+			}
+			var abandoned []fiber.Ctx
+			if tc.front > 0 {
+				apptest.Recv(t, answered, 5*time.Second, "the app in front did not time out")
+			}
 			for range len(contexts) {
 				c := <-contexts
+				require.Eventually(t, c.IsAbandoned, 5*time.Second, 5*time.Millisecond)
+				abandoned = append(abandoned, c)
+			}
+
+			if !tc.early {
+				close(first)
+			}
+			isClosed := func() bool { return closed.Load() > 0 }
+			require.Never(t, isClosed, 300*time.Millisecond, 5*time.Millisecond, "closed while a handler still runs on the request")
+			close(last)
+			for _, c := range abandoned {
 				require.Eventually(t, func() bool { return !c.IsAbandoned() }, time.Second, 5*time.Millisecond, "a context was not reclaimed")
 			}
 			require.Eventually(t, isClosed, time.Second, 5*time.Millisecond)
@@ -704,8 +729,9 @@ func Test_Timeout_CalledApp_ClosesTheRequestOnce(t *testing.T) {
 	}
 }
 
-// A route can run an app in a fasthttp.TimeoutHandler that has a timeout.New of its own. The middleware in front of the route
-// learns that a handler still runs, whichever of the two gives up first.
+// The same for an app that a route runs in a fasthttp.TimeoutHandler. Once that gives up, the app in front is done with the
+// request, and a timeout.New of the called app may give up on its handler only after that. The middleware in front learns
+// that a handler still runs.
 func Test_Timeout_CalledApp_BehindTimeoutHandler(t *testing.T) {
 	t.Parallel()
 	const ms = time.Millisecond
@@ -720,16 +746,17 @@ func Test_Timeout_CalledApp_BehindTimeoutHandler(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			var closed atomic.Int32
 			var gaveUp bool
-			release := make(chan struct{})
-			t.Cleanup(func() { close(release) })
+			contexts, release := make(chan fiber.Ctx, 1), make(chan struct{})
 			called := fiber.New()
 			called.Use(func(c fiber.Ctx) error {
 				defer time.Sleep(tc.after)
 				return c.Next()
-			}, New(func(fiber.Ctx) error { <-release; return nil }, Config{Timeout: tc.timeout}))
+			}, New(func(c fiber.Ctx) error { contexts <- c; <-release; return nil }, Config{Timeout: tc.timeout}))
 			app := fiber.New()
 			app.Use(outerTimeout(Config{Timeout: time.Hour}), func(c fiber.Ctx) error {
+				c.Locals("resource", closerFunc(func() { closed.Add(1) }))
 				run := wiretarget.TimeoutRunOf(c.RequestCtx())
 				err := c.Next()
 				gaveUp = run.GaveUp(c.IsAbandoned(), c.RequestCtx())
@@ -739,6 +766,13 @@ func Test_Timeout_CalledApp_BehindTimeoutHandler(t *testing.T) {
 
 			apptest.Expect(t, app, "/", tc.status)
 			require.True(t, gaveUp, "the middleware in front takes the handler for done")
+			c := apptest.Recv(t, contexts, 5*time.Second)
+			require.Eventually(t, c.IsAbandoned, 5*time.Second, 5*ms)
+			require.Never(t, func() bool { return closed.Load() > 0 || !c.IsAbandoned() }, 100*ms, 5*ms, "closed while the handler runs")
+			close(release)
+			require.Eventually(t, func() bool { return closed.Load() > 0 }, 5*time.Second, 5*ms, "not closed")
+			require.False(t, c.IsAbandoned(), "the context was not reclaimed")
+			require.Never(t, func() bool { return closed.Load() > 1 }, 50*ms, 5*ms, "closed twice")
 		})
 	}
 }
@@ -766,12 +800,13 @@ func Test_Timeout_CalledApp_ReleaseEndsTheRequest(t *testing.T) {
 
 // A fasthttp route handler that gave up on the request with a timeout response of its own still runs on it, so a
 // timeout.New that times out before it answered neither answers over that response nor closes or resets the request
-// under it: whether the handler gave up first or while OnTimeout ran, and for an enclosing timeout.New too.
+// under it: whether the handler gave up first, while OnTimeout ran or right after it, and for an enclosing timeout.New too.
 func Test_Timeout_LeavesRequestToFastHTTPHandlerThatGaveUp(t *testing.T) {
 	t.Parallel()
-	for name, tc := range map[string]struct{ whileOnTimeout, nested bool }{
+	for name, tc := range map[string]struct{ whileOnTimeout, afterAnswer, nested bool }{
 		"handler first":        {},
 		"while OnTimeout runs": {whileOnTimeout: true},
+		"after the answer":     {afterAnswer: true},
 		"nested":               {nested: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -795,16 +830,25 @@ func Test_Timeout_LeavesRequestToFastHTTPHandlerThatGaveUp(t *testing.T) {
 				app.Use(New(untilDeadline, Config{Timeout: 60 * time.Millisecond}))
 			}
 			cfg := Config{Timeout: 20 * time.Millisecond}
-			if tc.whileOnTimeout {
+			untilGivenUp := func() { close(onTimeout); <-gaveUp }
+			switch {
+			case tc.whileOnTimeout:
 				cfg.OnTimeout = func(c fiber.Ctx) error {
-					close(onTimeout)
-					<-gaveUp
+					untilGivenUp()
 					return c.SendStatus(fiber.StatusGatewayTimeout)
 				}
+			case tc.afterAnswer: // which this stream is not part of: it is closed next
+				cfg.OnTimeout = func(c fiber.Ctx) error {
+					return c.Status(fiber.StatusGatewayTimeout).SendStream(struct {
+						io.Reader
+						io.Closer
+					}{strings.NewReader(""), closerFunc(untilGivenUp)})
+				}
+			default:
 			}
 			app.Use(New(untilDeadline, cfg))
 			app.Get("/", fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) {
-				if tc.whileOnTimeout {
+				if tc.whileOnTimeout || tc.afterAnswer {
 					<-onTimeout
 				}
 				ctx.TimeoutError("busy")
@@ -825,62 +869,93 @@ func Test_Timeout_LeavesRequestToFastHTTPHandlerThatGaveUp(t *testing.T) {
 	}
 }
 
-// A fasthttp.TimeoutHandler that gives up once timeout.New has answered leaves no response of its own, as fasthttp keeps
-// the first one. The middleware in front learns of it all the same, and the request stays open for the handler that still
-// runs. If none does, it is closed as usual, but not before the middleware in front are done.
+// timeout.New in front of a fasthttp.TimeoutHandler, whichever gives up first. The middleware in between learns whether the
+// handler still runs, although a TimeoutHandler that gives up last leaves no response of its own. The request is closed
+// once, when the handler and that middleware are done, but not if the handler called ctx.TimeoutError: what it then left
+// running can go on for any time.
 func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 	t.Parallel()
 	const ms = time.Millisecond
-	type outcome struct{ gaveUp, closed bool }
+	type outcome struct {
+		gaveUp bool
+		closed int32
+	}
 	for name, tc := range map[string]struct {
 		timeout time.Duration // of timeout.New
 		limit   time.Duration // of the fasthttp.TimeoutHandler
-		after   time.Duration // how long the middleware in front goes on
+		after   time.Duration // how long the middleware in between goes on
 		answer  time.Duration // how long one in front of timeout.New holds the answer back
+		wrapped time.Duration // the limit of another fasthttp.TimeoutHandler that the app is behind, if any
+		retains time.Duration // when the handler calls ctx.TimeoutError, if it does
 		status  int
-		runsOn  bool // the fasthttp handler does not come back
-		wrapped bool // the app itself is behind another fasthttp.TimeoutHandler
-		want    outcome
+		gaveUp  bool // the middleware in between learns that the handler still runs
+		runsOn  bool // the handler does not come back
+		alone   bool // fasthttp's server does not serve the request
 	}{
-		"which gives up after the answer":        {timeout: 20 * ms, limit: 200 * ms, runsOn: true, status: fiber.StatusServiceUnavailable, want: outcome{gaveUp: true}},
-		"which comes back after the answer":      {timeout: 20 * ms, limit: time.Hour, status: fiber.StatusServiceUnavailable},
-		"which comes back, in an app behind one": {timeout: 20 * ms, limit: time.Hour, answer: 200 * ms, wrapped: true, status: fiber.StatusServiceUnavailable},
-		"which answers first, but is done last":  {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, status: fiber.StatusRequestTimeout, want: outcome{gaveUp: true}},
+		"which gives up last":                          {timeout: 20 * ms, limit: 200 * ms, runsOn: true, status: 503, gaveUp: true},
+		"which gives up last, without a server":        {timeout: 20 * ms, limit: 200 * ms, runsOn: true, status: 503, gaveUp: true, alone: true},
+		"which gives up first":                         {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, status: 408, gaveUp: true},
+		"which gives up first, on one that runs on":    {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, runsOn: true, status: 408, gaveUp: true},
+		"which gives up first, without a server":       {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, runsOn: true, status: 408, gaveUp: true, alone: true},
+		"which does not give up":                       {timeout: 20 * ms, limit: time.Hour, status: 503},
+		"which does not give up, in an app behind one": {timeout: 20 * ms, limit: time.Hour, answer: 200 * ms, wrapped: time.Hour, status: 503},
+		"in an app behind one that gives up first":     {timeout: 200 * ms, limit: time.Hour, after: 400 * ms, wrapped: 10 * ms, status: 408, gaveUp: true},
+		"whose handler calls TimeoutError first":       {timeout: 200 * ms, limit: 100 * ms, after: 200 * ms, retains: 10 * ms, status: 408, gaveUp: true},
+		"whose handler calls TimeoutError after one":   {timeout: 20 * ms, limit: time.Hour, retains: 100 * ms, status: 503, gaveUp: true},
+		"whose handler calls TimeoutError after both":  {timeout: 50 * ms, limit: 10 * ms, after: 100 * ms, retains: 150 * ms, status: 408, gaveUp: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			var closed atomic.Bool
-			release, seen := make(chan struct{}), make(chan outcome, 1)
-			t.Cleanup(func() { close(release) })
+			var closed atomic.Int32
+			release, seen, done := make(chan struct{}), make(chan outcome, 1), make(chan int32, 1)
 			app := fiber.New()
-			if tc.wrapped {
-				app.Server().Handler = fasthttp.TimeoutHandler(app.Handler(), time.Hour, "")
+			if tc.wrapped > 0 {
+				app.Server().Handler = fasthttp.TimeoutHandler(app.Handler(), tc.wrapped, "")
 			}
 			app.Use(func(c fiber.Ctx) error {
 				defer time.Sleep(tc.answer)
 				return c.Next()
 			}, outerTimeout(Config{Timeout: tc.timeout}), func(c fiber.Ctx) error {
-				c.Locals("resource", closerFunc(func() { closed.Store(true) }))
+				c.Locals("resource", closerFunc(func() { closed.Add(1) }))
 				run := wiretarget.TimeoutRunOf(c.RequestCtx())
 				err := c.Next()
 				time.Sleep(tc.after)
 				seen <- outcome{gaveUp: run.GaveUp(c.IsAbandoned(), c.RequestCtx()), closed: closed.Load()}
 				return err
 			})
-			app.Get("/", fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) {
+			app.Get("/", fasthttp.TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+				defer func() { done <- closed.Load() }()
+				if tc.retains > 0 {
+					time.Sleep(tc.retains)
+					ctx.TimeoutError("busy")
+				}
 				if tc.runsOn {
 					<-release
 				}
 				time.Sleep(150 * ms)
 			}, tc.limit, "late"))
 
-			apptest.Expect(t, app, "/", tc.status)
-			require.Equal(t, tc.want, apptest.Recv(t, seen, 5*time.Second))
-			if tc.want.gaveUp {
-				require.Never(t, closed.Load, 100*ms, 5*ms, "closed while the handler may still run")
+			if tc.alone {
+				fctx := new(fasthttp.RequestCtx)
+				fctx.Init(&fasthttp.Request{}, nil, nil)
+				fctx.NextRequest() // as a custom server calls
+				app.Handler()(fctx)
+				require.Equal(t, tc.status, fctx.LastTimeoutErrorResponse().StatusCode())
 			} else {
-				require.Eventually(t, closed.Load, time.Second, 5*ms, "not closed")
+				apptest.Expect(t, app, "/", tc.status)
 			}
+			require.Equal(t, outcome{gaveUp: tc.gaveUp}, apptest.Recv(t, seen, 5*time.Second))
+			if tc.runsOn {
+				require.Never(t, func() bool { return closed.Load() > 0 }, 100*ms, 5*ms, "closed while the handler runs")
+			}
+			close(release)
+			require.Zero(t, apptest.Recv(t, done, 5*time.Second), "closed before the handler was done")
+			want := int32(1)
+			if tc.retains > 0 {
+				want = 0
+			}
+			require.Eventually(t, func() bool { return closed.Load() == want }, 5*time.Second, 5*ms, "not closed")
+			require.Never(t, func() bool { return closed.Load() != want }, 100*ms, 5*ms, "closed again, or under the handler")
 		})
 	}
 }
@@ -914,6 +989,83 @@ func Test_Timeout_BehindTimeoutHandler_RestoresContext(t *testing.T) {
 	apptest.Expect(t, app, "/", fiber.StatusRequestTimeout)
 	close(answered)
 	require.NoError(t, apptest.Recv(t, got, 5*time.Second))
+}
+
+// Random stacks of timeout.New (T), a fasthttp.TimeoutHandler that runs an app (H) and a handler that calls one (A), whose
+// handlers take their time. Whoever gives up on whom and when, a request is closed once, after its last handler, and no
+// other request gets one of its contexts before that.
+func Test_Timeout_RandomStacks(t *testing.T) {
+	t.Parallel()
+	type request struct{ running, closed, early, shared atomic.Int32 }
+	pause := func() { time.Sleep(rand.N(8 * time.Millisecond)) }
+	for i := range 40 {
+		stack := make([]byte, 3+rand.IntN(4))
+		for i := range stack {
+			stack[i] = "TTHA"[rand.IntN(4)]
+		}
+		t.Run(fmt.Sprintf("%d %s", i, stack), func(t *testing.T) {
+			t.Parallel()
+			var users sync.Map // the request that a context serves
+			handle := func(c fiber.Ctx, next func() error) error {
+				r, ok := c.Locals("request").(*request)
+				if !ok {
+					return fiber.ErrInternalServerError
+				}
+				r.running.Add(1)
+				defer r.running.Add(-1)
+				if other, loaded := users.LoadOrStore(c, r); !loaded {
+					defer users.Delete(c)
+				} else if other != r {
+					r.shared.Add(1)
+				}
+				pause()
+				defer pause()
+				return next()
+			}
+			app := fiber.New()
+			app.Get("/", func(c fiber.Ctx) error { return handle(c, func() error { return c.SendString("done") }) })
+			for _, kind := range slices.Backward(stack) {
+				limit := time.Hour
+				if rand.IntN(3) > 0 {
+					limit = time.Millisecond + rand.N(15*time.Millisecond)
+				}
+				behind := app.Handler()
+				app = fiber.New()
+				switch kind {
+				case 'T':
+					app.Get("/", New(func(c fiber.Ctx) error {
+						return handle(c, func() error { behind(c.RequestCtx()); return nil })
+					}, Config{Timeout: limit}))
+				case 'H':
+					app.Get("/", func(c fiber.Ctx) error { return handle(c, c.Next) }, fasthttp.TimeoutHandler(behind, limit, "late"))
+				default:
+					app.Get("/", func(c fiber.Ctx) error {
+						return handle(c, func() error { behind(c.RequestCtx()); return nil })
+					})
+				}
+			}
+			served := fiber.New()
+			requests := make(chan *request, 8)
+			served.Get("/", func(c fiber.Ctx) error {
+				r := new(request)
+				requests <- r
+				c.Locals("request", r)
+				c.Locals("resource", closerFunc(func() { r.early.Add(r.running.Load()); r.closed.Add(1) }))
+				app.Handler()(c.RequestCtx())
+				return nil
+			})
+			for range cap(requests) {
+				apptest.Do(t, served, "/")
+			}
+			close(requests)
+			for r := range requests {
+				require.Eventually(t, func() bool { return r.closed.Load() > 0 }, 10*time.Second, time.Millisecond, "not closed")
+				require.Zero(t, r.early.Load(), "closed while a handler runs")
+				require.Zero(t, r.shared.Load(), "another request had the context")
+				require.EqualValues(t, 1, r.closed.Load())
+			}
+		})
+	}
 }
 
 type neverReturningReader struct{}
