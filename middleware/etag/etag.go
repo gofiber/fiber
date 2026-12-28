@@ -12,6 +12,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
@@ -76,6 +77,8 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		run := wiretarget.TimeoutRunOf(c.RequestCtx())
+		requesthold.Everything.Ask(c.RequestCtx()) // the tag is made of the whole response
+
 		// Return err if next handler returns one
 		if err := c.Next(); err != nil {
 			return err

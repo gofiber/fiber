@@ -345,14 +345,184 @@ func Test_App_BodyLimit(t *testing.T) {
 			app.Post("/", func(c Ctx) error { return c.SendStatus(StatusOK) })
 
 			largeBody := bytes.Repeat([]byte{'a'}, tc.rejected)
-			req := httptest.NewRequest(MethodPost, "/", bytes.NewReader(largeBody))
-			_, err := app.Test(req)
-			require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+			for _, target := range []string{"/", "https://example.com/"} {
+				_, err := app.Test(httptest.NewRequest(MethodPost, target, bytes.NewReader(largeBody)))
+				require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge, target)
+			}
 
 			smallBody := bytes.Repeat([]byte{'a'}, tc.accepted)
-			req = httptest.NewRequest(MethodPost, "/", bytes.NewReader(smallBody))
+			req := httptest.NewRequest(MethodPost, "/", bytes.NewReader(smallBody))
 			apptest.Expect(t, app, req, StatusOK)
 		})
+	}
+}
+
+// The buffer of a body grows with what has arrived, so a length the client only announces takes no memory.
+func Test_App_BodyBuffer_GrowsWithData(t *testing.T) {
+	t.Parallel()
+	for name, head := range map[string]string{
+		"length": "Content-Length: 4194304\r\n\r\n",
+		"chunk":  "Transfer-Encoding: chunked\r\n\r\n400000\r\n",
+		// fasthttp keeps a form as it came if it could not write the boundary again.
+		"form": "Content-Type: multipart/form-data; boundary=\"a{b\"\r\nContent-Length: 4194304\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Post("/", func(c Ctx) error { return c.SendString("ok") })
+			app.hookServer()
+			conn := apptest.NewSlowConn("POST / HTTP/1.1\r\nHost: example.com\r\n" + head + strings.Repeat("a", 20<<10))
+			_ = app.server.ServeConn(conn) //nolint:errcheck // the answer tells
+			require.Contains(t, conn.Written(), "HTTP/1.1 400 Bad Request")
+			require.LessOrEqual(t, conn.MaxRead(), 64<<10)
+		})
+	}
+}
+
+// What the application sets on the server decides about a request with a body as it does when the server reads the body
+// by itself, and a client cannot get in between.
+func Test_App_RequestBody_ServerCallbacks(t *testing.T) {
+	t.Parallel()
+	app := New(Config{BodyLimit: 8})
+	app.Post("/", func(c Ctx) error {
+		return c.SendString(fmt.Sprintf("%s stream=%v limit=%q", c.Body(), c.Request().IsBodyStream(), c.Get(bodyLimitField)))
+	})
+	server := app.Server()
+	server.HeaderReceived = func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
+		limit, err := strconv.Atoi(string(header.Peek("X-Limit")))
+		if err != nil {
+			limit = 0
+		}
+		return fasthttp.RequestConfig{MaxRequestBodySize: limit}
+	}
+	server.ContinueHandler = func(header *fasthttp.RequestHeader) bool {
+		assert.Empty(t, header.Peek(bodyLimitField))
+		return len(header.Peek("X-Refuse")) == 0
+	}
+	refuse := server.ErrorHandler
+	server.ErrorHandler = func(fctx *fasthttp.RequestCtx, err error) {
+		assert.Empty(t, fctx.Request.Header.Peek(bodyLimitField))
+		refuse(fctx, err)
+	}
+	handler := server.Handler
+	server.Handler = func(fctx *fasthttp.RequestCtx) {
+		if string(fctx.Request.Body()) == "wrapped" {
+			fctx.SetBodyString("answered by the wrapper")
+			return
+		}
+		handler(fctx)
+	}
+	ln := startRawServer(t, app)
+
+	const (
+		post   = "POST / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n"
+		twelve = "Content-Length: 12\r\n\r\nhello, world"
+		expect = "Expect: 100-continue\r\n"
+	)
+	for _, tc := range []struct {
+		name   string
+		raw    string
+		body   string // of a 200
+		status int
+	}{
+		{name: "within BodyLimit", raw: post + "Content-Length: 5\r\n\r\nhello", status: StatusOK, body: `hello stream=false limit=""`},
+		{name: "over BodyLimit", raw: post + twelve, status: StatusRequestEntityTooLarge},
+		{name: "over BodyLimit, HTTP/1.0", raw: "POST / HTTP/1.0\r\nHost: example.com\r\n" + twelve, status: StatusRequestEntityTooLarge},
+		{name: "a raised limit", raw: post + "X-Limit: 12\r\n" + twelve, status: StatusOK, body: `hello, world stream=false limit=""`},
+		{name: "a lowered limit", raw: post + "X-Limit: 4\r\nContent-Length: 5\r\n\r\nhello", status: StatusRequestEntityTooLarge},
+		{name: "a raised limit, chunked", raw: post + "X-Limit: 12\r\nTransfer-Encoding: chunked\r\n\r\nc\r\nhello, world\r\n0\r\n\r\n", status: StatusOK, body: `hello, world stream=false limit=""`},
+		{name: "a lowered limit, chunked", raw: post + "X-Limit: 4\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", status: StatusRequestEntityTooLarge},
+		{name: "a limit of the client's", raw: post + bodyLimitField + ": 12\r\n" + twelve, status: StatusRequestEntityTooLarge},
+		{name: "expected, within BodyLimit", raw: post + expect + "Content-Length: 5\r\n\r\nhello", status: StatusContinue},
+		{name: "expected, over BodyLimit", raw: post + expect + "Content-Length: 12\r\n\r\n", status: StatusRequestEntityTooLarge},
+		{name: "expected, within a raised limit", raw: post + expect + "X-Limit: 12\r\n" + twelve, status: StatusContinue},
+		{name: "expected, over a lowered limit", raw: post + expect + "X-Limit: 4\r\nContent-Length: 5\r\n\r\n", status: StatusRequestEntityTooLarge},
+		{name: "expected, refused by the ContinueHandler", raw: post + expect + "X-Refuse: 1\r\nContent-Length: 5\r\n\r\n", status: StatusExpectationFailed},
+		{name: "not expected, so not asked of it", raw: post + "X-Refuse: 1\r\n" + twelve, status: StatusRequestEntityTooLarge},
+		{name: "a wrapped handler", raw: post + "Content-Length: 7\r\n\r\nwrapped", status: StatusOK, body: "answered by the wrapper"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resp := rawExpectStatus(t, ln, tc.raw, tc.status)
+			if tc.status == StatusOK {
+				require.Equal(t, tc.body, resp.body)
+			}
+		})
+	}
+}
+
+// Without an ErrorHandler on the server, a body over the limit is still answered.
+// The limit that the application sets for a request is none of its fields for the callbacks of the server either.
+func Test_App_RequestBody_LimitIsNoField(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Post("/", func(c Ctx) error { return c.Send(c.Body()) })
+	server := app.Server()
+	server.MaxRequestBodySize = 0 // the default of fasthttp
+	server.HeaderReceived = func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
+		return fasthttp.RequestConfig{MaxRequestBodySize: len(header.Peek("X-Limit"))}
+	}
+	server.ExpectHandler = func(fctx *fasthttp.RequestCtx) int {
+		assert.Empty(t, fctx.Request.Header.Peek(bodyLimitField))
+		return cmp.Or(len(fctx.Request.Header.Peek("X-Refuse")), StatusContinue)
+	}
+	refuse := server.ErrorHandler
+	server.ErrorHandler = func(fctx *fasthttp.RequestCtx, err error) {
+		assert.Empty(t, fctx.Request.Header.Peek(bodyLimitField))
+		refuse(fctx, err)
+	}
+	app.startupProcess()
+	app.hookServer()
+
+	limit := "X-Limit: " + strings.Repeat("x", 5) + "\r\n"
+	expect := "Expect: 100-continue\r\n"
+	for name, tc := range map[string]struct{ head, answer string }{
+		"no limit":              {head: "Content-Length: 6\r\n\r\nhello!", answer: "HTTP/1.1 200 OK"},
+		"within":                {head: limit + expect + "Content-Length: 5\r\n\r\nhello", answer: "\r\n\r\nHTTP/1.1 200 OK"},
+		"over":                  {head: limit + "Content-Length: 6\r\n\r\nhello!", answer: "HTTP/1.1 413 "},
+		"over, expected":        {head: limit + expect + "Content-Length: 6\r\n\r\n", answer: "HTTP/1.1 413 "},
+		"over, chunked":         {head: limit + "Transfer-Encoding: chunked\r\n\r\n6\r\nhello!\r\n0\r\n\r\n", answer: "HTTP/1.1 413 "},
+		"refused":               {head: limit + expect + "X-Refuse: " + strings.Repeat("x", 429) + "\r\nContent-Length: 5\r\n\r\n", answer: "HTTP/1.1 429 "},
+		"cut off after a field": {head: limit + "Content-Length: 5\r\n\r\n", answer: "HTTP/1.1 400 "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conn := apptest.NewSlowConn("POST / HTTP/1.1\r\nHost: example.com\r\n" + tc.head)
+			_ = server.ServeConn(conn) //nolint:errcheck // the answer tells
+			require.Contains(t, conn.Written(), tc.answer)
+		})
+	}
+}
+
+// A callback may call the one that was set before it, which since an earlier start is Fiber's own.
+func Test_App_RequestBody_LimitForEarlierHook(t *testing.T) {
+	t.Parallel()
+	app := New(Config{BodyLimit: 4})
+	app.Post("/", func(c Ctx) error { return c.Send(c.Body()) })
+	server := app.Server()
+	server.HeaderReceived = func(*fasthttp.RequestHeader) fasthttp.RequestConfig {
+		return fasthttp.RequestConfig{MaxRequestBodySize: 5}
+	}
+	app.startupProcess()
+	app.hookServer()
+	earlier := server.ExpectHandler
+	server.ExpectHandler = func(fctx *fasthttp.RequestCtx) int { return earlier(fctx) }
+	app.hookServer()
+	for length, answer := range map[string]string{"5": "\r\n\r\nHTTP/1.1 200 OK", "6": "HTTP/1.1 413 "} {
+		conn := apptest.NewSlowConn("POST / HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\nContent-Length: " + length + "\r\n\r\nhello")
+		_ = server.ServeConn(conn) //nolint:errcheck // the answer tells
+		require.Contains(t, conn.Written(), answer)
+	}
+}
+
+func Test_App_RequestBody_NoServerErrorHandler(t *testing.T) {
+	t.Parallel()
+	app := New(Config{BodyLimit: 4})
+	app.Server().ErrorHandler = nil
+	ln := startRawServer(t, app)
+	for _, version := range []string{"1.0", "1.1"} {
+		raw := "POST / HTTP/" + version + "\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello"
+		rawExpectStatus(t, ln, raw, StatusRequestEntityTooLarge)
 	}
 }
 
@@ -4347,6 +4517,19 @@ func Test_App_HeaderReceivedHook_Reinstalled(t *testing.T) {
 	require.False(t, sameFunc(app.Server().HeaderReceived, installed))
 }
 
+// A callback set after a start may call the one it replaces, the hook of that start.
+func Test_App_HeaderReceivedHook_Chained(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Post("/", func(c Ctx) error { return c.SendString(strconv.Itoa(len(c.Body()))) })
+	for range 3 {
+		req := httptest.NewRequest(MethodPost, "/", strings.NewReader("hello"))
+		apptest.ExpectBody(t, app, req, StatusOK, "5")
+		previous := app.Server().HeaderReceived
+		app.Server().HeaderReceived = func(header *fasthttp.RequestHeader) fasthttp.RequestConfig { return previous(header) }
+	}
+}
+
 // The ConnState hook is installed once too, and a replaced callback is wrapped again and still called.
 func Test_App_ConnStateHook_Reinstalled(t *testing.T) {
 	t.Parallel()
@@ -4356,14 +4539,14 @@ func Test_App_ConnStateHook_Reinstalled(t *testing.T) {
 	require.NotNil(t, installed)
 
 	app.hookServer()
-	require.True(t, sameConnStateFunc(app.Server().ConnState, installed), "the hook is not wrapped again")
+	require.True(t, sameFunc(app.Server().ConnState, installed), "the hook is not wrapped again")
 
 	var calls int
 	replaced := func(net.Conn, fasthttp.ConnState) { calls++ }
 	app.Server().ConnState = replaced
 	app.hookServer()
-	require.False(t, sameConnStateFunc(app.Server().ConnState, replaced), "a replaced callback is wrapped")
-	require.False(t, sameConnStateFunc(app.Server().ConnState, installed))
+	require.False(t, sameFunc(app.Server().ConnState, replaced), "a replaced callback is wrapped")
+	require.False(t, sameFunc(app.Server().ConnState, installed))
 
 	app.Server().ConnState(nil, fasthttp.StateClosed)
 	require.Equal(t, 1, calls, "the replaced callback is called through the hook")

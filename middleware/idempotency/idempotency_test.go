@@ -2114,6 +2114,45 @@ func Test_Idempotency_StreamIsPassedOnUnrecorded(t *testing.T) {
 	}
 }
 
+// The response of a net/http handler is stored whatever its size, although the adaptor streams one of that size as long as
+// no middleware in front needs all of it.
+func Test_Idempotency_LargeNetHTTPResponseIsStored(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("receipt ", 2<<20/8)
+	for name, tc := range map[string]struct {
+		declared string
+		perCall  bool // the handler is adapted for each request
+	}{
+		"declared length": {declared: strconv.Itoa(len(body))}, "undeclared length": {}, "adapted per request": {perCall: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			app := fiber.New()
+			app.Use(New())
+			handler := func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				if tc.declared != "" {
+					w.Header().Set(fiber.HeaderContentLength, tc.declared)
+				}
+				_, err := io.WriteString(w, body)
+				assert.NoError(t, err)
+			}
+			if tc.perCall {
+				app.Post("/", func(c fiber.Ctx) error { return adaptor.HTTPHandlerFunc(handler)(c) })
+			} else {
+				app.Post("/", handler)
+			}
+			for range 2 {
+				req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+				resp := apptest.Expect(t, app, req, fiber.StatusOK)
+				require.True(t, body == apptest.Body(t, resp)) //nolint:testifylint // a diff of 2 MB is of no use
+			}
+			require.Equal(t, int32(1), calls.Load())
+		})
+	}
+}
+
 // A refused request replays the Use chain without its handler; storing what it
 // left answered the retry with an empty 413 for the whole Lifetime.
 func Test_Idempotency_RefusedRequestIsNotStored(t *testing.T) {

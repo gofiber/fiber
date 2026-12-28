@@ -117,18 +117,86 @@ func (sf *sendFileStore) configEqual(cfg SendFile) bool {
 	return true
 }
 
-// cachedSendFile returns the cached handler store for cfg, if any, and whether
-// cfg may be cached: a config new on every call, such as an fs.Sub result,
-// must not grow the cache past maxSendFileHandlers.
-func (app *App) cachedSendFile(cfg SendFile) (*sendFileStore, bool) {
+// sendFile returns the handler store for cfg, which it keeps for the next call if it can: a config new on every call,
+// such as an fs.Sub result, must not grow the cache past maxSendFileHandlers.
+func (app *App) sendFile(cfg SendFile) *sendFileStore {
+	// Function values have no safe identity in Go: reflect.Value.Pointer only
+	// identifies their shared code, not captured closure data. Do not retain
+	// handlers for a file system sameFS cannot match to itself, such as a func
+	// or a struct around one, since it would grow the cache on every request.
+	if cfg.FS != nil && !sameFS(cfg.FS, cfg.FS) {
+		return app.newSendFile(cfg, false)
+	}
+
 	app.sendfilesMutex.RLock()
-	defer app.sendfilesMutex.RUnlock()
+	sf, room := app.cachedSendFile(cfg)
+	app.sendfilesMutex.RUnlock()
+	if sf != nil {
+		return sf
+	}
+	if !room {
+		return app.newSendFile(cfg, false)
+	}
+
+	// Concurrent misses may have cached cfg since the search, or filled the cache. The handler is made under the lock, so
+	// that they share it and the files it has compressed.
+	app.sendfilesMutex.Lock()
+	defer app.sendfilesMutex.Unlock()
+	if sf, room = app.cachedSendFile(cfg); sf == nil {
+		sf = app.newSendFile(cfg, room)
+		if room {
+			app.sendfiles = append(app.sendfiles, sf)
+		}
+	}
+	return sf
+}
+
+// cachedSendFile returns the cached handler store for cfg, if any, and whether there is room for another one. The caller
+// holds sendfilesMutex.
+func (app *App) cachedSendFile(cfg SendFile) (*sendFileStore, bool) {
 	for _, sf := range app.sendfiles {
 		if sf.configEqual(cfg) {
 			return sf, true
 		}
 	}
 	return nil, len(app.sendfiles) < maxSendFileHandlers
+}
+
+// newSendFile makes the handler store for cfg. kept says whether it serves more than this one call.
+func (app *App) newSendFile(cfg SendFile, kept bool) *sendFileStore {
+	fasthttpFS := &fasthttp.FS{
+		Root:                   "",
+		FS:                     cfg.FS,
+		AllowEmptyRoot:         true,
+		GenerateIndexPages:     false,
+		AcceptByteRange:        cfg.ByteRange,
+		Compress:               cfg.Compress,
+		CompressedFileSuffixes: app.config.CompressedFileSuffixes,
+		CacheDuration:          cfg.CacheDuration,
+		SkipCache:              cfg.CacheDuration < 0 || !kept,
+		IndexNames:             []string{sendFileIndexName},
+		KeepHeadersOnError:     true,
+		PathNotFound: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.SetStatusCode(StatusNotFound)
+		},
+	}
+	if filepath.Separator == '\\' {
+		fasthttpFS.PathRewrite = sendFileDrivePath
+	}
+
+	handler := filecompress.Handler(fasthttpFS, kept)
+	if cfg.ByteRange {
+		handler = byterange.Wrap(handler, !app.config.DisableHeaderNormalizing)
+	}
+	sf := &sendFileStore{
+		config:  cfg,
+		handler: precondition.Wrap(handler, !app.config.DisableHeaderNormalizing),
+	}
+	if cfg.MaxAge > 0 {
+		// No "public": it would let a shared cache keep a file sent with a cookie.
+		sf.cacheControlValue = "max-age=" + utils.FormatInt(int64(cfg.MaxAge))
+	}
+	return sf
 }
 
 // sameFS reports whether two file systems are the same one. Values of an
@@ -1479,74 +1547,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		cfg.CacheDuration = 10 * time.Second
 	}
 
-	var fsHandler fasthttp.RequestHandler
-	var cacheControlValue string
-	// Function values have no safe identity in Go: reflect.Value.Pointer only
-	// identifies their shared code, not captured closure data. Do not retain
-	// handlers for a file system sameFS cannot match to itself, such as a func
-	// or a struct around one, since it would grow the cache on every request.
-	cacheHandler := cfg.FS == nil || sameFS(cfg.FS, cfg.FS)
-
-	app := r.c.app
-	if cacheHandler {
-		var sf *sendFileStore
-		sf, cacheHandler = app.cachedSendFile(cfg)
-		if sf != nil {
-			fsHandler = sf.handler
-			cacheControlValue = sf.cacheControlValue
-		}
-	}
-
-	if fsHandler == nil {
-		fasthttpFS := &fasthttp.FS{
-			Root:                   "",
-			FS:                     cfg.FS,
-			AllowEmptyRoot:         true,
-			GenerateIndexPages:     false,
-			AcceptByteRange:        cfg.ByteRange,
-			Compress:               cfg.Compress,
-			CompressedFileSuffixes: app.config.CompressedFileSuffixes,
-			CacheDuration:          cfg.CacheDuration,
-			SkipCache:              cfg.CacheDuration < 0 || !cacheHandler,
-			IndexNames:             []string{sendFileIndexName},
-			KeepHeadersOnError:     true,
-			PathNotFound: func(ctx *fasthttp.RequestCtx) {
-				ctx.Response.SetStatusCode(StatusNotFound)
-			},
-		}
-		if filepath.Separator == '\\' {
-			fasthttpFS.PathRewrite = sendFileDrivePath
-		}
-
-		handler := filecompress.Handler(fasthttpFS)
-		if cfg.ByteRange {
-			handler = byterange.Wrap(handler, !app.config.DisableHeaderNormalizing)
-		}
-		handler = precondition.Wrap(handler, !app.config.DisableHeaderNormalizing)
-		sf := &sendFileStore{
-			config:  cfg,
-			handler: handler,
-		}
-
-		maxAge := cfg.MaxAge
-		if maxAge > 0 {
-			// No "public": it would let a shared cache keep a file sent with a cookie.
-			sf.cacheControlValue = "max-age=" + utils.FormatInt(int64(maxAge))
-		}
-
-		// set vars
-		fsHandler = sf.handler
-		cacheControlValue = sf.cacheControlValue
-
-		if cacheHandler {
-			app.sendfilesMutex.Lock()
-			// Concurrent misses may have filled the cache since the search.
-			if len(app.sendfiles) < maxSendFileHandlers {
-				app.sendfiles = append(app.sendfiles, sf)
-			}
-			app.sendfilesMutex.Unlock()
-		}
-	}
+	sf := r.c.app.sendFile(cfg)
 
 	// Keep original path for mutable params
 	r.c.pathOriginal = utils.CopyString(r.c.pathOriginal)
@@ -1608,7 +1609,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	// judges, or an If-None-Match, which precondition.Wrap judges against the ETag set ahead. A page sent with an
 	// error status is never answered with one, see precondition.Wrap.
 	var ahead *fasthttp.Response
-	if status < StatusMultipleChoices && precondition.Revalidates(&request.Header, !app.config.DisableHeaderNormalizing) {
+	if status < StatusMultipleChoices && precondition.Revalidates(&request.Header, !r.c.app.config.DisableHeaderNormalizing) {
 		ahead = fasthttp.AcquireResponse()
 		defer fasthttp.ReleaseResponse(ahead)
 		response.Header.CopyTo(&ahead.Header)
@@ -1616,9 +1617,9 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 
 	// Serve file; a caller's fs.FS runs its code while the response is written
 	if cfg.FS == nil {
-		filestream.Serve(r.c.fasthttp, fsHandler)
+		filestream.Serve(r.c.fasthttp, sf.handler)
 	} else {
-		fsHandler(r.c.fasthttp)
+		sf.handler(r.c.fasthttp)
 	}
 
 	// Get the status code which is set by fasthttp
@@ -1683,9 +1684,9 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	if status != StatusNotFound && status != StatusForbidden {
 		// An error response such as 416 must not be cached under the file's MaxAge,
 		// and a Cache-Control set before the call, a guard's "private" say, is kept.
-		if cacheControlValue != "" && finalStatus < StatusBadRequest &&
+		if sf.cacheControlValue != "" && finalStatus < StatusBadRequest &&
 			!fieldname.Has(&response.Header, HeaderCacheControl) {
-			response.Header.Set(HeaderCacheControl, cacheControlValue)
+			response.Header.Set(HeaderCacheControl, sf.cacheControlValue)
 		}
 
 		return nil

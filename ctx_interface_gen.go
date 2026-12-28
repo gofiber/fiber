@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/clientip"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/valyala/fasthttp"
 )
 
@@ -97,8 +98,7 @@ type Ctx interface {
 	ClientHelloInfo() *tls.ClientHelloInfo
 	// Next executes the next method in the stack that matches the current route.
 	Next() error
-	// nextRoute runs the next route that matches the request, and reports whether there is one. Next has the same steps of
-	// its own, because it runs for every middleware.
+	// nextRoute runs the next route that matches the request, and reports whether there is one.
 	nextRoute() (matched bool, err error)
 	// nextKeepingParams runs the next route for a c.route that has parameters. A route writes its parameters to c.values even
 	// if it turns out not to match, and so do the routes of other methods that are tried for a 405. If no route runs, c.route
@@ -190,8 +190,8 @@ type Ctx interface {
 	// unlike RequestID, which reads a header. It is not unique across processes or
 	// restarts, so use it to correlate log lines within one server run.
 	ID() uint64
-	// StartTime returns the time the server began handling this request. It is the
-	// reference point Elapsed measures from.
+	// StartTime returns the time the server began handling this request, before it
+	// has read the request's body. It is the reference point Elapsed measures from.
 	StartTime() time.Time
 	// Elapsed returns how long this request has been handled so far, measured from
 	// StartTime. Called after the handler chain has run, it is the request latency.
@@ -302,6 +302,12 @@ type Ctx interface {
 	nextDone()
 	// nextOK notes that an error from now on is not one of the last route.
 	nextOK()
+	// timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
+	timeoutWatch() *wiretarget.TimeoutWatch
+	// leaveTimedOut abandons c if a handler that one of c's called on the request, such as the one of a nested app, was given
+	// up on after a timeout, as the timeout middleware abandons its own context: the handler may still use the request. It
+	// returns err, or without one the status of the timeout response.
+	leaveTimedOut(err error) error
 	// runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.
 	runningRoute() *Route
 	// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a

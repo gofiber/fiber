@@ -61,6 +61,7 @@ type DefaultCtx struct {
 	bind                   *Bind                        // Default bind reference
 	redirect               *Redirect                    // Default redirect reference
 	reclaim                atomic.Pointer[reclaimLatch] // Coordinates safe pool reclamation of an abandoned ctx; nil on the hot path
+	timeouts               *wiretarget.TimeoutWatch     // Tells of a timeout behind a handler; nil in a process without any
 	viewBindMap            Map                          // Default view map to bind template engine
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
@@ -378,6 +379,9 @@ func (c *DefaultCtx) Next() error {
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
 		err := c.route.Handlers[c.indexHandler](c.ctxForHandlers())
+		if c.timeouts != nil {
+			err = c.leaveTimedOut(err)
+		}
 		if err == nil && !c.isAbandoned.Load() && c.isNextDone {
 			c.nextOK()
 		}
@@ -387,31 +391,21 @@ func (c *DefaultCtx) Next() error {
 	if len(c.route.Params) > 0 {
 		return c.nextKeepingParams()
 	}
-	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
-	defer c.nextDone()                      // also when a handler panics
-	if c.handlerCtx != nil {
-		matched, err := c.app.nextCustom(c.handlerCtx)
-		if err == nil || !matched {
-			c.nextOK()
-		}
-		return err
-	}
-	matched, err := c.app.next(c)
-	if err == nil || !matched {
-		c.nextOK()
-	}
+	_, err := c.nextRoute()
 	return err
 }
 
-// nextRoute runs the next route that matches the request, and reports whether there is one. Next has the same steps of
-// its own, because it runs for every middleware.
+// nextRoute runs the next route that matches the request, and reports whether there is one.
 func (c *DefaultCtx) nextRoute() (matched bool, err error) { //nolint:nonamedreturns // both branches set them
-	c.isNextDone, c.isNextOK = false, false
-	defer c.nextDone()
+	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
+	defer c.nextDone()                      // also when a handler panics
 	if c.handlerCtx != nil {
 		matched, err = c.app.nextCustom(c.handlerCtx)
 	} else {
 		matched, err = c.app.next(c)
+	}
+	if c.timeouts != nil {
+		err = c.leaveTimedOut(err)
 	}
 	if err == nil || !matched {
 		c.nextOK()
@@ -795,8 +789,8 @@ func (c *DefaultCtx) ID() uint64 {
 	return c.fasthttp.ID()
 }
 
-// StartTime returns the time the server began handling this request. It is the
-// reference point Elapsed measures from.
+// StartTime returns the time the server began handling this request, before it
+// has read the request's body. It is the reference point Elapsed measures from.
 func (c *DefaultCtx) StartTime() time.Time {
 	return c.fasthttp.Time()
 }
@@ -1005,6 +999,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.isNextDone, c.isNextOK = false, false
 	c.sentHead = false
 	c.pathSwapped = false
+	c.timeouts = wiretarget.WatchTimeouts(fctx, c.timeouts)
 	if c.isIPAsked.Load() {
 		c.isIPAsked.Store(false)
 	}
@@ -1042,6 +1037,9 @@ func (c *DefaultCtx) release() {
 			c.fasthttp.SetUserValue(userContextKey, nil)
 		}
 		c.isUserContextSet = false
+	}
+	if c.timeouts != nil && !c.timeouts.Leave(c.fasthttp) {
+		c.timeouts = nil
 	}
 	c.route = nil
 	c.fasthttp = nil
@@ -1117,6 +1115,10 @@ func (c *DefaultCtx) ForceRelease() {
 }
 
 func (c *DefaultCtx) releaseAbandoned() {
+	if c.timeouts != nil {
+		c.timeouts.Leave(nil)
+		c.timeouts = nil
+	}
 	// Promoted to a custom ctx, c is only its embedded DefaultCtx: pool the ctx the app built.
 	if c.handlerCtx != nil {
 		c.app.ReleaseCtx(c.handlerCtx)
@@ -1311,6 +1313,25 @@ func (c *DefaultCtx) nextOK() {
 	if !c.isAbandoned.Load() {
 		c.isNextOK = true
 	}
+}
+
+// timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
+func (c *DefaultCtx) timeoutWatch() *wiretarget.TimeoutWatch {
+	return c.timeouts
+}
+
+// leaveTimedOut abandons c if a handler that one of c's called on the request, such as the one of a nested app, was given
+// up on after a timeout, as the timeout middleware abandons its own context: the handler may still use the request. It
+// returns err, or without one the status of the timeout response.
+func (c *DefaultCtx) leaveTimedOut(err error) error {
+	if c.timeouts == nil || c.timeouts.Status() == 0 || c.isAbandoned.Load() {
+		return err
+	}
+	c.Abandon()
+	if err != nil {
+		return err
+	}
+	return NewError(c.timeouts.Status())
 }
 
 // runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.

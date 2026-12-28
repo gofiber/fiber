@@ -132,6 +132,18 @@ func Test_ETag_StreamOfUnknownLength(t *testing.T) {
 	})
 }
 
+// The response of a net/http handler is tagged whatever its size, although the adaptor streams one of that size as long
+// as no middleware in front needs all of it.
+func Test_ETag_LargeNetHTTPResponse(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 2<<20)
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) })
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.Equal(t, string(Generate([]byte(body))), resp.Header.Get(fiber.HeaderETag))
+}
+
 // Body keeps a read error as the body, and an outer cache would store it under this ETag.
 func Test_ETag_SizedStreamIsTaggedOnlyWhole(t *testing.T) {
 	t.Parallel()
