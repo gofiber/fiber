@@ -511,7 +511,7 @@ app.Get("/pages/:n<range(1,10)>", getPage)           // {"type": "integer", "min
 | `float` | `{"type": "number"}` |
 | `alpha` | `{"type": "string"}` |
 | `guid` | `{"type": "string", "format": "uuid"}` |
-| `datetime(layout)` | `{"type": "string"}`, plus `format` for the `date`, `time` and `date-time` layouts |
+| `datetime(layout)` | `{"type": "string"}`, plus `format` for the `date` (`2006-01-02`) and `date-time` (RFC 3339) layouts. `15:04:05` gets none, as the `time` format requires an offset |
 | `regex(p)` | `{"type": "string", "pattern": "p"}`, published as written; clients check it against one path segment. A pattern containing `/` is left out, as no segment can match it, and so is one with Go-only syntax that has no ECMA-262 equivalent (inline flags such as `(?i)`, `(?P<name>…)`, `\A`, `\z`, `\Q…\E`, `\pL`, script names such as `\p{Greek}`, POSIX classes) |
 | `minLen(n)` / `maxLen(n)` / `len(n)` / `betweenLen(a,b)` | `{"type": "string"}` with `minLength` / `maxLength`; a negative lower bound restricts nothing and is left out, and a negative upper bound, which no value meets, becomes `"not": {}` |
 | `min(n)` / `max(n)` / `range(a,b)` | `{"type": "integer"}` with `minimum` / `maximum` |
