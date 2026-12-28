@@ -354,17 +354,19 @@ func Test_ETag_WeakComparison(t *testing.T) {
 
 func Test_ETag_IfNoneMatchOnlyForGetHead(t *testing.T) {
 	t.Parallel()
-	// RFC 9110 §13.1.2 reserves 304 for GET and HEAD.
+	// RFC 9110 §13.1.2 reserves 304 for GET and HEAD, and §9.3.4 allows no validator of the answer to a PUT.
+	const tag = `"13-1831710635"`
 	testCases := []struct {
 		method         string
+		tag            string
 		expectedStatus int
 	}{
-		{method: fiber.MethodGet, expectedStatus: fiber.StatusNotModified},
-		{method: fiber.MethodHead, expectedStatus: fiber.StatusNotModified},
-		{method: fiber.MethodPost, expectedStatus: fiber.StatusOK},
+		{method: fiber.MethodGet, tag: tag, expectedStatus: fiber.StatusNotModified},
+		{method: fiber.MethodHead, tag: tag, expectedStatus: fiber.StatusNotModified},
+		{method: fiber.MethodPost, tag: tag, expectedStatus: fiber.StatusOK},
 		{method: fiber.MethodPut, expectedStatus: fiber.StatusOK},
-		{method: fiber.MethodPatch, expectedStatus: fiber.StatusOK},
-		{method: fiber.MethodDelete, expectedStatus: fiber.StatusOK},
+		{method: fiber.MethodPatch, tag: tag, expectedStatus: fiber.StatusOK},
+		{method: fiber.MethodDelete, tag: tag, expectedStatus: fiber.StatusOK},
 	}
 
 	for _, tc := range testCases {
@@ -374,9 +376,9 @@ func Test_ETag_IfNoneMatchOnlyForGetHead(t *testing.T) {
 			app.Use(New())
 			app.All("/", etagTestHello)
 
-			req := apptest.Req(tc.method, "/", apptest.WithHeader(fiber.HeaderIfNoneMatch, `"13-1831710635"`))
+			req := apptest.Req(tc.method, "/", apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))
 			resp := apptest.Expect(t, app, req, tc.expectedStatus)
-			require.Equal(t, `"13-1831710635"`, resp.Header.Get(fiber.HeaderETag))
+			require.Equal(t, tc.tag, resp.Header.Get(fiber.HeaderETag))
 
 			body := apptest.BodyBytes(t, resp)
 			if tc.expectedStatus == fiber.StatusOK {
