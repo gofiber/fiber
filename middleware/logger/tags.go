@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
@@ -200,8 +201,8 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			}
 			return appendInt(output, c.Req().ContentLength())
 		},
-		TagBytesSent: func(output Buffer, _ fiber.Ctx, data *Data, _ string) (int, error) {
-			return appendInt(output, data.answer.Response().Header.ContentLength())
+		TagBytesSent: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
+			return appendInt(output, clientAnswer(c, data).Response().Header.ContentLength())
 		},
 		TagRoute: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
 			// A timed-out handler's c.Next may still be setting it.
@@ -292,8 +293,8 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			}
 			return writeSanitizedString(output, c.Get(extraParam))
 		},
-		TagRespHeader: func(output Buffer, _ fiber.Ctx, data *Data, extraParam string) (int, error) {
-			return writeSanitized(output, fieldname.Peek(&data.answer.Response().Header, extraParam))
+		TagRespHeader: func(output Buffer, c fiber.Ctx, data *Data, extraParam string) (int, error) {
+			return writeSanitized(output, fieldname.Peek(&clientAnswer(c, data).Response().Header, extraParam))
 		},
 		TagQuery: func(output Buffer, c fiber.Ctx, data *Data, extraParam string) (int, error) {
 			if data.answer.TimedOut() {
@@ -338,7 +339,7 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			}
 		},
 		TagStatus: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			status := statusCode(data)
+			status := statusCode(c, data)
 			if cfg.areColorsEnabled {
 				// Written in place rather than with fmt: "%s%3d%s" reflects
 				// over three arguments and boxes the status, which measured
@@ -379,13 +380,22 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 	return tagFunctions
 }
 
+// clientAnswer returns what the client gets. A Data that a LoggerFunc made itself holds no answer.
+func clientAnswer(c fiber.Ctx, data *Data) answer.Answer {
+	if data.answer.TimedOut() {
+		return data.answer
+	}
+	return answer.Of(false, c.RequestCtx())
+}
+
 // statusCode returns the status of the response the client receives, or 444 for a request Drop closed without any. A
 // hijack keeps its status: its handler usually writes the answer itself, as a WebSocket upgrade does.
-func statusCode(data *Data) int {
-	if data.answer.Dropped() {
+func statusCode(c fiber.Ctx, data *Data) int {
+	after := clientAnswer(c, data)
+	if after.Dropped() {
 		return statusUnsent
 	}
-	return data.answer.Response().StatusCode()
+	return after.Response().StatusCode()
 }
 
 // requestMethod is c.Method, or what it was before the handler of a timed-out request could override it.

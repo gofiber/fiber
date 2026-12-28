@@ -1620,6 +1620,35 @@ func Test_Logger_TimedOutRequestLeavesRequestToHandler(t *testing.T) {
 	}
 }
 
+// A LoggerFunc may hand the tags a Data of its own.
+func Test_Logger_LoggerFuncWithItsOwnData(t *testing.T) {
+	t.Parallel()
+	logged := loggerTestBuf()
+	app := fiber.New()
+	app.Use(New(Config{
+		Format:        "${status} ${bytesSent} ${respHeader:X-A}",
+		DisableColors: true,
+		LoggerFunc: func(c fiber.Ctx, data *Data, _ *Config) error {
+			for i, tag := range data.LogFuncChain {
+				if tag == nil {
+					_, err := logged.Write(data.TemplateChain[i])
+					require.NoError(t, err)
+					continue
+				}
+				_, err := tag(logged, c, &Data{}, string(data.TemplateChain[i]))
+				require.NoError(t, err)
+			}
+			return nil
+		},
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Set("X-A", "1")
+		return c.SendStatus(fiber.StatusCreated)
+	})
+	apptest.Expect(t, app, "/", fiber.StatusCreated)
+	require.Equal(t, "201 0 1", logged.String())
+}
+
 func Test_Logger_TimedOutResponse(t *testing.T) {
 	t.Parallel()
 	answertest.Run(t, answertest.Case{New: func() fiber.Handler { return New(Config{Stream: io.Discard}) }})
