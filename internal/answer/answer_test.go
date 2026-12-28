@@ -1,7 +1,13 @@
 package answer_test
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -103,5 +109,39 @@ func Test_Result_BehindTimeout(t *testing.T) {
 			require.Equal(t, tc.unfinished, after.Unfinished())
 			require.Equal(t, tc.maybeUnfinished, after.MaybeUnfinished())
 		})
+	}
+}
+
+// A middleware that goes on after c.Next() may find a response that is not its to use. Its tests run answertest.Run,
+// which fails unless it asks this package.
+func Test_MiddlewaresAsk(t *testing.T) {
+	t.Parallel()
+	files, err := filepath.Glob(filepath.Join("..", "..", "middleware", "*", "*.go"))
+	require.NoError(t, err)
+	goesOn, tested := map[string]bool{}, map[string]bool{}
+	for _, path := range files {
+		src, err := os.ReadFile(path)
+		require.NoError(t, err)
+		pkg := filepath.Base(filepath.Dir(path))
+		if strings.HasSuffix(path, "_test.go") {
+			tested[pkg] = tested[pkg] || strings.Contains(string(src), "answertest.Run(")
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
+		require.NoError(t, err)
+		ast.Inspect(file, func(n ast.Node) bool {
+			if _, returned := n.(*ast.ReturnStmt); returned {
+				return false
+			}
+			if fun, ok := n.(*ast.SelectorExpr); ok && fun.Sel.Name == "Next" {
+				recv, ok := fun.X.(*ast.Ident)
+				goesOn[pkg] = goesOn[pkg] || ok && recv.Name == "c"
+			}
+			return true
+		})
+	}
+	require.NotEmpty(t, goesOn)
+	for pkg, asks := range goesOn {
+		require.True(t, !asks || tested[pkg], "middleware/%s goes on after c.Next(): have its tests call answertest.Run", pkg)
 	}
 }

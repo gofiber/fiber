@@ -22,6 +22,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/clocktest"
 	"github.com/gofiber/fiber/v3/internal/redact"
@@ -277,35 +278,14 @@ func Test_getEffectiveStatusCode_TimedOut(t *testing.T) {
 	require.Equal(t, fiber.StatusGatewayTimeout, getEffectiveStatusCode(c, errors.New("generic")))
 }
 
-// Test_Limiter_TimedOutRequest checks that the limiter leaves the response of a
-// handler timeout.New gave up on alone; fasthttp sends the timeout response.
-func Test_Limiter_TimedOutRequest(t *testing.T) {
+func Test_Limiter_TimedOutResponse(t *testing.T) {
 	t.Parallel()
 	for _, strategy := range lifecycleStrategies {
 		t.Run(strategy.name, func(t *testing.T) {
 			t.Parallel()
-			release := make(chan struct{})
-			finished := make(chan struct{})
-			app := fiber.New()
-			app.Use(New(limiterTestStrategy(t, strategy.handler, &Config{Max: 10})))
-			app.Get("/", timeout.New(func(c fiber.Ctx) error {
-				defer close(finished)
-				c.Set("X-Handler", "1")
-				<-release
-				return nil
-			}, timeout.Config{Timeout: 10 * time.Millisecond}))
-
-			fctx := limiterTestRequestCtx()
-			app.Handler()(fctx)
-
-			resp := fctx.LastTimeoutErrorResponse()
-			require.NotNil(t, resp)
-			require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode())
-
-			close(release)
-			apptest.Recv(t, finished, 5*time.Second, "the timed-out handler never finished")
-			require.Equal(t, "1", string(fctx.Response.Header.Peek("X-Handler")))
-			require.Empty(t, fctx.Response.Header.Peek(xRateLimitLimit), "the limiter wrote to the timed-out handler's response")
+			answertest.Run(t, answertest.Case{New: func() fiber.Handler {
+				return New(limiterTestStrategy(t, strategy.handler, &Config{Max: 10}))
+			}})
 		})
 	}
 }

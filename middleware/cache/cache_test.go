@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/clocktest"
 	"github.com/gofiber/fiber/v3/internal/loggertest"
@@ -6341,46 +6342,16 @@ func Test_Cache_StoreResponseHeadersKeepsOuterLinesThatRestrictTheBody(t *testin
 	require.Equal(t, "outer-2", hit.header.Get("X-Trace"))
 }
 
-// The unfinished response of a handler timeout.New gave up on is neither touched nor stored, also when a middleware
-// in between answers its error: the next request runs the handler.
-func Test_Cache_TimedOutResponseIsNotStored(t *testing.T) {
+// The unfinished response of a handler timeout.New gave up on is neither touched nor stored.
+func Test_Cache_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ name, connection, second string }{
-		{name: "stored path", second: cacheMiss},
-		{name: "header withheld by Connection", connection: "X-Tenant", second: cacheUnreachable},
+	for name, header := range map[string][]string{
+		"stored path":                   nil,
+		"header withheld by Connection": {fiber.HeaderConnection, "X-Tenant", "X-Tenant", "a"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			app := fiber.New()
-			app.Use(New(), func(c fiber.Ctx) error {
-				_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach the middleware in front
-				return nil
-			})
-			var retry atomic.Bool // not a count of calls: on a busy machine the first may start after its deadline
-			release := make(chan struct{})
-			defer close(release)
-			app.Get("/", timeout.New(func(c fiber.Ctx) error {
-				if retry.Load() {
-					return c.SendString("done")
-				}
-				err := c.SendString("partial secret")
-				<-release
-				return err
-			}, timeout.Config{
-				Timeout: 20 * time.Millisecond,
-				Next:    func(fiber.Ctx) bool { return retry.Load() },
-			}))
-
-			get := func() *fasthttp.RequestCtx {
-				return cacheTestServe(app.Handler(), "/", fiber.HeaderConnection, tc.connection, "X-Tenant", "a")
-			}
-			first := get()
-			require.NotNil(t, first.LastTimeoutErrorResponse())
-			require.Empty(t, cacheTestXCache(first), "the timed-out handler still owns the response")
-			retry.Store(true)
-			second := get()
-			require.Equal(t, "done", string(second.Response.Body()))
-			require.Equal(t, tc.second, cacheTestXCache(second))
+			answertest.Run(t, answertest.Case{New: func() fiber.Handler { return New() }, Changes: "X-Cache", Header: header})
 		})
 	}
 }

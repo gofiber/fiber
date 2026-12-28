@@ -30,6 +30,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
@@ -1617,6 +1618,11 @@ func Test_Logger_TimedOutRequestLeavesRequestToHandler(t *testing.T) {
 			require.NotContains(t, colored.String(), "10.0.0.1")
 		})
 	}
+}
+
+func Test_Logger_TimedOutResponse(t *testing.T) {
+	t.Parallel()
+	answertest.Run(t, answertest.Case{New: func() fiber.Handler { return New(Config{Stream: io.Discard}) }})
 }
 
 func Test_Logger_TimedOutRequestLogsTimeoutResponse(t *testing.T) {

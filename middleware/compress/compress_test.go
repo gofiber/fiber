@@ -15,12 +15,12 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/static"
-	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1193,23 +1193,7 @@ func Test_Compress_Cache_Control_No_Transform(t *testing.T) {
 	}
 }
 
-// A handler timeout.New gave up on still owns the response, also when a middleware in between answers its error.
-func Test_Compress_LeavesTimedOutResponse(t *testing.T) {
+func Test_Compress_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	app := fiber.New()
-	app.Use(New(), func(c fiber.Ctx) error {
-		_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach the middleware in front
-		return nil
-	})
-	ctxCh, release := make(chan fiber.Ctx, 1), make(chan struct{})
-	defer close(release)
-	app.Get("/", timeout.New(func(c fiber.Ctx) error {
-		err := c.SendString("partial")
-		ctxCh <- c
-		<-release
-		return err
-	}, timeout.Config{Timeout: 20 * time.Millisecond}))
-
-	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
-	require.Empty(t, (<-ctxCh).GetRespHeader(fiber.HeaderVary), "the timed-out handler still owns the response")
+	answertest.Run(t, answertest.Case{New: func() fiber.Handler { return New() }, Changes: fiber.HeaderVary})
 }
