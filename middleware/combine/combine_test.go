@@ -229,6 +229,9 @@ func Test_Next(t *testing.T) {
 		for _, app := range []*fiber.App{fiber.New(), customApp(new(int), value)} {
 			app.Get("/checks/"+name, combine.All(combine.Any(combine.All(way, pass), never), refuse("check")), never)
 			apptest.ExpectBody(t, app, "/checks/"+name, fiber.StatusUnauthorized, "check")
+			// The groups above would hide a way that leads out of the innermost one, since the next group still stops it.
+			app.Get("/alone/"+name, combine.All(way, refuse("check")), never)
+			apptest.ExpectBody(t, app, "/alone/"+name, fiber.StatusUnauthorized, "check")
 			app.Get("/passes/"+name, combine.Any(refuse("first"), way), grant)
 			apptest.ExpectBody(t, app, "/passes/"+name, fiber.StatusOK, "granted")
 		}
