@@ -190,8 +190,14 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		hc := handOver(ctx, r)
 		hc.writer.ResponseWriter = w
 		hc.writer.hold = hd
-		hc.writer.of = hc
-		hc.writer.whole = int64(wholeOf(ctx))
+		hc.writer.whole, hc.writer.unsized = int64(wholeOf(ctx)), maxHeld
+		if ctx.IsHead() {
+			// The stream ends where it starts, and a middleware that reads the body would send the length of that part.
+			hc.writer.whole = math.MaxInt64
+		}
+		if !ctx.Request.Header.IsHTTP11() {
+			hc.writer.unsized = math.MaxInt64 // the client reads no chunks
+		}
 		defer hc.Release()
 		hc.writer.carried.carry(&ctx.Response.Header)
 		defer func() {
@@ -235,9 +241,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			}
 			if offered && ctx.Response.IsBodyStream() && sendsNoBody(ctx) {
 				hc.writer.bodiless.Store(true)
-				if !hc.writer.outgrown.Load() {
-					hc.end()
-				}
+				hc.end()
 			}
 			// A streamed response leaves the handler running: the hold stays until fasthttp closes it. Otherwise the
 			// handler returned before the adaptor did, or never started. A hold this call found registered belongs
@@ -275,15 +279,14 @@ func sendsNoBody(ctx *fasthttp.RequestCtx) bool {
 type watchedWriter struct {
 	http.ResponseWriter
 	hold     *hold          // the hold of the request, nil when there is none
-	of       *Context       // the context of the request, whose writer this is
 	carried  carriedHeader  // the header the Fiber handlers in front left on the response
 	answered sync.WaitGroup // done once the adaptor returned and bodiless is set if it has to be
 	written  atomic.Int64   // how much of the body the handler wrote
 	whole    int64          // how much of it a middleware in front needs at once, see Whole
+	unsized  int64          // how much of it is held without a declared length, maxHeld if the client reads chunks
 	hijacked atomic.Bool    // the handler took the connection over
 	ended    atomic.Bool    // the handler returned or panicked: the response is no longer its to flush
 	bodiless atomic.Bool    // the response was flushed and has no body: nothing the handler still writes is sent
-	outgrown atomic.Bool    // Write flushed the response, whose body outgrew what is held, and not yet the handler
 }
 
 // tookOver reports whether the handler took the connection over, which is when fasthttpadaptor reads the RequestCtx
@@ -313,17 +316,13 @@ func (w *watchedWriter) WriteHeader(code int) {
 
 // Write writes as fasthttpadaptor's writer does, which holds the body in memory until the handler flushes or returns,
 // and flushes a body that outgrows maxHeld, or what a middleware in front needs. The first one starts the response. It
-// fails once the handler flushed a response without a body. If Write flushed that, the handler is not told, and its body
-// is dropped, as under net/http.
+// fails once a response without a body was flushed.
 func (w *watchedWriter) Write(p []byte) (int, error) {
 	if w.bodiless.Load() {
-		if w.outgrown.Load() {
-			return len(p), nil
-		}
 		return 0, http.ErrBodyNotAllowed
 	}
 	w.carried.started(w.ResponseWriter.Header())
-	held := int64(maxHeld)
+	held := w.unsized
 	if w.carried.length > 0 {
 		held = maxHeldDeclared
 	}
@@ -338,7 +337,6 @@ func (w *watchedWriter) Write(p []byte) (int, error) {
 	if err != nil {
 		return n, err //nolint:wrapcheck // the adaptor's own
 	}
-	w.outgrown.Store(true)
 	w.Flush()
 	rest, err := w.Write(p[room:])
 	return n + rest, err
@@ -361,9 +359,6 @@ func (w *watchedWriter) Flush() {
 // after settle, which waits for a panic, a hijack or a return that came first.
 func (w *watchedWriter) FlushError() error {
 	if w.bodiless.Load() {
-		if w.outgrown.Swap(false) {
-			w.of.end() // now that the handler flushes as well
-		}
 		return http.ErrBodyNotAllowed
 	}
 	flusher, ok := w.ResponseWriter.(errorFlusher)

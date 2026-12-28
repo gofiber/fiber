@@ -1227,8 +1227,8 @@ func Test_Adapter_HTTP_LargeResponse(t *testing.T) {
 	}
 }
 
-// A handler that writes a large body to a HEAD, as the one of a GET route does, goes on undisturbed: the body is dropped.
-// It is told that nobody reads it once it flushes, as one that has not written that much.
+// A handler that writes a large body to a HEAD, as the one of a GET route does, goes on undisturbed until it flushes, and
+// is then told that nobody reads it.
 func Test_Adapter_HTTP_LargeResponse_Head(t *testing.T) {
 	t.Parallel()
 	const size = 2 << 20
@@ -1241,8 +1241,9 @@ func Test_Adapter_HTTP_LargeResponse_Head(t *testing.T) {
 			}
 			_, err := io.Copy(w, struct{ io.Reader }{strings.NewReader(strings.Repeat("a", size))}) // in many writes
 			undisturbed := errors.Join(err, r.Context().Err())
-			assert.ErrorIs(t, http.NewResponseController(w).Flush(), http.ErrBodyNotAllowed)
+			assert.NoError(t, http.NewResponseController(w).Flush())
 			assert.ErrorIs(t, r.Context().Err(), context.Canceled)
+			assert.ErrorIs(t, http.NewResponseController(w).Flush(), http.ErrBodyNotAllowed)
 			_, err = w.Write([]byte("a"))
 			assert.ErrorIs(t, err, http.ErrBodyNotAllowed)
 			written <- undisturbed
@@ -1251,6 +1252,51 @@ func Test_Adapter_HTTP_LargeResponse_Head(t *testing.T) {
 		require.Equal(t, declared, resp.Header.Get(HeaderContentLength))
 		require.NoError(t, apptest.Recv(t, written, time.Second))
 	}
+}
+
+// A middleware that reads the body finds all of it behind a HEAD too, or it would send the length of a part.
+func Test_Adapter_HTTP_LargeResponse_HeadBodyIsWhole(t *testing.T) {
+	t.Parallel()
+	const size = 2 << 20
+	for _, declared := range []string{"", strconv.Itoa(size)} {
+		app := New()
+		read := make(chan int, 1)
+		app.Use(func(c Ctx) error {
+			err := c.Next()
+			read <- len(c.Response().Body())
+			return err
+		})
+		app.Get("/", func(w http.ResponseWriter, _ *http.Request) {
+			if declared != "" {
+				w.Header().Set(HeaderContentLength, declared)
+			}
+			_, err := io.WriteString(w, strings.Repeat("a", size))
+			assert.NoError(t, err)
+		})
+		resp := apptest.Expect(t, app, httptest.NewRequest(MethodHead, "/", http.NoBody), StatusOK)
+		require.Equal(t, size, apptest.Recv(t, read, time.Second))
+		require.Equal(t, int64(size), resp.ContentLength)
+	}
+}
+
+// An HTTP/1.0 client reads no chunks, so a body without a declared length is sent with the one it has in the end.
+func Test_Adapter_HTTP_LargeResponse_HTTP10(t *testing.T) {
+	t.Parallel()
+	const size = 2 << 20
+	app := New()
+	app.Get("/", func(w http.ResponseWriter, _ *http.Request) {
+		_, err := io.WriteString(w, strings.Repeat("a", size))
+		assert.NoError(t, err)
+	})
+	conn := apptest.Dial(t, apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true}))
+	_, err := io.WriteString(conn, "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+	require.NoError(t, err)
+	answer, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	header, body, _ := strings.Cut(string(answer), "\r\n\r\n")
+	require.Contains(t, header, "Content-Length: "+strconv.Itoa(size))
+	require.NotContains(t, header, HeaderTransferEncoding)
+	require.Len(t, body, size)
 }
 
 // Test_Adapter_FastHTTP_TimedOutHandlerKeepsTheRequest pins that a route handler fasthttp.TimeoutHandler gave up on, which
