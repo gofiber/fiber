@@ -6356,11 +6356,11 @@ func Test_Cache_TimedOutResponseIsNotStored(t *testing.T) {
 				_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach the middleware in front
 				return nil
 			})
-			var calls atomic.Int32
+			var retry atomic.Bool // not a count of calls: on a busy machine the first may start after its deadline
 			release := make(chan struct{})
 			defer close(release)
 			app.Get("/", timeout.New(func(c fiber.Ctx) error {
-				if calls.Add(1) > 1 {
+				if retry.Load() {
 					return c.SendString("done")
 				}
 				err := c.SendString("partial secret")
@@ -6368,7 +6368,7 @@ func Test_Cache_TimedOutResponseIsNotStored(t *testing.T) {
 				return err
 			}, timeout.Config{
 				Timeout: 20 * time.Millisecond,
-				Next:    func(fiber.Ctx) bool { return calls.Load() > 0 }, // the retry may be slow on a busy machine
+				Next:    func(fiber.Ctx) bool { return retry.Load() },
 			}))
 
 			get := func() *fasthttp.RequestCtx {
@@ -6377,6 +6377,7 @@ func Test_Cache_TimedOutResponseIsNotStored(t *testing.T) {
 			first := get()
 			require.NotNil(t, first.LastTimeoutErrorResponse())
 			require.Empty(t, cacheTestXCache(first), "the timed-out handler still owns the response")
+			retry.Store(true)
 			second := get()
 			require.Equal(t, "done", string(second.Response.Body()))
 			require.Equal(t, tc.second, cacheTestXCache(second))
