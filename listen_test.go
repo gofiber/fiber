@@ -1210,6 +1210,20 @@ func Test_Listen_Unix_Banner(t *testing.T) {
 		require.Contains(t, out, "unix:"+addr+" (TLS)\n")
 	})
 
+	t.Run("unixpacket", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("unixpacket sockets are not available on every other system")
+		}
+		addr := filepath.Join(dir, "packet.sock")
+		ln, err := net.Listen("unixpacket", addr)
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }() //nolint:errcheck // Listener may have closed it
+		out := captureOutput(func() { err = New().Listener(ln, cfg) })
+		require.ErrorIs(t, err, errStop)
+		require.Contains(t, out, "unix:"+addr+"\n")
+		require.NotContains(t, out, "http://")
+	})
+
 	t.Run("TCP listener with the unix network in the config", func(t *testing.T) {
 		ln, err := net.Listen(NetworkTCP4, "127.0.0.1:0")
 		require.NoError(t, err)

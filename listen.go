@@ -603,6 +603,12 @@ func isAbstractSocket(addr string) bool {
 		addr != "" && (addr[0] == '@' || addr[0] == 0)
 }
 
+// isUnixNetwork reports whether the network of a listener is a unix socket. Listen only creates "unix"
+// ones, but a listener passed to Listener can also be "unixpacket".
+func isUnixNetwork(network string) bool {
+	return network == NetworkUnix || network == "unixpacket"
+}
+
 func (app *App) printMessages(cfg *ListenConfig, listenData *ListenData) {
 	app.startupMessage(listenData, cfg)
 
@@ -614,7 +620,7 @@ func (app *App) printMessages(cfg *ListenConfig, listenData *ListenData) {
 // prepareListenData creates a ListenData instance populated with the application metadata.
 func (app *App) prepareListenData(addr string, isTLS bool, cfg *ListenConfig, childPIDs []int) *ListenData { //revive:disable-line:flag-parameter // Accepting a bool param named isTLS is fine here
 	var host, port string
-	if cfg.ListenerNetwork == NetworkUnix {
+	if isUnixNetwork(cfg.ListenerNetwork) {
 		host = addr // a socket has no port, and its name may contain a colon
 	} else {
 		host, port = hostname.SplitPort(utils.TrimSpace(addr))
@@ -669,7 +675,7 @@ func (app *App) startupMessage(listenData *ListenData, cfg *ListenConfig) {
 	}
 
 	switch {
-	case cfg.ListenerNetwork == NetworkUnix:
+	case isUnixNetwork(cfg.ListenerNetwork):
 		// The address has no scheme that tells whether the socket serves TLS
 		suffix := ""
 		if listenData.TLS {
