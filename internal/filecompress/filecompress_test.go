@@ -2,6 +2,7 @@ package filecompress
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math/rand/v2"
@@ -255,14 +256,68 @@ func Test_Handler_LimitsReading(t *testing.T) {
 			}
 
 			others := int64(maxKept - len(testPage) + 1)
-			kept.reading.Add(others)
+			kept.busy.Add(others)
 			require.Empty(t, request())
-			require.Equal(t, others, kept.reading.Load())
-			kept.reading.Add(-1)
+			require.Equal(t, others, kept.busy.Load())
+			kept.busy.Add(-1)
 			require.Equal(t, "gzip", request())
-			require.Equal(t, others-1, kept.reading.Load())
-			kept.reading.Add(1)
+			require.Equal(t, others-1, kept.busy.Load())
+			kept.busy.Add(1)
 			require.Equal(t, "gzip", request(), "it takes no memory to see that the file is the same")
+		})
+	}
+}
+
+// A copy takes its room for as long as a response sends it, which a client that reads slowly draws out, also once it is
+// not kept any more. Without room for another copy, a file goes out as it is stored.
+func Test_Handler_LimitsSentCopies(t *testing.T) {
+	t.Parallel()
+	const limit = 100 << 10
+	pages := make(fstest.MapFS)
+	for i := range 20 { // 20 KiB each, somewhat more than half of that compressed
+		var page []byte
+		for range 160 {
+			page = append(page, photo(64)+strings.Repeat(" ", 64)...)
+		}
+		pages[fmt.Sprintf("%d.txt", i)] = &fstest.MapFile{Data: page}
+	}
+	for name, single := range map[string]bool{"one handler": false, "one for each request": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kept := newCopies(limit)
+			handler := newHandler(serveFrom(pages, testFS(t, "")), kept)
+			get := func(path string) *fasthttp.Response {
+				if single {
+					handler = newHandler(serveFrom(pages, testFS(t, "")), kept.own())
+				}
+				resp := serve(handler, fasthttp.MethodGet, "/"+path, testEncoding, "gzip")
+				require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
+				require.LessOrEqual(t, kept.size, limit)
+				return resp
+			}
+
+			var open []*fasthttp.Response
+			sent, asStored := 0, 0
+			for path := range pages {
+				resp := get(path)
+				open = append(open, resp)
+				if len(resp.Header.ContentEncoding()) == 0 {
+					asStored++
+					continue
+				}
+				sent += resp.Header.ContentLength()
+			}
+			require.Positive(t, asStored)
+			require.Greater(t, sent, limit/2)
+			require.LessOrEqual(t, sent, limit)
+			for _, resp := range open {
+				require.NoError(t, resp.CloseBodyStream())
+			}
+			for path := range pages {
+				resp := get(path)
+				require.Equal(t, "gzip", string(resp.Header.ContentEncoding()))
+				require.Equal(t, string(pages[path].Data), decoded(t, resp)) // which reads it to the end and closes it
+			}
 		})
 	}
 }
@@ -606,18 +661,18 @@ func Test_Server_Update(t *testing.T) {
 	file, e, came := &countingReader{ReaderAt: strings.NewReader(testPage)}, s.copies.entry(key{path: "/page.html"}), time.Now().Add(-time.Second)
 
 	first := s.update(file, sized(t, len(testPage)), header, e, came)
-	require.NotEmpty(t, first.body)
+	require.NotEmpty(t, first.body.data)
 	reads := file.reads
 	require.Same(t, first, s.update(file, sized(t, len(testPage)), header, e, came))
 	require.Equal(t, reads, file.reads)
 
 	later := s.update(file, sized(t, len(testPage)), header, e, time.Now())
 	require.NotSame(t, first, later)
-	require.Same(t, &first.body[0], &later.body[0])
+	require.Same(t, first.body, later.body)
 	require.Greater(t, file.reads, reads)
 
 	reads = file.reads
-	require.Empty(t, s.update(file, sized(t, maxFile+1), header, e, time.Now()).body)
+	require.Nil(t, s.update(file, sized(t, maxFile+1), header, e, time.Now()).body)
 	require.Equal(t, reads, file.reads)
 }
 
@@ -634,7 +689,7 @@ func Test_Server_Read_ShortFile(t *testing.T) {
 			s, v := &server{copies: newCopies(maxKept)}, &version{content: content{info: sized(t, tc.length)}}
 			require.ErrorIs(t, s.read(strings.NewReader(testPage[:tc.readable]), v, nil, &encodings[0]), io.EOF)
 			require.Nil(t, v.body)
-			require.Zero(t, s.copies.reading.Load())
+			require.Zero(t, s.copies.busy.Load())
 		})
 	}
 }

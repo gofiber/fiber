@@ -23,11 +23,11 @@ func Test_Copies_Limit(t *testing.T) {
 	for i := range 100 {
 		first := kept.entry(key{path: path(0)}) // asked for again and again
 		if i == 0 {
-			kept.keep(first, &version{content: content{body: make([]byte, size)}})
+			kept.keep(first, &version{content: content{body: &body{data: make([]byte, size)}}})
 			continue
 		}
 		require.NotNil(t, first.version.Load(), "dropped at %d", i)
-		kept.keep(kept.entry(key{path: path(i)}), &version{content: content{body: make([]byte, size)}})
+		kept.keep(kept.entry(key{path: path(i)}), &version{content: content{body: &body{data: make([]byte, size)}}})
 		require.LessOrEqual(t, kept.size, kept.limit)
 		require.Len(t, kept.entries, min(i+1, room))
 		require.Equal(t, len(kept.entries), kept.order.Len())
@@ -55,14 +55,14 @@ func Test_Copies_Size(t *testing.T) {
 	kept.entry(key{path: "/b"})
 	kept.entry(key{path: "/c"})
 	size := kept.size
-	kept.keep(dropped, &version{content: content{body: make([]byte, 10)}})
+	kept.keep(dropped, &version{content: content{body: &body{data: make([]byte, 10)}}})
 	require.Equal(t, size, kept.size)
-	require.Len(t, dropped.version.Load().body, 10, "for the requests that wait for it")
+	require.Len(t, dropped.version.Load().body.data, 10, "for the requests that wait for it")
 
 	kept = newCopies(maxKept)
 	e := kept.entry(key{path: "/a"})
 	empty := kept.size
-	kept.keep(e, &version{content: content{body: make([]byte, 1000)}})
+	kept.keep(e, &version{content: content{body: &body{data: make([]byte, 1000)}}})
 	require.Equal(t, empty+1000, kept.size)
 	kept.keep(e, &version{})
 	require.Equal(t, empty, kept.size)
@@ -75,22 +75,62 @@ func Test_Copies_LimitForOldestEntry(t *testing.T) {
 	kept := newCopies(2*entryCost + size)
 	oldest := kept.entry(key{path: "/a"})
 	kept.entry(key{path: "/b"})
-	kept.keep(oldest, &version{content: content{body: make([]byte, size)}})
+	kept.keep(oldest, &version{content: content{body: &body{data: make([]byte, size)}}})
 	require.LessOrEqual(t, kept.size, kept.limit)
-	require.Len(t, oldest.version.Load().body, size, "for the requests that wait for it")
+	require.Len(t, oldest.version.Load().body.data, size, "for the requests that wait for it")
 }
 
-// The copies of a file server that serves one request take no room, but the files it reads count with those of the others.
+// The copy of a file server that serves one request takes room while it is sent, as one that was dropped does.
 func Test_Copies_Own(t *testing.T) {
 	t.Parallel()
 	c := newCopies(maxKept)
 	own := c.own()
-	own.keep(own.entry(key{path: "/page.html"}), &version{content: content{body: make([]byte, 100)}})
-	require.Len(t, own.entries, 1)
+	copied := &body{data: make([]byte, 100)}
+	own.keep(own.entry(key{path: "/page.html"}), &version{content: content{body: copied}})
 	require.Empty(t, c.entries)
 	require.Zero(t, c.size)
-	own.reading.Add(100)
-	require.Equal(t, int64(100), c.reading.Load())
+	first, second := own.send(copied), own.send(copied)
+	require.NoError(t, first.Close())
+	require.NoError(t, first.Close(), "a second time")
+	require.Equal(t, 100, c.size)
+	require.Equal(t, int64(100), c.busy.Load())
+	require.NoError(t, second.Close())
+	require.Zero(t, c.size)
+	require.Zero(t, c.busy.Load())
+}
+
+// An entry whose copy is sent makes no room: the next one does, and without any the new copy is neither kept nor sent.
+func Test_Copies_LimitWhileSent(t *testing.T) {
+	t.Parallel()
+	const size = 1000
+	kept := newCopies(2 * (entryCost + size + len("/a")))
+	add := func(path string) *body {
+		b := &body{data: make([]byte, size)}
+		kept.keep(kept.entry(key{path: path}), &version{content: content{body: b}})
+		require.LessOrEqual(t, kept.size, kept.limit)
+		return b
+	}
+	a := add("/a")
+	sendingA := kept.send(a)
+	add("/b")
+	c := add("/c")
+	require.Len(t, kept.entries, 2)
+	require.True(t, a.kept)
+	require.True(t, c.kept, "in place of /b")
+
+	sendingC := kept.send(c)
+	d := add("/d")
+	require.False(t, d.kept)
+	require.Nil(t, kept.send(d))
+	kept.keep(kept.entry(key{path: "/a"}), &version{}) // /a changed, and is not worth compressing now
+	require.False(t, a.kept)
+	require.Nil(t, kept.send(d), "the former copy is still sent")
+	require.NoError(t, sendingA.Close())
+	sendingD := kept.send(d)
+	require.NotNil(t, sendingD)
+	require.NoError(t, sendingC.Close())
+	require.NoError(t, sendingD.Close())
+	require.Zero(t, kept.busy.Load())
 }
 
 // The key holds a copy of the path it is given, which lies in a buffer that the next request writes to.
