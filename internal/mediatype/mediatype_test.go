@@ -440,7 +440,10 @@ func Test_FormCodingAgrees(t *testing.T) {
 		{name: "urlencoded, gzip beside identity", contentType: urlencoded, lines: "Content-Encoding: identity, gzip\r\n"},
 		{name: "urlencoded, gzip under a lower-case name", contentType: urlencoded, lines: "content-encoding: gzip\r\n", asSent: true},
 		{name: "multipart", contentType: multipart, want: true},
+		{name: "multipart, empty line", contentType: multipart, lines: "Content-Encoding:\r\n", want: true},
+		{name: "multipart, identity", contentType: multipart, lines: "Content-Encoding: identity\r\n"},
 		{name: "multipart, gzip", contentType: multipart, lines: "Content-Encoding: GZip\r\n", want: true},
+		{name: "multipart, gzip beside identity", contentType: multipart, lines: "Content-Encoding: gzip, identity\r\n"},
 		{name: "multipart, gzip ahead of an identity line", contentType: multipart, lines: "Content-Encoding: gzip\r\nContent-Encoding: identity\r\n", want: true},
 		{name: "multipart, gzip behind an empty line", contentType: multipart, lines: "Content-Encoding:\r\nContent-Encoding: gzip\r\n"},
 		// An empty line behind other fields, where fasthttp can peek it as nil.

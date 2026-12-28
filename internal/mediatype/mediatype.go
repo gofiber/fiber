@@ -117,8 +117,9 @@ func IsGzip(coding string) bool {
 }
 
 // FormCodingAgrees reports whether fasthttp's form readers take the form from the bytes Ctx.Body returns. Body undoes
-// every coding on every Content-Encoding line, at most MaxContentCodings members counting identity; PostArgs undoes
-// none, MultipartForm only a gzip on the first line, see IsGzip.
+// every coding on every Content-Encoding line, at most MaxContentCodings members counting identity. PostArgs undoes
+// none. MultipartForm goes by the first line: it undoes a gzip that is all of it, see IsGzip, and refuses anything
+// else there, identity too.
 func FormCodingAgrees(h *fasthttp.RequestHeader) bool {
 	// Counted as in Ctx.Body: an empty line can peek as nil. Bridge until fasthttp keeps empty values non-nil.
 	if !h.NormalizingDisabled() && len(h.PeekAll(fasthttp.HeaderContentEncoding)) == 0 {
@@ -128,7 +129,7 @@ func FormCodingAgrees(h *fasthttp.RequestHeader) bool {
 	if !multipart && !ParsesPostArgs(h.ContentType()) {
 		return true
 	}
-	members, coded, gzip := 0, 0, false
+	members, coded := 0, 0
 	for name, line := range h.All() {
 		if !utils.EqualFold(utils.UnsafeString(name), fasthttp.HeaderContentEncoding) {
 			continue
@@ -137,14 +138,17 @@ func FormCodingAgrees(h *fasthttp.RequestHeader) bool {
 			members++
 			if !utils.EqualFold(coding, "identity") {
 				coded++
-				gzip = IsGzip(coding)
 			}
 		}
 	}
 	if members > MaxContentCodings {
 		return false
 	}
-	return coded == 0 || multipart && coded == 1 && gzip && IsGzip(utils.UnsafeString(h.ContentEncoding()))
+	first := h.ContentEncoding()
+	if !multipart || len(first) == 0 {
+		return coded == 0
+	}
+	return coded == 1 && IsGzip(utils.UnsafeString(first))
 }
 
 // hasUpper reports whether b holds an ASCII uppercase byte.

@@ -3406,6 +3406,7 @@ func Test_Bind_Form_ContentEncoding(t *testing.T) {
 		{name: "urlencoded gzip", contentType: MIMEApplicationForm, encoding: "Content-Encoding: gzip\r\n", sent: polyglot.Bytes()},
 		{name: "multipart", contentType: multipartType, sent: multipartBody, want: "admin"},
 		{name: "multipart gzip", contentType: multipartType, encoding: "Content-Encoding: gzip\r\n", sent: gzipLayers(t, multipartBody, 1), want: "admin"},
+		{name: "multipart identity", contentType: multipartType, encoding: "Content-Encoding: identity\r\n", sent: multipartBody},
 		{name: "multipart gzip behind an empty line", contentType: multipartType, encoding: "Content-Encoding:\r\nContent-Encoding: gzip\r\n", sent: multipartBody},
 		{name: "multipart gzip twice", contentType: multipartType, encoding: "Content-Encoding: gzip\r\nContent-Encoding: gzip\r\n", sent: gzipLayers(t, multipartBody, 1)},
 	} {
