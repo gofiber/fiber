@@ -122,6 +122,9 @@ type hopCaching struct {
 	vary       []string
 }
 
+// maxCarriedVary bounds the Vary names of a chain: one that names more varies on "*", which stands for any field.
+const maxCarriedVary = 64
+
 // restrictiveDirectives are carried only bare: a field-qualified one names a field of the hop itself.
 var restrictiveDirectives = [...]string{"no-store", "private", "no-cache"}
 
@@ -134,8 +137,18 @@ func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
 			}
 		}
 	}
+	if slices.Contains(k.vary, "*") {
+		return
+	}
 	for name := range headerlist.AllLines(fieldname.Lines(h, fiber.HeaderVary, canonical)) {
-		k.vary = append(k.vary, strings.Clone(name))
+		switch {
+		case fieldname.ContainsFold(k.vary, name):
+		case len(k.vary) < maxCarriedVary:
+			k.vary = append(k.vary, strings.Clone(name))
+		default:
+			k.vary = []string{"*"}
+			return
+		}
 	}
 }
 
