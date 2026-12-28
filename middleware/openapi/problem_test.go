@@ -466,6 +466,23 @@ type validatedFilter struct {
 	ValidatedPage `query:"page"`
 }
 
+// validatedSpan embeds two structs that are read from one text each, so the name in their tag is one of a field.
+type validatedSpan struct {
+	ValidatedFrom `query:"from" header:"From" cookie:"from"`
+	ValidatedTo   `query:"to" header:"To" cookie:"to"`
+}
+
+type (
+	ValidatedFrom struct{ validatedDay }
+	ValidatedTo   struct{ validatedDay }
+	validatedDay  struct{ day string }
+)
+
+func (d *validatedDay) UnmarshalText(text []byte) error {
+	d.day = string(text)
+	return nil
+}
+
 type ValidatedRange struct {
 	From int `json:"from_json" query:"from" header:"From" cookie:"from"`
 }
@@ -477,6 +494,9 @@ type validatedLimit struct {
 type validatedSearch struct {
 	Items         []validatedFilter `query:"items"`
 	Listed        []validatedFilter `header:"X-Listed"`
+	QuerySpan     validatedSpan     `query:"span"`
+	HeaderSpan    validatedSpan     `header:"X-Span"`
+	CookieSpan    validatedSpan     `cookie:"span"`
 	Query         validatedFilter   `query:"filter"`
 	Header        validatedFilter   `header:"X-Filter"`
 	Cookie        validatedFilter   `cookie:"filter"`
@@ -507,11 +527,14 @@ func Test_OpenAPI_ValidationErrorsNameNestedParameters(t *testing.T) {
 		{"Header.Limit.Max", "header", "X-Filter.Limit.Max"},
 		{"Header.Labels[a]", "header", "X-Filter.Labels.a"},
 		{"Header.Tags[1]", "header", "X-Filter.Tags[1]"},
+		{"HeaderSpan.ValidatedFrom", "header", "X-Span.From"},
 		{"Listed[0].ValidatedRange.From", "header", "X-Listed.0.From"},
 		{"Cookie.MinPrice", "cookie", "filter.min_price"},
 		{"Cookie.Limit.Max", "cookie", "filter.limit.max"},
+		{"CookieSpan.ValidatedTo", "cookie", "span.to"},
 		{"ValidatedPage.Size", "query", "page[size]"},
 		{"Query.ValidatedPage.Size", "query", "filter[page][size]"},
+		{"QuerySpan.ValidatedFrom", "query", "span[from]"},
 		{"ID", "path", "id"},
 	}
 	errs := make(fakeValidationErrors, 0, len(fields))
@@ -538,10 +561,11 @@ func Test_OpenAPI_ValidationErrorsNameNestedParameters(t *testing.T) {
 	require.Equal(t, 1, bound.Query.Limit.Max)
 	require.Equal(t, 2, bound.Query.From)
 	require.Equal(t, 3, bound.Items[1].MinPrice)
-	bound, err = bindFrom[validatedSearch](t, "header", "X-Filter.Limit.Max", "1", "X-Listed.0.From", "2")
+	bound, err = bindFrom[validatedSearch](t, "header", "X-Filter.Limit.Max", "1", "X-Listed.0.From", "2", "X-Span.From", "3")
 	require.NoError(t, err)
 	require.Equal(t, 1, bound.Header.Limit.Max)
 	require.Equal(t, 2, bound.Listed[0].From)
+	require.Equal(t, "3", bound.HeaderSpan.ValidatedFrom.day)
 }
 
 type WireAddress struct {
