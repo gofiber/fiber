@@ -190,9 +190,40 @@ func (r *Response) Cookies() []*fasthttp.Cookie {
 	return r.cookie
 }
 
-// Body returns the HTTP response body as a byte slice.
+// Body returns the HTTP response body as a byte slice. It returns nil if a streamed
+// body could not be read to its end; JSON, XML, CBOR and Save return the error.
 func (r *Response) Body() []byte {
-	return r.RawResponse.Body()
+	body, err := r.readBody()
+	if err != nil {
+		return nil
+	}
+	return body
+}
+
+// readBody returns the response body and the error that ended a streamed one early,
+// whose text fasthttp would return as the body.
+func (r *Response) readBody() ([]byte, error) {
+	if !r.IsStreaming() {
+		return r.RawResponse.Body(), nil
+	}
+
+	var buf bytes.Buffer
+	if err := r.RawResponse.BodyWriteTo(&buf); err != nil {
+		// Part of the body is gone, so a later read must not take the rest for all of it.
+		r.RawResponse.SetBodyStream(failedBody{err: err}, r.RawResponse.Header.ContentLength())
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+	r.RawResponse.SetBodyRaw(buf.Bytes())
+	return buf.Bytes(), nil
+}
+
+// failedBody stands in for a body stream that failed and returns its error again.
+type failedBody struct {
+	err error
+}
+
+func (f failedBody) Read([]byte) (int, error) {
+	return 0, f.err
 }
 
 // BodyStream returns the response body as a stream reader.
@@ -222,7 +253,11 @@ func (r *Response) JSON(v any) error {
 		return ErrClientNil
 	}
 
-	return r.client.jsonUnmarshal(r.Body(), v)
+	body, err := r.readBody()
+	if err != nil {
+		return err
+	}
+	return r.client.jsonUnmarshal(body, v)
 }
 
 // CBOR unmarshal the response body into the given any using CBOR.
@@ -231,7 +266,11 @@ func (r *Response) CBOR(v any) error {
 		return ErrClientNil
 	}
 
-	return r.client.cborUnmarshal(r.Body(), v)
+	body, err := r.readBody()
+	if err != nil {
+		return err
+	}
+	return r.client.cborUnmarshal(body, v)
 }
 
 // XML unmarshal the response body into the given any using XML.
@@ -240,7 +279,11 @@ func (r *Response) XML(v any) error {
 		return ErrClientNil
 	}
 
-	return r.client.xmlUnmarshal(r.Body(), v)
+	body, err := r.readBody()
+	if err != nil {
+		return err
+	}
+	return r.client.xmlUnmarshal(body, v)
 }
 
 // Save writes the response body to a file or io.Writer.

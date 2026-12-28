@@ -199,7 +199,7 @@ go => fiber
 
 ## Body
 
-**Body** returns the raw response body as a byte slice.
+**Body** returns the raw response body as a byte slice. When streaming is enabled, it reads the stream to its end. It returns `nil` if that fails, because the connection broke or the timeout passed, and `String` returns an empty string. [JSON](#json), [XML](#xml), [CBOR](#cbor) and [Save](#save) return the error, also after `Body` was called.
 
 ```go title="Signature"
 func (r *Response) Body() []byte

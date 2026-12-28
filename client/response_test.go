@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
@@ -483,6 +485,36 @@ func Test_Response_Body(t *testing.T) {
 		require.NoError(t, resp.CBOR(tmp))
 		require.Equal(t, data, *tmp)
 	})
+}
+
+// Test_Response_Body_StreamFails checks that the error that ends a streamed body early is
+// returned as an error, also by a second read, and that its text is never taken for the body.
+func Test_Response_Body_StreamFails(t *testing.T) {
+	t.Parallel()
+	reads := map[string]func(resp *Response) error{
+		"json": func(resp *Response) error { return resp.JSON(new(any)) },
+		"xml":  func(resp *Response) error { return resp.XML(new(any)) },
+		"cbor": func(resp *Response) error { return resp.CBOR(new(any)) },
+		"save": func(resp *Response) error { return resp.Save(io.Discard) },
+		"body": func(resp *Response) error {
+			require.Empty(t, resp.Body())
+			require.Empty(t, resp.String())
+			_, err := io.ReadAll(resp.BodyStream())
+			return err //nolint:wrapcheck // the test compares it
+		},
+	}
+	for name, read := range reads {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			resp := clientTestBResponse(t)
+			resp.setClient(New().SetCBORUnmarshal(cbor.Unmarshal))
+			resp.RawResponse.SetBodyStream(io.MultiReader(strings.NewReader(`{"name":"jo`), iotest.ErrReader(io.ErrUnexpectedEOF)), -1)
+
+			require.ErrorIs(t, read(resp), io.ErrUnexpectedEOF)
+			require.Empty(t, resp.Body())
+			require.ErrorIs(t, resp.JSON(new(any)), io.ErrUnexpectedEOF)
+		})
+	}
 }
 
 func Test_Response_DecodeHelpers_ClientNilSafety(t *testing.T) {
