@@ -3969,7 +3969,8 @@ type SendFile struct {
   // Optional. Default: false
   ByteRange bool `json:"byte_range"`
 
-  // When set to true, enables direct download.
+  // When set to true, enables direct download. A filename set before the call
+  // with Attachment is kept.
   //
   // Optional. Default: false
   Download bool `json:"download"`

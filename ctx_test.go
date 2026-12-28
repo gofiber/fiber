@@ -6838,6 +6838,24 @@ func Test_Ctx_SendFile(t *testing.T) {
 		})
 	}
 
+	t.Run("download keeps the filename of an earlier attachment", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct{ name, earlier, want string }{
+			{name: "attachment", earlier: `attachment; filename="invoice-7.pdf"`, want: `attachment; filename="invoice-7.pdf"`},
+			{name: "upper case", earlier: `ATTACHMENT; filename="invoice-7.pdf"`, want: `ATTACHMENT; filename="invoice-7.pdf"`},
+			{name: "inline", earlier: `inline; filename="invoice-7.pdf"`, want: "attachment"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				c := apptest.Ctx(t, app)
+				c.Set(HeaderContentDisposition, tc.earlier)
+
+				require.NoError(t, c.SendFile("ctx.go", SendFile{Download: true}))
+				require.Equal(t, tc.want, string(c.Response().Header.Peek(HeaderContentDisposition)))
+			})
+		}
+	})
+
 	t.Run("max age keeps an earlier Cache-Control", func(t *testing.T) {
 		t.Parallel()
 		// the padding puts an empty line in a spare slot append left zeroed, where it peeks as nil
