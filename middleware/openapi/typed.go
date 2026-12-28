@@ -758,8 +758,9 @@ func newArrayView(t reflect.Type) *sourceView {
 
 // viewDecoder is a decoder that fills a view, with the tag it names fields by and the name it reads each one under.
 type viewDecoder struct {
-	name func(*reflect.StructField) viewName
-	tag  string
+	name   func(*reflect.StructField) viewName
+	tag    string
+	writes bool // it is an encoder, for which no embedded pointer is unfillable
 }
 
 // viewName is the name a decoder reads a field under, and whether a tag gave it. The name is "" for a field the decoder
@@ -1102,7 +1103,7 @@ func newSourceView(t reflect.Type, descend, keep func(*reflect.StructField) bool
 	var kept []int
 	reserved := map[string]bool{}
 	for i := range candidates {
-		if pathHas(t, candidates[i].path, unfillableEmbed) {
+		if !decoders[0].writes && pathHas(t, candidates[i].path, unfillableEmbed) {
 			continue
 		}
 		for d := range decoders {

@@ -916,7 +916,7 @@ app.Get("/admin", func(c fiber.Ctx) error {
 
 ### StartTime
 
-Returns the time the server began handling this request, before it has read the request's body, unless that is a multipart form, which it parses first. It is the reference point [`Elapsed`](#elapsed) measures from.
+Returns the time the server began handling this request, before it has read the request's body, unless that is a multipart form, which it parses first if neither [`DisablePreParseMultipartForm`](./fiber.md#disablepreparsemultipartform) nor [`StreamRequestBody`](./fiber.md#streamrequestbody) is set. It is the reference point [`Elapsed`](#elapsed) measures from.
 
 ```go title="Signature"
 func (c fiber.Ctx) StartTime() time.Time

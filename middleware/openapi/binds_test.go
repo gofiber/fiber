@@ -107,6 +107,13 @@ func Test_OpenAPI_LearnedBindsDocumentTheRoute(t *testing.T) {
 			},
 		},
 		{
+			name: "the last bind of a header wins, also if an earlier handler makes it too",
+			register: func(app *fiber.App) {
+				app.Post("/o", headersThenNext[tenantHeader], headersThenNext[orderHeaders], bindHeaders[tenantHeader])
+			},
+			check: optionalTenant,
+		},
+		{
 			name: "a header clashes in any case",
 			register: func(app *fiber.App) {
 				Doc(app.Post("/o", orders)).Parameter("x-tenant", ParamInHeader, false, "", "route says").
@@ -211,19 +218,19 @@ func Test_OpenAPI_LearnedBindsDocumentTheRoute(t *testing.T) {
 			},
 		},
 		{
-			name: "the first bound body wins",
+			name: "of the bodies of one handler, JSON comes first",
 			register: func(app *fiber.App) {
 				app.Post("/o", func(c fiber.Ctx) error {
 					var (
 						address modelAddress
 						user    modelUser
 					)
-					return errors.Join(c.Bind().JSON(&address), c.Bind().Body(&user))
+					return errors.Join(c.Bind().Body(&address), c.Bind().JSON(&user))
 				})
 			},
 			check: func(t *testing.T, op map[string]any) {
 				t.Helper()
-				require.Equal(t, componentRef("modelAddress"), bodySchema(t, op))
+				require.Equal(t, componentRef("modelUser"), bodySchema(t, op))
 			},
 		},
 		{
@@ -272,7 +279,7 @@ func Test_OpenAPI_LearnedBindsDocumentTheRoute(t *testing.T) {
 			t.Parallel()
 			method, path := cmp.Or(tc.method, fiber.MethodPost), cmp.Or(tc.path, "/o")
 			app := fiber.New(fiber.Config{StructValidator: tc.validator})
-			LearnBindings(app)
+			Learn(app)
 			tc.register(app)
 			app.Use(New(tc.cfg...))
 			// A bind is learned before it decodes anything, so the request need not bind; it carries the X-Tenant that
@@ -357,7 +364,7 @@ func Test_bindParts_AllBindsTheSourcesItsTagLists(t *testing.T) {
 func Test_OpenAPI_UseBindsCoverTheirRoutes(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	LearnBindings(app)
+	Learn(app)
 	app.Use("/api", headersThenNext[tenantOnly])
 	app.Get("/api/orders", listUsers)
 	app.Get("/apiary", listUsers)

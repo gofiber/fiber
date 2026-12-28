@@ -15,6 +15,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -164,7 +165,11 @@ func New(config ...Config) fiber.Handler {
 			return nil
 		}
 
+		holdsValue := requestwatch.HoldsValue(c)
 		compressWith(c, compressor, encoding)
+		if holdsValue {
+			requestwatch.Recoded(c)
+		}
 
 		if c.GetRespHeader(fiber.HeaderContentEncoding) != "" {
 			weakenTag(c)

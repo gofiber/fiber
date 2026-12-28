@@ -808,7 +808,7 @@ func (r *Route) matchParams(detectionPath, path string, params *[maxParams]strin
 
 func (app *App) next(c *DefaultCtx) (bool, error) {
 	methodInt := c.methodInt
-	treeHash := c.treePathHash
+	treeHash := int(c.treePathHash)
 	detectionPath := utils.UnsafeString(c.detectionPath)
 	path := utils.UnsafeString(c.path)
 	// Get the route bucket for this method and tree path
@@ -1113,7 +1113,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	// (without middleware next() already answers 404/405 cheaply). CORS preflight is
 	// exempt so cors middleware can answer paths that lack an explicit OPTIONS route.
 	if app.skip.enabled && !ctx.IsPreflight() {
-		res := app.resolveSkip(ctx.methodInt, ctx.treePathHash, ctx.pathSlashCount(app),
+		res := app.resolveSkip(ctx.methodInt, int(ctx.treePathHash), ctx.pathSlashCount(app),
 			utils.UnsafeString(ctx.detectionPath), utils.UnsafeString(ctx.path), &ctx.values)
 		switch res.decision {
 		case skipNotFound:
@@ -1139,6 +1139,9 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	// A handler a timeout gave up on may still write the response, so it is only read when none did.
 	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
 		finish.Response(rctx)
+	}
+	if watching.Load() {
+		watchResponse(ctx)
 	}
 }
 
@@ -1198,6 +1201,9 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	// As in defaultRequestHandler.
 	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
 		finish.Response(rctx)
+	}
+	if watching.Load() {
+		watchResponse(ctx)
 	}
 }
 

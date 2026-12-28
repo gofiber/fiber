@@ -936,6 +936,9 @@ func (r *DefaultRes) JSON(data any, ctype ...string) error {
 	} else {
 		response.Header.SetContentType(MIMEApplicationJSONCharsetUTF8)
 	}
+	if watching.Load() {
+		watchEncode(r.c, data)
+	}
 	return nil
 }
 
@@ -956,6 +959,9 @@ func (r *DefaultRes) MsgPack(data any, ctype ...string) error {
 	} else {
 		response.Header.SetContentType(MIMEApplicationMsgPack)
 	}
+	if watching.Load() {
+		watchEncode(r.c, data)
+	}
 	return nil
 }
 
@@ -975,6 +981,9 @@ func (r *DefaultRes) CBOR(data any, ctype ...string) error {
 		response.Header.SetContentType(ctype[0])
 	} else {
 		response.Header.SetContentType(MIMEApplicationCBOR)
+	}
+	if watching.Load() {
+		watchEncode(r.c, data)
 	}
 	return nil
 }
@@ -1168,6 +1177,9 @@ func (r *DefaultRes) XML(data any) error {
 	response := &r.c.fasthttp.Response
 	response.SetBodyRaw(raw)
 	response.Header.SetContentType(MIMEApplicationXMLCharsetUTF8)
+	if watching.Load() {
+		watchEncode(r.c, data)
+	}
 	return nil
 }
 

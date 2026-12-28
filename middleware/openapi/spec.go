@@ -50,6 +50,7 @@ const (
 	schemaKeyFormat     = "format"
 	schemaKeyPattern    = "pattern"
 	schemaTypeString    = "string"
+	schemaFormatBinary  = "binary"
 	schemaTypeObject    = "object"
 	schemaTypeBoolean   = "boolean"
 	schemaTypeInteger   = "integer"
@@ -375,21 +376,26 @@ func uniqueOperationID(id string, used map[string]struct{}, next map[string]int)
 	}
 }
 
-// configuredStatus reports whether Config.Defaults or a Config.Middleware entry on the route documents status.
-func configuredStatus(facts *routeFacts, cfg *Config, status string) bool {
-	if _, ok := facts.defaultResponses[status]; ok {
-		return true
-	}
-	code, err := strconv.Atoi(status)
-	if err != nil {
-		return false
-	}
-	for i := range cfg.Middleware {
-		if _, ok := cfg.Middleware[i].Responses[code]; ok && facts.chain.has(kindCustom+middlewareKind(i)) {
-			return true
+// configuredResponse returns the response that a Config.Middleware entry on the route, or else Config.Defaults,
+// documents for a status, and the media type of its body if the response names none.
+func configuredResponse(facts *routeFacts, cfg *Config, status string) (resp RouteResponse, mediaType string, ok bool) { //nolint:nonamedreturns // three results read better named
+	if code, err := strconv.Atoi(status); err == nil {
+		for i := range cfg.Middleware {
+			kind := kindCustom + middlewareKind(i)
+			replaced := facts.authReplaced.has(kind) && (code == fiber.StatusUnauthorized || code == fiber.StatusForbidden)
+			if resp, ok = cfg.Middleware[i].Responses[code]; ok && !replaced && facts.chain.has(kind) {
+				return resp, cfg.DefaultProduces, true
+			}
 		}
 	}
-	return false
+	resp, ok = facts.defaultResponses[status]
+	return resp, facts.respType, ok
+}
+
+// configuredStatus reports whether Config.Defaults or a Config.Middleware entry on the route documents status.
+func configuredStatus(facts *routeFacts, cfg *Config, status string) bool {
+	_, _, ok := configuredResponse(facts, cfg, status)
+	return ok
 }
 
 // undeclaredTags lists, sorted, the tags operations use that Config.Tags does not describe.
@@ -431,7 +437,7 @@ type specEnv struct {
 	now       time.Time // when the document is built
 	validator fiber.StructValidator
 	equal     segmentEqual
-	learned   map[learnedKey][]bindDoc // the binds LearnBindings learned for the app's routes; nil for Generate
+	learned   map[learnedKey]learnedDocs // what Learn learned for the app's routes; nil for Generate
 	strict    bool
 }
 
@@ -531,8 +537,10 @@ func (b *specBuilder) addRoutes(routes []fiber.Route) {
 			if b.policy.middlewareInference {
 				links = handlerMiddleware(r.InnerHandlers(), b.policy.custom)
 			}
-			if learned := learnedBinds(b.policy.learned, r); len(links) > 0 || len(learned) > 0 {
-				covering = append(covering, coveringMiddleware{prefix: r.Path, domain: host, links: links, learned: learned})
+			if learned := learnedFor(b.policy.learned, r); len(links) > 0 || len(learned.binds) > 0 || len(learned.reads) > 0 {
+				covering = append(covering, coveringMiddleware{
+					prefix: r.Path, domain: host, params: r.Params, links: links, learned: learned.binds, reads: learned.reads,
+				})
 			}
 			continue
 		}
@@ -638,6 +646,16 @@ func (b *specBuilder) addVariant(r *fiber.Route, facts *routeFacts, variant *pat
 	b.paths[variant.Path][methodLower] = b.buildOperation(r, facts, variant)
 }
 
+// rawParamName returns the name that the pattern of a route has for a path parameter of the document.
+func rawParamName(variant *pathVariant, name string) string {
+	for raw, published := range variant.PathParamAliases {
+		if published == name {
+			return raw
+		}
+	}
+	return name
+}
+
 // addHost lists the host of a route that lost its path and method to an earlier registration on the
 // operation that won. An operation for every host already covers it, and one for an any-host route that
 // follows becomes one for every host.
@@ -673,6 +691,11 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			Required: true,
 			Schema:   pathParamSchema(variant.ParamConstraints[p]),
 		}
+		if variant.ParamConstraints[p] == "" && !documents(shared, ParamInPath, p, false) {
+			if schema := b.readPathSchema(facts, rawParamName(variant, p)); schema != nil {
+				param.Schema = schema
+			}
+		}
 		params = append(params, param)
 		paramIndex[parameterKey{param.In, param.Name}] = len(params) - 1
 	}
@@ -680,9 +703,10 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	// it. A parameter of the operation would also replace a shared one, so an inferred parameter is left out if there
 	// is a shared one.
 	inferred := slices.DeleteFunc(slices.Clone(facts.inferred), func(p RouteParameter) bool {
-		return documents(shared, effectiveLocation(p.In), p.Name)
+		return documents(shared, effectiveLocation(p.In), p.Name, false)
 	})
 	declared := slices.Concat(facts.defaultParams, inferred, facts.declared, doc.Parameters)
+	declared = append(declared, b.readParameters(r, facts, append(slices.Clone(shared), declared...))...)
 	extras := remapRouteParameters(declared, variant.PathParamAliases, variant.ParamNames)
 	extras = settleCookieStyle(extras, b.dialect)
 	if b.dialect.hasQuerystringLocation() {
@@ -707,21 +731,23 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 
 	responses := convertRouteResponses(doc.Responses, facts.respType, b.reg)
 	if len(responses) == 0 {
-		// The synthetic success response only when no configuration documents that status: Config.Defaults and
-		// the route's Config.Middleware entries are merged below.
+		// Add the synthetic success response only if no configuration documents that status, because Config.Defaults
+		// and the route's Config.Middleware entries are merged below. It is also left out once the route was seen to
+		// succeed.
 		status, defaultResp := defaultResponseForMethod(r.Method, facts.respType)
 		responses = map[string]response{}
-		if !configuredStatus(facts, cfg, status) {
+		if !configuredStatus(facts, cfg, status) && !answeredSuccess(facts.answered) {
 			responses[status] = defaultResp
 		}
 	}
 	if facts.chain.has(kindHealthcheck) && len(doc.Responses) == 0 {
-		// Each built-in response only where no configuration documents that status, as for the synthetic one.
+		// Add each built-in response only if no configuration documents its status and the route was not seen to answer
+		// it.
 		responses = map[string]response{}
 		settings := facts.settings(kindHealthcheck)
 		mediaType := cmp.Or(cfg.HealthcheckProduces, settings[0].MediaType, fiber.MIMETextPlainCharsetUTF8) // the first one answers
 		for status, resp := range healthResponses(mediaType) {
-			if !configuredStatus(facts, cfg, status) {
+			if _, seen := facts.answered[status]; !seen && !configuredStatus(facts, cfg, status) {
 				responses[status] = resp
 			}
 		}
@@ -737,6 +763,8 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 			responses[key] = response{Description: description, Content: facts.errorContent(key, true, cfg, b.reg)}
 		}
 	}
+	// The learned answers come next. They fill in what neither the route nor the config documents.
+	b.addAnswered(r, responses, doc, facts)
 	if facts.chain != 0 {
 		applyMiddlewareResponses(responses, r.Method, facts, cfg, b.reg)
 	}
@@ -792,7 +820,7 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 	var reqBody *requestBody
 	if r.Method != fiber.MethodTrace && (cfg.DocumentGetBodies || (r.Method != fiber.MethodGet && r.Method != fiber.MethodHead)) {
 		b.reg.request, b.reg.strict, b.reg.typedBody = true, doc.strictBody, doc.typedBody
-		reqBody = buildRequestBody(doc.RequestBody, facts.bodyType, b.reg)
+		reqBody = buildRequestBody(b.readBody(r, facts), facts.bodyType, b.reg)
 		b.reg.request, b.reg.strict, b.reg.typedBody = false, false, nil
 		if reqBody == nil && facts.ownConsumes != "" {
 			reqBody = &requestBody{Content: map[string]map[string]any{facts.ownConsumes: {}}}

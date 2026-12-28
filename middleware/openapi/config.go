@@ -181,6 +181,17 @@ type Config struct {
 	// Optional. Default: nil, which documents every recognized middleware
 	InferMiddleware func(route *fiber.Route, name string) bool
 
+	// InferParameter returns false to leave out a parameter that Learn saw a handler read by name, such as a header for
+	// debugging. in is ParamInQuery, ParamInHeader, ParamInCookie, or "form" for a form field. route is the documented
+	// one, also if a Use handler in front of it reads the value. Give the config to Learn as well if a handler takes names
+	// from the request. Optional. Default: nil, which documents every name that is learned
+	InferParameter func(route *fiber.Route, in ParamLocation, name string) bool
+
+	// InferKey returns false to leave out a key of the maps that Learn saw a route answer with, at any depth. Give the
+	// config to Learn as well if clients can choose keys, so that what this refuses does not count toward the limits of a
+	// response. Optional. Default: nil, which documents every key that looks like the name of a field
+	InferKey func(route *fiber.Route, key string) bool
+
 	// KeyAuthLookup documents every keyauth middleware as an apiKey scheme that is read from here, whatever its
 	// extractor reads. Optional. Default: nil, which documents each as it is configured
 	KeyAuthLookup *APIKeyLookup
@@ -421,6 +432,12 @@ func (cfg *Config) forApp(app *fiber.App) *Config {
 	own.errorsOfApp = own.errorsOfApp && funcName(appCfg.ErrorHandler) == funcName(ProblemErrorHandler)
 	if own.errorsOfApp {
 		own.ProblemDetails, own.ErrorSchema, own.ErrorProduces = true, Problem{}, MIMEApplicationProblemJSON
+	}
+	if store := learnedStoreOf(app); store != nil && store.inferParameter != nil {
+		// What a Use handler reads is stored for all routes behind it, also for those that the config of Learn refuses it for.
+		own.InferParameter = func(route *fiber.Route, in ParamLocation, name string) bool {
+			return store.inferParameter(route, in, name) && (cfg.InferParameter == nil || cfg.InferParameter(route, in, name))
+		}
 	}
 	return &own
 }

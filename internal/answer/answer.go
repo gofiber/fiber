@@ -68,6 +68,12 @@ func (a Answer) NoFinal(status int) bool {
 	return dropped(a.ctx)
 }
 
+// Unsent reports whether the response the handlers wrote may not be sent as it is, so that it is none to store: the
+// connection was dropped, or hijacked, as the adaptor also does for an aborted net/http handler. fasthttp sends the
+// response before a hijack handler unless HijackSetNoResponse(true) was set, and what the hijack handler writes is not
+// in it, so every hijack counts.
+func (a Answer) Unsent() bool { return a.ctx.Hijacked() || dropped(a.ctx) }
+
 // Pending is a request whose handlers are about to run.
 type Pending struct {
 	ctx *fasthttp.RequestCtx
@@ -98,12 +104,6 @@ func (r Result) Unfinished() bool {
 
 // MaybeUnfinished is Unfinished, but also true if nothing tells whether a fasthttp handler still runs (see Run.Doubt).
 func (r Result) MaybeUnfinished() bool { return r.Unfinished() || r.run != nil && r.run.doubt }
-
-// Unsent reports whether the response the handlers wrote may not be sent as it is, so that it is none to store: the
-// connection was dropped, or hijacked, as the adaptor also does for an aborted net/http handler. fasthttp sends the
-// response before a hijack handler unless HijackSetNoResponse(true) was set, and what the hijack handler writes is not
-// in it, so every hijack counts.
-func (r Result) Unsent() bool { return r.ctx.Hijacked() || dropped(r.ctx) }
 
 type (
 	dropKey   struct{}

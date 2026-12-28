@@ -155,11 +155,14 @@ func (b *Bind) release() {
 	b.shouldMergeNested = false
 }
 
-// report passes the call of a bind method to the OnBind handlers of the app, before the method decodes anything.
-// With none registered it costs one atomic load.
+// report passes the call of a bind method to the OnBind handlers of the app and to its watcher, before the method
+// decodes anything. With neither it costs two atomic loads.
 func (b *Bind) report(source, mediaType string, out any) {
 	if b.shouldSkipReport {
 		return
+	}
+	if watching.Load() {
+		watchBind(b.ctx, BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling})
 	}
 	if handlers := b.ctx.App().hooks.onBind.Load(); handlers != nil {
 		b.runOnBind(*handlers, source, mediaType, out)
@@ -173,6 +176,9 @@ func (b *Bind) runOnBind(handlers []OnBindHandler, source, mediaType string, out
 	data := BindData{Out: out, Source: source, MediaType: mediaType, AutoHandling: !b.shouldSkipErrHandling}
 	defer b.resumeReports(b.shouldSkipReport)
 	b.shouldSkipReport = true
+	if watching.Load() {
+		defer resumeWatch(b.ctx, pauseWatch(b.ctx))
+	}
 	for _, handler := range handlers {
 		handler(b.ctx, data)
 	}

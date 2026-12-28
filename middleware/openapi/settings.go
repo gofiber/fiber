@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
@@ -156,10 +157,15 @@ func middlewareParameters(method string, facts *routeFacts, cfg *Config) []Route
 	return parameters
 }
 
-// documents reports whether parameters has one with a location and name.
-func documents(parameters []RouteParameter, in ParamLocation, name string) bool {
+// documents reports whether parameters has one with a location and name. With object, a name with a key in brackets
+// also matches the parameter in front of the bracket.
+func documents(parameters []RouteParameter, in ParamLocation, name string, object bool) bool { //nolint:revive // flag-parameter: object is a property of the location
 	identity := parameterIdentity(in, name)
-	return slices.ContainsFunc(parameters, func(p RouteParameter) bool { return parameterIdentity(effectiveLocation(p.In), p.Name) == identity })
+	base, _, nested := strings.Cut(name, "[")
+	return slices.ContainsFunc(parameters, func(p RouteParameter) bool {
+		known := parameterIdentity(effectiveLocation(p.In), p.Name)
+		return known == identity || (object && nested && known == parameterIdentity(in, base))
+	})
 }
 
 // retirement returns what the deprecation middleware in front of the route announces. For each date, the instance
@@ -402,6 +408,27 @@ func (s *securitySchemes) givenScheme(c credential) securityScheme {
 		}
 	}
 	return securityScheme{}
+}
+
+// presents reports whether one of the requirements of a route names the scheme of a credential, so that a request that
+// meets it presents the credential.
+func (s *securitySchemes) presents(c credential, requirements []map[string][]string) bool {
+	if known, ok := s.keys[c.id()]; ok && requires(requirements, known.name) {
+		return true
+	}
+	for name := range s.given {
+		if object, ok := asMap(s.given[name]); ok && c.describedBy(object) && requires(requirements, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func requires(requirements []map[string][]string, scheme string) bool {
+	return slices.ContainsFunc(requirements, func(requirement map[string][]string) bool {
+		_, ok := requirement[scheme]
+		return ok
+	})
 }
 
 // taken reports whether a scheme of the config or of another key has the name.
