@@ -446,6 +446,63 @@ func Test_Compress_Head_MatchesGet(t *testing.T) {
 	require.Equal(t, "W/\"abc\"", headResp.Header.Get(fiber.HeaderETag))
 }
 
+// A handler of net/http and an upstream answer a HEAD with the length of the GET but without its content, and an
+// upstream may send that length with a 304. It is not the length of what the GET or the 200 is encoded to, so it is
+// not sent (RFC 9110 Section 8.6).
+func Test_Compress_NoContent_ContentLength(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, method, contentType, length, encoding string
+		wantLength, wantETag                        string
+		status                                      int
+	}{
+		{name: "HEAD", method: fiber.MethodHead, contentType: "text/plain", length: "2400", encoding: "gzip", wantETag: `W/"abc"`, status: fiber.StatusOK},
+		{name: "304", method: fiber.MethodGet, contentType: "text/plain", length: "2400", encoding: "gzip", wantETag: `W/"abc"`, status: fiber.StatusNotModified},
+		{name: "HEAD, no coding accepted", method: fiber.MethodHead, contentType: "text/plain", length: "2400", wantLength: "2400", wantETag: `"abc"`, status: fiber.StatusOK},
+		{name: "HEAD, type not encoded", method: fiber.MethodHead, contentType: "image/png", length: "2400", encoding: "gzip", wantLength: "2400", wantETag: `"abc"`, status: fiber.StatusOK},
+		{name: "HEAD, too short to encode", method: fiber.MethodHead, contentType: "text/plain", length: "199", encoding: "gzip", wantLength: "199", wantETag: `"abc"`, status: fiber.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := compressTestApp(func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderContentType, tc.contentType)
+				c.Set(fiber.HeaderContentLength, tc.length)
+				c.Set(fiber.HeaderETag, `"abc"`)
+				c.Status(tc.status)
+				return nil
+			})
+			resp := apptest.Do(t, app, apptest.Req(tc.method, "/", apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, tc.encoding)), testConfig)
+			require.Equal(t, tc.status, resp.StatusCode)
+			require.Equal(t, tc.wantLength, resp.Header.Get(fiber.HeaderContentLength))
+			require.Equal(t, tc.wantETag, resp.Header.Get(fiber.HeaderETag))
+		})
+	}
+}
+
+// A digest is one of the bytes sent (RFC 9530 Sections 2 and 3), so one a handler made of the unencoded content stays
+// only on a response that is not encoded.
+func Test_Compress_Digest(t *testing.T) {
+	t.Parallel()
+	const digest = "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:"
+	for _, disable := range []bool{false, true} {
+		app := fiber.New(fiber.Config{DisableHeaderNormalizing: disable})
+		app.Use(New())
+		app.Get("/", func(c fiber.Ctx) error {
+			c.Set("Content-Digest", digest)
+			c.Set("repr-digest", digest)
+			return compressTestSendReadme(c)
+		})
+		for encoding, want := range map[string]string{"gzip": "", "identity": digest} {
+			t.Run(fmt.Sprintf("%s, DisableHeaderNormalizing %v", encoding, disable), func(t *testing.T) {
+				t.Parallel()
+				resp := compressTestGet(t, app, encoding)
+				require.Equal(t, want, resp.Header.Get("Content-Digest"))
+				require.Equal(t, want, resp.Header.Get("Repr-Digest"))
+			})
+		}
+	}
+}
+
 // What keeps a GET from being compressed keeps its HEAD from it as well.
 func Test_Compress_Head_SkipsAsGet(t *testing.T) {
 	t.Parallel()

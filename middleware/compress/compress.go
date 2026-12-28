@@ -149,9 +149,12 @@ func New(config ...Config) fiber.Handler {
 			// The 304 names the response the 200 would have been (RFC 9110 Section 15.4.5), whose tag is made weak
 			// below when it is encoded: a strong one here would replace it in the client's cache and name the
 			// unencoded bytes there. Whether the content is large enough to be encoded is not known without it, and
-			// a weak tag holds for either; what the fields of the 304 tell is asked.
-			if c.Res().StatusCode() == fiber.StatusNotModified && wouldEncode(c) {
-				weakenTag(c)
+			// a weak tag holds for either; what the fields of the 304 tell is asked. The length of the unencoded
+			// content is that of neither the 200 nor, on a HEAD answered without the content, the GET, and may not
+			// be sent (RFC 9110 Section 8.6).
+			if (c.Res().StatusCode() == fiber.StatusNotModified || namesContentOfGet(c)) && wouldEncode(c) {
+				c.Response().Header.Del(fiber.HeaderContentLength)
+				describeEncoded(c)
 			}
 			appendVaryAcceptEncoding(c)
 			return nil
@@ -173,7 +176,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		if c.GetRespHeader(fiber.HeaderContentEncoding) != "" {
-			weakenTag(c)
+			describeEncoded(c)
 		}
 
 		appendVaryAcceptEncoding(c)
@@ -201,16 +204,33 @@ func wouldEncodeRequest(c fiber.Ctx) bool {
 		negotiateEncoding(c.AcceptEncoding()) != ""
 }
 
+// namesContentOfGet reports whether the response answers a HEAD with the length of content that it does not hold, as a
+// handler of net/http and an upstream do, and fasthttp would encode that content on a GET.
+func namesContentOfGet(c fiber.Ctx) bool {
+	respHeader := &c.Response().Header
+	return c.Method() == fiber.MethodHead && !c.Res().Written() &&
+		respHeader.ContentLength() >= minEncodedLen && encodesType(respHeader.ContentType())
+}
+
+// describeEncoded corrects the fields that describe the unencoded content of a response that is encoded, or that stands
+// for one that is: it drops the digests of the bytes that are not sent (RFC 9530 Sections 2 and 3) and weakens the tag.
+func describeEncoded(c fiber.Ctx) {
+	// Whatever case the handler spelled the names in under DisableHeaderNormalizing: field names are
+	// case-insensitive (RFC 9110 Section 5.1).
+	respHeader := &c.Response().Header
+	canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
+	fieldname.Del(respHeader, "Content-Digest", canonical)
+	fieldname.Del(respHeader, "Repr-Digest", canonical)
+	weakenTag(c, canonical)
+}
+
 // weakenTag makes a strong ETag of the response weak. The tag names the unencoded bytes, so it is no strong
 // validator of the encoded ones (RFC 9110 Section 8.8.1), and whoever made it, a handler or the etag middleware
 // behind this one, judged the request's conditions against it: a tag made anew of the encoded bytes would be one
 // that the conditions of the next request are never compared with. Weak, it still matches there under the weak
 // comparison of If-None-Match (Section 13.1.2), as nginx leaves it when it compresses.
-func weakenTag(c fiber.Ctx) {
-	// Whatever case the handler spelled the name in under DisableHeaderNormalizing: field names are
-	// case-insensitive (RFC 9110 Section 5.1).
+func weakenTag(c fiber.Ctx, canonical bool) { //nolint:revive // flag-parameter: canonical is a property of the header store
 	respHeader := &c.Response().Header
-	canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
 	tag := strongTag(respHeader, canonical)
 	if len(tag) == 0 {
 		return
@@ -338,19 +358,23 @@ func compressWith(c fiber.Ctx, before answer.Pending, compressor fasthttp.Reques
 // encodedTypes are the beginnings of the content types fasthttp encodes, see its isCompressibleContentType.
 var encodedTypes = [...]string{"text/", "application/", "image/svg", "image/x-icon", "font/", "multipart/"}
 
-// encodesBuffer reports whether fasthttp's compressors encode the body of resp and pool its buffer. They leave the buffer
-// alone if the body is a stream, is shorter than 200 bytes or is of another type.
-func encodesBuffer(resp *fasthttp.Response) bool {
-	if resp.IsBodyStream() || len(resp.Body()) < 200 {
-		return false
-	}
-	contentType := utils.UnsafeString(resp.Header.ContentType())
+// minEncodedLen is the length from which fasthttp encodes a body that is not a stream, see its minCompressLen.
+const minEncodedLen = 200
+
+// encodesType reports whether fasthttp encodes a body of contentType.
+func encodesType(contentType []byte) bool {
 	for _, prefix := range encodedTypes {
-		if len(contentType) >= len(prefix) && utils.EqualFold(contentType[:len(prefix)], prefix) {
+		if len(contentType) >= len(prefix) && utils.EqualFold(utils.UnsafeString(contentType[:len(prefix)]), prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+// encodesBuffer reports whether fasthttp's compressors encode the body of resp and pool its buffer. They leave the buffer
+// alone if the body is a stream, is shorter than 200 bytes or is of another type.
+func encodesBuffer(resp *fasthttp.Response) bool {
+	return !resp.IsBodyStream() && len(resp.Body()) >= minEncodedLen && encodesType(resp.Header.ContentType())
 }
 
 // compressBody runs compressor, which is fasthttp's. That one puts the buffer of a body it encodes into a pool at once,
