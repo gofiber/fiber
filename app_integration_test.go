@@ -38,6 +38,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/session"
+	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/valyala/fasthttp"
 )
@@ -1215,4 +1216,40 @@ func Test_Integration_ReplacedUploadIsReadToItsEnd(t *testing.T) {
 	upload := strings.Repeat("the upload ", 1000)
 	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(upload))
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, "in front of "+upload)
+}
+
+// The handler of an sse stream runs once those in front have returned, those of an app that called its app on the
+// RequestCtx among them. A parameter that one of them left in a local stays as it was.
+func Test_Integration_SSEBehindAHandler_KeepsParamsInLocals(t *testing.T) {
+	t.Parallel()
+	release, read := make(chan struct{}), make(chan any, 1)
+	nested := fiber.New()
+	nested.Get("/stream/:id", sse.New(sse.Config{Handler: func(c fiber.Ctx, _ *sse.Stream) error {
+		<-release
+		read <- c.Locals("id")
+		return nil
+	}}))
+	app := fiber.New()
+	app.Get("/other/:id", func(c fiber.Ctx) error { return c.SendString(c.Params("id")) })
+	app.Use("/stream/:id", func(c fiber.Ctx) error { c.Locals("id", c.Params("id")); return c.Next() })
+	app.Use(func(c fiber.Ctx) error { nested.Handler()(c.RequestCtx()); return nil })
+	ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+
+	send := func(conn net.Conn, target, until string) {
+		_, err := io.WriteString(conn, "GET "+target+" HTTP/1.1\r\nHost: example.com\r\n\r\n")
+		require.NoError(t, err)
+		for got := ""; !strings.Contains(got, until); {
+			buf := make([]byte, 512)
+			n, err := conn.Read(buf)
+			require.NoError(t, err, got)
+			got += string(buf[:n])
+		}
+	}
+	send(apptest.Dial(t, ln), "/stream/first", ":")
+	others := apptest.Dial(t, ln)
+	for range 50 { // they take the contexts of the app from its pool
+		send(others, "/other/second", "second")
+	}
+	close(release)
+	require.Equal(t, "first", apptest.Recv(t, read, 5*time.Second))
 }

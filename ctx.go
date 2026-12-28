@@ -1052,6 +1052,10 @@ func (c *DefaultCtx) release() {
 		c.timeouts = nil
 	}
 	c.route = nil
+	if c.fasthttp != nil && requesthold.Held(c.fasthttp) {
+		// The handler that still runs may have what c.Path and c.Params returned, in a local say: views of these.
+		c.path, c.pathSpare = nil, nil
+	}
 	c.fasthttp = nil
 	if c.bind != nil {
 		ReleaseBind(c.bind)

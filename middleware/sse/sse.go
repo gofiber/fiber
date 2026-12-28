@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -72,6 +73,7 @@ func New(config ...Config) fiber.Handler {
 		stream := newStream(c.Context(), nil, utils.CopyString(c.Get(fiber.HeaderLastEventID)), c.App().Config().JSONEncoder)
 
 		c.Abandon()
+		requesthold.RunsOn(c.RequestCtx()) // for the contexts in front, if an app called this one's on the request
 
 		var serverShutdown <-chan struct{}
 		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
