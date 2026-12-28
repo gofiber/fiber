@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/gofiber/fiber/v3"
@@ -1104,6 +1105,12 @@ func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 			return nil
 		}
 	}
+	chunked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, err := io.WriteString(w, replaced)
+		assert.NoError(t, err)
+		assert.NoError(t, http.NewResponseController(w).Flush()) // so it declares no length
+	}))
+	t.Cleanup(chunked.Close)
 	for name, handlers := range map[string][]any{
 		"request": {func(c fiber.Ctx) error {
 			c.Locals("held", c.Request().Body())
@@ -1118,6 +1125,9 @@ func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 		"etag":                                  {etag.New(), respond(func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(replaced), len(replaced)) })},
 		"proxy": {respond(fiber.Ctx.Next), proxy.Balancer(proxy.Config{
 			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(replaced)}},
+		})},
+		"proxy, chunked": {respond(fiber.Ctx.Next), proxy.Balancer(proxy.Config{
+			Servers: []string{chunked.URL}, SecurityPolicy: &proxy.SecurityPolicy{AllowPrivateIPs: true}, Timeout: time.Minute,
 		})},
 	} {
 		for _, server := range []string{"ReduceMemoryUsage", "StreamRequestBody", "chunked StreamRequestBody", "adaptor"} {

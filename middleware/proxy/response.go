@@ -15,8 +15,14 @@ import (
 // StreamBody is set. Such a body ends with the upstream's trailer section, which fasthttp parses into the
 // header of the response it streams into once the body has been read, after sanitizeUpstreamResponse ran:
 // read from a response of the proxy's own, the body leaves the section there, see adoptUpstreamResponse.
+//
+// A handler may still hold the body res has by now. It keeps the buffer of that one: the client would give it to another
+// request at once where it takes a second buffer for the upstream's, as for a body that declares no length.
 func upstreamResponse(streams bool, res *fasthttp.Response) *fasthttp.Response { //nolint:revive // flag-parameter: streams is the client's setting
 	if !streams && !res.StreamBody {
+		if !res.IsBodyStream() && len(res.Body()) > 0 {
+			res.SwapBody(nil)
+		}
 		return res
 	}
 	upstream := fasthttp.AcquireResponse()
