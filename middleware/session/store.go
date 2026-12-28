@@ -17,6 +17,7 @@ import (
 	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
@@ -35,6 +36,65 @@ var (
 // the ID comes from the request, so a bare one could name any of their entries.
 // Config.StorageKeyPrefix goes in front of it.
 const keyNamespace = "session:"
+
+// requestContext returns a context with the cancellation and deadline of c.Context()
+// and the values of c. The context package may look up its parent from another
+// goroutine, where c must not be read; the embedded context serves that lookup.
+type requestContext struct {
+	context.Context //nolint:containedctx // wraps the request context to expose Fiber values to storage
+	c               fiber.Ctx
+}
+
+func (r requestContext) Value(key any) any {
+	// The context package finds its own canceler through a *int key with a
+	// context.Context value, also from another goroutine, when c must not be
+	// read. Application values come from c, as they do on a save, so a storage
+	// that partitions by a value reads and writes the same entry.
+	if _, ok := key.(*int); ok {
+		if v, ok := r.Context.Value(key).(context.Context); ok {
+			return v
+		}
+	}
+	return r.c.Value(key)
+}
+
+// hasRequestContext reports whether a context was stored on the request, without
+// asking the context of a request that has none.
+func hasRequestContext(c fiber.Ctx) bool {
+	rctx := c.RequestCtx()
+	return rctx != nil && rctx.UserValue(requesthold.UserContextKey{}) != nil
+}
+
+// readContext returns the context for a storage read: cancellation and deadline
+// from c.Context(), values from c, the same values the session save receives.
+func readContext(c fiber.Ctx) context.Context {
+	if !hasRequestContext(c) {
+		return c
+	}
+	ctx := c.Context()
+	if ctx.Done() == nil {
+		return c
+	}
+	return requestContext{Context: ctx, c: c}
+}
+
+// storeGetReadContext returns the context for a Store.Get read. A live context
+// carries its deadline and cancellation to storage. Once a middleware has called
+// c.Next(), the current handler is the route handler, so a read after it stays
+// uncancelled and still reads the session when the handler canceled its context.
+func storeGetReadContext(c fiber.Ctx) context.Context {
+	if !hasRequestContext(c) {
+		return c
+	}
+	ctx := c.Context()
+	if ctx.Done() == nil {
+		return c
+	}
+	if ctx.Err() != nil && !c.IsMiddleware() {
+		return c
+	}
+	return requestContext{Context: ctx, c: c}
+}
 
 // idLockShards is a power of two so the shard index is a mask. Shared by every
 // Store, since two stores on one Storage address the same entries.
@@ -249,7 +309,7 @@ func (s *Store) Get(c fiber.Ctx) (*Session, error) {
 		return nil, ErrSessionAlreadyLoadedByMiddleware
 	}
 
-	sess, err := s.loadSession(c, nil)
+	sess, err := s.loadSessionWithReadContext(storeGetReadContext(c), c, nil)
 	if err == nil && sess.isFresh {
 		// Nothing the request carries names the ID that was just issued: say so, for
 		// the next store that is asked, which could not find it there, and which record
@@ -314,10 +374,14 @@ func (s *Store) FromContext(ctx any) *Middleware {
 //	    // handle error
 //	}
 func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
+	return s.loadSessionWithReadContext(readContext(c), c, outer)
+}
+
+func (s *Store) loadSessionWithReadContext(readCtx context.Context, c fiber.Ctx, outer *Middleware) (*Session, error) {
 	var found storedSession
 	cached := requestIDs(c)
 	if outer != nil || cached != nil {
-		if err := s.cachedSession(c, outer, cached, &found); err != nil {
+		if err := s.cachedSession(readCtx, outer, cached, &found); err != nil {
 			return nil, err
 		}
 	}
@@ -337,7 +401,7 @@ func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
 		}
 		found.res = res
 		if s.mayBeStored(cached, found.handed.id, res.Value) {
-			if found.unreadable, err = s.readSession(c, res.Value, &found); err != nil {
+			if found.unreadable, err = s.readSession(readCtx, res.Value, &found); err != nil {
 				return nil, err
 			}
 			// The other way round: the record that the session of a middleware s runs
@@ -390,7 +454,7 @@ func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
 		// deadline, and it has passed. Reset arms the session that takes its place
 		// when the store has an AbsoluteTimeout; a store without one gives it none,
 		// where a deadline of now would make the next load start it over again.
-		if err := sess.Reset(); err != nil {
+		if err := sess.ResetWithContext(readCtx); err != nil {
 			return nil, fmt.Errorf("failed to reset session: %w", err)
 		}
 	}
@@ -439,11 +503,11 @@ func (s *Store) lookedUnder(cached *cachedID, id string) bool {
 // found is told what that middleware handed over. The key readSession returns for a
 // record s cannot read is dropped: the record is under an ID another store holds or
 // issued, and is the session of that store.
-func (s *Store) cachedSession(c fiber.Ctx, outer *Middleware, cached *cachedID, found *storedSession) error {
+func (s *Store) cachedSession(readCtx context.Context, outer *Middleware, cached *cachedID, found *storedSession) error {
 	if outer != nil {
 		if ident, ok := outer.sharedID(s); ok {
 			found.handed = handover{id: ident.id, unreadable: ident.unreadable}
-			if _, err := s.readSession(c, ident.id, found); err != nil || found.raw != nil {
+			if _, err := s.readSession(readCtx, ident.id, found); err != nil || found.raw != nil {
 				found.res = s.places().adopt(ident.res)
 				return err
 			}
@@ -453,7 +517,7 @@ func (s *Store) cachedSession(c fiber.Ctx, outer *Middleware, cached *cachedID, 
 		if !s.sharesSource(cached.store) {
 			continue
 		}
-		if _, err := s.readSession(c, cached.id, found); err != nil || found.raw != nil {
+		if _, err := s.readSession(readCtx, cached.id, found); err != nil || found.raw != nil {
 			found.res = s.places().adopt(cached.res)
 			return err
 		}

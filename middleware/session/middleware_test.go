@@ -663,6 +663,216 @@ func Test_Middleware_ResolveContext(t *testing.T) {
 	})
 }
 
+// Reading a session before the handler passes the request context cancellation, so a canceled request reaches storage as canceled.
+func Test_Session_ReadUsesRequestContext(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(storagetest.MarkedCanceled("session"))
+		return c.Next()
+	})
+	app.Use(New(Config{Storage: storage}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+	req := httptest.NewRequest(fiber.MethodGet, "/", http.NoBody)
+	req.AddCookie(&http.Cookie{Name: "session_id", Value: "existing"})
+	apptest.Expect(t, app, req, fiber.StatusOK)
+	gets := storage.Calls(storagetest.OpGet)
+	require.NotEmpty(t, gets)
+	for _, call := range gets {
+		require.True(t, call.Canceled)
+	}
+}
+
+// Store.Get honors a request context that already ended before the handler runs.
+func Test_Session_StoreGet_HonorsExpiredContextBeforeHandler(t *testing.T) {
+	t.Parallel()
+	run := func(t *testing.T, newCtx func() (context.Context, context.CancelFunc)) {
+		t.Helper()
+		storage := storagetest.New()
+		storage.HonorContext = true
+		store := NewStore(Config{Storage: storage})
+		handlerRan := false
+		var captured error
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error {
+			ctx, cancel := newCtx()
+			defer cancel()
+			c.SetContext(ctx)
+			_, err := store.Get(c)
+			captured = err
+			if err != nil {
+				return err
+			}
+			return c.Next()
+		})
+		app.Get("/", func(c fiber.Ctx) error {
+			handlerRan = true
+			return c.SendStatus(fiber.StatusOK)
+		})
+
+		req := httptest.NewRequest(fiber.MethodGet, "/", http.NoBody)
+		req.AddCookie(&http.Cookie{Name: "session_id", Value: "existing"})
+		apptest.Expect(t, app, req, fiber.StatusInternalServerError)
+		require.Error(t, captured)
+		require.False(t, handlerRan)
+	}
+	t.Run("expired", func(t *testing.T) {
+		t.Parallel()
+		run(t, func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		})
+	})
+	t.Run("canceled", func(t *testing.T) {
+		t.Parallel()
+		run(t, func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx, cancel
+		})
+	})
+	t.Run("canceled with deadline", func(t *testing.T) {
+		t.Parallel()
+		run(t, func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+			cancel()
+			return ctx, cancel
+		})
+	})
+}
+
+// Store.Get still reads the session after c.Next() when the handler replaced and canceled the request context on return.
+func Test_Session_StoreGet_AfterHandlerContextCanceled(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	storage.HonorContext = true
+	handler, store := NewWithStore(Config{Storage: storage})
+
+	seed := fiber.New()
+	seed.Use(handler)
+	seed.Get("/", func(c fiber.Ctx) error {
+		FromContext(c).Set("user", "alice")
+		return c.SendStatus(fiber.StatusOK)
+	})
+	seedResp := apptest.Expect(t, seed, "/", fiber.StatusOK)
+	var id string
+	for _, ck := range seedResp.Cookies() {
+		if ck.Name == "session_id" {
+			id = ck.Value
+		}
+	}
+	require.NotEmpty(t, id)
+
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		if err := c.Next(); err != nil {
+			return err
+		}
+		sess, err := store.Get(c)
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).SendString(err.Error())
+		}
+		user, ok := sess.Get("user").(string)
+		sess.Release()
+		if !ok {
+			return c.Status(fiber.StatusInternalServerError).SendString("user is not a string")
+		}
+		return c.SendString(user)
+	})
+	app.Get("/", func(c fiber.Ctx) error {
+		ctx, cancel := context.WithTimeout(c.Context(), time.Second)
+		defer cancel()
+		c.SetContext(ctx)
+		return c.SendStatus(fiber.StatusOK)
+	})
+
+	req := apptest.Req(fiber.MethodGet, "/", withCookies(map[string]string{"session_id": id}))
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "alice")
+}
+
+// requestContext.Value uses the same Fiber values as a save, so storage that
+// partitions keys by a context value reads and writes the same session.
+func Test_Session_StorageNamespaceMatchesBetweenReadAndSave(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		local  bool
+	}{
+		{name: "context value only", prefix: "|"},
+		{name: "Fiber local and context value", local: true, prefix: "local-tenant|"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			key := new(int)
+			storage := &sessionNamespaceStorage{Memory: storagetest.New(), key: key}
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(context.WithValue(c.Context(), key, "context-tenant"))
+				if tc.local {
+					c.Locals(key, "local-tenant")
+				}
+				return c.Next()
+			})
+			app.Use(New(Config{Storage: storage}))
+			app.Get("/set", func(c fiber.Ctx) error {
+				FromContext(c).Set("user", "alice")
+				return c.SendStatus(fiber.StatusOK)
+			})
+			app.Get("/get", func(c fiber.Ctx) error {
+				user, ok := FromContext(c).Get("user").(string)
+				if !ok {
+					return c.SendStatus(fiber.StatusNotFound)
+				}
+				return c.SendString(user)
+			})
+
+			resp := apptest.Expect(t, app, "/set", fiber.StatusOK)
+			var id string
+			for _, ck := range resp.Cookies() {
+				if ck.Name == "session_id" {
+					id = ck.Value
+				}
+			}
+			require.NotEmpty(t, id)
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/get", withCookies(map[string]string{"session_id": id})), fiber.StatusOK, "alice")
+
+			keys := storage.Keys()
+			require.NotEmpty(t, keys)
+			for _, stored := range keys {
+				require.NotContains(t, stored, "context-tenant")
+				require.True(t, strings.HasPrefix(stored, tc.prefix), "stored key %q does not start with %q", stored, tc.prefix)
+			}
+		})
+	}
+}
+
+type sessionNamespaceStorage struct {
+	*storagetest.Memory
+	key any
+}
+
+func (s *sessionNamespaceStorage) withNamespace(ctx context.Context, key string) string {
+	tenant := ""
+	if v, ok := ctx.Value(s.key).(string); ok {
+		tenant = v
+	}
+	return tenant + "|" + key
+}
+
+func (s *sessionNamespaceStorage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
+	return s.Memory.GetWithContext(ctx, s.withNamespace(ctx, key))
+}
+
+func (s *sessionNamespaceStorage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	return s.Memory.SetWithContext(ctx, s.withNamespace(ctx, key), val, exp)
+}
+
+func (s *sessionNamespaceStorage) DeleteWithContext(ctx context.Context, key string) error {
+	return s.Memory.DeleteWithContext(ctx, s.withNamespace(ctx, key))
+}
+
 // The middleware saves after the handler returns, so a handler's own deferred
 // cancel must not reach storage through Ctx.Err().
 func Test_Session_Save_After_Handler_Cancel(t *testing.T) {

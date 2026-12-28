@@ -2056,6 +2056,102 @@ func Test_New_PanicUnlocksKey(t *testing.T) {
 	require.Equal(t, "ok", body)
 }
 
+// The lookup before the handler passes the request context cancellation, so a canceled request reaches storage as canceled.
+func Test_Idempotency_GetUsesRequestContext(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(storagetest.MarkedCanceled("idempotency"))
+		return c.Next()
+	})
+	app.Use(New(Config{Storage: storage}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	resp, body := idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "ok", body)
+
+	gets := storage.Calls(storagetest.OpGet)
+	require.NotEmpty(t, gets)
+	for _, call := range gets {
+		require.True(t, call.Canceled)
+	}
+}
+
+// The lookup and the post-handler write use the same Fiber values, so storage
+// that partitions keys by a context value reads the response it stored.
+func Test_Idempotency_StorageNamespaceMatchesBetweenReadAndWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		local  bool
+	}{
+		{name: "context value only", prefix: "|"},
+		{name: "Fiber local and context value", local: true, prefix: "local-tenant|"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			key := new(int)
+			storage := &idempotencyNamespaceStorage{Memory: storagetest.New(), key: key}
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(context.WithValue(c.Context(), key, "context-tenant"))
+				if tc.local {
+					c.Locals(key, "local-tenant")
+				}
+				return c.Next()
+			})
+			app.Use(New(Config{Storage: storage}))
+			var calls atomic.Int32
+			app.Post("/", func(c fiber.Ctx) error {
+				calls.Add(1)
+				return c.SendString("ok")
+			})
+
+			for range 2 {
+				resp, body := idempotencyTestPost(t, app, "/", validKey)
+				require.Equal(t, fiber.StatusOK, resp.StatusCode)
+				require.Equal(t, "ok", body)
+			}
+			require.Equal(t, int32(1), calls.Load(), "retry was not served from the stored response")
+
+			keys := storage.Keys()
+			require.NotEmpty(t, keys)
+			for _, stored := range keys {
+				require.NotContains(t, stored, "context-tenant")
+				require.True(t, strings.HasPrefix(stored, tc.prefix), "stored key %q does not start with %q", stored, tc.prefix)
+			}
+		})
+	}
+}
+
+type idempotencyNamespaceStorage struct {
+	*storagetest.Memory
+	key any
+}
+
+func (s *idempotencyNamespaceStorage) withNamespace(ctx context.Context, key string) string {
+	tenant := ""
+	if v, ok := ctx.Value(s.key).(string); ok {
+		tenant = v
+	}
+	return tenant + "|" + key
+}
+
+func (s *idempotencyNamespaceStorage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
+	return s.Memory.GetWithContext(ctx, s.withNamespace(ctx, key))
+}
+
+func (s *idempotencyNamespaceStorage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	return s.Memory.SetWithContext(ctx, s.withNamespace(ctx, key), val, exp)
+}
+
+func (s *idempotencyNamespaceStorage) DeleteWithContext(ctx context.Context, key string) error {
+	return s.Memory.DeleteWithContext(ctx, s.withNamespace(ctx, key))
+}
+
 // The response is stored after the handler returns, so a handler's own deferred
 // cancel must not reach storage through Ctx.Err().
 func Test_Idempotency_Store_After_Handler_Cancel(t *testing.T) {
@@ -2328,7 +2424,7 @@ func Test_Idempotency_TimedOutRequest(t *testing.T) {
 	apptest.Recv(t, entered, 10*time.Second)
 	close(resume)
 	require.NotNil(t, apptest.Recv(t, held, 10*time.Second))
-	require.ErrorIs(t, apptest.Recv(t, resumed, 10*time.Second), ErrRequestInProgress)
+	require.ErrorIs(t, apptest.Recv(t, resumed, 10*time.Second), context.DeadlineExceeded)
 	close(leave)
 	require.Equal(t, fiber.StatusCreated, apptest.Recv(t, status, 10*time.Second))
 }

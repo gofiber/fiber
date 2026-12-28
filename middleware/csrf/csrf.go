@@ -1,6 +1,7 @@
 package csrf
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -134,6 +135,7 @@ func New(config ...Config) fiber.Handler {
 		fiber.StoreInContext(c, handlerKey, handler)
 
 		var token string
+		consumedToken := false
 
 		// Action depends on the HTTP method
 		switch c.Method() {
@@ -241,7 +243,15 @@ func New(config ...Config) fiber.Handler {
 		replaceable := cfg.SingleUseToken && (cfg.Session == nil || sessionManager.keptKey(c, dummyValue, cfg.IdleTimeout) != token)
 
 		// Create or extend the token in the storage
-		expires, err := createOrExtendTokenInStorage(c, token, &cfg, sessionManager, storageManager)
+		var (
+			expires time.Time
+			err     error
+		)
+		if consumedToken {
+			expires, err = createOrExtendTokenInStorageDetached(c, token, &cfg, sessionManager, storageManager)
+		} else {
+			expires, err = createOrExtendTokenInStorage(c, token, &cfg, sessionManager, storageManager)
+		}
 		if err != nil {
 			return cfg.ErrorHandler(c, err)
 		}
@@ -266,6 +276,12 @@ func New(config ...Config) fiber.Handler {
 
 		// Store the token in the context
 		fiber.StoreInContext(c, tokenKey, token)
+
+		// A single-use replacement write may finish after the request context ended;
+		// keep the replacement but do not run the handler after the deadline.
+		if err := c.Context().Err(); err != nil {
+			return cfg.ErrorHandler(c, err)
+		}
 
 		// Continue stack
 		return c.Next()
@@ -303,6 +319,33 @@ func HandlerFromContext(ctx any) *Handler {
 	return nil
 }
 
+// requestContext carries the cancellation and deadline of c.Context() and the
+// values of c, so a storage sees the same Fiber locals at lookup and write time.
+type requestContext struct {
+	context.Context //nolint:containedctx // wraps the request context to expose Fiber values to storage
+	c               fiber.Ctx
+}
+
+func (r requestContext) Value(key any) any {
+	// The context package finds its own canceler under a *int key, also from
+	// another goroutine, when c must not be read.
+	if _, ok := key.(*int); ok {
+		if v, ok := r.Context.Value(key).(context.Context); ok {
+			return v
+		}
+	}
+	if v := r.c.Value(key); v != nil {
+		return v
+	}
+	return r.Context.Value(key)
+}
+
+// storageContext returns the context storage calls use. Locals stay available
+// while the request deadline and cancellation still reach the storage driver.
+func storageContext(c fiber.Ctx) context.Context {
+	return requestContext{Context: c.Context(), c: c}
+}
+
 // getRawFromStorage returns the raw value from the storage for the given token
 // returns nil if the token does not exist, is expired or is invalid
 func getRawFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) ([]byte, error) {
@@ -311,7 +354,7 @@ func getRawFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *s
 	if cfg.Session != nil {
 		raw, err = sessionManager.getRaw(c, token, dummyValue)
 	} else {
-		raw, err = storageManager.getRaw(c, token)
+		raw, err = storageManager.getRaw(storageContext(c), token)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("csrf: failed to fetch token from storage: %w", err)
@@ -328,7 +371,7 @@ func createOrExtendTokenInStorage(c fiber.Ctx, token string, cfg *Config, sessio
 		}
 		return expires, nil
 	}
-	if err := storageManager.setRaw(c, token, dummyValue, cfg.IdleTimeout); err != nil {
+	if err := storageManager.setRaw(storageContext(c), token, dummyValue, cfg.IdleTimeout); err != nil {
 		return time.Time{}, fmt.Errorf("csrf: failed to store token in storage: %w", err)
 	}
 	return time.Now().Add(cfg.IdleTimeout), nil
@@ -339,12 +382,28 @@ func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManag
 	if cfg.Session != nil {
 		err = sessionManager.delRaw(c)
 	} else {
-		err = storageManager.delRaw(c, token)
+		err = storageManager.delRaw(storageContext(c), token)
 	}
 	if err != nil {
 		return fmt.Errorf("csrf: failed to delete token from storage: %w", err)
 	}
 	return nil
+}
+
+// createOrExtendTokenInStorageDetached stores the replacement token after a single-use token was deleted without request cancellation, so an expired request deadline does not consume the old token without leaving a replacement.
+func createOrExtendTokenInStorageDetached(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) (time.Time, error) {
+	original := c.Context()
+	c.SetContext(context.WithoutCancel(original))
+	defer c.SetContext(original)
+	return createOrExtendTokenInStorage(c, token, cfg, sessionManager, storageManager)
+}
+
+// deleteTokenFromStorageDetached runs a handler-triggered DeleteToken cleanup without request cancellation, so an expired request deadline does not leave the stored token behind.
+func deleteTokenFromStorageDetached(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) error {
+	original := c.Context()
+	c.SetContext(context.WithoutCancel(original))
+	defer c.SetContext(original)
+	return deleteTokenFromStorage(c, token, cfg, sessionManager, storageManager)
 }
 
 // expireCSRFCookie has the browser drop the cookie at once.
@@ -381,7 +440,7 @@ func (handler *Handler) DeleteToken(c fiber.Ctx) error {
 		return handler.config.ErrorHandler(c, ErrTokenNotFound)
 	}
 	// Remove the token from storage
-	if err := deleteTokenFromStorage(c, cookieToken, &handler.config, handler.sessionManager, handler.storageManager); err != nil {
+	if err := deleteTokenFromStorageDetached(c, cookieToken, &handler.config, handler.sessionManager, handler.storageManager); err != nil {
 		return handler.config.ErrorHandler(c, err)
 	}
 	// Expire the cookie

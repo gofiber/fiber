@@ -347,6 +347,145 @@ func Test_CSRF_StorageErrors(t *testing.T) {
 	}
 }
 
+func Test_CSRF_StorageUsesRequestContext(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(storagetest.Marked("csrf"))
+		return c.Next()
+	})
+	app.Use(New(Config{Storage: storage}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	app.Post("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	cookie := resp.Cookies()
+	require.NotEmpty(t, cookie)
+
+	calls := append(storage.Calls(storagetest.OpGet), storage.Calls(storagetest.OpSet)...)
+	require.NotEmpty(t, calls)
+	for _, call := range calls {
+		require.Equal(t, "csrf", call.Marker)
+	}
+
+	var token *http.Cookie
+	for _, c := range cookie {
+		if c.Name == ConfigDefault.CookieName {
+			token = c
+		}
+	}
+	require.NotNil(t, token)
+
+	storage.ClearCalls()
+	req := httptest.NewRequest(fiber.MethodPost, "/", http.NoBody)
+	req.AddCookie(token)
+	req.Header.Set(HeaderName, token.Value)
+	apptest.Expect(t, app, req, fiber.StatusOK)
+	gets := storage.Calls(storagetest.OpGet)
+	require.NotEmpty(t, gets)
+	for _, call := range gets {
+		require.Equal(t, "csrf", call.Marker)
+	}
+}
+
+func Test_CSRF_StorageUsesRequestContext_SingleUse(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(storagetest.Marked("csrf"))
+		return c.Next()
+	})
+	app.Use(New(Config{Storage: storage, SingleUseToken: true}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	app.Post("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	token := responseCookie(t, resp, ConfigDefault.CookieName)
+
+	storage.ClearCalls()
+	req := httptest.NewRequest(fiber.MethodPost, "/", http.NoBody)
+	req.AddCookie(token)
+	req.Header.Set(HeaderName, token.Value)
+	apptest.Expect(t, app, req, fiber.StatusOK)
+
+	gets := storage.Calls(storagetest.OpGet)
+	require.NotEmpty(t, gets)
+	for _, call := range gets {
+		require.Equal(t, "csrf", call.Marker)
+	}
+	deletes := storage.Calls(storagetest.OpDelete)
+	require.NotEmpty(t, deletes)
+	for _, call := range deletes {
+		require.Equal(t, "csrf", call.Marker)
+	}
+}
+
+// CSRF with a session store reads and saves the session in the same storage
+// namespace when the storage partitions keys by a context value.
+func Test_CSRF_SessionStorageUsesFiberLocalNamespace(t *testing.T) {
+	t.Parallel()
+	key := new(int)
+	storage := &csrfNamespaceStorage{Memory: storagetest.New(), key: key}
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(context.WithValue(c.Context(), key, "context-tenant"))
+		c.Locals(key, "local-tenant")
+		return c.Next()
+	})
+	smh, sstore := session.NewWithStore(session.Config{
+		Storage:   storage,
+		Extractor: extractors.FromCookie("session_id"),
+	})
+	app.Use(smh)
+	app.Use(New(Config{Session: sstore}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("accepted") })
+
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	token := responseCookie(t, resp, ConfigDefault.CookieName)
+	sessionID := responseCookie(t, resp, "session_id")
+
+	req := httptest.NewRequest(fiber.MethodPost, "/", http.NoBody)
+	req.AddCookie(token)
+	req.AddCookie(sessionID)
+	req.Header.Set(HeaderName, token.Value)
+	apptest.Expect(t, app, req, fiber.StatusOK)
+
+	keys := storage.Keys()
+	require.NotEmpty(t, keys)
+	for _, stored := range keys {
+		require.NotContains(t, stored, "context-tenant")
+		require.True(t, strings.HasPrefix(stored, "local-tenant|"), "stored key %q lacks the Fiber local namespace", stored)
+	}
+}
+
+type csrfNamespaceStorage struct {
+	*storagetest.Memory
+	key any
+}
+
+func (s *csrfNamespaceStorage) withNamespace(ctx context.Context, key string) string {
+	tenant := ""
+	if v, ok := ctx.Value(s.key).(string); ok {
+		tenant = v
+	}
+	return tenant + "|" + key
+}
+
+func (s *csrfNamespaceStorage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
+	return s.Memory.GetWithContext(ctx, s.withNamespace(ctx, key))
+}
+
+func (s *csrfNamespaceStorage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	return s.Memory.SetWithContext(ctx, s.withNamespace(ctx, key), val, exp)
+}
+
+func (s *csrfNamespaceStorage) DeleteWithContext(ctx context.Context, key string) error {
+	return s.Memory.DeleteWithContext(ctx, s.withNamespace(ctx, key))
+}
+
 // Test_CSRF_SessionStorageErrors: without a session middleware, a failing session storage reaches the ErrorHandler
 // too, instead of a request that passes without a stored token or, for an unsafe one, a lost cookie.
 func Test_CSRF_SessionStorageErrors(t *testing.T) {
@@ -1829,6 +1968,101 @@ func Test_SessionManager_StorageErrors(t *testing.T) {
 			t.Parallel()
 			require.ErrorContains(t, tc.op(newFlakySessionManager(tc.failing), newSessionCtx(t, "abc")), tc.want)
 		})
+	}
+}
+
+// DeleteToken cleanup runs detached from the request context, so an expired request deadline does not leave the stored token behind.
+func Test_CSRF_DeleteToken_DetachedFromRequestCancel(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	storage.HonorContext = true
+	app := fiber.New()
+	app.Use(New(Config{Storage: storage}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	app.Get("/logout", func(c fiber.Ctx) error {
+		c.SetContext(storagetest.MarkedCanceled("request"))
+		return HandlerFromContext(c).DeleteToken(c)
+	})
+
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	token := responseCookie(t, resp, ConfigDefault.CookieName)
+	storage.ClearCalls()
+
+	req := httptest.NewRequest(fiber.MethodGet, "/logout", http.NoBody)
+	req.AddCookie(&http.Cookie{Name: ConfigDefault.CookieName, Value: token.Value})
+	apptest.Expect(t, app, req, fiber.StatusOK)
+
+	deletes := storage.Calls(storagetest.OpDelete)
+	require.NotEmpty(t, deletes)
+	for _, call := range deletes {
+		require.False(t, call.Canceled)
+		require.Equal(t, "request", call.Marker)
+	}
+}
+
+// cancelOnDeleteStorage cancels the request when SingleUseToken deletes the old token, so the replacement store must run detached.
+type cancelOnDeleteStorage struct {
+	*storagetest.Memory
+	cancel context.CancelFunc
+}
+
+func (s *cancelOnDeleteStorage) DeleteWithContext(ctx context.Context, key string) error {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	return s.Memory.DeleteWithContext(ctx, key)
+}
+
+// A single-use token whose request is canceled after the deletion still gets its replacement stored,
+// sets the replacement cookie, and does not run the handler after the request context ended.
+func Test_CSRF_SingleUseToken_ReplacementStoredAfterRequestCanceled(t *testing.T) {
+	t.Parallel()
+	memory := storagetest.New()
+	var cancel context.CancelFunc
+	storage := &cancelOnDeleteStorage{Memory: memory, cancel: func() {
+		if cancel != nil {
+			cancel()
+		}
+	}}
+	handlerRan := false
+	var captured error
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		ctx, cf := context.WithCancel(context.Background())
+		cancel = cf
+		c.SetContext(ctx)
+		return c.Next()
+	})
+	app.Use(New(Config{
+		Storage:        storage,
+		SingleUseToken: true,
+		ErrorHandler: func(_ fiber.Ctx, err error) error {
+			captured = err
+			return fiber.ErrTeapot
+		},
+	}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	app.Post("/", func(c fiber.Ctx) error {
+		handlerRan = true
+		return c.SendStatus(fiber.StatusOK)
+	})
+
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	token := responseCookie(t, resp, ConfigDefault.CookieName)
+	storage.ClearCalls()
+
+	req := httptest.NewRequest(fiber.MethodPost, "/", http.NoBody)
+	req.AddCookie(token)
+	req.Header.Set(HeaderName, token.Value)
+	errResp := apptest.Expect(t, app, req, fiber.StatusTeapot)
+	require.ErrorIs(t, captured, context.Canceled)
+	require.False(t, handlerRan)
+	require.NotEqual(t, token.Value, responseCookie(t, errResp, ConfigDefault.CookieName).Value)
+
+	sets := storage.Calls(storagetest.OpSet)
+	require.NotEmpty(t, sets)
+	for _, call := range sets {
+		require.False(t, call.Canceled)
 	}
 }
 
