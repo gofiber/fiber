@@ -8,6 +8,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/redact"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	originpkg "github.com/gofiber/fiber/v3/internal/origin"
 	"github.com/gofiber/fiber/v3/log"
@@ -82,8 +84,32 @@ func isOriginSerializedOrNull(originHeaderRaw string) (isSerialized, isNull bool
 		return false, true
 	}
 
-	_, originIsSerialized := originpkg.Normalize(originHeaderRaw, corsSchemes)
-	return originIsSerialized, false
+	// Normalize also accepts spellings of an origin that are not its serialization, such as one with
+	// a trailing slash or a host outside ASCII. The value is echoed as sent, so only its case may differ.
+	normalized, ok := originpkg.Normalize(originHeaderRaw, corsSchemes)
+	return ok && utils.EqualFold(normalized, originHeaderRaw), false
+}
+
+// tokenList returns list without its empty elements, which a sender must not generate (RFC 9110
+// Section 5.6.1.1), and without those that are no token, which neither a field name nor a method can
+// be. A list that has none of them, as every browser sends, is returned as is, without allocating.
+func tokenList(list string) string {
+	for start := 0; start <= len(list); {
+		var element string
+		element, start = headerlist.Next(list, start)
+		if fieldname.IsToken(utils.UnsafeBytes(headerlist.TrimOWS(element))) {
+			continue
+		}
+
+		var tokens []string
+		for element := range headerlist.All(list) {
+			if fieldname.IsToken(utils.UnsafeBytes(element)) {
+				tokens = append(tokens, element)
+			}
+		}
+		return strings.Join(tokens, ", ")
+	}
+	return list
 }
 
 // New creates a new middleware handler
@@ -145,13 +171,13 @@ func New(config ...Config) fiber.Handler {
 		hasExposeHeaders: len(cfg.ExposeHeaders) > 0,
 	}
 	if lists.hasAllowMethods {
-		lists.allowMethods = strings.Join(cfg.AllowMethods, ", ")
+		lists.allowMethods = tokenList(strings.Join(cfg.AllowMethods, ", "))
 	}
 	if lists.hasAllowHeaders {
-		lists.allowHeaders = strings.Join(cfg.AllowHeaders, ", ")
+		lists.allowHeaders = tokenList(strings.Join(cfg.AllowHeaders, ", "))
 	}
 	if lists.hasExposeHeaders {
-		lists.exposeHeaders = strings.Join(cfg.ExposeHeaders, ", ")
+		lists.exposeHeaders = tokenList(strings.Join(cfg.ExposeHeaders, ", "))
 	}
 
 	// Return new handler
@@ -272,7 +298,7 @@ func New(config ...Config) fiber.Handler {
 		} else {
 			// Combined, not Value: this one is a list field, so a peer may
 			// legally split it over two lines and both name headers to allow.
-			h := headerlookup.Combined(c, fiber.HeaderAccessControlRequestHeaders)
+			h := tokenList(headerlookup.Combined(c, fiber.HeaderAccessControlRequestHeaders))
 			if h != "" {
 				c.Set(fiber.HeaderAccessControlAllowHeaders, h)
 			}
