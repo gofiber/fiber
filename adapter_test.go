@@ -1222,6 +1222,26 @@ func Test_Adapter_HTTP_LargeResponse(t *testing.T) {
 	}
 }
 
+// A handler that writes a large body to a HEAD, as the one of a GET route does, goes on undisturbed: the body is dropped.
+func Test_Adapter_HTTP_LargeResponse_Head(t *testing.T) {
+	t.Parallel()
+	const size = 2 << 20
+	for _, declared := range []string{"", strconv.Itoa(size)} {
+		app := New()
+		written := make(chan error, 1)
+		app.Get("/", func(w http.ResponseWriter, r *http.Request) {
+			if declared != "" {
+				w.Header().Set(HeaderContentLength, declared)
+			}
+			_, err := io.Copy(w, struct{ io.Reader }{strings.NewReader(strings.Repeat("a", size))}) // in many writes
+			written <- errors.Join(err, r.Context().Err())
+		})
+		resp := apptest.Expect(t, app, httptest.NewRequest(MethodHead, "/", http.NoBody), StatusOK)
+		require.Equal(t, declared, resp.Header.Get(HeaderContentLength))
+		require.NoError(t, apptest.Recv(t, written, time.Second))
+	}
+}
+
 // Test_Adapter_FastHTTP_TimedOutHandlerKeepsTheRequest pins that a route handler fasthttp.TimeoutHandler gave up on, which
 // goes on reading the request, is not written to once it was answered for: under -race, the line put back is a race with it.
 func Test_Adapter_FastHTTP_TimedOutHandlerKeepsTheRequest(t *testing.T) {

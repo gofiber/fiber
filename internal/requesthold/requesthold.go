@@ -158,6 +158,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		hc := handOver(ctx, r)
 		hc.writer.ResponseWriter = w
 		hc.writer.hold = hd
+		hc.writer.head = ctx.IsHead()
 		defer hc.Release()
 		hc.writer.carried.carry(&ctx.Response.Header)
 		defer func() {
@@ -225,6 +226,8 @@ type watchedWriter struct {
 	written  atomic.Int64  // how much of the body the handler wrote
 	hijacked atomic.Bool   // the handler took the connection over
 	ended    atomic.Bool   // the handler returned or panicked: the response is no longer its to flush
+	outgrown atomic.Bool   // Write flushed the response, whose body outgrew what is held
+	head     bool          // the request is a HEAD, whose response is sent without its body
 }
 
 // tookOver reports whether the handler took the connection over, which is when fasthttpadaptor reads the RequestCtx
@@ -265,15 +268,27 @@ func (w *watchedWriter) Write(p []byte) (int, error) {
 	case before <= maxHeld && size > maxHeld-before:
 		room = maxHeld - before
 	default:
-		return w.ResponseWriter.Write(p) //nolint:wrapcheck // the adaptor's own
+		return w.writeOn(p)
 	}
-	n, err := w.ResponseWriter.Write(p[:room])
+	n, err := w.writeOn(p[:room])
 	if err != nil {
-		return n, err //nolint:wrapcheck // the adaptor's own
+		return n, err
 	}
+	w.outgrown.Store(true)
 	w.Flush()
-	rest, err := w.ResponseWriter.Write(p[room:])
-	return n + rest, err //nolint:wrapcheck // the adaptor's own
+	rest, err := w.writeOn(p[room:])
+	return n + rest, err
+}
+
+// writeOn writes p to the response. The server closes the stream of a response to a HEAD unread, which fails the writes
+// that follow. A handler that did not flush it is not told so: its body is dropped, as under net/http, and as it was while
+// all of it was held.
+func (w *watchedWriter) writeOn(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil && w.head && w.outgrown.Load() {
+		return len(p), nil
+	}
+	return n, err //nolint:wrapcheck // the adaptor's own
 }
 
 // Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on. Once the handler
