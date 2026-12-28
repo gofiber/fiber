@@ -282,14 +282,12 @@ func (s *routeScan) skip(f *bucketFilter, i, first int, pathPrint *uint64) int {
 
 // endpoint walks tree, a bucket that f filters, for the first endpoint (a
 // non-use route) matching the request, as the scans deciding between 404 and
-// 405 walk the other methods' buckets. It returns the endpoint's index and
-// true, with its parameters written to values, or the bucket's last index and
-// false when there is none, which is where those scans leave the context.
-// pathPrint is as for skip.
-func (s *routeScan) endpoint(tree []*Route, f *bucketFilter, path string, values *[maxParams]string, pathPrint *uint64) (int, bool) {
+// 405 walk the other methods' buckets. It reports whether there is one, whose
+// parameters are then written to values. pathPrint is as for skip.
+func (s *routeScan) endpoint(tree []*Route, f *bucketFilter, path string, values *[maxParams]string, pathPrint *uint64) bool {
 	for i := 0; ; i++ {
 		if i = s.skip(f, i, 0, pathPrint); i >= len(tree) {
-			return len(tree) - 1, false
+			return false
 		}
 		route := tree[i]
 		if route.use {
@@ -297,7 +295,7 @@ func (s *routeScan) endpoint(tree []*Route, f *bucketFilter, path string, values
 		}
 		// skip applied the slash count and the probe
 		if route.match(s.detectionPath, path, values, skipSlashFilters) {
-			return i, true
+			return true
 		}
 	}
 }

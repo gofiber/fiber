@@ -351,6 +351,10 @@ func (app *App) appendAllow(c *DefaultCtx, mask uint64) {
 // Allow header, or ErrNotFound when there are none. scan is the route scan
 // next initialized, or nil when it initialized none.
 //
+// It leaves c.indexRoute alone, which is a position in the routes of the
+// request's own method: a middleware can call Next again, and with a position
+// among the routes of another method it could run itself without end.
+//
 // It is kept out of next, whose route scan every request runs, so that next
 // stays as small as that scan needs. It and appendAllow live in this file
 // rather than between next and defaultRequestHandler in router.go: placed
@@ -381,9 +385,6 @@ func (app *App) methodNotAllowed(
 		if prune && routeMethods&(uint64(1)<<i) == 0 {
 			continue
 		}
-		// Reset stack index
-		indexRoute := -1
-
 		tree, filter := app.treeIndex[i].lookup(treeHash)
 		if filter != nil {
 			// A filtered bucket is walked as next walks one
@@ -391,8 +392,7 @@ func (app *App) methodNotAllowed(
 				scan = &lateScan
 				scan.init(detectionPath, head, pathSlashes)
 			}
-			var found bool
-			if indexRoute, found = scan.endpoint(tree, filter, path, &c.values, &c.pathPrint); found {
+			if scan.endpoint(tree, filter, path, &c.values, &c.pathPrint) {
 				exists = true
 				if prune {
 					allow |= uint64(1) << i
@@ -400,17 +400,9 @@ func (app *App) methodNotAllowed(
 					c.Append(HeaderAllow, methods[i])
 				}
 			}
-			c.indexRoute = indexRoute
 			continue
 		}
-		// Get stack length
-		lenr := len(tree) - 1
-		// Loop over the route stack starting from previous index
-		for indexRoute < lenr {
-			// Increment route index
-			indexRoute++
-			// Get *Route
-			route := tree[indexRoute]
+		for _, route := range tree {
 			// Skip use routes and routes the leading path bytes already rule out
 			if route.use || route.prefixRejects(head) {
 				continue
@@ -430,7 +422,6 @@ func (app *App) methodNotAllowed(
 				break
 			}
 		}
-		c.indexRoute = indexRoute
 	}
 	if exists {
 		if allow != 0 {
