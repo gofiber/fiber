@@ -9128,8 +9128,6 @@ func Test_Ctx_HasBody(t *testing.T) {
 
 func Test_Ctx_IsWebSocket(t *testing.T) {
 	t.Parallel()
-	app := New()
-
 	for _, tc := range []struct {
 		name    string
 		headers [][2]string // request field lines, added in order
@@ -9147,16 +9145,36 @@ func Test_Ctx_IsWebSocket(t *testing.T) {
 			headers: [][2]string{{HeaderConnection, "keep-alive"}, {HeaderConnection, "Upgrade"}, {HeaderUpgrade, "websocket"}},
 			want:    true,
 		},
+		// fasthttp folds repeated Connection lines into one, but keeps these apart.
+		{name: "repeated upgrade field lines", headers: [][2]string{{HeaderConnection, "Upgrade"}, {HeaderUpgrade, "h2c"}, {HeaderUpgrade, "websocket"}}, want: true},
+		{name: "no upgrade field", headers: [][2]string{{HeaderConnection, "Upgrade"}}},
+		// What the client sent in the trailer section is no header field.
+		{name: "upgrade in the trailer", headers: [][2]string{{HeaderTrailer, HeaderUpgrade}, {HeaderConnection, "Upgrade"}, {HeaderUpgrade, "websocket"}}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			c := apptest.Ctx(t, app)
-			require.NotNil(t, c)
-			for _, header := range tc.headers {
-				c.Request().Header.Add(header[0], header[1])
-			}
-			require.Equal(t, tc.want, c.IsWebSocket())
-		})
+		for _, normalized := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/normalized=%t", tc.name, normalized), func(t *testing.T) {
+				t.Parallel()
+				c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: !normalized}))
+				for _, header := range tc.headers {
+					if !normalized {
+						c.Request().Header.DisableNormalizing()
+						header[0] = utilsstrings.ToLower(header[0])
+					}
+					c.Request().Header.Add(header[0], header[1])
+				}
+				require.Equal(t, tc.want, c.IsWebSocket())
+			})
+		}
+	}
+}
+
+// Sequential, because testing.AllocsPerRun panics in a parallel test.
+func Test_Ctx_IsWebSocket_DoesNotAllocate(t *testing.T) {
+	for _, normalized := range []bool{true, false} {
+		c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: !normalized}))
+		c.Request().Header.Set(HeaderConnection, "keep-alive, Upgrade")
+		c.Request().Header.Set(HeaderUpgrade, "h2c, websocket")
+		require.Zero(t, testing.AllocsPerRun(100, func() { _ = c.IsWebSocket() }), "normalized %t", normalized)
 	}
 }
 

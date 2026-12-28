@@ -1138,21 +1138,18 @@ func (r *DefaultReq) IsWebSocket() bool {
 	// field line, not just the first.
 	hdr := &r.c.fasthttp.Request.Header
 	canonical := !r.c.app.config.DisableHeaderNormalizing
-	if !headerListContainsToken(fieldname.Lines(hdr, HeaderConnection, canonical), "upgrade") {
-		return false
-	}
 	// Upgrade is a list of protocols, each optionally carrying a "/version"
 	// suffix (RFC 9110 Section 7.8), e.g. "Upgrade: websocket, h2c".
-	return headerListContainsToken(fieldname.Lines(hdr, HeaderUpgrade, canonical), "websocket")
+	return fieldname.AnyLine(hdr, HeaderConnection, canonical, func(line []byte) bool { return lineContainsToken(line, "upgrade") }) &&
+		fieldname.AnyLine(hdr, HeaderUpgrade, canonical, func(line []byte) bool { return lineContainsToken(line, "websocket") })
 }
 
-// headerListContainsToken reports whether any comma-separated element across
-// the given field lines equals token case-insensitively. An optional
-// "/version" suffix (Upgrade protocol syntax, RFC 9110 Section 7.8) is
-// ignored when comparing; valid Connection members never contain "/", so
-// this is safe for both headers.
-func headerListContainsToken(lines [][]byte, token string) bool {
-	for element := range headerlist.AllLines(lines) {
+// lineContainsToken reports whether any comma-separated element of the given
+// field line equals token case-insensitively. An optional "/version" suffix
+// (Upgrade protocol syntax, RFC 9110 Section 7.8) is ignored when comparing;
+// valid Connection members never contain "/", so this is safe for both headers.
+func lineContainsToken(line []byte, token string) bool {
+	for element := range headerlist.All(utils.UnsafeString(line)) {
 		// Connection and Upgrade carry protocol names, which may name a version
 		// after a slash ("HTTP/2.0"). Match on the name alone.
 		if i := strings.IndexByte(element, '/'); i >= 0 {
