@@ -9,12 +9,11 @@
 // take, and so do the files that are being compressed.
 //
 // A copy that the app put next to a file itself, under a suffix it configured for that, is still sent, see siblings.
-// Listings, and the files of an fs.FS, are compressed by fasthttp, which writes no copy of those.
+// Listings are compressed by fasthttp, which writes no copy of those.
 package filecompress
 
 import (
 	"bytes"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -68,7 +67,7 @@ var buffers = sync.Pool{New: func() any { return new(buffer) }}
 // servers counts the file servers, to tell the paths of one from those of another.
 var servers atomic.Uint64
 
-// server sends the files of a file server on disk compressed.
+// server sends the files of a file server compressed.
 type server struct {
 	stored   fasthttp.RequestHandler  // sends a file as it is stored
 	siblings fasthttp.RequestHandler  // sends the copy of a file that the app made, or a listing compressed; nil without either
@@ -83,9 +82,14 @@ type server struct {
 // Handler returns the request handler of the file server that files configures, which it takes over. With Compress
 // set, a file is sent in the first of brotli, zstd and gzip that the client accepts, and CompressedFileSuffixes are
 // the ones under which a copy that the app made is looked for. The caller says Vary: Accept-Encoding, which has to
-// be on the answers that are not compressed as well.
-func Handler(files *fasthttp.FS) fasthttp.RequestHandler {
-	return newHandler(files, kept)
+// be on the answers that are not compressed as well. It also says whether the handler is reused: the copies of one that
+// serves a single request go with it, unless their paths name the files for every file server.
+func Handler(files *fasthttp.FS, reused bool) fasthttp.RequestHandler { //nolint:revive // reused is what the caller does
+	copies := kept
+	if !reused && files.FS != nil {
+		copies = kept.own()
+	}
+	return newHandler(files, copies)
 }
 
 func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
@@ -111,23 +115,11 @@ func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
 		}
 	}
 
-	files.CompressBrotli, files.CompressZstd = true, true
-	if files.FS != nil {
-		// No name in the file system ends in these, which are no longer than the ones they stand for.
-		unused := rand.Text()[:6]
-		for i := range encodings {
-			if name := encodings[i].name; s.suffixes[i] == "" {
-				files.CompressedFileSuffixes[name] = "." + unused + name[:2]
-			}
-		}
-		return files.NewRequestHandler()
-	}
-
 	s.disk = newDisk(files)
 	if s.path == nil {
 		s.path = (*fasthttp.RequestCtx).Path
 	}
-	if files.Root != "" {
+	if files.Root != "" || files.FS != nil {
 		s.id = servers.Add(1)
 	}
 	if !files.SkipCache {
@@ -255,7 +247,11 @@ func (s *server) refresh(header *fasthttp.ResponseHeader, e *entry, since time.T
 	if v := e.version.Load(); v != nil && v.unchanged(info, time.Now()) {
 		return v
 	}
-	return s.update(file, info, header, e, since)
+	content, ok := file.(io.ReaderAt)
+	if !ok {
+		content = sought{file}
+	}
+	return s.update(content, info, header, e, since)
 }
 
 // update reads file into a new version of e, unless another request did so while this one waited for it.

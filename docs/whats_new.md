@@ -1080,6 +1080,10 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   puts there under a suffix from `CompressedFileSuffixes` is still sent, unless it is a second or more older than the
   file; it is then left alone, where it used to be overwritten. Delete the copies that earlier versions wrote, see
   [Static](./middleware/static.md#serving-pre-compressed-files).
+- **SendFile() and the static middleware, with `Compress` and an `FS`**: A file is compressed once, however many clients
+  ask for it at the same time, and its copy counts towards the same 64 MiB. Each of those requests used to compress it
+  for itself, and each file server dropped its copies after `CacheDuration`. A client that accepts a coding also gets
+  the index file or the listing of the root of the `FS`, for which it was answered `404 Not Found`.
 - **Static middleware, with `StrictRouting`**: The `Location` of the redirect to a directory's spelling with the slash
   is always a path on the host that was asked. One that starts with `//`, as a request served outside a route or under
   a route whose prefix starts with `//` can, is written behind `/.` (`/.//name/`); it used to name another host.

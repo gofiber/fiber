@@ -1513,7 +1513,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 			fasthttpFS.PathRewrite = sendFileDrivePath
 		}
 
-		handler := filecompress.Handler(fasthttpFS)
+		handler := filecompress.Handler(fasthttpFS, cacheHandler)
 		if cfg.ByteRange {
 			handler = byterange.Wrap(handler)
 		}

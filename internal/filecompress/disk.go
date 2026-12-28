@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -21,8 +22,9 @@ var (
 	errNoSibling = errors.New("filecompress: not a compressed copy")
 )
 
-// disk opens the files that a file server of fasthttp serves.
+// disk opens the files that a file server of fasthttp serves, from the disk or from the fs.FS that the app gave it.
 type disk struct {
+	fsys       fs.FS    // of the app, nil for the disk
 	root       string   // empty when the names are whole paths
 	indexNames []string // of the file that is sent for a directory
 	isFile     bool     // root is the one file that is served, and its copies lie beside it
@@ -32,6 +34,9 @@ type disk struct {
 // newDisk returns the disk of the file server that files configures. It finds the root the way fasthttp does: a
 // relative one is in the working directory of this moment, and nothing is outside a whole volume.
 func newDisk(files *fasthttp.FS) *disk {
+	if files.FS != nil {
+		return &disk{fsys: files.FS, indexNames: files.IndexNames}
+	}
 	const separator = string(filepath.Separator)
 	root := filepath.FromSlash(files.Root)
 	if wd, err := os.Getwd(); err == nil && root != "" && !filepath.IsAbs(root) {
@@ -56,15 +61,30 @@ func (d *disk) path(name string) string {
 }
 
 // open opens the file or directory name.
-func (d *disk) open(name string) (*os.File, error) {
-	if d.confined {
-		return os.OpenInRoot(d.root, cmp.Or(filepath.FromSlash(name), ".")) //nolint:wrapcheck // the *fs.PathError that fs.FS asks for
+func (d *disk) open(name string) (fs.File, error) {
+	if d.fsys != nil {
+		return d.fsys.Open(cmp.Or(name, ".")) //nolint:wrapcheck // the *fs.PathError that fs.FS asks for
 	}
-	return os.Open(d.path(name)) //nolint:wrapcheck // as above
+	var (
+		file *os.File
+		err  error
+	)
+	if d.confined {
+		file, err = os.OpenInRoot(d.root, cmp.Or(filepath.FromSlash(name), "."))
+	} else {
+		file, err = os.Open(d.path(name))
+	}
+	if err != nil {
+		return nil, err //nolint:wrapcheck // as above, and not the nil *os.File, which is no nil fs.File
+	}
+	return file, nil
 }
 
 // Stat implements fs.StatFS.
 func (d *disk) Stat(name string) (fs.FileInfo, error) {
+	if d.fsys != nil {
+		return fs.Stat(d.fsys, cmp.Or(name, ".")) //nolint:wrapcheck // as above
+	}
 	if !d.confined {
 		return os.Stat(d.path(name)) //nolint:wrapcheck // as above
 	}
@@ -78,7 +98,7 @@ func (d *disk) Stat(name string) (fs.FileInfo, error) {
 
 // openServed opens the file that the file server sends for the path of a request, which is the index of a directory
 // if it names one. It returns an error if there is none, as for a directory that the server lists.
-func (d *disk) openServed(request string) (*os.File, fs.FileInfo, error) {
+func (d *disk) openServed(request string) (fs.File, fs.FileInfo, error) {
 	name := strings.TrimSuffix(strings.TrimPrefix(request, "/"), "/")
 	file, info, err := d.openFile(name)
 	if !errors.Is(err, errDirectory) {
@@ -93,7 +113,7 @@ func (d *disk) openServed(request string) (*os.File, fs.FileInfo, error) {
 	return file, info, err
 }
 
-func (d *disk) openFile(name string) (*os.File, fs.FileInfo, error) {
+func (d *disk) openFile(name string) (fs.File, fs.FileInfo, error) {
 	file, err := d.open(name)
 	if err != nil {
 		return nil, nil, err
@@ -106,6 +126,21 @@ func (d *disk) openFile(name string) (*os.File, fs.FileInfo, error) {
 		return nil, nil, fmt.Errorf("filecompress: %w", errors.Join(err, file.Close()))
 	}
 	return file, info, nil
+}
+
+// sought reads a file of an fs.FS that has no ReadAt. One that cannot seek is not read, and goes out as it is stored.
+type sought struct{ fs.File }
+
+// ReadAt implements io.ReaderAt, for one reader at a time.
+func (s sought) ReadAt(p []byte, off int64) (int, error) {
+	seeker, ok := s.File.(io.Seeker)
+	if !ok {
+		return 0, errors.ErrUnsupported
+	}
+	if _, err := seeker.Seek(off, io.SeekStart); err != nil {
+		return 0, fmt.Errorf("filecompress: %w", err)
+	}
+	return io.ReadFull(s.File, p) //nolint:wrapcheck // the io.EOF of an io.ReaderAt
 }
 
 // siblings opens the compressed copies that the app put next to its files, and the directories, but no other file. The
@@ -129,11 +164,7 @@ func (s *siblings) Open(name string) (fs.File, error) {
 			return nil, &fs.PathError{Op: "open", Path: name, Err: errNoSibling}
 		}
 	}
-	file, err := s.open(name)
-	if err != nil {
-		return nil, err // not the nil *os.File, which is no nil fs.File
-	}
-	return file, nil
+	return s.open(name)
 }
 
 // isCopy reports whether name is one that the app gives a copy.
