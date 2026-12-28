@@ -51,9 +51,13 @@ func newDisk(files *fasthttp.FS) *disk {
 	}
 }
 
-// path returns the path on disk of name, which for a root that is a file is empty or the suffix of a copy.
+// path returns the path on disk of name, which for a root that is a file is empty or starts with the name of the root:
+// that of a copy goes on with its suffix.
 func (d *disk) path(name string) string {
 	name = filepath.FromSlash(name)
+	if d.isFile {
+		name = strings.TrimPrefix(name, filepath.Base(d.root))
+	}
 	if d.isFile || (d.root == "" && filepath.VolumeName(name) != "") {
 		return d.root + name
 	}

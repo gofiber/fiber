@@ -1041,10 +1041,8 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   download resumed with `Range: bytes=10-` and `If-Unmodified-Since`, or with `If-Match`, was answered `206` with
   bytes of the file as it is now and appended to what the client held of the old one. `If-Unmodified-Since` fails for
   a date earlier than the file's modification time; `If-Match` holds for `*`, and for a tag only when it is, compared
-  strongly, an `ETag` set on the response ahead of the file, so a tag the file server never sent is refused. Unless
-  `DisableHeaderNormalizing` is set, `If-Match` is looked for on its first field line only, so a request whose first
-  `If-Match` line is empty, and that carries no `If-Unmodified-Since`, is answered as before. Both come before
-  `If-None-Match`, `If-Modified-Since` and `Range`
+  strongly, an `ETag` set on the response ahead of the file, so a tag the file server never sent is refused. Both come
+  before `If-None-Match`, `If-Modified-Since` and `Range`
   ([Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)), and the `412` has no content and keeps the
   header fields set ahead, except the freshness of the file: a `412` and a `416` answer the conditions or the `Range`
   of one request, which no cache keys on, so an `Expires` in the future, an `X-Accel-Expires` other than zero, and a
@@ -1103,8 +1101,8 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   middleware.
 - **FormValue(), FormFile(), MultipartForm() and Bind().Form()**: A form is read only where the form parser reads the
   bytes `Body()` returns. A urlencoded form under a `Content-Encoding` other than `identity`, and a multipart form under
-  one other than a single `gzip`, or under a list longer than the five members `Body()` undoes, is refused: `FormValue`
-  finds query parameters only, `FormFile` and `MultipartForm` return `fiber.ErrUnsupportedMediaType`, and
+  one other than a single `gzip` (or `x-gzip`), or under a list longer than the five members `Body()` undoes, is refused:
+  `FormValue` finds query parameters only, `FormFile` and `MultipartForm` return `fiber.ErrUnsupportedMediaType`, and
   `Bind().Form()` fails with `binder.ErrFormContentEncoding`.
 - **Render()**: The `fiber.Map` passed as `bind` is no longer modified. `ViewBind` values and, with
   `PassLocalsToViews`, the `Locals` used to be written into it, so a map kept across requests carried the first
@@ -1875,11 +1873,14 @@ Adapted `net/http` handlers behave more as they do under a `net/http` server, wh
 
 - `r.PathValue` reads the params of their route, decoded once as `net/http`'s `ServeMux` decodes them, and `r.Pattern` is the route's path, except for `HTTPMiddleware`.
 - `r.Context()` carries `c.Locals` as they were when the handler started, the values of `c.Context()` and `http.LocalAddrContextKey`. It is no longer the `*fasthttp.RequestCtx`: code that asserted that has to take it from a Fiber middleware instead. A handler that flushed no longer races with a middleware that stores locals after `c.Next()`.
-- `r.Context()` ends when the handler returns, or before that when Fiber's own server shuts down, not with `c.Context()`. In a middleware wrapped with `adaptor.HTTPMiddleware` it lasts until the Fiber handlers behind the middleware have returned. It used to end only with the server, so what a handler left waiting on it stayed until then, and could take the process down as the server shut down. Work that goes on with `r.Context()` once the handler has returned is now canceled: give it `context.WithoutCancel(r.Context())` instead, which a shutdown does not end either.
+- `r.Context()` ends when the handler returns, or before that when Fiber's own server shuts down or the handler flushed a response without a body, as to a `HEAD` request, not with `c.Context()`. In a middleware wrapped with `adaptor.HTTPMiddleware` it lasts until the Fiber handlers behind the middleware have returned. It used to end only with the server, so what a handler left waiting on it stayed until then, and could take the process down as the server shut down. Work that goes on with `r.Context()` once the handler has returned is now canceled: give it `context.WithoutCancel(r.Context())` instead, which a shutdown does not end either.
 - A `c.Context()` derived from `c` itself, such as `context.WithValue(c, key, value)`, hands none of its values on. Derive it from `c.Context()` instead.
 - A panic is recovered and logged with its stack, as `net/http`'s server does, and the error handler answers it: with `500 Internal Server Error` by default, or with the status of a `*fiber.Error` the handler panicked with. It used to take the process down unless the recover middleware caught it, and that middleware no longer sees it. `errors.Unwrap` returns what the handler panicked with (that error, or an error made of any other value), and the error has a `Stack() []byte` method. A handler that panics after it flushed still has its stream cut, and `http.ErrAbortHandler` still ends the exchange without a response. One that panics after it hijacked the connection has its panic logged and is left the connection, as under `net/http`: fasthttp's adaptor logged it through the request's `fasthttp.RequestCtx`, which the server could already have reused, and the next request read into it was then routed as `/`.
 - `w.Header()` starts with the response header the Fiber handlers in front set, so `Set` replaces a field and `Del` removes it. The fields of the handler used to be added to those, and one that both set, such as `Access-Control-Allow-Origin` or `Cache-Control`, was sent twice.
 - A response body over 1 MiB, or over 64 KiB if the handler declared its `Content-Length`, is sent as the handler writes it, unless the etag, idempotency or cache middleware in front needs all of it. It used to be held in memory until the handler returned, so a file `http.FileServer` sent took its whole size for every download. A handler that flushes keeps the `Content-Length` it declared.
+- `http.NewResponseController(w).Flush()` fails once the client has left or the response was sent without a body, where it always returned `nil`, so a streaming handler can stop on it.
+- A status written after the first `Write` is ignored, and a response flushed ahead of its body has no `Content-Type` unless the handler sets one, as under `net/http`. A handler that wrote a part of its body and then failed with `WriteHeader(500)` used to answer `500`.
+- The `r.Body` of a request that has one fails with `http.ErrBodyReadAfterClose` once the handler has returned or hijacked the connection, as `net/http` closes it. What the handler left running used to read the body of the next request.
 - The request `ConvertRequest` returns gets the same path values, pattern and context values, where its context was `context.Background()`. That context never ends, as before.
 
 Behind `FiberHandler`, `FiberHandlerFunc` and `FiberApp`:

@@ -132,7 +132,7 @@ func ReadRequest(req *fasthttp.Request, limit int) error {
 		buffers.Put(w)
 		return err
 	}
-	// SwapBody keeps a multipart form already parsed off this stream; SetBodyRaw drops it.
+	// SwapBody hands back the buffer the request had, for the pool, where SetBodyRaw would leave it on the request.
 	req.CloseBodyStream() //nolint:errcheck // already read to its end
 	w.b = req.SwapBody(w.b)
 	if len(w.b) == 0 && cap(w.b) > 0 {

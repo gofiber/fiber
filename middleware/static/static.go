@@ -336,7 +336,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 
 		handler := filecompress.Handler(files, true)
 		if config.ByteRange {
-			handler = byterange.Wrap(handler)
+			handler = byterange.Wrap(handler, !cfg.DisableHeaderNormalizing)
 		}
 		handler = precondition.Wrap(handler, !cfg.DisableHeaderNormalizing)
 

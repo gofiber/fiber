@@ -1109,7 +1109,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Before a handler writes a header under a name the client announced as a trailer.
+	// Before a handler reads a header under a name the client announced as a trailer.
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
 		return
@@ -1170,7 +1170,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Before a handler writes a header under a name the client announced as a trailer.
+	// Before a handler reads a header under a name the client announced as a trailer.
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
 		return
@@ -1263,8 +1263,8 @@ func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader, size int) bool {
 	return reflect.TypeOf(upload).Kind() != reflect.Pointer || read != upload
 }
 
-// dropTrailers drops the trailer section a request carries into the handlers, since fasthttp files a later Set or
-// Add under a received trailer name with that section. It reports false for more than fieldname.MaxTrailers names.
+// dropTrailers drops the trailer section a request carries into the handlers, since no header is read under a name
+// it holds, see fieldname.InTrailer. It reports false for more than fieldname.MaxTrailers names.
 func dropTrailers(req *fasthttp.Request) bool {
 	if len(req.Header.PeekTrailerKeys()) == 0 && !req.IsBodyStream() {
 		return true // most requests, without a call into fieldname

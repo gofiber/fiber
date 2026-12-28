@@ -1228,6 +1228,7 @@ func Test_Adapter_HTTP_LargeResponse(t *testing.T) {
 }
 
 // A handler that writes a large body to a HEAD, as the one of a GET route does, goes on undisturbed: the body is dropped.
+// It is told that nobody reads it once it flushes, as one that has not written that much.
 func Test_Adapter_HTTP_LargeResponse_Head(t *testing.T) {
 	t.Parallel()
 	const size = 2 << 20
@@ -1239,7 +1240,12 @@ func Test_Adapter_HTTP_LargeResponse_Head(t *testing.T) {
 				w.Header().Set(HeaderContentLength, declared)
 			}
 			_, err := io.Copy(w, struct{ io.Reader }{strings.NewReader(strings.Repeat("a", size))}) // in many writes
-			written <- errors.Join(err, r.Context().Err())
+			undisturbed := errors.Join(err, r.Context().Err())
+			assert.ErrorIs(t, http.NewResponseController(w).Flush(), http.ErrBodyNotAllowed)
+			assert.ErrorIs(t, r.Context().Err(), context.Canceled)
+			_, err = w.Write([]byte("a"))
+			assert.ErrorIs(t, err, http.ErrBodyNotAllowed)
+			written <- undisturbed
 		})
 		resp := apptest.Expect(t, app, httptest.NewRequest(MethodHead, "/", http.NoBody), StatusOK)
 		require.Equal(t, declared, resp.Header.Get(HeaderContentLength))
