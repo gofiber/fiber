@@ -1954,6 +1954,42 @@ func Test_Router_CustomCtx_PathOverrideIsNotRouted(t *testing.T) {
 	}
 }
 
+// Test_Next_AgainWithoutMatch pins that a middleware can call Next again if no route matches: it gets the same error, and
+// no handler runs twice. Telling a 404 from a 405 takes a look at the routes of the other methods, which must not change
+// where the request is in its own routes.
+func Test_Next_AgainWithoutMatch(t *testing.T) {
+	t.Parallel()
+	for name, newApp := range map[string]func(...Config) *App{"default ctx": New, "custom ctx": ctxTestACustomApp} {
+		for _, posts := range []int{1, filterMinBucket} { // the second is enough for a filter
+			for target, want := range map[string]error{"/api/none": ErrNotFound, "/api/0": ErrMethodNotAllowed} {
+				t.Run(fmt.Sprintf("%s, %d routes, %v", name, posts, want), func(t *testing.T) {
+					t.Parallel()
+					app := newApp()
+					for i := range posts + 2 { // puts the middleware behind the last position in the routes for POST
+						app.Get(fmt.Sprintf("/api/get/%d", i), testEmptyHandler)
+					}
+					var ran []string
+					app.Use(func(c Ctx) error {
+						ran = append(ran, "first")
+						if len(ran) > 2 {
+							return ErrLoopDetected // it would go on forever
+						}
+						return errors.Join(c.Next(), c.Next())
+					})
+					app.Use("/api", func(c Ctx) error { ran = append(ran, "second"); return c.Next() })
+					for i := range posts {
+						app.Post(fmt.Sprintf("/api/%d", i), testEmptyHandler)
+					}
+					resp, err := app.Test(httptest.NewRequest(MethodGet, target, http.NoBody))
+					require.NoError(t, err)
+					require.Equal(t, errors.Join(want, want).Error(), apptest.Body(t, resp))
+					require.Equal(t, []string{"first", "second"}, ran)
+				})
+			}
+		}
+	}
+}
+
 func Test_Next_SkipNonUseRoutesSkipsFallback(t *testing.T) {
 	t.Parallel()
 	app := New()
