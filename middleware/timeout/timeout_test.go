@@ -1410,6 +1410,73 @@ func Test_Timeout_OnTimeoutResetContent(t *testing.T) {
 	}
 }
 
+// After the deadline a body stream OnTimeout set is never sent, so no header field may describe it: the answer to HEAD
+// names no length the GET would not send (RFC 9110 Section 8.6), a 206 does not go out without its range (Section
+// 15.3.7), and the default body is not labeled with a coding (Section 8.4).
+func Test_Timeout_OnTimeoutDroppedStreamHeaders(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		method     string
+		header     string
+		value      string
+		body       string
+		length     []string
+		size       int
+		status     int
+		wantStatus int
+	}{
+		"HEAD sized":   {method: fiber.MethodHead, size: 5, status: fiber.StatusAccepted, wantStatus: fiber.StatusAccepted},
+		"HEAD chunked": {method: fiber.MethodHead, size: -1, status: fiber.StatusAccepted, wantStatus: fiber.StatusAccepted},
+		"range": {
+			method: fiber.MethodGet, size: 5, status: fiber.StatusPartialContent, header: fiber.HeaderContentRange, value: "bytes 0-4/10",
+			wantStatus: fiber.StatusServiceUnavailable, length: []string{"19"}, body: fiber.ErrServiceUnavailable.Message,
+		},
+		"coding": {
+			method: fiber.MethodGet, size: 5, status: fiber.StatusOK, header: fiber.HeaderContentEncoding, value: "br",
+			wantStatus: fiber.StatusServiceUnavailable, length: []string{"19"}, body: fiber.ErrServiceUnavailable.Message,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			defer close(release)
+			app := fiber.New()
+			app.Get("/", New(func(fiber.Ctx) error { <-release; return nil }, Config{
+				Timeout: 20 * time.Millisecond,
+				OnTimeout: func(c fiber.Ctx) error {
+					if tc.header != "" {
+						c.Set(tc.header, tc.value)
+					}
+					return c.Status(tc.status).SendStream(strings.NewReader("hello"), tc.size)
+				},
+			}))
+
+			resp := apptest.Do(t, app, apptest.Req(tc.method, "/"))
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			require.Equal(t, tc.length, resp.Header.Values(fiber.HeaderContentLength))
+			require.Empty(t, resp.TransferEncoding)
+			require.Empty(t, resp.Header.Get(fiber.HeaderContentRange))
+			require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
+			require.Equal(t, tc.body, apptest.Body(t, resp))
+		})
+	}
+}
+
+// A file OnTimeout sends after the handler returned a timeout error answers HEAD as it answers GET (RFC 9110
+// Section 9.3.2), although the file server leaves no body on the response to HEAD.
+func Test_Timeout_OnTimeoutFileHEAD(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", New(func(fiber.Ctx) error { return context.DeadlineExceeded }, Config{
+		Timeout:   20 * time.Second,
+		OnTimeout: func(c fiber.Ctx) error { return c.SendFile("config.go") },
+	}))
+
+	get := apptest.Expect(t, app, "/", fiber.StatusOK)
+	head := apptest.Expect(t, app, apptest.Req(fiber.MethodHead, "/"), fiber.StatusOK)
+	require.Equal(t, get.Header.Get(fiber.HeaderContentLength), head.Header.Get(fiber.HeaderContentLength))
+}
+
 // The handler given up on keeps the connection and may still write to it (c.End, a hijack), so the timeout
 // response is the last one on it: a late write must not answer the next request.
 func Test_Timeout_ClosesConnection(t *testing.T) {
