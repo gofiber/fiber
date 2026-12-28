@@ -81,9 +81,9 @@ func Run(t *testing.T, tc *Case) {
 			}, timeout.Config{Timeout: deadline, Next: func(fiber.Ctx) bool { return retry.Load() }}))
 
 			apptest.Expect(t, app, apptest.Req(method, "/", opts...), fiber.StatusServiceUnavailable)
-			retry.Store(true)
 			close(release)
 			responses := apptest.Recv(t, found, wait)
+			retry.Store(true) // not before: the handler may start after its deadline
 			require.Equal(t, responses[0], responses[1], "the timed-out handler still owns the response")
 			apptest.ExpectBody(t, app, apptest.Req(method, "/", opts...), fiber.StatusOK, "done")
 		})
