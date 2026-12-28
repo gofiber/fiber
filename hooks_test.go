@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -201,6 +202,132 @@ func Test_Hook_MountReportsServedPaths(t *testing.T) {
 		}
 	}
 }
+
+// Test_Hook_MountReportsServedURL pins that Route.URL of a route a hook of a mounted app is handed checks adjacent
+// parameters as the served route does: with its constraints, and the RegexHandler that compiles them for it.
+func Test_Hook_MountReportsServedURL(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		route string
+		url   string // empty when no URL reaches the route
+		a     string
+	}{
+		{name: "regex", route: `/:a<regex(^\d$)>:b<regex(^\d+$)>`, a: "1", url: "/v1/in/123"},
+		{name: "regex refuses", route: `/:a<regex(^\d$)>:b<regex(^\d+$)>`, a: "x"},
+		{name: "regex of the outer RegexHandler", route: "/:a<regex(^[a-z]$)>:b", a: "X", url: "/v1/in/X23"},
+		{name: "custom constraint", route: "/:a<isOne>:b", a: "1", url: "/v1/in/123"},
+		{name: "custom constraint refuses", route: "/:a<isOne>:b", a: "2"},
+	} {
+		for _, innerFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, inner mount first: %t", tc.name, innerFirst), func(t *testing.T) {
+				t.Parallel()
+				app, sub := New(), New()
+				mid := New(Config{RegexHandler: func(pattern string) *regexp.Regexp { return regexp.MustCompile("(?i)" + pattern) }})
+				if innerFirst {
+					mid.Use("/in", sub)
+					app.Use("/:version", mid)
+				} else {
+					app.Use("/:version", mid)
+					mid.Use("/in", sub)
+				}
+				sub.RegisterCustomConstraint(&hookTestIsOne{})
+
+				var routes []Route
+				sub.Hooks().OnRoute(func(r Route) error { routes = append(routes, r); return nil })
+				sub.Get(tc.route, testSimpleHandler).Name("route")
+				app.startupProcess()
+
+				for _, r := range append(routes, app.GetRoute("route")) {
+					url, err := r.URL(Map{"version": "v1", "a": tc.a, "b": "23"})
+					require.Equal(t, tc.url, url)
+					if tc.url == "" {
+						require.ErrorIs(t, err, ErrRouteNotRepresentable)
+					} else {
+						require.NoError(t, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Test_Hook_MountReportsServedConstraints pins which custom constraints Route.URL checks for a route a hook of a mounted
+// app is handed: for each parameter the one the served route has.
+func Test_Hook_MountReportsServedConstraints(t *testing.T) {
+	t.Parallel()
+	same := func(allowed string) CustomConstraint { return &mountSameNameConstraint{allowed: allowed} }
+	for _, tc := range []struct {
+		mount func(app, sub *App)
+		name  string
+		route string
+	}{
+		{name: "one name for two constraints", route: "/:a<same>:b", mount: func(app, sub *App) {
+			app.RegisterCustomConstraint(same("v1"))
+			sub.RegisterCustomConstraint(same("1"))
+			app.Use("/:version<same>", sub)
+		}},
+		{name: "mounted elsewhere last", route: "/:a<same>:b", mount: func(app, sub *App) {
+			left, right := New(), New()
+			right.RegisterCustomConstraint(same("other"))
+			left.Use("/", sub)
+			right.Use("/", sub)
+			app.Use("/:version", left)
+		}},
+		{name: "a failing Analyze", route: "/:a<failing(x)>:b", mount: func(app, sub *App) {
+			app.Use("/:version", sub)
+			app.RegisterCustomConstraint(hookTestFailingAnalyze{})
+		}},
+		{name: "a Name that locks the app", route: "/:a:b", mount: func(app, sub *App) {
+			app.Use("/:version", sub)
+			for range 2 {
+				sub.RegisterCustomConstraint(hookTestLockingName{app: sub})
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app, sub := New(), New()
+			tc.mount(app, sub)
+			var routes []Route
+			sub.Hooks().OnRoute(func(r Route) error { routes = append(routes, r); return nil })
+			apptest.Bounded(t, boundedTimeout, "a registration", func() { sub.Get(tc.route, testSimpleHandler).Name("route") })
+			app.startupProcess()
+
+			for _, r := range append(routes, app.GetRoute("route")) {
+				url, err := r.URL(Map{"version": "v1", "a": "1", "b": "23"})
+				require.NoError(t, err)
+				require.Equal(t, "/v1/123", url)
+			}
+		})
+	}
+}
+
+// hookTestFailingAnalyze is a custom constraint whose Analyze fails, so that Execute is called without arguments.
+type hookTestFailingAnalyze struct{}
+
+func (hookTestFailingAnalyze) Name() string { return "failing" }
+
+func (hookTestFailingAnalyze) Analyze([]string) ([]any, error) { return nil, errors.New("refused") }
+
+func (hookTestFailingAnalyze) Execute(_ string, args ...string) bool { return len(args) == 0 }
+
+// hookTestLockingName is a custom constraint whose Name takes the lock of app.
+type hookTestLockingName struct{ app *App }
+
+func (c hookTestLockingName) Name() string {
+	c.app.GetRoutes()
+	return "locking"
+}
+
+func (hookTestLockingName) Execute(string, ...string) bool { return true }
+
+// hookTestIsOne is a custom constraint only the value "1" meets.
+type hookTestIsOne struct{}
+
+func (*hookTestIsOne) Name() string { return "isOne" }
+
+func (*hookTestIsOne) Execute(param string, _ ...string) bool { return param == "1" }
 
 // Test_Hook_DomainMountReportsSettingsAbove is the counterpart of Test_Hook_MountReportsServedPaths for a mount on a
 // domain router, which takes the routes of the app when it is mounted and serves none registered later.

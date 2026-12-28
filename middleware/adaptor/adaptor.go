@@ -164,9 +164,9 @@ type pooledCtx struct {
 	conn     noopConn
 	tlsConn  tlsNoopConn
 	lr       io.LimitedReader
+	fctx     fasthttp.RequestCtx
 	received []byte
 	uri      fasthttp.URI
-	fctx     fasthttp.RequestCtx
 	probe    [1]byte // takes the read that reports the end of a body, see readDeclared
 }
 
@@ -782,8 +782,8 @@ func snapshotHeaders(h http.Header) []headerPair {
 func clearCopiedHeaders(req *fasthttp.Request) {
 	fhdr := &req.Header
 	// Not sized from fhdr.Len(): that counts by walking every header, so
-	// pre-sizing would traverse them twice — and the walk also collects the
-	// cookie store and re-serializes it, on a per-request path.
+	// pre-sizing would traverse them twice — and the walk also joins the
+	// cookies into one line, on a per-request path.
 	var (
 		removed []string
 		over    bool
@@ -1279,7 +1279,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 				// A net/http handler flushed and outlived its response, as it does once the client has left. The reset
 				// waits for it, which Fiber's server does on the goroutine of the connection; net/http's server ends
 				// the exchange when this returns, so the reset is left to a goroutine. The ctx is not reused after it:
-				// what the handler left running may still read the body of its request, which is a view of this ctx.
+				// what the handler left running may still read a local of its request that is a view of this ctx.
 				go pctx.resetAfterHandler()
 			default:
 				pctx.reset()

@@ -26,11 +26,13 @@ import (
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
@@ -320,10 +322,12 @@ func contentDispositionAttachment(fname string) string {
 
 // Add appends the value as a new field line, where Append folds values into one
 // comma-separated line. The headers fasthttp keeps in a slot of their own are
-// the exception: Content-Type, Content-Encoding, Content-Length, Connection and
-// Server are replaced, and Transfer-Encoding and Date are ignored because fasthttp
-// writes them itself. Set-Cookie is slotted too but does append, though Cookie
-// builds that field value for you. Trailer accumulates, extending the announced set.
+// the exception: Content-Type, Content-Encoding, Content-Length, Connection,
+// Server and Date are replaced, and Transfer-Encoding is ignored because fasthttp
+// writes it itself. Fiber's server sends the Date set here only with
+// Config.DisableDefaultDate, and the current one in its place otherwise. Set-Cookie is
+// slotted too but does append, though Cookie builds that field value for you. Trailer
+// accumulates, extending the announced set.
 // A key that is not a token is logged and not added; see Set.
 func (r *DefaultRes) Add(key, val string) {
 	if !fieldname.IsToken(utils.UnsafeBytes(key)) {
@@ -1412,6 +1416,9 @@ func (r *DefaultRes) Send(body []byte) error {
 //
 // NOTE: Older HTTP/1.1 non-browser clients may face compatibility issues.
 //
+// Once the timeout middleware has answered for the handler, no hints are sent for an HTTP/1.1 request, and a call
+// with a hint to send returns fasthttp.ErrTimeout. A blank string does not count as a hint.
+//
 // See: https://developer.chrome.com/docs/web-platform/early-hints and
 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
 func (r *DefaultRes) SendEarlyHints(hints []string) error {
@@ -1513,7 +1520,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 
 		handler := filecompress.Handler(fasthttpFS)
 		if cfg.ByteRange {
-			handler = byterange.Wrap(handler)
+			handler = byterange.Wrap(handler, !app.config.DisableHeaderNormalizing)
 		}
 		handler = precondition.Wrap(handler, !app.config.DisableHeaderNormalizing)
 		sf := &sendFileStore{
@@ -1595,31 +1602,15 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	response := &r.c.fasthttp.Response
 	status := response.StatusCode()
 
-	// Ranges and preconditions apply only to a 2xx (RFC 9110 §13.2.1, §14.2), so a
-	// page sent with an error status goes out whole.
-	if status >= StatusMultipleChoices {
-		fields := [...]string{HeaderRange, HeaderIfRange, HeaderIfModifiedSince}
-		var values [len(fields)][]byte
-		for i, name := range fields {
-			values[i] = utils.CopyBytes(request.Header.Peek(name))
-			request.Header.Del(name)
-		}
-		defer func() {
-			for i, name := range fields {
-				if len(values[i]) > 0 {
-					request.Header.SetBytesV(name, values[i])
-				}
-			}
-		}()
-	}
-
 	// fasthttp wipes the response for a 304, and with it what was set before the call, which has to say what the
 	// 200 would: without a guard's "private, no-store" there, MaxAge below would write "max-age" in its place. The
 	// header is kept for filestream.NotModified to put back. A 304 needs an If-Modified-Since, which the file server
-	// judges, or an If-None-Match, which precondition.Wrap judges against the ETag set ahead.
+	// judges, or an If-None-Match, which precondition.Wrap judges against the ETag set ahead. A page sent with an
+	// error status is never answered with one, see precondition.Wrap.
 	var ahead *fasthttp.Response
-	if precondition.Revalidates(&request.Header, !app.config.DisableHeaderNormalizing) {
+	if status < StatusMultipleChoices && precondition.Revalidates(&request.Header, !app.config.DisableHeaderNormalizing) {
 		ahead = fasthttp.AcquireResponse()
+		defer fasthttp.ReleaseResponse(ahead)
 		response.Header.CopyTo(&ahead.Header)
 	}
 
@@ -1633,11 +1624,8 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	// Get the status code which is set by fasthttp
 	fsStatus := response.StatusCode()
 
-	if ahead != nil {
-		if fsStatus == StatusNotModified && filestream.NotModified(response, &ahead.Header) {
-			r.Vary(HeaderAcceptEncoding)
-		}
-		fasthttp.ReleaseResponse(ahead) // not deferred: a third defer costs SendFile its open-coded defers
+	if ahead != nil && fsStatus == StatusNotModified && filestream.NotModified(response, &ahead.Header) {
+		r.Vary(HeaderAcceptEncoding)
 	}
 
 	// fasthttp answers a directory named without a trailing slash with a
@@ -1835,8 +1823,15 @@ func statusDisallowsBody(status int) bool {
 	}
 }
 
-// Type sets the Content-Type HTTP header to the MIME type specified by the file extension.
+// Type sets the Content-Type HTTP header to the MIME type specified by the file extension ("json", ".json")
+// or to the media type ("application/json") given. A text-based type gets "charset=utf-8" unless a charset is set.
 func (r *DefaultRes) Type(extension string, charset ...string) Ctx {
+	// GetMIME reads a media type as an unknown file extension, which is application/octet-stream.
+	if strings.IndexByte(extension, '/') >= 0 {
+		r.c.fasthttp.Response.Header.SetContentTypeBytes(mediaTypeWithCharset(extension, charset...))
+		return r.c
+	}
+
 	mimeType := utils.GetMIME(extension)
 
 	if len(charset) > 0 {
@@ -1845,6 +1840,35 @@ func (r *DefaultRes) Type(extension string, charset ...string) Ctx {
 		r.c.fasthttp.Response.Header.SetContentType(mimeType + defaultCharset(mimeType))
 	}
 	return r.c
+}
+
+// mediaTypeWithCharset returns mediaType with its parameters and one charset at
+// most: the one given, else its own, else the default of its type.
+func mediaTypeWithCharset(mediaType string, charset ...string) []byte {
+	name, params := splitOffer(mediaType)
+
+	var chosen string
+	if len(charset) > 0 {
+		chosen = charset[0]
+	}
+
+	contentType := append(make([]byte, 0, len(mediaType)+len("; charset=utf-8")), name...)
+	for key, value := range mediatype.Params(utils.UnsafeBytes(params)) {
+		if !utils.EqualFold(utils.UnsafeString(key), "charset") {
+			contentType = append(contentType, "; "...)
+			contentType = append(contentType, key...)
+			contentType = append(contentType, '=')
+			contentType = append(contentType, value...)
+		} else if chosen == "" {
+			chosen = string(value)
+		}
+	}
+
+	if chosen == "" {
+		return append(contentType, defaultCharset(utilsstrings.ToLower(name))...)
+	}
+	contentType = append(contentType, "; charset="...)
+	return append(contentType, chosen...)
 }
 
 // defaultCharset returns the UTF-8 charset parameter for a text-based MIME

@@ -2986,7 +2986,7 @@ func Test_App_RefusedRequest(t *testing.T) {
 	}{
 		{
 			name:   "read timeout",
-			config: Config{ReadTimeout: time.Nanosecond, IdleTimeout: time.Minute, DisableKeepalive: true},
+			config: Config{ReadTimeout: 500 * time.Millisecond, IdleTimeout: time.Minute, DisableKeepalive: true},
 			route:  "/read-timeout", raw: "HEAD /read-timeout HTTP/1.1\r\n", want: "408 Request Timeout",
 		},
 		{name: "bad request", route: "/bad-request", raw: "BadRequest\r\n", want: "400 Bad Request"},

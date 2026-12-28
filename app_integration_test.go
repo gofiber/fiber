@@ -569,9 +569,7 @@ func Test_Integration_App_ServerErrorHandler_LeavesUserValuesAlone(t *testing.T)
 		return c.Next()
 	})
 	app.Use(adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if err := http.NewResponseController(w).Flush(); err != nil {
-			return
-		}
+		_ = http.NewResponseController(w).Flush() //nolint:errcheck // tells if the answer was dropped by now
 		<-answered
 		marked <- errorreplay.Active(held)
 	}))
@@ -662,11 +660,13 @@ func Test_Integration_App_ServerErrorHandler_StreamCloseError(t *testing.T) {
 	require.ErrorIs(t, <-closes, io.ErrClosedPipe)
 }
 
-// The trailers an adapted net/http handler in the ErrorHandler sets at the end of its stream reach the client.
+// The trailers an adapted net/http handler in the ErrorHandler sets at the end of its stream reach the client, and only
+// those: a value the field had before goes out in the header, as from net/http's server.
 func Test_Integration_App_ServerErrorHandler_StreamTrailers(t *testing.T) {
 	t.Parallel()
 	answer := adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Trailer", "X-Sum")
+		w.Header().Set("X-Sum", "0")
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		if _, err := w.Write([]byte("refused")); err != nil {
 			return
@@ -681,7 +681,8 @@ func Test_Integration_App_ServerErrorHandler_StreamTrailers(t *testing.T) {
 
 	resp := performOversizedRequest(t, app, nil)
 	require.Equal(t, "refused", string(resp.Body()))
-	require.Equal(t, "7", string(resp.Header.Peek("X-Sum")))
+	require.Equal(t, "0", string(resp.Header.Peek("X-Sum")))
+	require.Equal(t, [][]byte{[]byte("7")}, resp.Header.PeekAllTrailer("X-Sum"))
 }
 
 func Test_Integration_App_ServerErrorHandler_CustomMultipartBodyLimit(t *testing.T) {

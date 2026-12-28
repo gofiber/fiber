@@ -130,6 +130,7 @@ type Ctx interface {
 	// Its Method field is resolved like c.Method() (including the raw-header
 	// fallback for unregistered methods) so Route and Method always agree.
 	// Never inlined: inlining it would push Route over the inlining budget.
+	//
 	routeFallback() *Route
 	// Endpoint returns the route that will handle this request, without advancing the
 	// handler chain, so global middleware can read its Path or Name before calling
@@ -513,8 +514,8 @@ type Ctx interface {
 	// IPs returns a string slice of IP addresses specified in the X-Forwarded-For request header.
 	// When IP validation is enabled, only valid IPs are returned.
 	IPs() []string
-	// Is returns the matching content type,
-	// if the incoming request's Content-Type HTTP header field matches the MIME type specified by the type parameter
+	// Is reports whether the request's Content-Type is the given media type ("application/json") or the media type of the
+	// given file extension ("json", ".json"). Parameters and case are ignored.
 	Is(extension string) bool
 	// HasBody returns true if the request declares a body via Content-Length, Transfer-Encoding, or already buffered payload data.
 	HasBody() bool
@@ -656,10 +657,12 @@ type Ctx interface {
 	storedUnderOtherSpelling(key string, existing []byte) bool
 	// Add appends the value as a new field line, where Append folds values into one
 	// comma-separated line. The headers fasthttp keeps in a slot of their own are
-	// the exception: Content-Type, Content-Encoding, Content-Length, Connection and
-	// Server are replaced, and Transfer-Encoding and Date are ignored because fasthttp
-	// writes them itself. Set-Cookie is slotted too but does append, though Cookie
-	// builds that field value for you. Trailer accumulates, extending the announced set.
+	// the exception: Content-Type, Content-Encoding, Content-Length, Connection,
+	// Server and Date are replaced, and Transfer-Encoding is ignored because fasthttp
+	// writes it itself. Fiber's server sends the Date set here only with
+	// Config.DisableDefaultDate, and the current one in its place otherwise. Set-Cookie is
+	// slotted too but does append, though Cookie builds that field value for you. Trailer
+	// accumulates, extending the announced set.
 	// A key that is not a token is logged and not added; see Set.
 	Add(key, val string)
 	// Attachment sets the HTTP response Content-Disposition header field to attachment.
@@ -793,6 +796,9 @@ type Ctx interface {
 	//
 	// NOTE: Older HTTP/1.1 non-browser clients may face compatibility issues.
 	//
+	// Once the timeout middleware has answered for the handler, no hints are sent for an HTTP/1.1 request, and a call
+	// with a hint to send returns fasthttp.ErrTimeout. A blank string does not count as a hint.
+	//
 	// See: https://developer.chrome.com/docs/web-platform/early-hints and
 	// https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
 	SendEarlyHints(hints []string) error
@@ -826,7 +832,8 @@ type Ctx interface {
 	// Status, and reports 200 until something sets another. After Next it is the
 	// status the chain settled on.
 	StatusCode() int
-	// Type sets the Content-Type HTTP header to the MIME type specified by the file extension.
+	// Type sets the Content-Type HTTP header to the MIME type specified by the file extension ("json", ".json")
+	// or to the media type ("application/json") given. A text-based type gets "charset=utf-8" unless a charset is set.
 	Type(extension string, charset ...string) Ctx
 	// Vary adds the given header field to the Vary response header.
 	// This will append the header, if not already listed; otherwise, leaves it listed in the current location.

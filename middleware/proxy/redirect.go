@@ -192,12 +192,11 @@ func redirectChangesMethod(req *fasthttp.Request, status int) bool {
 	}
 }
 
-// copyRequest returns a copy of req for a hop that is to differ from it, with the timeout and user
-// values CopyTo leaves out. It is not pooled: releasing it would Close the values it shares with req.
+// copyRequest returns a copy of req for a hop that is to differ from it, with the user values
+// CopyTo leaves out. It is not pooled: releasing it would Close the values it shares with req.
 func copyRequest(req *fasthttp.Request) *fasthttp.Request {
 	hop := new(fasthttp.Request)
 	req.CopyTo(hop)
-	hop.SetTimeout(req.GetTimeOut())
 	req.VisitUserValuesAll(hop.SetUserValue)
 	return hop
 }

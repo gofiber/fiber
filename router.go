@@ -1109,7 +1109,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Before a handler writes a header under a name the client announced as a trailer.
+	// Before a handler reads a header under a name the client announced as a trailer.
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
 		return
@@ -1167,7 +1167,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Before a handler writes a header under a name the client announced as a trailer.
+	// Before a handler reads a header under a name the client announced as a trailer.
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
 		return
@@ -1259,8 +1259,8 @@ func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader, size int) bool {
 	return reflect.TypeOf(upload).Kind() != reflect.Pointer || read != upload
 }
 
-// dropTrailers drops the trailer section a request carries into the handlers, since fasthttp files a later Set or
-// Add under a received trailer name with that section. It reports false for more than fieldname.MaxTrailers names.
+// dropTrailers drops the trailer section a request carries into the handlers, since no header is read under a name
+// it holds, see fieldname.InTrailer. It reports false for more than fieldname.MaxTrailers names.
 func dropTrailers(req *fasthttp.Request) bool {
 	if len(req.Header.PeekTrailerKeys()) == 0 && !req.IsBodyStream() {
 		return true // most requests, without a call into fieldname
@@ -1707,7 +1707,8 @@ func (app *App) registrationStacks(methods []string) []int {
 }
 
 // mergesIntoLastLocked reports whether route merges into the last route of stack m. One path
-// behind two Domain patterns stays two routes, each with its own name; the caller holds app.mutex.
+// behind two Domain patterns stays two routes, each with its own name, and a route of a mounted app takes no handler
+// of this one, which would run with the settings of that app; the caller holds app.mutex.
 func (app *App) mergesIntoLastLocked(m int, route *Route) bool {
 	l := len(app.stack[m])
 	if l == 0 {
@@ -1715,7 +1716,8 @@ func (app *App) mergesIntoLastLocked(m int, route *Route) bool {
 	}
 	last := app.stack[m][l-1]
 	return last.Path == route.Path && route.use == last.use && !route.mount && !last.mount && !last.autoHead &&
-		matchersKey(last.hosts) == matchersKey(route.hosts) && !app.headOrderSplitsLocked(m, last)
+		matchersKey(last.hosts) == matchersKey(route.hosts) && app.routeOwner(last) == app.routeOwner(route) &&
+		!app.headOrderSplitsLocked(m, last)
 }
 
 // headOrderSplitsLocked reports whether HEAD runs a route of the other one of GET and HEAD behind last, which

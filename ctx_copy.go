@@ -159,8 +159,8 @@ func (k *CtxCopy) Release() {
 type copiedCtx struct {
 	tls  tlsCopyConn
 	conn copyConn
-	keys []any // scratch of release
 	fctx fasthttp.RequestCtx
+	keys []any // scratch of release
 }
 
 // copiedCtxPool holds the copiedCtx of the Ctxs that were given back. It has no New: Ctx makes one when it is empty.
