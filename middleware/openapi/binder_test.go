@@ -632,7 +632,9 @@ type unexportedShadow struct {
 }
 
 // cookieShadow tags one field with the Go name of another. The cookie of that name fills the tagged one.
-type cookieShadow struct { //nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing; betteralign:ignore
+//
+//nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing
+type cookieShadow struct { // betteralign:ignore - see above
 	Second int `cookie:"First"`
 	First  string
 }
@@ -1314,7 +1316,9 @@ func Test_OpenAPI_CBORArrays(t *testing.T) {
 
 // cborKeys has names that only the rules of cbor tell apart: an integer key is no text key, 01 is the key 1, and a tag
 // with nothing but options counts as one.
-type cborKeys struct { //nolint:govet // the test needs this order of the fields; betteralign:ignore
+//
+//nolint:govet // the test needs this order of the fields
+type cborKeys struct { // betteralign:ignore - see above
 	_         struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
 	Integer   int      `cbor:"1,keyasint"`
 	Text      string   `cbor:"1"` //nolint:revive // the integer key above is another one
@@ -2288,7 +2292,9 @@ func Test_OpenAPI_MsgPackBodyLeavesOutParameters(t *testing.T) {
 }
 
 // typedCookieShadow is cookieShadow for a typed route, which binds only tagged fields.
-type typedCookieShadow struct { //nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing; betteralign:ignore
+//
+//nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing
+type typedCookieShadow struct { // betteralign:ignore - see above
 	Second int    `cookie:"First"`
 	First  string `cookie:",omitempty"`
 }
