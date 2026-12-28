@@ -202,7 +202,7 @@ app.Get("/api/users/:id", handler).Name("user.show")
 
 Mounted sub-apps report the flattened, prefixed route. The result is the route the router *would* reach, not a promise that it runs: an earlier middleware can still end the request first. A route registered through [`Domain`](./app.md#domain) is only reported for a hostname its pattern matches.
 
-It scans the remaining routes in the request's tree bucket, so calling it from global middleware costs a second router scan per request. That is cheap for routes spread over many prefixes and noticeable when a hundred or more share one, as with everything under `/api/v1`.
+It scans the remaining routes in the request's tree bucket, so calling it from global middleware costs a second router scan per request. That is cheap also where hundreds of routes share a prefix such as `/api/v1`, and noticeable when a hundred or more have a parameter in an early segment, as with everything under `/repos/:owner/:repo`.
 :::
 
 ### Error

@@ -156,6 +156,12 @@ func main() {
 - With [`StreamRequestBody`](../api/fiber.md#streamrequestbody) enabled,
   fasthttp keeps the read buffer and the request context on the connection
   between requests, so an idle connection saves only part of the memory.
+- A request keeps the memory of a body until it ends, also after a handler
+  replaced or reset it, since a handler may still use what `c.Body()` returned.
+  A large upload that is still the request's body can be freed before that, for
+  example ahead of a long [SSE stream](../middleware/sse.md), with
+  `c.Request().ReleaseBody(0)` followed by `c.Request().ResetBody()`, which frees
+  a parsed multipart form.
 - The goroutine per connection stays. To bound how long a keep-alive connection
   waits for its next request, set [`IdleTimeout`](../api/fiber.md#idletimeout).
   A new connection waits for its first request under

@@ -1022,6 +1022,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 		return false, ErrNotFound
 	}
 
+	// As in methodNotAllowed, which next calls, this leaves the route index alone.
 	exists := false
 	methods := app.config.RequestMethods
 	prune := app.skip.methodMaskValid
@@ -1037,9 +1038,6 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 		if prune && routeMethods&(uint64(1)<<i) == 0 {
 			continue
 		}
-		// Reset stack index
-		indexRoute := -1
-
 		tree, filter := app.treeIndex[i].lookup(treeHash)
 		if filter != nil {
 			// A filtered bucket is walked as the scan above walks one
@@ -1050,22 +1048,13 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 				scan.init(detectionPath, head, pathSlashes)
 				scanReady = true
 			}
-			var found bool
-			if indexRoute, found = scan.endpoint(tree, filter, path, values, &pathPrint); found {
+			if scan.endpoint(tree, filter, 0, path, values, &pathPrint) >= 0 {
 				exists = true
 				c.Append(HeaderAllow, methods[i])
 			}
-			c.setIndexRoute(indexRoute)
 			continue
 		}
-		// Get stack length
-		lenr := len(tree) - 1
-		// Loop over the route stack starting from previous index
-		for indexRoute < lenr {
-			// Increment route index
-			indexRoute++
-			// Get *Route
-			route := tree[indexRoute]
+		for _, route := range tree {
 			// Skip use routes and routes the leading path bytes already rule out
 			if route.use || route.prefixRejects(head) {
 				continue
@@ -1081,7 +1070,6 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 				break
 			}
 		}
-		c.setIndexRoute(indexRoute)
 	}
 	if exists {
 		return false, ErrMethodNotAllowed
@@ -1286,6 +1274,7 @@ func dropStreamedTrailers(req *fasthttp.Request) {
 		return
 	}
 	req.SetBodyStream(&trailerDropReader{r: req.BodyStream(), req: req}, -1)
+	req.KeepBodyBuffer = true // the stream took the buffer along, see DefaultCtx.Reset
 }
 
 type trailerDropReader struct {
@@ -1677,8 +1666,9 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 				app.addRoute(m, &r, merge)
 			}
 		} else {
-			// Add route to stack
-			app.addRoute(method, &route, merge)
+			// Add route to stack; as a copy, so that only what a stack keeps is allocated
+			r := route
+			app.addRoute(method, &r, merge)
 		}
 	}
 

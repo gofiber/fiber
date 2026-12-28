@@ -138,11 +138,13 @@ var shutdownContexts = []struct {
 	{name: "with a GracefulContext", prepare: func(*gracefulFixture) {}},
 }
 
-// closeSignalListener reports the first Close of the listener it wraps.
+// closeSignalListener reports the first Accept and the first Close of the listener it wraps.
 type closeSignalListener struct {
 	net.Listener
-	closed chan struct{}
-	once   sync.Once
+	accepting  chan struct{}
+	closed     chan struct{}
+	acceptOnce sync.Once
+	once       sync.Once
 }
 
 // stubListener counts what a gracefulListener forwards to the listener it wraps. It never hands out
@@ -1875,6 +1877,12 @@ func Test_Listen_GracefulContext_ClosesListener(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
+func (l *closeSignalListener) Accept() (net.Conn, error) {
+	l.acceptOnce.Do(func() { close(l.accepting) })
+
+	return l.Listener.Accept() //nolint:wrapcheck // a test double, passing on what the wrapped listener returned
+}
+
 func (l *closeSignalListener) Close() error {
 	err := l.Listener.Close()
 	l.once.Do(func() { close(l.closed) })
@@ -1887,15 +1895,16 @@ func (l *closeSignalListener) Close() error {
 func Test_gracefulRun_Draining_ClosesListenerOnce(t *testing.T) {
 	t.Parallel()
 	f := newGracefulFixture(t)
-	ln := &closeSignalListener{Listener: f.ln, closed: make(chan struct{})}
+	ln := &closeSignalListener{Listener: f.ln, accepting: make(chan struct{}), closed: make(chan struct{})}
 
 	f.app.startupProcess()
 	graceful := f.app.startRun(&f.cfg)
 	served := f.start(func(*gracefulFixture) error { return f.app.serve(graceful, ln) })
-	waitUntilServing(t, f.ln)
 
-	// Drain as shutdown does once the OnPreShutdown hooks are done, but close nothing yet. The
-	// next connection makes Serve call Accept again, which sees the drain.
+	// Drain as shutdown does once the OnPreShutdown hooks are done, but close nothing yet. Serve
+	// already waits in Accept, so it still gets the next connection. Then it calls Accept again,
+	// which sees the drain.
+	apptest.Recv(t, ln.accepting, listenWait, "Serve did not call Accept")
 	graceful.beginDraining()
 	code, err := getOnNewConn(f.ln)
 	require.NoError(t, err)

@@ -23,6 +23,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1407,6 +1408,58 @@ func Test_HTTPHandler_Direct_RestoresRequestLine(t *testing.T) {
 			require.NoError(t, nextErr)
 			require.Equal(t, StatusOK, resp.StatusCode())
 			require.Equal(t, "/pub/x%20y?q=%2F /pub/x y", string(resp.Body()))
+		})
+	}
+}
+
+// Test_abandonTimedOut covers whether the handlers in front are told that a fasthttp handler behind a timeout.New still
+// runs, whichever of the two gave up first.
+func Test_abandonTimedOut(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		wantErr   error
+		name      string
+		answered  bool // the timeout.New in front has answered
+		abandoned bool // the context is abandoned without a timeout.New, as for an sse stream
+		locked    bool // it is answering now
+		gaveUp    bool // the fasthttp handler answered with a timeout response of its own
+		want      bool
+		wantDoubt bool // nothing tells whether the fasthttp handler gave up
+	}{
+		{name: "neither gave up"},
+		{name: "handler done behind an answered timeout", answered: true, wantDoubt: true},
+		{name: "abandoned without a timeout", abandoned: true},
+		{name: "handler given up behind an answered timeout", answered: true, gaveUp: true, want: true},
+		{name: "handler done while the timeout answers", locked: true},
+		{name: "handler given up while the timeout answers", locked: true, gaveUp: true, want: true},
+		{name: "only the handler given up", gaveUp: true, want: true, wantErr: NewError(StatusRequestTimeout)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.CtxFor(t, New(), &fasthttp.RequestCtx{})
+			answer, run := new(wiretarget.TimeoutAnswer), new(wiretarget.TimeoutRun)
+			if tc.abandoned {
+				c.Abandon()
+			} else {
+				c.Locals(wiretarget.TimeoutAnswerKey, answer)
+			}
+			c.Locals(wiretarget.TimeoutRunKey, run)
+			if tc.answered {
+				answer.Set(c.RequestCtx(), &fasthttp.Response{})
+				c.Abandon()
+			}
+			if tc.locked {
+				answer.Mu.Lock()
+				defer answer.Mu.Unlock()
+			}
+			if tc.gaveUp {
+				c.RequestCtx().TimeoutErrorWithCode("handler", StatusRequestTimeout)
+			}
+
+			require.Equal(t, tc.wantErr, abandonTimedOut(c))
+			require.Equal(t, tc.want, run.GaveUp(c.IsAbandoned(), c.RequestCtx()))
+			require.Equal(t, tc.want || tc.wantDoubt, run.MayRun(c.IsAbandoned(), c.RequestCtx()))
+			require.Equal(t, tc.answered || tc.abandoned || tc.wantErr != nil, c.IsAbandoned())
 		})
 	}
 }

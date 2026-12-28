@@ -144,6 +144,7 @@ func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
 	if err := bodystream.Buffer(request, r.c.app.config.BodyLimit); err != nil {
 		return nil, err
 	}
+	keepBody(r.c)
 	last := len(encodings) - 1
 	body, err := r.decodeContentCoding(request, encodings[last])
 	if err != nil {
@@ -153,8 +154,7 @@ func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
 		return body, nil
 	}
 
-	// Replacing the request body would pool its buffer while Body and BodyRaw
-	// results still alias it (ReduceMemoryUsage, adaptor).
+	// On a request of its own, so that the handler's keeps the body it came with.
 	scratch := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(scratch)
 	for _, encoding := range slices.Backward(encodings[:last]) {
@@ -1897,7 +1897,7 @@ func (r *DefaultReq) rawBody() ([]byte, error) {
 			return nil, err
 		}
 	}
-	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
+	return r.c.app.GetBytes(r.bufferedBody()), nil
 }
 
 func (r *DefaultReq) getBody() []byte {
@@ -1906,7 +1906,24 @@ func (r *DefaultReq) getBody() []byte {
 			return []byte(err.Error())
 		}
 	}
-	return r.c.app.GetBytes(r.c.fasthttp.Request.Body())
+	return r.c.app.GetBytes(r.bufferedBody())
+}
+
+// bufferedBody returns the request's body, which is no stream, or none anymore. Goroutines of a handler may ask for it at
+// once, and fasthttp's Body notes on the request that it was asked for.
+func (r *DefaultReq) bufferedBody() []byte {
+	keepBody(r.c)
+	r.c.bodyMutex.Lock()
+	defer r.c.bodyMutex.Unlock()
+	return r.c.fasthttp.Request.Body()
+}
+
+// keepBody has the buffer of the request's body, which is no stream, or none anymore, stay with the request from now on,
+// see DefaultCtx.Reset. Goroutines of a handler may ask for the body at once, so only one of them sets the flag.
+func keepBody(c *DefaultCtx) {
+	if c.isBodyStreamed.Load() && c.isBodyStreamed.CompareAndSwap(true, false) {
+		c.fasthttp.Request.KeepBodyBuffer = true
+	}
 }
 
 // bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.

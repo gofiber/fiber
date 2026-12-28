@@ -39,6 +39,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/unsent"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttpadaptor"
 )
@@ -64,7 +65,7 @@ type wholeKey struct{}
 // Ask asks for w of the response to ctx. The most that is asked for counts.
 func (w *Whole) Ask(ctx *fasthttp.RequestCtx) {
 	if wholeOf(ctx) < *w {
-		ctx.SetUserValue(wholeKey{}, w)
+		wiretarget.SetBeforeAnswer(ctx, wholeKey{}, w)
 	}
 }
 

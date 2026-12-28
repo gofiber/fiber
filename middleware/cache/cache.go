@@ -32,6 +32,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/unsent"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -1209,8 +1210,13 @@ func New(config ...Config) fiber.Handler {
 		// it (RFC 9110 section 7.6.1) while the key and Vary hold it as sent.
 		if connectionWithholdsHeader(&c.Request().Header, canonical) {
 			releaseEntry()
+			run := wiretarget.TimeoutRunOf(c.RequestCtx())
 			if err := c.Next(); err != nil {
 				return err
+			}
+			// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+			if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+				return nil
 			}
 			// Set after the handler: proxy replaces the response headers with the upstream's.
 			c.Set(cfg.CacheHeader, cacheUnreachable)
@@ -1339,6 +1345,7 @@ func New(config ...Config) fiber.Handler {
 			upstream = storableFieldLines(&c.Response().Header)
 		}
 
+		run := wiretarget.TimeoutRunOf(c.RequestCtx())
 		// Continue stack, return err to Fiber if exist
 		storable.Ask(c.RequestCtx()) // a larger response is not stored, and need not be in memory
 		if err := c.Next(); err != nil {
@@ -1352,6 +1359,13 @@ func New(config ...Config) fiber.Handler {
 			}
 			releaseEntry()
 			return err
+		}
+
+		// Its response is unfinished, also when a middleware in between answered the error.
+		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
+		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+			releaseEntry()
+			return nil
 		}
 
 		if cfg.accounting != nil {
@@ -1496,7 +1510,7 @@ func New(config ...Config) fiber.Handler {
 		// that delivers other than it declares is passed on unstored.
 		if c.Response().IsBodyStream() {
 			if length := c.Response().Header.ContentLength(); length < 0 || (cfg.MaxBytes > 0 && uint(length) > cfg.MaxBytes) ||
-				!sizedstream.Read(c.Response(), length) {
+				!sizedstream.Read(c.RequestCtx(), length) {
 				markUnreachable()
 				return nil
 			}

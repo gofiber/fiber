@@ -184,6 +184,9 @@ var ctxPool = sync.Pool{
 // The request first, as fasthttp's server resets them: that closes the values the request left on it, and what a
 // value still writes to the response as it is closed must not be in the response of another request.
 func (p *pooledCtx) reset() {
+	// Set by the Fiber context. Cleared as fasthttp's server clears them, so that the body buffers go back to their pools.
+	p.fctx.Request.KeepBodyBuffer = false
+	p.fctx.Response.KeepBodyBuffer = false
 	p.fctx.Request.Reset()
 	p.fctx.Response.Reset()
 	// After the values, which may still read the addresses and the TLS state as they are closed.
@@ -1022,7 +1025,9 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 			err = c.Next()
 		}
 
-		if closeConnection {
+		// A handler timeout.New gave up on may still write the response, and the timeout response closes the
+		// connection by itself; IsAbandoned orders the read.
+		if closeConnection && (!c.IsAbandoned() || c.RequestCtx().LastTimeoutErrorResponse() == nil) {
 			// The close instruction has to go on the response to have any effect:
 			// fasthttp stores the request flag before calling the handler and never
 			// reads it again, whereas the response flag is what the server consults

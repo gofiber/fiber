@@ -79,6 +79,8 @@ type DefaultCtx struct {
 	methodInt              int                          // HTTP method INT equivalent
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
 	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
+	isBodyStreamed         atomic.Bool                  // The body came as a stream, and nobody has asked for it since
+	bodyMutex              sync.Mutex                   // Held while fasthttp is asked for the request's body
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
@@ -385,9 +387,49 @@ func (c *DefaultCtx) Next() error {
 		return err
 	}
 
+	if len(c.route.Params) > 0 {
+		return c.nextKeepingParams()
+	}
+	_, err := c.nextRoute()
+	return err
+}
+
+// nextRoute runs the next route that matches the request, and reports whether there is one.
+func (c *DefaultCtx) nextRoute() (matched bool, err error) { //nolint:nonamedreturns // both branches set them
 	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
 	defer c.nextDone()                      // also when a handler panics
-	return c.nextRoute()
+	if c.handlerCtx != nil {
+		matched, err = c.app.nextCustom(c.handlerCtx)
+	} else {
+		matched, err = c.app.next(c)
+	}
+	if c.timeouts != nil {
+		err = c.leaveTimedOut(err)
+	}
+	if err == nil || !matched {
+		c.nextOK()
+	}
+	return matched, err
+}
+
+// nextKeepingParams runs the next route for a c.route that has parameters. A route writes its parameters to c.values even
+// if it turns out not to match, and so do the routes of other methods that are tried for a 405. If no route runs, c.route
+// stays, so its parameters get their values back.
+func (c *DefaultCtx) nextKeepingParams() error {
+	const few = 4 // most routes have no more, and copying all maxParams values takes twice as long
+	var values []string
+	if len(c.route.Params) <= few {
+		kept := [few]string(c.values[:few])
+		values = kept[:]
+	} else {
+		kept := c.values
+		values = kept[:]
+	}
+	matched, err := c.nextRoute()
+	if !matched && !c.isAbandoned.Load() { // others may read the values by now, as in nextDone
+		copy(c.values[:], values)
+	}
+	return err
 }
 
 // RestartRouting instead of going to the next handler. This may be useful after
@@ -400,28 +442,10 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
-	c.isNextDone, c.isNextOK = false, false
-	defer c.nextDone()
-	return c.nextRoute()
-}
-
-// nextRoute runs the next route that matches, for Next and RestartRouting.
-func (c *DefaultCtx) nextRoute() error {
-	var (
-		matched bool
-		err     error
-	)
-	if c.handlerCtx != nil {
-		matched, err = c.app.nextCustom(c.handlerCtx)
-	} else {
-		matched, err = c.app.next(c)
+	if c.route != nil && len(c.route.Params) > 0 {
+		return c.nextKeepingParams()
 	}
-	if c.timeouts != nil {
-		err = c.leaveTimedOut(err)
-	}
-	if err == nil || !matched {
-		c.nextOK()
-	}
+	_, err := c.nextRoute()
 	return err
 }
 
@@ -550,7 +574,7 @@ func (c *DefaultCtx) Endpoint() *Route {
 		return nil
 	}
 
-	tree, _ := c.app.treeIndex[c.methodInt].lookup(c.treePathHash)
+	tree, filter := c.app.treeIndex[c.methodInt].lookup(c.treePathHash)
 	detectionPath := utils.UnsafeString(c.detectionPath)
 	path := utils.UnsafeString(c.path)
 	head := pathHeadWord(detectionPath)
@@ -572,12 +596,21 @@ func (c *DefaultCtx) Endpoint() *Route {
 
 	// Starting past indexRoute follows the chain, which is why the result needs no
 	// cache: every mutation that would invalidate one already moves a field read here.
-	for i := c.indexRoute + 1; i < len(tree); i++ {
-		route := tree[i]
-		if route.mount || route.use {
-			continue
+	// The scan rules routes out as next does, a filtered bucket's before loading them.
+	var scan routeScan
+	start := c.indexRoute + 1
+	for i := start; i < len(tree); i++ {
+		if filter != nil && i >= start+inlineCandidates {
+			if scan.slash == 0 { // init always sets a bit
+				scan.init(detectionPath, head, pathSlashes)
+				pathSlashes = skipSlashFilters // skip applies them
+			}
+			if i = scan.skip(filter, i, start, &c.pathPrint); i >= len(tree) {
+				break
+			}
 		}
-		if route.prefixRejects(head) {
+		route := tree[i]
+		if route.mount || route.use || route.prefixRejects(head) {
 			continue
 		}
 		// A Domain route declines a request for another hostname, and next() then
@@ -935,6 +968,26 @@ func pathNeedsNormalization(normalizedLen int, path string) bool {
 
 // Reset is a method to reset context fields by given request when to use server handlers.
 func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
+	// What c.Body() and c.Response().Body() return is the handler's until it is done. Where fasthttp keeps no buffers
+	// between requests, as with ReduceMemoryUsage or behind the adaptor, replacing a body would otherwise pool its buffer
+	// at once, for another request to write into. Both stay set after the handler, which can outlive the Ctx: whoever
+	// resets the request clears them to get the buffers back, as fasthttp's server does.
+	//
+	// Not yet for a streamed upload: the stream still reads from the buffer what the server had read ahead, so another
+	// body needs another buffer, and fasthttp leaves this one to the stream. keepBody sets it once that is over.
+	//
+	// Only written where it differs, so that goroutines that share one RequestCtx, as the parallel benchmarks of the router
+	// do, go on without waiting for each other.
+	streamed := fctx.Request.IsBodyStream()
+	if fctx.Request.KeepBodyBuffer == streamed {
+		fctx.Request.KeepBodyBuffer = !streamed
+	}
+	if !fctx.Response.KeepBodyBuffer {
+		fctx.Response.KeepBodyBuffer = true
+	}
+	if streamed {
+		c.isBodyStreamed.Store(true) // left on for a later request, it does no harm
+	}
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
