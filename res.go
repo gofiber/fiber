@@ -187,6 +187,9 @@ func (app *App) newSendFile(cfg SendFile, kept bool) *sendFileStore {
 	handler := filecompress.Handler(fasthttpFS, kept)
 	if cfg.ByteRange {
 		handler = byterange.Wrap(handler, !app.config.DisableHeaderNormalizing)
+		if cfg.Compress {
+			handler = byterange.IgnoreDate(handler, !app.config.DisableHeaderNormalizing)
+		}
 	}
 	sf := &sendFileStore{
 		config:  cfg,
@@ -379,10 +382,11 @@ func encodeExtValue(s string) string {
 // contentDispositionAttachment builds an RFC 6266 Content-Disposition value
 // for a sanitized filename: the filename parameter is a quoted-string with
 // RFC 9110 §5.6.4 escaping, and non-ASCII names additionally carry an
-// RFC 8187 filename* ext-value for interoperability.
+// RFC 8187 filename* ext-value for interoperability, unless they are no UTF-8,
+// the charset that value has to be in.
 func contentDispositionAttachment(fname string) string {
 	disp := `attachment; filename="` + quotedstring.Escape(fname) + `"`
-	if !utils.IsASCII(fname) {
+	if !utils.IsASCII(fname) && utf8.ValidString(fname) {
 		disp += `; filename*=UTF-8''` + encodeExtValue(fname)
 	}
 	return disp
@@ -1669,6 +1673,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	// would (RFC 9110 §15.3.7). Without it a cache hands the answer to a client that asked for another one (§12.5.5).
 	if cfg.Compress && (fsStatus == StatusOK || fsStatus == StatusPartialContent || fsStatus == StatusNotModified) {
 		r.Vary(HeaderAcceptEncoding)
+		filecompress.WeakenETag(r.c.fasthttp)
 	}
 
 	// A status set before SendFile replaces the file server's 200; a 206, 304 or 416 describes the body sent.

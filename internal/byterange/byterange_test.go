@@ -37,6 +37,14 @@ func Test_classify(t *testing.T) {
 		{name: "empty elements around", field: "bytes=, ,0-4, ,", canonical: "bytes=0-4", verdict: rewrite},
 		{name: "space around the spec", field: "bytes=  0-4  ", canonical: "bytes=0-4", verdict: rewrite},
 
+		// Numbers past the largest int, which the file server cannot parse: the end of the file and all of it (§14.1.2).
+		{name: "end past int", field: "bytes=5-99999999999999999999", canonical: "bytes=5-", verdict: rewrite},
+		{name: "suffix past int", field: "bytes=-99999999999999999999", canonical: "bytes=0-", verdict: rewrite},
+		{name: "end past int, unit in upper case", field: "BYTES=5-99999999999999999999", canonical: "bytes=5-", verdict: rewrite},
+		{name: "long end with leading zeros", field: "bytes=5-0000000000000000000000000009", verdict: pass},
+		{name: "start past int", field: "bytes=99999999999999999999-", verdict: pass},
+		{name: "long end that is no number", field: "bytes=5-9999999999999999999x", verdict: pass},
+
 		// Unknown units are ignored.
 		{name: "unknown unit", field: "items=0-4", verdict: ignore},
 		{name: "unknown unit with several ranges", field: "items=0-4,6-9", verdict: ignore},

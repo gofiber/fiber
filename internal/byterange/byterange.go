@@ -7,6 +7,8 @@ package byterange
 
 import (
 	"bytes"
+	"errors"
+	"strconv"
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -75,11 +77,46 @@ func classify(dst, field []byte) plan {
 	}
 
 	canonical := append(append(dst[:0], unitBytes...), '=')
-	canonical = append(canonical, spec...)
+	// The file server cannot parse a number past the largest int. No file is that long, so one that ends the range
+	// stands for the end of the file, and a suffix of that length for all of it (§14.1.2).
+	if first, last, _ := utils.CutByte(spec, '-'); overflowsInt(last) {
+		if len(first) == 0 {
+			first = []byte("0")
+		}
+		canonical = append(append(canonical, first...), '-')
+	} else {
+		canonical = append(canonical, spec...)
+	}
 	if bytes.Equal(canonical, field) {
 		return plan{verdict: pass}
 	}
 	return plan{canonical: canonical, verdict: rewrite}
+}
+
+// overflowsInt reports whether number is a decimal number larger than an int holds.
+func overflowsInt(number []byte) bool {
+	if len(number) < 10 { // of nine digits, none does
+		return false
+	}
+	_, err := strconv.Atoi(utils.UnsafeString(number))
+	return errors.Is(err, strconv.ErrRange) && number[0] != '-' && number[0] != '+'
+}
+
+// IgnoreDate returns handler, one that Wrap returned for a file server that also sends files compressed, without the
+// Range of a request whose If-Range holds a date. The compressed file and the one as stored share their Last-Modified,
+// so it is no strong validator (§8.8.1) and the condition is false (§13.1.5): a client that resumed the compressed file
+// by it would be sent bytes of the other one. An entity tag is left to handler. canonical is that of Wrap.
+//
+//nolint:revive // flag-parameter: canonical is a property of the header store
+func IgnoreDate(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
+	return func(ctx *fasthttp.RequestCtx) {
+		header := &ctx.Request.Header
+		if ifRange := fieldname.First(header, fasthttp.HeaderIfRange, canonical); len(ifRange) == 0 || ifRange[0] == '"' {
+			handler(ctx)
+			return
+		}
+		serveWithField(ctx, handler, canonical, nil)
+	}
 }
 
 // Wrap returns handler, a fasthttp file server with byte ranges enabled, with the

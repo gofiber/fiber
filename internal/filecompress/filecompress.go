@@ -165,6 +165,36 @@ func accepted(ctx *fasthttp.RequestCtx) int {
 	return -1
 }
 
+// WeakenETag marks a strong ETag that was set ahead of the file server as weak on a response with a compressed file, and
+// on a 304 to a request whose 200 may be one: whether a file is worth compressing is not known without reading it. The
+// tag names the file as stored, from which a Range is served, so it is no strong validator of the compressed one
+// (RFC 9110 Sections 8.8.1 and 8.8.3): a client that resumed that one under it would join bytes of both.
+func WeakenETag(ctx *fasthttp.RequestCtx) {
+	header := &ctx.Response.Header
+	switch ctx.Response.StatusCode() {
+	case fasthttp.StatusOK:
+		if len(header.ContentEncoding()) == 0 {
+			return
+		}
+	case fasthttp.StatusNotModified:
+		if accepted(ctx) < 0 {
+			return
+		}
+	default:
+		return
+	}
+	if !fieldname.Has(header, fasthttp.HeaderETag) {
+		return
+	}
+	tag := fieldname.First(header, fasthttp.HeaderETag, false)
+	if len(tag) == 0 || bytes.HasPrefix(tag, []byte("W/")) {
+		return
+	}
+	weak := "W/" + string(tag)
+	fieldname.Del(header, fasthttp.HeaderETag, false)
+	header.Set(fasthttp.HeaderETag, weak)
+}
+
 // serve is the handler of the file server. The file as it is stored is asked for first, which says whether there is
 // one for this request. That answer goes out if there is no compressed copy to replace its body with.
 func (s *server) serve(ctx *fasthttp.RequestCtx) {

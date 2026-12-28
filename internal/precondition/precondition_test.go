@@ -471,7 +471,7 @@ func Test_Wrap_RefusalDropsWhatDescribedAnEarlierBody(t *testing.T) {
 
 func Test_Wrap_LastModifiedNotLaterThanNow(t *testing.T) {
 	t.Parallel()
-	start := time.Now().Truncate(time.Second)
+	start := time.Unix(messageDate(), 0)
 	future := start.Add(48 * time.Hour).UTC().Format(http.TimeFormat)
 	for _, tc := range []struct {
 		name string
@@ -504,6 +504,43 @@ func Test_Wrap_LastModifiedNotLaterThanNow(t *testing.T) {
 		require.NoError(t, err, tc.name)
 		require.False(t, at.Before(start), "%s: %s is before the response", tc.name, sent)
 		require.False(t, at.After(time.Now()), "%s: %s is later than now", tc.name, sent)
+	}
+}
+
+// Test_Wrap_LastModifiedNotLaterThanDate pins that the date of a file is not later than the Date of the response, which
+// the server keeps for up to a second: a file asked for right after it was written has one between the two.
+func Test_Wrap_LastModifiedNotLaterThanDate(t *testing.T) {
+	t.Parallel()
+	require.LessOrEqual(t, messageDate(), time.Now().Unix())
+	ctx := &fasthttp.RequestCtx{}
+	Wrap(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.SetLastModified(time.Unix(messageDate()+1, 0))
+	}, true)(ctx)
+
+	sent, err := http.ParseTime(string(ctx.Response.Header.Peek(fasthttp.HeaderLastModified)))
+	require.NoError(t, err)
+	require.LessOrEqual(t, sent.Unix(), messageDate())
+}
+
+// Test_Wrap_RepeatedDate pins that a date condition sent on several lines is ignored: it holds more than one member
+// (RFC 9110 Sections 13.1.3 and 13.1.4).
+func Test_Wrap_RepeatedDate(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{fasthttp.HeaderIfModifiedSince, fasthttp.HeaderIfUnmodifiedSince} {
+		for spelling, canonical := range spellings {
+			t.Run(name+"/"+spelling, func(t *testing.T) {
+				t.Parallel()
+				ctx := newRequest(canonical, name, earlier, name, earlier)
+
+				Wrap(func(ctx *fasthttp.RequestCtx) {
+					require.Empty(t, field(ctx, name))
+					ctx.Response.Header.Set(fasthttp.HeaderLastModified, modified)
+					ctx.Response.SetBodyString("whole")
+				}, canonical)(ctx)
+				require.Equal(t, fasthttp.StatusOK, ctx.Response.StatusCode())
+				require.Equal(t, "whole", string(ctx.Response.Body()))
+			})
+		}
 	}
 }
 

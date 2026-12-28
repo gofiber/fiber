@@ -858,6 +858,15 @@ func Test_Ctx_Attachment(t *testing.T) {
 	require.Contains(t, header, `filename*=UTF-8''%C3%BC%3Dfinal%402x.png`)
 }
 
+// Test_Ctx_Attachment_InvalidUTF8 pins that a name that is no UTF-8 is not sent as filename*, which would say that it is
+// (RFC 8187 Section 3.2.1).
+func Test_Ctx_Attachment_InvalidUTF8(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	c.Attachment("caf\xe9.txt")
+	require.Equal(t, "attachment; filename=\"caf\xe9.txt\"", string(c.Response().Header.Peek(HeaderContentDisposition)))
+}
+
 func Test_Ctx_Attachment_SanitizesFilenameControls(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -6798,6 +6807,9 @@ func Test_Ctx_Download_ErrorIsNoAttachment(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "report.pdf")
 	require.NoError(t, os.WriteFile(file, []byte("%PDF"), 0o600))
+	// a file written just now can be dated later than the Date of the response, see precondition.Wrap
+	modified := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(file, modified, modified))
 	app := New()
 	app.Get("/missing", func(c Ctx) error { return c.Download(filepath.Join(dir, "missing.pdf"), "report.pdf") })
 	app.Get("/directory", func(c Ctx) error { return c.Download(dir) })
@@ -7963,6 +7975,8 @@ func Test_SendFile_FutureModificationTime(t *testing.T) {
 	t.Parallel()
 	fixture := byteRangeFixture(t)
 	start := time.Now().Truncate(time.Second)
+	// the Date of a response, which bounds its Last-Modified, is behind the clock by a second or so
+	dated := start.Add(-2 * time.Second)
 	require.NoError(t, os.Chtimes(fixture, time.Time{}, start.Add(48*time.Hour)))
 	app := New()
 	app.Get("/", func(c Ctx) error { return c.SendFile(fixture, SendFile{CacheDuration: -1}) })
@@ -7970,7 +7984,7 @@ func Test_SendFile_FutureModificationTime(t *testing.T) {
 	sent := apptest.ExpectBody(t, app, "/", StatusOK, byteRangeContent).Header.Get(HeaderLastModified)
 	at, err := http.ParseTime(sent)
 	require.NoError(t, err)
-	require.False(t, at.Before(start), "%s is before the response", sent)
+	require.False(t, at.Before(dated), "%s is before the response", sent)
 	require.False(t, at.After(time.Now()), "%s is later than now", sent)
 }
 
@@ -11503,6 +11517,58 @@ func Test_Ctx_SendFile_FreshConfigPerCallDoesNotGrowHandlerCache(t *testing.T) {
 			cache := sendFileCache(app)
 			require.Len(t, cache, maxSendFileHandlers)
 			require.True(t, cache[0].config.Download, "a handler kept before the cache filled up stays")
+		})
+	}
+}
+
+// Test_Ctx_SendFile_CompressedValidators pins that the validators the compressed file shares with the one as stored are
+// weak (RFC 9110 Section 8.8.1): a strong ETag set ahead goes out weak with the compressed file, and a date in If-Range
+// gets the whole file. A client that resumed the compressed file by either would be sent bytes of the other one.
+func Test_Ctx_SendFile_CompressedValidators(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "app.js")
+	modified := time.Now().Add(-time.Hour)
+	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("compressible ", 1000)), 0o600))
+	require.NoError(t, os.Chtimes(path, modified, modified))
+	date := modified.UTC().Format(http.TimeFormat)
+
+	for _, tc := range []struct {
+		name     string
+		accept   string
+		ifRange  string
+		held     string
+		tag      string
+		ranged   bool
+		compress bool
+		status   int
+	}{
+		{name: "compressed", compress: true, accept: "gzip", status: 200, tag: `W/"v1"`},
+		{name: "304 for the compressed file", compress: true, accept: "gzip", held: `W/"v1"`, status: 304, tag: `W/"v1"`},
+		{name: "as stored", compress: true, status: 200, tag: `"v1"`},
+		{name: "304 for the file as stored", compress: true, held: `"v1"`, status: 304, tag: `"v1"`},
+		{name: "a part", compress: true, accept: "gzip", ranged: true, status: 206, tag: `"v1"`},
+		{name: "a part for a tag", compress: true, accept: "gzip", ranged: true, ifRange: `"v1"`, status: 206, tag: `"v1"`},
+		{name: "a part for a date", compress: true, accept: "gzip", ranged: true, ifRange: date, status: 200, tag: `W/"v1"`},
+		{name: "a part for a date, no coding accepted", compress: true, ranged: true, ifRange: date, status: 200, tag: `"v1"`},
+		{name: "a part for a date, never compressed", accept: "gzip", ranged: true, ifRange: date, status: 206, tag: `"v1"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/", func(c Ctx) error {
+				c.Set(HeaderETag, `"v1"`)
+				return c.SendFile(path, SendFile{Compress: tc.compress, ByteRange: true})
+			})
+			part := ""
+			if tc.ranged {
+				part = "bytes=30-"
+			}
+			resp := apptest.Expect(t, app, apptest.Req(MethodGet, "/",
+				apptest.WithHeaderIf(HeaderAcceptEncoding, tc.accept),
+				apptest.WithHeaderIf(HeaderRange, part),
+				apptest.WithHeaderIf(HeaderIfRange, tc.ifRange),
+				apptest.WithHeaderIf(HeaderIfNoneMatch, tc.held)), tc.status)
+			require.Equal(t, tc.tag, resp.Header.Get(HeaderETag))
 		})
 	}
 }

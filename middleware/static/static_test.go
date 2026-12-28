@@ -60,6 +60,17 @@ func staticTestRoot(tb testing.TB, files map[string]string) string {
 	return root
 }
 
+// staticTestAge dates the files below root an hour back. One asked for within a second or so after it was written is
+// dated later than the Date of the response, which goes out as its Last-Modified: the next request gets it again.
+func staticTestAge(t *testing.T, root string, names ...string) {
+	t.Helper()
+
+	modified := time.Now().Add(-time.Hour)
+	for _, name := range names {
+		require.NoError(t, os.Chtimes(filepath.Join(root, filepath.FromSlash(name)), modified, modified))
+	}
+}
+
 // staticTestRead returns the content of the file at path.
 func staticTestRead(t *testing.T, path string) string {
 	t.Helper()
@@ -2509,6 +2520,8 @@ func Test_Static_FutureModificationTime(t *testing.T) {
 		require.NoError(t, os.Chtimes(path, time.Time{}, modified))
 	}
 	start := time.Now().Truncate(time.Second)
+	// the Date of a response, which bounds its Last-Modified, is behind the clock by a second or so
+	dated := start.Add(-2 * time.Second)
 	write("first", start.Add(48*time.Hour))
 	app := fiber.New()
 	app.Use(New(root, Config{CacheDuration: -1}))
@@ -2516,7 +2529,7 @@ func Test_Static_FutureModificationTime(t *testing.T) {
 	sent := apptest.ExpectBody(t, app, "/f.txt", fiber.StatusOK, "first").Header.Get(fiber.HeaderLastModified)
 	at, err := http.ParseTime(sent)
 	require.NoError(t, err)
-	require.False(t, at.Before(start), "%s is before the response", sent)
+	require.False(t, at.Before(dated), "%s is before the response", sent)
 	require.False(t, at.After(time.Now()), "%s is later than now", sent)
 
 	// A version written since, dated ahead as well, is not the one the client holds.
@@ -2577,6 +2590,7 @@ func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
 	root := staticTestRoot(t, map[string]string{
 		"logo.txt": "LOGO", "page.html": page, "private/report.txt": "REPORT", "private/page.html": page,
 	})
+	staticTestAge(t, root, "logo.txt", "page.html", "private/report.txt", "private/page.html")
 
 	for _, tc := range []struct {
 		name, target, cacheControl string
@@ -2635,6 +2649,7 @@ func Test_Static_NotModifiedDropsEarlierBody(t *testing.T) {
 	root := staticTestRoot(t, map[string]string{
 		"after/report.txt": "twenty bytes of text", "banner.txt": strings.Repeat("banner ", 300),
 	})
+	staticTestAge(t, root, "after/report.txt")
 	banner := filepath.Join(root, "banner.txt")
 	newer := time.Now().Add(time.Hour) // than the date the client asks about, so the banner itself is sent whole
 	require.NoError(t, os.Chtimes(banner, newer, newer))
