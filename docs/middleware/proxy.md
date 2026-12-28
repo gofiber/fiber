@@ -127,7 +127,7 @@ Any other header your application adds to the request before the proxy handler r
 
 ### Via header
 
-A `Via` field a message already carries is forwarded unchanged. To add the proxy to the chain ([RFC 9110 §7.6.3](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.3)), set the field in `ModifyRequest` and `ModifyResponse`:
+The proxy does not add itself to `Via`. This is an intentional deviation from [RFC 9110 §7.6.3](https://www.rfc-editor.org/rfc/rfc9110#section-7.6.3), which has a gateway send the field in each request it forwards: some upstreams treat a request that carries it differently, and nginx by default stops compressing its responses to one ([`gzip_proxied`](https://nginx.org/en/docs/http/ngx_http_gzip_module.html#gzip_proxied)). A `Via` field a message already carries is forwarded unchanged. To add the proxy to the chain, set the field in `ModifyRequest`, and in `ModifyResponse` for the response, where the field is optional:
 
 ```go
 app.Use(proxy.Balancer(proxy.Config{
