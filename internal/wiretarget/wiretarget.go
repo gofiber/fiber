@@ -33,12 +33,28 @@ type timeoutAnswerKey struct{}
 // TimeoutAnswerKey is the request local under which timeout.New leaves the *TimeoutAnswer of the request.
 var TimeoutAnswerKey any = timeoutAnswerKey{}
 
-// TimeoutAnswer is what timeout.New answered a request with that timed out. It holds Mu while it answers.
+// TimeoutAnswer is what timeout.New answered a request with that timed out.
 type TimeoutAnswer struct {
-	// Response is the timeout response it set, nil if it left one in place that a fasthttp handler answered with. Read
-	// it with Mu, or once the Ctx is abandoned.
-	Response *fasthttp.Response
-	Mu       sync.Mutex
+	response *fasthttp.Response // the timeout response Set left on the RequestCtx, under set
+	Mu       sync.Mutex         // held by timeout.New while it answers, also while OnTimeout runs
+	set      sync.Mutex         // held only while Set and Foreign run, so neither waits for OnTimeout
+}
+
+// Set makes a copy of resp the timeout response of ctx. The caller holds Mu.
+func (a *TimeoutAnswer) Set(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) {
+	a.set.Lock()
+	defer a.set.Unlock()
+	ctx.TimeoutErrorWithResponse(resp)
+	a.response = ctx.LastTimeoutErrorResponse()
+}
+
+// Foreign reports whether ctx holds a timeout response that Set did not leave there: a fasthttp handler, such as
+// fasthttp.TimeoutHandler, answered with it and may still run.
+func (a *TimeoutAnswer) Foreign(ctx *fasthttp.RequestCtx) bool {
+	a.set.Lock()
+	defer a.set.Unlock()
+	resp := ctx.LastTimeoutErrorResponse()
+	return resp != nil && resp != a.response
 }
 
 // CtxCopyOmits keeps the answer out of a CtxCopy, whose own timeout.New answers for it.

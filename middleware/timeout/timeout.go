@@ -221,8 +221,7 @@ func sendTimeoutResponse(ctx fiber.Ctx, req *request, resp *fasthttp.Response, i
 			resp.Header.Del(fiber.HeaderContentLength)
 			resp.Header.Del(fiber.HeaderTransferEncoding)
 		}
-		ctx.RequestCtx().TimeoutErrorWithResponse(resp)
-		req.answer.Response = ctx.RequestCtx().LastTimeoutErrorResponse()
+		req.answer.Set(ctx.RequestCtx(), resp)
 	}
 	// The copy carries no body stream, and nothing else closes one OnTimeout left on resp.
 	_ = resp.CloseBodyStream() //nolint:errcheck // the stream is never sent, so its error has no reader
