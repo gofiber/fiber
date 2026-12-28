@@ -86,20 +86,25 @@ func Test_FiberApp_NoContentWithoutLength(t *testing.T) {
 // RFC 9112 Section 9.6: a server that sends "close" closes the connection, whatever else the Connection field lists.
 func Test_FiberApp_ClosesWhenConnectionListsClose(t *testing.T) {
 	t.Parallel()
-	for name, handler := range map[string]fiber.Handler{
-		"in a list": func(c fiber.Ctx) error {
+	plain := FiberHandler(func(fiber.Ctx) error { return nil })
+	for name, handler := range map[string]http.Handler{
+		"in a list": FiberHandler(func(c fiber.Ctx) error {
 			c.Set(fiber.HeaderConnection, "X-Hop, close")
 			return nil
-		},
-		"beside a line of its own": func(c fiber.Ctx) error {
+		}),
+		"beside a line of its own": FiberHandler(func(c fiber.Ctx) error {
 			c.Set(fiber.HeaderConnection, "X-Hop")
 			c.Response().Header.SetConnectionClose()
 			return nil
-		},
+		}),
+		"in a list set in front": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(fiber.HeaderConnection, "X-Hop, Close")
+			plain.ServeHTTP(w, r)
+		}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			srv := httptest.NewServer(FiberHandler(handler))
+			srv := httptest.NewServer(handler)
 			t.Cleanup(srv.Close)
 			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
 			require.NoError(t, err)

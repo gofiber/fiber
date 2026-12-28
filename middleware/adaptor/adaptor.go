@@ -1599,7 +1599,8 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		}
 		// net/http closes the connection for a first Connection line that is "close" and nothing else, and a server
 		// that sends the option has to close it (RFC 9112 Section 9.6).
-		if conn := w.Header()[fiber.HeaderConnection]; resp.Header.ConnectionClose() && len(conn) > 0 && conn[0] != "close" {
+		if conn := w.Header()[fiber.HeaderConnection]; len(conn) > 0 && conn[0] != "close" &&
+			headerlist.ContainsFold(strings.Join(conn, ", "), "close") {
 			w.Header()[fiber.HeaderConnection] = append([]string{"close"}, conn...)
 		}
 		w.WriteHeader(resp.StatusCode())
