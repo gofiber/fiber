@@ -1122,6 +1122,22 @@ func Benchmark_Redirect_OldInput(b *testing.B) {
 	require.Equal(b, OldInputData{Key: "name", Value: "tom"}, input)
 }
 
+// A browser drops a cookie whose name and value take more than 4096 bytes, so a redirect that needs more sets none.
+func Test_Redirect_FlashCookie_Limit(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Post("/", func(c Ctx) error { return c.Redirect().WithInput().To("/") })
+	for length, size := range map[int]int{2003: 4095, 2004: 0, 1 << 20: 0} { // of the only field, and of the cookie
+		req := httptest.NewRequest(MethodPost, "/", strings.NewReader("text="+strings.Repeat("a", length)))
+		req.Header.Set(HeaderContentType, MIMEApplicationForm)
+		got := 0
+		for _, cookie := range apptest.Expect(t, app, req, StatusSeeOther).Cookies() {
+			got += len(cookie.Name) + len(cookie.Value)
+		}
+		require.Equal(t, size, got, "a field of %d bytes", length)
+	}
+}
+
 func Test_Redirect_FlashCookie_Attributes(t *testing.T) {
 	t.Parallel()
 	// The flash payload is hex-encoded, not encrypted, and WithInput copies the

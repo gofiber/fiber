@@ -1406,6 +1406,8 @@ The default redirect status code has been updated from `302 Found` to `303 See O
 
 :::
 
+No flash cookie is set when its name and value would take more than 4096 bytes, about 2 KB of messages and input, since browsers drop such a cookie. `WithInput` used to send a large form back in a cookie of more than twice its size.
+
 `Redirect().Back()` with a `300`, `301` or `308` status adds `Referer` to `Vary`, since the referer picks the target: a cache that stores the redirect must not send one client's target to another.
 
 `Redirect().Back()` takes the fallback for a referer that names a user or password before the host, such as `http://user:pw@example.com/prev`. The origin check reads the host alone, so the value passed it and went out in `Location`, where a userinfo part is not to be generated and is to be treated as an error when it arrives from an untrusted source ([RFC 9110, Section 4.2.4](https://www.rfc-editor.org/rfc/rfc9110#section-4.2.4)). A browser sends none in `Referer`.

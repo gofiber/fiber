@@ -43,6 +43,9 @@ const maxPoolableMapSize = 64
 // maxPoolableMessages matches the msgp arrays limit below: a redirect holding more sets no cookie.
 const maxPoolableMessages = 256
 
+// maxFlashCookie is what the name and the value of a cookie may take: a browser ignores one that takes more.
+const maxFlashCookie = 4096
+
 // FlashCookieName Cookie name to send flash messages when to use redirection.
 const (
 	FlashCookieName = "fiber_flash"
@@ -563,7 +566,7 @@ func (r *Redirect) parseAndClearFlashMessages() {
 	})
 }
 
-// processFlashMessages sets the flash messages and old input data as cookies.
+// processFlashMessages sets the flash messages and old input data as cookies, unless they take more than a cookie may.
 //
 // The payload is hex-encoded, not signed, and WithInput copies the whole form
 // into it — so the cookie is HTTPOnly, and Secure whenever the request was TLS.
@@ -573,7 +576,7 @@ func (r *Redirect) processFlashMessages() {
 	}
 
 	val, err := r.messages.MarshalMsg(nil)
-	if err != nil {
+	if err != nil || len(FlashCookieName)+hex.EncodedLen(len(val)) > maxFlashCookie {
 		return
 	}
 
