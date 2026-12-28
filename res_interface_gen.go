@@ -209,8 +209,8 @@ type Res interface {
 	//
 	// NOTE: Older HTTP/1.1 non-browser clients may face compatibility issues.
 	//
-	// Hints for an HTTP/1.1 request are not sent once the timeout middleware has answered for the handler, and a call
-	// that gives any returns fasthttp.ErrTimeout then.
+	// Once the timeout middleware has answered for the handler, no hints are sent for an HTTP/1.1 request, and a call
+	// with a hint to send returns fasthttp.ErrTimeout. A blank string does not count as a hint.
 	//
 	// See: https://developer.chrome.com/docs/web-platform/early-hints and
 	// https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
