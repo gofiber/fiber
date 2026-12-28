@@ -205,7 +205,9 @@ func siteOf(handler fiber.Handler) codeSite {
 type coveringMiddleware struct {
 	prefix  string
 	domain  string
-	learned []bindDoc // the binds LearnBindings learned for the Use route
+	params  []string      // the path parameters of the Use route
+	learned []bindDoc     // the binds learned for the Use route
+	reads   []learnedRead // the reads learned for the Use route
 	links   []chainLink
 }
 
@@ -219,8 +221,19 @@ func coveringBinds(covering []coveringMiddleware, route *fiber.Route, equal segm
 	host, _ := effectiveHost(route.Domains())
 	var learned []bindDoc
 	for i := range covering {
-		if cover := &covering[i]; len(cover.learned) > 0 && cover.covers(route, host, equal) {
-			learned = append(learned, cover.learned...)
+		cover := &covering[i]
+		if len(cover.learned) == 0 || !cover.covers(route, host, equal) {
+			continue
+		}
+		var elsewhere []string
+		for _, name := range cover.params {
+			if paramSegment(cover.prefix, name) >= 0 && !sameParam(cover.prefix, route.Path, name) {
+				elsewhere = append(elsewhere, name)
+			}
+		}
+		for _, bind := range cover.learned {
+			bind.elsewhere = strings.Join(elsewhere, "/")
+			learned = append(learned, bind)
 		}
 	}
 	return learned
@@ -473,7 +486,8 @@ func (f *routeFacts) errorContent(status string, declared bool, cfg *Config, reg
 }
 
 // applyErrorSchema gives declared error responses without a documented body the error media type and schema of the
-// config, because that is what the app's error handler writes.
+// config, because that is what the app's error handler writes. If the config took them from that handler, a response
+// that was learned is left as it was sent.
 func applyErrorSchema(responses map[string]response, declared map[string]RouteResponse, facts *routeFacts, cfg *Config, reg *schemaRegistry) {
 	if cfg.ErrorSchema == nil || cfg.ErrorProduces == "" {
 		return
@@ -484,8 +498,7 @@ func applyErrorSchema(responses map[string]response, declared map[string]RouteRe
 			continue
 		}
 		resp := declared[code]
-		if resp.Schema != nil || resp.SchemaRef != "" || resp.Example != nil || len(resp.Examples) > 0 ||
-			len(resp.Content) > 0 || len(resp.MediaTypes) > 0 {
+		if describesBody(&resp, "") || len(resp.Content) > 0 || len(resp.MediaTypes) > 0 || (cfg.errorsOfApp && facts.answered[code] != nil) {
 			continue
 		}
 		merged := responses[code]

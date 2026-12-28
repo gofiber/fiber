@@ -62,6 +62,7 @@ type DefaultCtx struct {
 	redirect               *Redirect                    // Default redirect reference
 	reclaim                atomic.Pointer[reclaimLatch] // Coordinates safe pool reclamation of an abandoned ctx; nil on the hot path
 	timeouts               *wiretarget.TimeoutWatch     // Tells of a timeout behind a handler; nil in a process without any
+	watched                *watchState                  // What the request keeps for the watcher of its app; nil without one
 	viewBindMap            Map                          // Default view map to bind template engine
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
@@ -70,13 +71,13 @@ type DefaultCtx struct {
 	path                   []byte                       // HTTP path with the modifications by the configuration
 	detectionPath          []byte                       // Route detection path
 	pathSpare              []byte                       // Buffer the first Path override of a request writes to
-	treePathHash           int                          // Hash of the path for the search in the tree
-	pathSlashes            int                          // Number of '/' in the detection path, used to quick-reject routes
 	pathPrint              uint64                       // Fingerprint of the detection path; 0 until the route scan hashes it
 	indexRoute             int                          // Index of the current route
 	indexHandler           int                          // Index of the current handler
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
+	treePathHash           uint32                       // Hash of the path for the search in the tree
+	pathSlashes            int32                        // Number of '/' in the detection path, used to quick-reject routes
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
 	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
 	isBodyStreamed         atomic.Bool                  // The body came as a stream, and nobody has asked for it since
@@ -373,6 +374,9 @@ func (c *DefaultCtx) ClientHelloInfo() *tls.ClientHelloInfo {
 
 // Next executes the next method in the stack that matches the current route.
 func (c *DefaultCtx) Next() error {
+	if c.watched != nil && c.watched.entersNext() {
+		return c.watchedNext()
+	}
 	// Increment handler index
 	c.indexHandler++
 
@@ -439,6 +443,9 @@ func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
 		return ErrNotImplemented
+	}
+	if c.watched != nil {
+		defer c.watchNextDone(c.watchNext())
 	}
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
@@ -575,7 +582,7 @@ func (c *DefaultCtx) Endpoint() *Route {
 		return nil
 	}
 
-	tree, filter := c.app.treeIndex[c.methodInt].lookup(c.treePathHash)
+	tree, filter := c.app.treeIndex[c.methodInt].lookup(int(c.treePathHash))
 	detectionPath := utils.UnsafeString(c.detectionPath)
 	path := utils.UnsafeString(c.path)
 	head := pathHeadWord(detectionPath)
@@ -930,15 +937,15 @@ func (c *DefaultCtx) configDependentPaths() {
 	// since the first three characters area select a list of routes
 	c.treePathHash = 0
 	if len(c.detectionPath) >= maxDetectionPaths {
-		c.treePathHash = int(c.detectionPath[0])<<16 |
-			int(c.detectionPath[1])<<8 |
-			int(c.detectionPath[2])
+		c.treePathHash = uint32(c.detectionPath[0])<<16 |
+			uint32(c.detectionPath[1])<<8 |
+			uint32(c.detectionPath[2])
 	}
 
 	// The slash count of the detection path, or 0 when it was not counted
 	// above, in which case pathSlashCount counts it when route matching first
 	// needs it.
-	c.pathSlashes = slashes
+	c.pathSlashes = int32(slashes)
 	c.pathPrint = 0
 }
 
@@ -1005,6 +1012,9 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	}
 	c.firstMatchIndex = -1
 	c.route = nil
+	if watching.Load() {
+		c.watch()
+	}
 	// Set paths
 	if target := fctx.Request.Header.RequestURI(); len(target) > 1 && target[0] == '/' && target[1] == '/' && !isCopied(fctx) {
 		// The URI of a copy was read so by the request's own Reset, and holds what its handlers changed since.
@@ -1092,6 +1102,10 @@ type reclaimLatch struct {
 // ScheduleReclaim, which arranges a race-free ForceRelease once the handler has
 // finished and the request handler has released the context.
 func (c *DefaultCtx) Abandon() {
+	if c.watched != nil {
+		c.watched.mu.Lock() // the handler that a timeout gives up on may be telling the watcher something
+		defer c.watched.mu.Unlock()
+	}
 	c.isAbandoned.Store(true)
 }
 
@@ -1214,6 +1228,9 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 // reclaim-armed context (event b). It is a no-op when reclamation was not armed
 // and is safe to call multiple times.
 func (c *DefaultCtx) signalReleased() {
+	if c.watched != nil {
+		c.watched.isReleased.Store(true)
+	}
 	if latch := c.reclaim.Load(); latch != nil {
 		latch.once.Do(func() {
 			close(latch.releasedCh)
@@ -1267,7 +1284,7 @@ func (c *DefaultCtx) getIndexRoute() int {
 }
 
 func (c *DefaultCtx) getTreePathHash() int {
-	return c.treePathHash
+	return int(c.treePathHash)
 }
 
 // pathSlashCount lazily counts the '/' bytes of the detection path and caches
@@ -1279,9 +1296,9 @@ func (c *DefaultCtx) getTreePathHash() int {
 // Route.match skip the quick-reject entirely.
 func (c *DefaultCtx) pathSlashCount(app *App) int {
 	if c.pathSlashes == 0 && app.hasParamRoutes {
-		c.pathSlashes = bytes.Count(c.detectionPath, slashDelimiterBytes)
+		c.pathSlashes = int32(bytes.Count(c.detectionPath, slashDelimiterBytes)) //nolint:gosec // G115 - a request line is far shorter
 	}
-	return c.pathSlashes
+	return int(c.pathSlashes)
 }
 
 func (c *DefaultCtx) getDetectionPath() string {

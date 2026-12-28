@@ -63,6 +63,8 @@ type schemaRegistry struct {
 	// bound remembers the fields a binder fills, per type and tag, and those of the form body of a typed route.
 	bound  map[schemaKey][]reflect.StructField
 	naming func(reflect.Type) string
+	// publishesKey is Config.InferKey for the route whose learned answers are described, or nil.
+	publishesKey func(key string) bool
 	// tag is the struct tag that names the fields being described, of a parameter location or a body format. It is
 	// empty for JSON.
 	tag string
@@ -135,6 +137,9 @@ func (reg *schemaRegistry) resolve(schema any) map[string]any {
 // resolveContent resolves the schema of a media type, whose JSON holds the null a nil element of a list or map is
 // written as. A parameter or header value never does, so those resolve without it.
 func (reg *schemaRegistry) resolveContent(schema any) map[string]any {
+	if shape, ok := schema.(*valueShape); ok {
+		return reg.shapeSchema(shape)
+	}
 	if t, ok := reg.formModel(schema); ok {
 		return reg.formSchema(t)
 	}
@@ -806,6 +811,8 @@ func appendSchemaModels(models []reflect.Type, v any) []reflect.Type {
 		return models
 	case reflect.Type:
 		return append(models, value)
+	case *valueShape:
+		return value.appendTypes(models)
 	}
 	object, ok := asMap(v)
 	if !ok {

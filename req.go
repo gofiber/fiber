@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 )
 
 // Pre-allocated for the charset parameter comparison to avoid allocations
@@ -488,6 +490,9 @@ func (r *DefaultReq) AcceptsEventStream() bool {
 // The returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting to use the value outside the Handler.
 func (r *DefaultReq) Cookies(key string, defaultValue ...string) string {
+	if watching.Load() {
+		watchRead(r.c, BindSourceCookie, key, reflect.TypeFor[string]())
+	}
 	return defaultString(r.c.app.toString(r.c.fasthttp.Request.Header.Cookie(key)), defaultValue)
 }
 
@@ -531,6 +536,9 @@ func (r *DefaultReq) Request() *fasthttp.Request {
 // The multipart form is parsed using the application's BodyLimit to prevent
 // unbounded memory usage.
 func (r *DefaultReq) FormFile(key string) (*multipart.FileHeader, error) {
+	if watching.Load() {
+		watchRead(r.c, requestwatch.SourceFile, key, reflect.TypeFor[*multipart.FileHeader]())
+	}
 	if _, err := r.MultipartForm(); err != nil {
 		return nil, err
 	}
@@ -551,6 +559,9 @@ func (r *DefaultReq) FormFile(key string) (*multipart.FileHeader, error) {
 // which aliases those bytes unless Immutable is set — can change during the
 // call. Copy it first if you need it to outlive one.
 func (r *DefaultReq) FormValue(key string, defaultValue ...string) string {
+	if watching.Load() {
+		watchRead(r.c, requestwatch.SourceForm, key, reflect.TypeFor[string]())
+	}
 	// fasthttp locates the urlencoded body and multipart boundary
 	// case-sensitively, so a legal "Multipart/Form-Data" yielded nothing here.
 	// Guarded, because the fold rewrites the request's own bytes.
@@ -739,6 +750,9 @@ func (r *DefaultReq) IfModifiedSince() (time.Time, error) {
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting instead.
 func (r *DefaultReq) Get(key string, defaultValue ...string) string {
+	if watching.Load() {
+		watchRead(r.c, BindSourceHeader, key, reflect.TypeFor[string]())
+	}
 	return defaultString(r.c.app.toString(r.headerField(key)), defaultValue)
 }
 
@@ -747,6 +761,9 @@ func (r *DefaultReq) Get(key string, defaultValue ...string) string {
 // If the generic type cannot be matched to a supported type, the function
 // returns the default value (if provided) or the zero value of type V.
 func GetReqHeader[V GenericType](c Ctx, key string, defaultValue ...V) V {
+	if watching.Load() {
+		watchRead(c, BindSourceHeader, key, reflect.TypeFor[V]())
+	}
 	v, err := genericParseType[V](c.App().toString(c.Req().headerField(key)))
 	if err != nil && len(defaultValue) > 0 {
 		return defaultValue[0]
@@ -1278,7 +1295,7 @@ func (r *DefaultReq) Method(override ...string) string {
 	}
 	// The old index is a position in another tree, so place this route in the
 	// new one or Next would skip routes registered after it.
-	r.c.indexRoute = app.routeIndexInTree(methodInt, r.c.treePathHash, r.c.route, r.c.indexRoute)
+	r.c.indexRoute = app.routeIndexInTree(methodInt, int(r.c.treePathHash), r.c.route, r.c.indexRoute)
 	r.c.methodInt = methodInt
 	// Method changed; invalidate the lookahead index
 	r.c.firstMatchIndex = -1
@@ -1391,7 +1408,7 @@ func (r *DefaultReq) Path(override ...string) string {
 		r.c.firstMatchIndex = -1
 		// The new path may live in another bucket, so place this route there for
 		// Next to resume after it.
-		r.c.indexRoute = r.c.app.routeIndexInTree(r.c.methodInt, r.c.treePathHash, r.c.route, r.c.indexRoute)
+		r.c.indexRoute = r.c.app.routeIndexInTree(r.c.methodInt, int(r.c.treePathHash), r.c.route, r.c.indexRoute)
 	}
 	return r.c.app.toString(r.c.path)
 }
@@ -1441,6 +1458,9 @@ func (r *DefaultReq) Params(key string, defaultValue ...string) string {
 // http://example.com/id/:number -> http://example.com/id/john
 // Params[int](c, "number", 0) -> returns 0 because can't parse 'john' as integer.
 func Params[V GenericType](c Ctx, key string, defaultValue ...V) V {
+	if watching.Load() {
+		watchRead(c, BindSourceURI, key, reflect.TypeFor[V]())
+	}
 	v, err := genericParseType[V](c.Params(key))
 	if err != nil && len(defaultValue) > 0 {
 		return defaultValue[0]
@@ -1543,6 +1563,9 @@ func (r *DefaultReq) Protocol() string {
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting to use the value outside the Handler.
 func (r *DefaultReq) Query(key string, defaultValue ...string) string {
+	if watching.Load() {
+		watchRead(r.c, BindSourceQuery, key, reflect.TypeFor[string]())
+	}
 	return defaultString(r.c.app.toString(r.c.fasthttp.QueryArgs().Peek(key)), defaultValue)
 }
 
@@ -1600,6 +1623,9 @@ func (r *DefaultReq) Queries() map[string]string {
 //	age := Query[int](c, "age") // Returns 8
 //	unknown := Query[string](c, "unknown", "default") // Returns "default" since the query parameter "unknown" is not found
 func Query[V GenericType](c Ctx, key string, defaultValue ...V) V {
+	if watching.Load() {
+		watchRead(c, BindSourceQuery, key, reflect.TypeFor[V]())
+	}
 	q := c.App().toString(c.RequestCtx().QueryArgs().Peek(key))
 	v, err := genericParseType[V](q)
 	if err != nil && len(defaultValue) > 0 {

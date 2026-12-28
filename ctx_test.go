@@ -11980,7 +11980,7 @@ func Test_Ctx_PathSlashCount(t *testing.T) {
 					want := strings.Count(string(c.detectionPath), "/")
 					name := fmt.Sprintf("cs=%v/sr=%v/unescape=%v %q (detection %q)",
 						caseSensitive, strictRouting, unescape, path, c.detectionPath)
-					require.Contains(t, []int{0, want}, c.pathSlashes, "cached count: %s", name)
+					require.Contains(t, []int32{0, int32(want)}, c.pathSlashes, "cached count: %s", name)
 					require.Equal(t, want, c.pathSlashCount(app), "count: %s", name)
 					app.ReleaseCtx(c)
 				}

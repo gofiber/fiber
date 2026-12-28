@@ -411,7 +411,7 @@ func Test_OpenAPI_StrictRouteLeavesOutMiddlewareQueries(t *testing.T) {
 	}
 	list := func(_ fiber.Ctx, in *filter) (*filter, error) { return in, nil }
 	app := fiber.New()
-	LearnBindings(app)
+	Learn(app)
 	app.Use(func(c fiber.Ctx) error {
 		var in struct {
 			Debug string `query:"debug"`
