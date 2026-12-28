@@ -117,9 +117,11 @@ type App struct {
 	headerHook func(*fasthttp.RequestHeader) fasthttp.RequestConfig
 	// connStateHook is the ConnState callback hookConnState installed, as headerHook
 	connStateHook func(net.Conn, fasthttp.ConnState)
-	// bodyHook and expectHook are the Handler and the ExpectHandler hookRequestBody installed, as headerHook
+	// bodyHook, expectHook and errorHook are the Handler, the ExpectHandler and the ErrorHandler hookRequestBody
+	// installed, as headerHook
 	bodyHook   fasthttp.RequestHandler
 	expectHook func(*fasthttp.RequestCtx) int
+	errorHook  func(*fasthttp.RequestCtx, error)
 	// runs are the runs of Listen, Listener and the prefork processes that have not
 	// returned yet (see gracefulRun); every shutdown drains them. Guarded by mutex.
 	runs map[*gracefulRun]struct{}
@@ -2117,9 +2119,6 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	// fasthttp reports a failed TLS handshake as the read error of a request that never arrived.
 	if state := fctx.TLSConnectionState(); state != nil && !state.HandshakeComplete {
 		return
-	}
-	if app.limitsBody {
-		fctx.Request.Header.Del(bodyLimitField) // see limitBody
 	}
 	// Only user code can keep or time out the context, so where none can run fctx is answered in place.
 	if app.answersInPlace(fctx) {

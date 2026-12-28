@@ -395,7 +395,15 @@ func Test_App_RequestBody_ServerCallbacks(t *testing.T) {
 		}
 		return fasthttp.RequestConfig{MaxRequestBodySize: limit}
 	}
-	server.ContinueHandler = func(header *fasthttp.RequestHeader) bool { return len(header.Peek("X-Refuse")) == 0 }
+	server.ContinueHandler = func(header *fasthttp.RequestHeader) bool {
+		assert.Empty(t, header.Peek(bodyLimitField))
+		return len(header.Peek("X-Refuse")) == 0
+	}
+	refuse := server.ErrorHandler
+	server.ErrorHandler = func(fctx *fasthttp.RequestCtx, err error) {
+		assert.Empty(t, fctx.Request.Header.Peek(bodyLimitField))
+		refuse(fctx, err)
+	}
 	handler := server.Handler
 	server.Handler = func(fctx *fasthttp.RequestCtx) {
 		if string(fctx.Request.Body()) == "wrapped" {
@@ -427,6 +435,8 @@ func Test_App_RequestBody_ServerCallbacks(t *testing.T) {
 		{name: "a limit of the client's", raw: post + bodyLimitField + ": 12\r\n" + twelve, status: StatusRequestEntityTooLarge},
 		{name: "expected, within BodyLimit", raw: post + expect + "Content-Length: 5\r\n\r\nhello", status: StatusContinue},
 		{name: "expected, over BodyLimit", raw: post + expect + "Content-Length: 12\r\n\r\n", status: StatusRequestEntityTooLarge},
+		{name: "expected, within a raised limit", raw: post + expect + "X-Limit: 12\r\n" + twelve, status: StatusContinue},
+		{name: "expected, over a lowered limit", raw: post + expect + "X-Limit: 4\r\nContent-Length: 5\r\n\r\n", status: StatusRequestEntityTooLarge},
 		{name: "expected, refused by the ContinueHandler", raw: post + expect + "X-Refuse: 1\r\nContent-Length: 5\r\n\r\n", status: StatusExpectationFailed},
 		{name: "not expected, so not asked of it", raw: post + "X-Refuse: 1\r\n" + twelve, status: StatusRequestEntityTooLarge},
 		{name: "a wrapped handler", raw: post + "Content-Length: 7\r\n\r\nwrapped", status: StatusOK, body: "answered by the wrapper"},
@@ -442,6 +452,48 @@ func Test_App_RequestBody_ServerCallbacks(t *testing.T) {
 }
 
 // Without an ErrorHandler on the server, a body over the limit is still answered.
+// The limit that the application sets for a request is none of its fields for the callbacks of the server either.
+func Test_App_RequestBody_LimitIsNoField(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Post("/", func(c Ctx) error { return c.Send(c.Body()) })
+	server := app.Server()
+	server.MaxRequestBodySize = 0 // the default of fasthttp
+	server.HeaderReceived = func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
+		return fasthttp.RequestConfig{MaxRequestBodySize: len(header.Peek("X-Limit"))}
+	}
+	server.ExpectHandler = func(fctx *fasthttp.RequestCtx) int {
+		assert.Empty(t, fctx.Request.Header.Peek(bodyLimitField))
+		return cmp.Or(len(fctx.Request.Header.Peek("X-Refuse")), StatusContinue)
+	}
+	refuse := server.ErrorHandler
+	server.ErrorHandler = func(fctx *fasthttp.RequestCtx, err error) {
+		assert.Empty(t, fctx.Request.Header.Peek(bodyLimitField))
+		refuse(fctx, err)
+	}
+	app.startupProcess()
+	app.hookServer()
+
+	limit := "X-Limit: " + strings.Repeat("x", 5) + "\r\n"
+	expect := "Expect: 100-continue\r\n"
+	for name, tc := range map[string]struct{ head, answer string }{
+		"no limit":              {head: "Content-Length: 6\r\n\r\nhello!", answer: "HTTP/1.1 200 OK"},
+		"within":                {head: limit + expect + "Content-Length: 5\r\n\r\nhello", answer: "\r\n\r\nHTTP/1.1 200 OK"},
+		"over":                  {head: limit + "Content-Length: 6\r\n\r\nhello!", answer: "HTTP/1.1 413 "},
+		"over, expected":        {head: limit + expect + "Content-Length: 6\r\n\r\n", answer: "HTTP/1.1 413 "},
+		"over, chunked":         {head: limit + "Transfer-Encoding: chunked\r\n\r\n6\r\nhello!\r\n0\r\n\r\n", answer: "HTTP/1.1 413 "},
+		"refused":               {head: limit + expect + "X-Refuse: " + strings.Repeat("x", 429) + "\r\nContent-Length: 5\r\n\r\n", answer: "HTTP/1.1 429 "},
+		"cut off after a field": {head: limit + "Content-Length: 5\r\n\r\n", answer: "HTTP/1.1 400 "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conn := apptest.NewSlowConn("POST / HTTP/1.1\r\nHost: example.com\r\n" + tc.head)
+			_ = server.ServeConn(conn) //nolint:errcheck // the answer tells
+			require.Contains(t, conn.Written(), tc.answer)
+		})
+	}
+}
+
 func Test_App_RequestBody_NoServerErrorHandler(t *testing.T) {
 	t.Parallel()
 	app := New(Config{BodyLimit: 4})
