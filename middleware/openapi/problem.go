@@ -217,6 +217,10 @@ func problemStatus(status int) int {
 // locationBody is the location of a field read from the request body.
 const locationBody = "body"
 
+// maxFieldErrors is how many of the fields that failed are listed. A request can fail in millions of them, such as one
+// per item of a list, or per level of a type that contains itself, each with a longer path than the one before.
+const maxFieldErrors = 100
+
 // FieldError is one field that failed validation, as [ProblemErrorHandler] lists it under "errors".
 type FieldError struct {
 	// Field is the field's name as the client sends it: its path in the body (address.street, items[0].name)
@@ -240,7 +244,7 @@ type FieldError struct {
 type ValidationError struct {
 	cause      error
 	badRequest *fiber.Error
-	// Fields are the fields that failed, in the order the validator reported them.
+	// Fields are the fields that failed, in the order the validator reported them: the first 100 of them.
 	Fields []FieldError
 }
 
@@ -274,7 +278,7 @@ type validatorFieldError interface {
 	StructNamespace() string
 }
 
-// validatorFieldErrors returns the field errors err holds, in the shape of go-playground/validator's
+// validatorFieldErrors returns the first field errors err holds, in the shape of go-playground/validator's
 // ValidationErrors (a slice whose elements are field errors), searching what it wraps; nil when it holds none.
 func validatorFieldErrors(err error) []validatorFieldError {
 	for depth := 0; err != nil && depth < 32; depth++ {
@@ -303,8 +307,9 @@ func fieldErrorSlice(err error) []validatorFieldError {
 	if v.Kind() != reflect.Slice || v.Len() == 0 {
 		return nil
 	}
-	fields := make([]validatorFieldError, 0, v.Len())
-	for i := range v.Len() {
+	count := min(v.Len(), maxFieldErrors)
+	fields := make([]validatorFieldError, 0, count)
+	for i := range count {
 		field, ok := reflect.TypeAssert[validatorFieldError](v.Index(i))
 		if !ok {
 			return nil
@@ -563,16 +568,23 @@ func tagName(field *reflect.StructField, tag string) string {
 // validationFailed is the error a typed route returns when the validator rejects req: a ValidationError when the
 // validator reports its fields in go-playground/validator's shape, else the plain 400.
 func validationFailed(err error, req reflect.Type, bodyTag string, sources fieldSources, params []string) error {
-	badRequest := typedBadRequest(err)
-	fe, ok := errors.AsType[*fiber.Error](badRequest)
-	if !ok || fe.Code != fiber.StatusBadRequest {
-		return badRequest
-	}
 	reported := validatorFieldErrors(err)
-	if reported == nil {
-		return badRequest
+	fe, ok := errors.AsType[*fiber.Error](err)
+	if reported == nil || (ok && fe.Code != fiber.StatusBadRequest) {
+		return typedBadRequest(err)
 	}
 	fields := fieldErrorsFor(reported, req, bodyTag, sources)
 	namePathParameters(fields, params)
+	switch {
+	case ok:
+	case len(fields) < maxFieldErrors:
+		fe = fiber.NewError(fiber.StatusBadRequest, "Bad request: "+err.Error())
+	default: // the validator's message can have hundreds of megabytes
+		lines := make([]string, len(fields))
+		for i := range fields {
+			lines[i] = fields[i].Field + " " + fields[i].Detail
+		}
+		fe = fiber.NewError(fiber.StatusBadRequest, "Bad request: "+strings.Join(lines, "\n"))
+	}
 	return &ValidationError{cause: err, badRequest: fe, Fields: fields}
 }
