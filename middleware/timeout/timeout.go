@@ -27,9 +27,9 @@ const (
 
 // request is shared by the nested timeout.New of one request, whose timers fire on different goroutines.
 type request struct {
-	held     *fasthttp.Response // the timeout response a fasthttp route handler answered with first, under mu
-	mu       sync.Mutex         // held while one of them answers, so only one writes the timeout response
-	answered atomic.Bool        // set once one has started to answer
+	held     *fasthttp.Response       // the timeout response a fasthttp route handler answered with first, under answer
+	answer   wiretarget.TimeoutAnswer // locked while one of them answers, so only one writes the timeout response
+	answered atomic.Bool              // set once one has started to answer
 }
 
 // CtxCopyOmits leaves it out of a copy of the request (see fiber.CopyCtx): a timeout.New that runs on the copy answers
@@ -96,8 +96,10 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		if !nested {
 			req = new(request)
 			_ = ctxlocal.Set(ctx, requestKey, req)
-			_ = ctxlocal.Set(ctx, wiretarget.TimeoutAnswerKey, &req.mu)
+			_ = ctxlocal.Set(ctx, wiretarget.TimeoutAnswerKey, &req.answer)
 		}
+		outer, run := wiretarget.TimeoutRunOf(ctx.RequestCtx()), new(wiretarget.TimeoutRun)
+		_ = ctxlocal.Set(ctx, wiretarget.TimeoutRunKey, run)
 		// The deadline enclosingFiresFirst judged, not a later time.Now().
 		tCtx, cancel := context.WithDeadline(parent, deadline)
 		ctx.SetContext(tCtx)
@@ -146,10 +148,12 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		case err := <-done:
 			// Handler finished or panicked - cleanup and return
 			cancel()
+			outer.Inherit(run) // also of a fasthttp.TimeoutHandler, which answers without req
 			if req.answered.Load() {
 				// An inner timeout.New answered, and the handler it gave up on may still read the context.
 				return err
 			}
+			_ = ctxlocal.Set(ctx, wiretarget.TimeoutRunKey, outer)
 			ctx.SetContext(parent)
 			return handleResult(err, ctx, cfg, snap)
 
@@ -157,6 +161,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			// Timeout occurred - abandon context and return immediately.
 			// Reclamation is scheduled so the abandoned fiber.Ctx is returned to
 			// the pool once the handler goroutine finishes, instead of leaking.
+			outer.GiveUp()
 			return handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
 		}
 	}
@@ -201,7 +206,7 @@ func handleResult(err error, ctx fiber.Ctx, cfg Config, snap *snapshot) error {
 // read, and sends the copy from a fresh RequestCtx whose request is empty, so the
 // body of a response to a HEAD request is skipped here rather than there.
 // It leaves a timeout response a fasthttp route handler answered with in place, and returns it.
-func sendTimeoutResponse(ctx fiber.Ctx, resp *fasthttp.Response, isHead bool) *fasthttp.Response {
+func sendTimeoutResponse(ctx fiber.Ctx, req *request, resp *fasthttp.Response, isHead bool) *fasthttp.Response {
 	// Read right before the write: the handler may answer while OnTimeout runs.
 	held := ctx.RequestCtx().LastTimeoutErrorResponse()
 	if held == nil {
@@ -216,7 +221,7 @@ func sendTimeoutResponse(ctx fiber.Ctx, resp *fasthttp.Response, isHead bool) *f
 			resp.Header.Del(fiber.HeaderContentLength)
 			resp.Header.Del(fiber.HeaderTransferEncoding)
 		}
-		ctx.RequestCtx().TimeoutErrorWithResponse(resp)
+		req.answer.Set(ctx.RequestCtx(), resp)
 	}
 	// The copy carries no body stream, and nothing else closes one OnTimeout left on resp.
 	_ = resp.CloseBodyStream() //nolint:errcheck // the stream is never sent, so its error has no reader
@@ -233,8 +238,8 @@ func handleTimeout(
 	cfg Config,
 	isHead bool,
 ) error {
-	req.mu.Lock()
-	defer req.mu.Unlock()
+	req.answer.Mu.Lock()
+	defer req.answer.Mu.Unlock()
 
 	var timeoutErr error
 	var held *fasthttp.Response
@@ -250,7 +255,7 @@ func handleTimeout(
 		var resp fasthttp.Response
 		resp.SetStatusCode(fiber.StatusServiceUnavailable)
 		resp.SetBodyString(fiber.ErrServiceUnavailable.Message)
-		held = sendTimeoutResponse(ctx, &resp, isHead)
+		held = sendTimeoutResponse(ctx, req, &resp, isHead)
 		timeoutErr = fiber.ErrServiceUnavailable
 	default:
 		var resp *fasthttp.Response
@@ -275,7 +280,7 @@ func handleTimeout(
 		// Tell fasthttp to not recycle the RequestCtx - it will acquire a new one
 		// for the response and send the captured payload from OnTimeout. All ctx
 		// mutations after this call are ignored by fasthttp.
-		held = sendTimeoutResponse(ctx, resp, isHead)
+		held = sendTimeoutResponse(ctx, req, resp, isHead)
 		if timeoutErr == nil {
 			// An error keeps the middleware before us off the response the handler still writes.
 			timeoutErr = fiber.ErrServiceUnavailable

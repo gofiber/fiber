@@ -549,18 +549,10 @@ func Test_Response_Save(t *testing.T) {
 		t.Parallel()
 		resp := clientTestBGet(t, routes, "http://example.com/json")
 
-		require.NoError(t, resp.Save("./test/tmp.json"))
-		defer func() {
-			_, statErr := os.Stat("./test/tmp.json")
-			require.NoError(t, statErr)
-			require.NoError(t, os.RemoveAll("./test"))
-		}()
-
-		file, err := os.Open("./test/tmp.json")
-		require.NoError(t, err)
-		defer func() { require.NoError(t, file.Close()) }()
-
-		data, err := io.ReadAll(file)
+		// Save creates the missing directory. Not in the source tree: internal/testconventions walks it meanwhile.
+		target := filepath.Join(t.TempDir(), "test", "tmp.json")
+		require.NoError(t, resp.Save(target))
+		data, err := os.ReadFile(target)
 		require.NoError(t, err)
 		require.JSONEq(t, "{\"status\":\"success\"}", string(data))
 	})

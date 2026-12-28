@@ -152,16 +152,18 @@ func Detach(h *fasthttp.RequestHeader) {
 }
 
 // CollectCookies has h hold its cookies on the one line fasthttp writes for those it reads: without quotes around a
-// value, and without a cookie whose value holds a quote or a backslash. Most requests come with that line. Any other
-// field is collected as for a cookie that is changed, in buffers of its own (see Detach).
+// value, and without a cookie whose value holds a quote or a backslash. Most requests come with that line, and h stays
+// as it is then. Any other field is collected as for a cookie that is changed, in buffers of its own (see Detach).
 func CollectCookies(h *fasthttp.RequestHeader) {
 	var line []byte
 	lines := h.PeekAll(fasthttp.HeaderCookie)
 	if len(lines) == 1 {
 		line = lines[0]
 	}
-	// PeekAll misses the other spellings of a store that keeps names as sent, whose cookies are read all the same.
-	if h.NormalizingDisabled() || len(lines) > 1 || !holdsCookies(line, h) {
+	// PeekAll misses the other spellings of a store that keeps names as sent, whose cookies are read all the same. First
+	// gives the lines of all spellings as one.
+	missed := h.NormalizingDisabled() && !bytes.Equal(line, First(h, fasthttp.HeaderCookie, false))
+	if missed || len(lines) > 1 || !holdsCookies(line, h) {
 		Detach(h)
 		h.DelCookie("=") // no cookie a client sends has this name
 	}

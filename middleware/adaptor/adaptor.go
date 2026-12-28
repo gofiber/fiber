@@ -1025,7 +1025,9 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 			err = c.Next()
 		}
 
-		if closeConnection {
+		// A handler timeout.New gave up on may still write the response, and the timeout response closes the
+		// connection by itself; IsAbandoned orders the read.
+		if closeConnection && (!c.IsAbandoned() || c.RequestCtx().LastTimeoutErrorResponse() == nil) {
 			// The close instruction has to go on the response to have any effect:
 			// fasthttp stores the request flag before calling the handler and never
 			// reads it again, whereas the response flag is what the server consults

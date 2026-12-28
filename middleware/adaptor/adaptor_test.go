@@ -4214,3 +4214,24 @@ func Test_HTTPMiddleware_ManyHeadersRewritten(t *testing.T) {
 		})
 	}
 }
+
+// A handler timeout.New gave up on still owns the response, so the close instruction must not be written there.
+func Test_HTTPMiddleware_ConnectionCloseLeavesTimedOutResponse(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(HTTPMiddleware(adaptorTestRewriteRequest(func(r *http.Request) {
+		r.Close = true
+		r.Header.Set(fiber.HeaderConnection, "close")
+	})))
+	ctxCh, release := make(chan fiber.Ctx, 1), make(chan struct{})
+	defer close(release)
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		ctxCh <- c
+		<-release
+		return nil
+	}, timeout.Config{Timeout: 20 * time.Millisecond}))
+
+	resp := apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	require.True(t, resp.Close, "the timeout response closes the connection by itself")
+	require.False(t, (<-ctxCh).Response().ConnectionClose(), "the timed-out handler still owns the response")
+}

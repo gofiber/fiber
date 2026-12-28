@@ -485,6 +485,38 @@ func Test_Detach(t *testing.T) {
 	})
 }
 
+// The cache collects the cookies again once the handler has returned. A net/http handler that flushed may still run then,
+// and fasthttp reads the request line to log its panic, so a header that is collected already stays where it is.
+func Test_CollectCookies(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, lines string
+		want        []string
+		asSent      bool // field names are not normalized
+	}{
+		{name: "no cookie"},
+		{name: "one line", lines: "Cookie: a=1; b=2\r\n", want: []string{"a=1; b=2"}},
+		{name: "two lines", lines: "Cookie: a=1\r\nCookie: b=\"2\"\r\n", want: []string{"a=1; b=2"}},
+		{name: "two lines without a cookie that is read", lines: "Cookie: a=x\\y\r\nCookie: b=x\\y\r\n"},
+		{name: "as sent, no cookie", asSent: true},
+		{name: "as sent, one line", lines: "Cookie: a=1\r\n", asSent: true, want: []string{"a=1"}},
+		{name: "as sent, another spelling", lines: "cookie: a=1\r\n", asSent: true, want: []string{"a=1"}},
+		{name: "as sent, unread cookie in another spelling", lines: "Cookie: a=1\r\ncookie: b=x\\y\r\n", asSent: true, want: []string{"a=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := &readRequest(t, "GET /path HTTP/1.1\r\nHost: app.example\r\n"+tc.lines+"\r\n", !tc.asSent).Header
+			CollectCookies(h)
+			require.Equal(t, tc.want, lineValues(h.PeekAll("Cookie")))
+			require.Equal(t, tc.want, lineValues(Lines(h, "Cookie", false)), "no line in another spelling")
+
+			collected := &h.RequestURI()[0]
+			CollectCookies(h)
+			require.Same(t, collected, &h.RequestURI()[0], "moved to other buffers")
+		})
+	}
+}
+
 // Test_Without pins that f runs without the named lines, whatever their spelling, and that the header is as it was
 // afterwards, with the values read before still holding what they held, also when f panics.
 func Test_Without(t *testing.T) {
