@@ -164,6 +164,8 @@ func isAdmin(c fiber.Ctx) error {
 }
 ```
 
+The form with two results, `ctx, ok := c.(*MyCtx)`, does not panic: `ok` is `false` in a group. A handler that only refuses a request when `ok` is `true` lets every request through there. The same goes for the callbacks of a middleware in the group, such as its `Next`, `Validator` and `ErrorHandler`.
+
 Read what the group needs in a handler in front of it, and store it in the `Locals`. A `Next` method of your custom context runs once, when the whole group has let the request through.
 
 ## API documentation
