@@ -43,12 +43,12 @@ type local struct {
 // Context is the context of the request a handler adapted by NewFastHTTPHandler is given, in place of the one
 // fasthttpadaptor makes it. It answers with the user values of the request (c.Locals) as they were when the handler
 // started, then with the values of c.Context(), and ends when the handler returns, or before that when the server
-// shuts down.
+// shuts down or the handler flushed a response without a body (see NewFastHTTPHandler).
 //
-// fasthttpadaptor's answers with the user values of the RequestCtx as they are when asked, and once a handler that
-// flushed lets the goroutine that ran the adaptor go on, that goroutine changes them: a race, and values no net/http
-// server would hand a handler. It also ends only with the server, which net/http's does not: what a handler left
-// waiting on it waited until the shutdown, and could take the process down then (see shutdownOf).
+// fasthttpadaptor's knows no c.Context(), and answers with the user values of the RequestCtx as they are when asked,
+// those that are an io.Closer also once the handler flushed. That lets the goroutine that ran the adaptor go on, which
+// changes them: a race. It also ends with the handler of a middleware, before the Fiber handlers behind that ran (see
+// Share), and is over from the start once a shutdown of the server gave up waiting (see shutdownOf).
 type Context struct {
 	inlineL     [4]local                 // backs locals
 	user        context.Context          //nolint:containedctx // c.Context() as Offer found it, without its cancellation; nil when nothing was offered
@@ -107,7 +107,7 @@ func (*Context) Deadline() (deadline time.Time, ok bool) { //nolint:nonamedretur
 }
 
 // Done returns a channel that is closed when the handler returns, as net/http's server ends the context of a request
-// then, or before that when the server shuts down.
+// then, or before that when the server shuts down or the handler flushed a response without a body.
 func (c *Context) Done() <-chan struct{} {
 	return c.cancelable().Done()
 }
@@ -144,7 +144,7 @@ func (c *Context) cancelable() context.Context {
 }
 
 // Share has c end only once Release was called twice: by the handler as it returns, and by the caller, once what runs
-// behind the handler has returned too.
+// behind the handler has returned too. A response without a body that the handler flushed ends it before.
 func (c *Context) Share() {
 	c.holders.Store(2)
 }
