@@ -1897,8 +1897,7 @@ func (r *DefaultReq) rawBody() ([]byte, error) {
 			return nil, err
 		}
 	}
-	keepBody(r.c)
-	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
+	return r.c.app.GetBytes(r.bufferedBody()), nil
 }
 
 func (r *DefaultReq) getBody() []byte {
@@ -1907,8 +1906,16 @@ func (r *DefaultReq) getBody() []byte {
 			return []byte(err.Error())
 		}
 	}
+	return r.c.app.GetBytes(r.bufferedBody())
+}
+
+// bufferedBody returns the request's body, which is no stream, or none anymore. Goroutines of a handler may ask for it at
+// once, and fasthttp's Body notes on the request that it was asked for.
+func (r *DefaultReq) bufferedBody() []byte {
 	keepBody(r.c)
-	return r.c.app.GetBytes(r.c.fasthttp.Request.Body())
+	r.c.bodyMutex.Lock()
+	defer r.c.bodyMutex.Unlock()
+	return r.c.fasthttp.Request.Body()
 }
 
 // keepBody has the buffer of the request's body, which is no stream, or none anymore, stay with the request from now on,
