@@ -1694,6 +1694,7 @@ func Test_Cache_PreParsedMultipartPassesTheCacheBy(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		method string
+		coded  string // the name of a Content-Encoding, with which fasthttp leaves the form alone
 		server fiber.Config
 		want   [2]string // the X-Cache of two identical requests
 		next   bool      // Next skips the middleware, so only-if-cached reaches the handler
@@ -1702,6 +1703,7 @@ func Test_Cache_PreParsedMultipartPassesTheCacheBy(t *testing.T) {
 		{name: "skipped by Next", method: fiber.MethodGet, next: true, want: [2]string{cacheUnreachable, cacheUnreachable}},
 		{name: "POST", method: fiber.MethodPost, want: [2]string{cacheUnreachable, cacheUnreachable}},
 		{name: "kept as sent", method: fiber.MethodPost, server: fiber.Config{DisablePreParseMultipartForm: true}, want: [2]string{cacheMiss, cacheHit}},
+		{name: "coded", method: fiber.MethodPost, coded: "content-encoding", server: fiber.Config{DisableHeaderNormalizing: true}, want: [2]string{cacheMiss, cacheHit}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1716,6 +1718,9 @@ func Test_Cache_PreParsedMultipartPassesTheCacheBy(t *testing.T) {
 			send := func(cacheControl string) *http.Request {
 				req := httptest.NewRequest(tc.method, "/", strings.NewReader(body))
 				req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary=XBOUNDARYX")
+				if tc.coded != "" {
+					req.Header[tc.coded] = []string{"identity"}
+				}
 				if cacheControl != "" {
 					req.Header.Set(fiber.HeaderCacheControl, cacheControl)
 				}

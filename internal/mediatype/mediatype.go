@@ -111,9 +111,14 @@ func ParsesPostArgs(ct []byte) bool {
 // MaxContentCodings is the longest Content-Encoding list Ctx.Body undoes; curl stops at five as well.
 const MaxContentCodings = 5
 
+// IsGzip reports whether coding is gzip, which a recipient reads x-gzip as (RFC 9110 Section 8.4.1.3).
+func IsGzip(coding string) bool {
+	return utils.EqualFold(coding, "gzip") || utils.EqualFold(coding, "x-gzip")
+}
+
 // FormCodingAgrees reports whether fasthttp's form readers take the form from the bytes Ctx.Body returns. Body undoes
 // every coding on every Content-Encoding line, at most MaxContentCodings members counting identity; PostArgs undoes
-// none, MultipartForm only a gzip on the first line.
+// none, MultipartForm only a gzip on the first line, see IsGzip.
 func FormCodingAgrees(h *fasthttp.RequestHeader) bool {
 	// Counted as in Ctx.Body: an empty line can peek as nil. Bridge until fasthttp keeps empty values non-nil.
 	if !h.NormalizingDisabled() && len(h.PeekAll(fasthttp.HeaderContentEncoding)) == 0 {
@@ -132,14 +137,14 @@ func FormCodingAgrees(h *fasthttp.RequestHeader) bool {
 			members++
 			if !utils.EqualFold(coding, "identity") {
 				coded++
-				gzip = utils.EqualFold(coding, "gzip")
+				gzip = IsGzip(coding)
 			}
 		}
 	}
 	if members > MaxContentCodings {
 		return false
 	}
-	return coded == 0 || multipart && coded == 1 && gzip && utils.EqualFold(utils.UnsafeString(h.ContentEncoding()), "gzip")
+	return coded == 0 || multipart && coded == 1 && gzip && IsGzip(utils.UnsafeString(h.ContentEncoding()))
 }
 
 // hasUpper reports whether b holds an ASCII uppercase byte.

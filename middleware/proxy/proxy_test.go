@@ -3367,7 +3367,9 @@ func Test_Proxy_UnparsedFormGoesAsReceived(t *testing.T) {
 	for name, tc := range map[string]struct {
 		cfg     fiber.Config
 		chunked bool
+		gzip    bool // under a name in lower case
 	}{
+		"a coded body":                 {gzip: true, cfg: fiber.Config{DisableHeaderNormalizing: true}},
 		"DisablePreParseMultipartForm": {cfg: fiber.Config{DisablePreParseMultipartForm: true}},
 		"StreamRequestBody":            {cfg: fiber.Config{StreamRequestBody: true}},
 		"a body of no declared length": {chunked: true},
@@ -3377,8 +3379,15 @@ func Test_Proxy_UnparsedFormGoesAsReceived(t *testing.T) {
 			for handler, h := range proxyTestHandlersUnder(ln.Addr().String(), proxyTestAllowPrivatePolicy(), nil) {
 				app := fiber.New(tc.cfg)
 				app.Use(h)
-				req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(form))
+				body := form
+				if tc.gzip {
+					body = string(fasthttp.AppendGzipBytes(nil, []byte(form)))
+				}
+				req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(body))
 				req.Header.Set(fiber.HeaderContentType, "multipart/form-data; boundary="+boundary)
+				if tc.gzip {
+					req.Header["content-encoding"] = []string{"gzip"}
+				}
 				if tc.chunked {
 					req.ContentLength, req.TransferEncoding = -1, []string{"chunked"}
 				}
