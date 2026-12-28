@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"io"
+	"time"
 
 	"github.com/valyala/fasthttp"
 
@@ -51,7 +52,9 @@ func streamPastLimit(upstream *fasthttp.Response, limit int) {
 // it ignores a client's MaxResponseBodySize for a body it hands over as a stream. A length the response declares
 // above it is refused before anything is sent, as a body read into memory would be, and a body that passes it
 // without declaring one ends with fasthttp.ErrBodyTooLarge, which aborts the response.
-func adoptUpstreamResponse(ctx *fasthttp.RequestCtx, upstream *fasthttp.Response, err error, connect bool, policy SecurityPolicy, limit int, except ...string) error { //nolint:revive // argument-limit: the bound and the method answered are as much the caller's as the policy
+//
+// bound is the time the exchange had, unless zero, and such a body is held to it too: see upstreamBody.endAfter.
+func adoptUpstreamResponse(ctx *fasthttp.RequestCtx, upstream *fasthttp.Response, err error, connect bool, policy SecurityPolicy, limit int, bound time.Duration, except ...string) error { //nolint:revive // argument-limit: the bounds and the method answered are as much the caller's as the policy
 	res := &ctx.Response
 	if err == nil {
 		err = sanitizeUpstreamResponse(upstream, connect, policy, except...)
@@ -80,7 +83,9 @@ func adoptUpstreamResponse(ctx *fasthttp.RequestCtx, upstream *fasthttp.Response
 		bodyhold.Keep(ctx, movedKey{}, (*moved)(upstream))
 		return nil
 	}
-	res.SetBodyStream(&upstreamBody{Reader: upstream.BodyStream(), upstream: upstream, limit: int64(limit)}, upstream.Header.ContentLength())
+	body := &upstreamBody{Reader: upstream.BodyStream(), upstream: upstream, limit: int64(limit)}
+	body.endAfter(bound)
+	res.SetBodyStream(body, upstream.Header.ContentLength())
 	return nil
 }
 
@@ -118,9 +123,24 @@ func moveBody(res, upstream *fasthttp.Response) {
 type upstreamBody struct {
 	io.Reader
 	upstream *fasthttp.Response
-	err      error // the failure of a read, a body past its limit included, which the reads after it return too
+	timer    *time.Timer // see endAfter
+	err      error       // the failure of a read, a body past its limit included, which the reads after it return too
 	limit    int64
 	read     int64
+}
+
+// endAfter closes the connection to the upstream when bound, the time the exchange had, has passed again and the body
+// has still not been sent. Without it a client that stops reading holds the connection for as long as it likes: the
+// deadline fasthttp's client gave the exchange is on that connection, and nothing reads there while the write to the
+// client waits. It has passed before bound does here, for the last hop of DoRedirects too, so a body that still moves
+// ended with it already.
+func (b *upstreamBody) endAfter(bound time.Duration) {
+	// What fasthttp's client streams can be closed at any time, also while it is read.
+	if stream, ok := b.Reader.(fasthttp.ReadCloserWithError); ok && bound > 0 {
+		b.timer = time.AfterFunc(bound, func() {
+			_ = stream.CloseWithError(fasthttp.ErrTimeout) //nolint:errcheck // always nil
+		})
+	}
 }
 
 func (b *upstreamBody) Read(p []byte) (int, error) {
@@ -140,13 +160,19 @@ func (b *upstreamBody) Read(p []byte) (int, error) {
 		return n - 1, b.err
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
+		if errors.Is(err, io.ErrClosedPipe) {
+			err = fasthttp.ErrTimeout // closed by endAfter
+		}
 		// Kept with or without a limit: fasthttp's Body hands the caller the error's text, not the error.
 		b.err = err
 	}
-	return n, err //nolint:wrapcheck // fasthttp expects the reader's own io.EOF
+	return n, err // fasthttp expects the reader's own io.EOF
 }
 
 func (b *upstreamBody) Close() error {
+	if b.timer != nil {
+		b.timer.Stop()
+	}
 	fasthttp.ReleaseResponse(b.upstream)
 	return nil
 }

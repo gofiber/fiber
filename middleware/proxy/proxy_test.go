@@ -2924,10 +2924,10 @@ func Test_Proxy_DefaultBounds(t *testing.T) {
 	require.Equal(t, 0, hc.MaxResponseBodySize)
 }
 
-// proxyTestSilentUpstream starts an upstream that reads what the proxy sends it and never answers. It returns its
-// address and a channel that gets a value for each connection the proxy closed, which is how a test sees that the
-// proxy gave the connection up.
-func proxyTestSilentUpstream(t *testing.T) (addr string, closed <-chan struct{}) { //nolint:nonamedreturns // gocritic unnamedResult prefers naming the address and the channel
+// proxyTestSilentUpstream starts an upstream that reads what the proxy sends it and never answers, or writes answer to
+// each connection at once, if there is one. It returns its address and a channel that gets a value for each connection
+// the proxy closed, which is how a test sees that the proxy gave the connection up.
+func proxyTestSilentUpstream(t *testing.T, answer ...string) (addr string, closed <-chan struct{}) { //nolint:nonamedreturns // gocritic unnamedResult prefers naming the address and the channel
 	t.Helper()
 
 	ln := proxyTestListen(t)
@@ -2939,12 +2939,10 @@ func proxyTestSilentUpstream(t *testing.T) (addr string, closed <-chan struct{})
 				return
 			}
 			go func() {
-				_, err := io.Copy(io.Discard, conn) // reads until the proxy gives up
-				if err == nil {
-					err = conn.Close()
-				}
-				if err == nil {
-					gone <- struct{}{}
+				defer func() { gone <- struct{}{} }()
+				defer conn.Close() //nolint:errcheck // the proxy closed it, with an answer it did not read to the end
+				if _, err := io.WriteString(conn, strings.Join(answer, "")); err == nil {
+					_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // reads until the proxy gives up
 				}
 			}()
 		}
@@ -3038,6 +3036,47 @@ func Test_Proxy_StalledUploadEndsAtTheBound(t *testing.T) {
 			require.Equal(t, fasthttp.ErrTimeout.Error(), apptest.Body(t, resp))
 			require.True(t, resp.Close, "the rest of the body is still to come on this connection")
 			apptest.Recv(t, closed, 5*time.Second, "the proxy kept the upstream connection")
+		})
+	}
+}
+
+// A client that stops reading a response the proxy streams holds the upstream connection no longer than the exchange may
+// take. The deadline of fasthttp's client is on that connection, and nothing reads there while the write to the client
+// waits.
+func Test_Proxy_StalledDownloadEndsAtTheBound(t *testing.T) {
+	t.Parallel()
+	const size, timeout = 1 << 20, time.Second
+	answer := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", size) + strings.Repeat("x", size)
+	for name, send := range map[string]func(c fiber.Ctx, upstream string) error{
+		"DoTimeout": func(c fiber.Ctx, upstream string) error { return DoTimeout(c, upstream, timeout) },
+		"Do with a bound on the request": func(c fiber.Ctx, upstream string) error {
+			c.Request().SetTimeout(timeout)
+			return Do(c, upstream)
+		},
+		"DoRedirects": func(c fiber.Ctx, upstream string) error {
+			c.Request().SetTimeout(timeout)
+			return DoRedirects(c, upstream, 1)
+		},
+		"Balancer": func(c fiber.Ctx, upstream string) error {
+			return Balancer(Config{Servers: []string{upstream}, Timeout: timeout})(c)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			addr, closed := proxyTestSilentUpstream(t, answer)
+			app := fiber.New()
+			app.Get("/", func(c fiber.Ctx) error { c.Response().StreamBody = true; return send(c, "http://"+addr) })
+			conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+			_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+			require.NoError(t, err)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err)
+			require.Equal(t, fiber.StatusOK, resp.StatusCode)
+
+			apptest.Recv(t, closed, 5*time.Second, "the proxy kept the upstream connection")
+			got, err := io.Copy(io.Discard, resp.Body)
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.Less(t, got, int64(size))
 		})
 	}
 }

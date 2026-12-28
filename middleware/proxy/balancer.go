@@ -218,7 +218,7 @@ func Balancer(config ...Config) fiber.Handler {
 		// A request the hook made a CONNECT of is one for the upstream: fasthttp's client takes a 2xx to it for a
 		// tunnel, leaves the body unread and closes the connection, so there is no answer to relay either.
 		connect = connect || req.Header.IsConnect()
-		// The time LBClient.Do gives the exchange, which a body the server streams is read from the client in: that of
+		// The time LBClient.Do gives the exchange, for a body the server streams and for one the proxy does: that of
 		// the request, which ModifyRequest may have set, before the client's.
 		timeout := req.GetTimeOut()
 		if timeout <= 0 {
@@ -231,7 +231,7 @@ func Balancer(config ...Config) fiber.Handler {
 		defer hold.end()
 		sent := lbc.Do(req, upstream)
 		hold.release()
-		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, streamLimit, keepHeaders...); err != nil {
+		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, streamLimit, timeout, keepHeaders...); err != nil {
 			return err
 		}
 
