@@ -1916,32 +1916,34 @@ func (r *DefaultReq) IsFromUnixSocket() bool {
 }
 
 // rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
-// failed, where getBody returns its text. It answers nothing.
+// failed, where getBody returns its text. It answers nothing. Goroutines of a handler may ask either for a streamed body
+// at once, so both hold the mutex for one. Any other body is spared that, as every app would pay for it.
 func (r *DefaultReq) rawBody() ([]byte, error) {
+	if r.c.hadBodyStream {
+		r.c.bodyMutex.Lock()
+		defer r.c.bodyMutex.Unlock()
+	}
 	if r.c.fasthttp.Request.IsBodyStream() {
 		if err := bodystream.Buffer(&r.c.fasthttp.Request, r.c.app.config.BodyLimit); err != nil {
 			return nil, err
 		}
 	}
-	return r.c.app.GetBytes(r.bufferedBody()), nil
+	keepBody(r.c)
+	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
 }
 
 func (r *DefaultReq) getBody() []byte {
+	if r.c.hadBodyStream {
+		r.c.bodyMutex.Lock()
+		defer r.c.bodyMutex.Unlock()
+	}
 	if r.c.fasthttp.Request.IsBodyStream() {
 		if err := r.bufferBodyStream(); err != nil {
 			return []byte(err.Error())
 		}
 	}
-	return r.c.app.GetBytes(r.bufferedBody())
-}
-
-// bufferedBody returns the request's body, which is no stream, or none anymore. Goroutines of a handler may ask for it at
-// once, and fasthttp's Body notes on the request that it was asked for.
-func (r *DefaultReq) bufferedBody() []byte {
 	keepBody(r.c)
-	r.c.bodyMutex.Lock()
-	defer r.c.bodyMutex.Unlock()
-	return r.c.fasthttp.Request.Body()
+	return r.c.app.GetBytes(r.c.fasthttp.Request.Body())
 }
 
 // keepBody has the buffer of the request's body, which is no stream, or none anymore, stay with the request from now on,

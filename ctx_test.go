@@ -1211,8 +1211,9 @@ func Test_Ctx_Body_StreamedBodyLimit(t *testing.T) {
 func Test_Ctx_BodyRaw_StreamedBodyReadAtOnce(t *testing.T) {
 	t.Parallel()
 	for name, put := range map[string]func(c Ctx) error{
-		"by Bind":     func(c Ctx) error { return c.Bind().Form(&struct{}{}) },
-		"by fasthttp": func(c Ctx) error { c.Request().SetBodyString("a=b"); return nil },
+		"by Bind":                      func(c Ctx) error { return c.Bind().Form(&struct{}{}) },
+		"by fasthttp":                  func(c Ctx) error { c.Request().SetBodyString("a=b"); return nil },
+		"by the goroutines themselves": func(Ctx) error { return nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
