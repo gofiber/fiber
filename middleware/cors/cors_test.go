@@ -552,6 +552,7 @@ func Test_CORS_AllowOriginsFuncRejectsNonSerializedOrigins(t *testing.T) {
 		{Name: "EmptyFragment", Origin: "http://example.com#", Method: fiber.MethodGet},
 		{Name: "SchemeMissing", Origin: "//example.com", Method: fiber.MethodGet},
 		{Name: "NonASCIIHost", Origin: "http://münchen.example", Method: fiber.MethodGet},
+		{Name: "NonASCIIHostRejectedByIDNA", Origin: "http://\u0301example.com", Method: fiber.MethodGet},
 		{Name: "StandaloneWildcard", Origin: "*", Method: fiber.MethodGet},
 		{Name: "NullOriginUppercase", Origin: "NULL", Method: fiber.MethodGet},
 		{Name: "NullOriginMixedCase", Origin: "Null", Method: fiber.MethodGet},

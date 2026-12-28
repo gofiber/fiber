@@ -85,9 +85,10 @@ func isOriginSerializedOrNull(originHeaderRaw string) (isSerialized, isNull bool
 	}
 
 	// Normalize also accepts spellings of an origin that are not its serialization, such as one with
-	// a trailing slash or a host outside ASCII. The value is echoed as sent, so only its case may differ.
+	// a trailing slash or a host outside ASCII. The value is echoed as sent, so only its case may differ,
+	// and it must be ASCII: a host that IDNA rejects comes back from Normalize as it was.
 	normalized, ok := originpkg.Normalize(originHeaderRaw, corsSchemes)
-	return ok && utils.EqualFold(normalized, originHeaderRaw), false
+	return ok && utils.IsASCII(originHeaderRaw) && utils.EqualFold(normalized, originHeaderRaw), false
 }
 
 // tokenList returns list without its empty elements, which a sender must not generate (RFC 9110
