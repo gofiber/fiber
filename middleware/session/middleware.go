@@ -8,10 +8,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/filestream"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/redact"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
@@ -191,7 +193,14 @@ func NewWithStore(config ...Config) (fiber.Handler, *Store) {
 		return m.serve(c, &cfg)
 	}
 
-	return handler, cfg.Store
+	// Weak, because the store can refer back to the handler, for example through its extractor.
+	store := weak.Make(cfg.Store)
+	return handlerinfo.Describe(handler, &handlerinfo.Info{SessionSources: func() []handlerinfo.Source {
+		if s := store.Value(); s != nil {
+			return handlerinfo.SourcesOf(s.Extractor)
+		}
+		return nil
+	}}), cfg.Store
 }
 
 // serve runs the rest of the stack, then saves the session and releases the

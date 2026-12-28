@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
@@ -339,6 +340,20 @@ func Test_Session_NewWithStore(t *testing.T) {
 
 	ctx = sessionTestRequest(t, h, fiber.MethodGet, "", fiber.StatusOK, sessionTestCookie("session_id", token))
 	require.Equal(t, "value="+token, string(ctx.Response.Body()))
+}
+
+// Test_Session_NewWithStore_IsCollected pins that what the OpenAPI middleware can look up about the middleware does not
+// keep a store that refers back to it.
+func Test_Session_NewWithStore_IsCollected(t *testing.T) {
+	t.Parallel()
+	created := func() weak.Pointer[Store] {
+		var handler fiber.Handler
+		handler, store := NewWithStore(Config{
+			Extractor: extractors.FromCustom("own", func(c fiber.Ctx) (string, error) { return "", handler(c) }),
+		})
+		return weak.Make(store)
+	}()
+	require.Eventually(t, func() bool { runtime.GC(); return created.Value() == nil }, 10*time.Second, 10*time.Millisecond)
 }
 
 func Test_Session_FromSession(t *testing.T) {

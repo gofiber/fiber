@@ -12,6 +12,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
@@ -64,7 +65,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 	wiretarget.UseTimeouts()
 
-	return func(ctx fiber.Ctx) error {
+	return handlerinfo.Describe(func(ctx fiber.Ctx) error {
 		if cfg.Next != nil && cfg.Next(ctx) {
 			return h(ctx)
 		}
@@ -170,7 +171,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			watch.GiveUp(ctx.RequestCtx().LastTimeoutErrorResponse().StatusCode())
 			return err
 		}
-	}
+	}, &handlerinfo.Info{MediaType: fiber.MIMETextPlainCharsetUTF8}) // an error that OnTimeout returns is sent as text too
 }
 
 // enclosingFiresFirst reports whether parent's deadline is that of an enclosing timeout.New
