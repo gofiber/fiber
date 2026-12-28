@@ -31,48 +31,74 @@ type Ctx[App any] interface {
 
 type timeoutAnswerKey struct{}
 
-// TimeoutAnswerKey is the request local under which timeout.New leaves the *TimeoutAnswer of the request.
+// TimeoutAnswerKey is the request local under which timeout.New leaves the *sync.Mutex it holds while it
+// answers a request that timed out.
 var TimeoutAnswerKey any = timeoutAnswerKey{}
 
-// TimeoutAnswer is what the timeout.New of a request share with the handlers behind the first of them, which run on a
-// goroutine of their own while that one may answer the request.
-type TimeoutAnswer struct {
-	Mu     sync.Mutex // held by a timeout.New while it answers
-	gaveUp atomic.Bool
+type timeoutWatchKey struct{}
+
+// TimeoutWatch is how a Fiber context learns that a handler which one of its own called on the request, such as the one
+// of a nested app, was given up on after a timeout and may still use the request. Whoever gives a handler up tells the
+// contexts in front of it. LastTimeoutErrorResponse cannot be asked for that: a fasthttp.TimeoutHandler around the app
+// writes it on another goroutine.
+type TimeoutWatch struct {
+	front  *TimeoutWatch // of the context whose handler called the app of this one, or nil
+	status atomic.Int32  // of the timeout response, 0 while there is none
+	left   atomic.Bool   // the context is done with the request
 }
 
-// CtxCopyOmits leaves the answer out of a copy of the request (see fiber.CopyCtx): a timeout.New that runs on the copy
-// answers for the copy alone.
-func (*TimeoutAnswer) CtxCopyOmits() bool { return true }
+// CtxCopyOmits leaves the watch out of a copy of the request (see fiber.CopyCtx): the request does not wait for a
+// handler that runs on the copy.
+func (*TimeoutWatch) CtxCopyOmits() bool { return true }
 
-// usesTimeouts is set once timeout.New was called, which spares the requests of any other process the lookup below.
+// usesTimeouts is set once timeout.New was called. A watch costs a request an allocation, which any other process is spared.
 var usesTimeouts atomic.Bool
 
-// UseTimeouts has TimeoutAnswerOf look for an answer. timeout.New calls it.
+// UseTimeouts has WatchTimeouts watch. timeout.New calls it.
 func UseTimeouts() { usesTimeouts.Store(true) }
 
-// TimeoutAnswerOf returns the answer of the timeout.New in front, or nil if there is none. Ask before a handler runs:
-// one that was given up on may write the locals this reads.
-func TimeoutAnswerOf(ctx *fasthttp.RequestCtx) *TimeoutAnswer {
+// WatchTimeouts returns a watch for a context that starts to serve ctx, or nil in a process without a timeout.New.
+func WatchTimeouts(ctx *fasthttp.RequestCtx) *TimeoutWatch {
 	if !usesTimeouts.Load() {
 		return nil
 	}
-	return findTimeoutAnswer(ctx)
+	return newTimeoutWatch(ctx)
 }
 
-func findTimeoutAnswer(ctx *fasthttp.RequestCtx) *TimeoutAnswer {
-	answer, ok := ctx.UserValue(TimeoutAnswerKey).(*TimeoutAnswer)
+// newTimeoutWatch is WatchTimeouts in a process that uses timeouts, apart so that the check is inlined.
+func newTimeoutWatch(ctx *fasthttp.RequestCtx) *TimeoutWatch {
+	front := TimeoutWatchOf(ctx)
+	for front != nil && front.left.Load() { // of an app the same handler called before
+		front = front.front
+	}
+	w := &TimeoutWatch{front: front}
+	ctx.SetUserValue(timeoutWatchKey{}, w)
+	return w
+}
+
+// TimeoutWatchOf returns the watch of the context that serves ctx, or nil. Ask before a handler runs: one that was given
+// up on may write the locals this reads.
+func TimeoutWatchOf(ctx *fasthttp.RequestCtx) *TimeoutWatch {
+	w, ok := ctx.UserValue(timeoutWatchKey{}).(*TimeoutWatch)
 	if !ok {
 		return nil
 	}
-	return answer
+	return w
 }
 
-// GiveUp records that one of those handlers was given up on, and may still run on the request.
-func (a *TimeoutAnswer) GiveUp() { a.gaveUp.Store(true) }
+// GiveUp tells the context of w and the ones in front of it that a handler behind them was given up on, and the status
+// of the timeout response.
+func (w *TimeoutWatch) GiveUp(status int) {
+	for ; w != nil; w = w.front {
+		w.status.Store(int32(status)) //nolint:gosec // an HTTP status
+	}
+}
 
-// GaveUp reports whether GiveUp was called.
-func (a *TimeoutAnswer) GaveUp() bool { return a.gaveUp.Load() }
+// Leave records that the context of w is done with the request, so that a later one does not take it for one in front.
+func (w *TimeoutWatch) Leave() { w.left.Store(true) }
+
+// Status returns the status of the timeout response of a handler that was given up on, or 0.
+func (w *TimeoutWatch) Status() int { return int(w.status.Load()) }
 
 type timeoutHeaderKey struct{}
 
@@ -323,11 +349,11 @@ func restoreNative[App any](c Ctx[App], original string, saved *fasthttp.URI) {
 	// timeout.New writes the timeout response on another goroutine while it holds this mutex, so the read and
 	// the write of the line below are ordered with its answer by the lock. A lock it holds means it is
 	// answering for the request now.
-	if answer, ok := c.Locals(TimeoutAnswerKey).(*TimeoutAnswer); ok {
-		if !answer.Mu.TryLock() {
+	if mu, ok := c.Locals(TimeoutAnswerKey).(*sync.Mutex); ok {
+		if !mu.TryLock() {
 			return
 		}
-		defer answer.Mu.Unlock()
+		defer mu.Unlock()
 	}
 	// fasthttp.TimeoutHandler answers on this goroutine, so there is nothing to order with.
 	rctx := c.RequestCtx()

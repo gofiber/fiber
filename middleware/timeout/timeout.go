@@ -27,9 +27,9 @@ const (
 
 // request is shared by the nested timeout.New of one request, whose timers fire on different goroutines.
 type request struct {
-	held     *fasthttp.Response       // the timeout response a fasthttp route handler answered with first, under answer.Mu
-	answer   wiretarget.TimeoutAnswer // locked while one of them answers, so only one writes the timeout response
-	answered atomic.Bool              // set once one has started to answer
+	held     *fasthttp.Response // the timeout response a fasthttp route handler answered with first, under mu
+	mu       sync.Mutex         // held while one of them answers, so only one writes the timeout response
+	answered atomic.Bool        // set once one has started to answer
 }
 
 // CtxCopyOmits leaves it out of a copy of the request (see fiber.CopyCtx): a timeout.New that runs on the copy answers
@@ -97,7 +97,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		if !nested {
 			req = new(request)
 			_ = ctxlocal.Set(ctx, requestKey, req)
-			_ = ctxlocal.Set(ctx, wiretarget.TimeoutAnswerKey, &req.answer)
+			_ = ctxlocal.Set(ctx, wiretarget.TimeoutAnswerKey, &req.mu)
 		}
 		// The deadline enclosingFiresFirst judged, not a later time.Now().
 		tCtx, cancel := context.WithDeadline(parent, deadline)
@@ -108,6 +108,9 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			snap = takeSnapshot(ctx.RequestCtx())
 			defer snap.release()
 		}
+
+		// Taken before the handler runs, which may write the locals once it was given up on.
+		watch := wiretarget.TimeoutWatchOf(ctx.RequestCtx())
 
 		// Channel for handler result, fiber.ErrInternalServerError after a panic
 		done := make(chan error, 1)
@@ -158,10 +161,9 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			// Timeout occurred - abandon context and return immediately.
 			// Reclamation is scheduled so the abandoned fiber.Ctx is returned to
 			// the pool once the handler goroutine finishes, instead of leaking.
-			if nested {
-				req.answer.GiveUp()
-			}
-			return handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
+			err := handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
+			watch.GiveUp(ctx.RequestCtx().LastTimeoutErrorResponse().StatusCode())
+			return err
 		}
 	}
 }
@@ -237,8 +239,8 @@ func handleTimeout(
 	cfg Config,
 	isHead bool,
 ) error {
-	req.answer.Mu.Lock()
-	defer req.answer.Mu.Unlock()
+	req.mu.Lock()
+	defer req.mu.Unlock()
 
 	var timeoutErr error
 	var held *fasthttp.Response

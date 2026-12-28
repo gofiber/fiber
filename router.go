@@ -1139,10 +1139,9 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	answer := ctx.timeoutAnswer()
 	_, err := app.next(ctx)
-	if !ctx.IsAbandoned() && ctx.timedOut(answer) {
-		err = ctx.giveUp(err)
+	if ctx.timeouts != nil {
+		err = ctx.leaveTimedOut(err)
 	}
 	if err != nil {
 		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
@@ -1201,11 +1200,8 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 
-	answer := ctx.timeoutAnswer()
 	_, err := app.nextCustom(ctx)
-	if !ctx.IsAbandoned() && ctx.timedOut(answer) {
-		err = ctx.giveUp(err)
-	}
+	err = ctx.leaveTimedOut(err)
 	if err != nil {
 		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil

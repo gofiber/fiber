@@ -102,7 +102,7 @@ type Ctx interface {
 	// changing the request path. Note that handlers might be executed again.
 	RestartRouting() error
 	// nextRoute runs the next route that matches, for Next and RestartRouting.
-	nextRoute(answer *wiretarget.TimeoutAnswer) error
+	nextRoute() error
 	// ctxForHandlers returns the context user code is handed: the custom context
 	// when the app uses one, otherwise the DefaultCtx itself, as Next does.
 	ctxForHandlers() Ctx
@@ -299,16 +299,12 @@ type Ctx interface {
 	nextDone()
 	// nextOK notes that an error from now on is not one of the last route.
 	nextOK()
-	// timeoutAnswer returns the answer of a timeout.New that runs the handlers of c on a goroutine of its own and may answer
-	// the request meanwhile, or nil without one. Ask before a handler runs (see wiretarget.TimeoutAnswerOf).
-	timeoutAnswer() *wiretarget.TimeoutAnswer
-	// timedOut reports whether a handler that a handler of c called on the request, as one of a nested app, answered with a
-	// timeout response and may still use the request. Behind a timeout.New, answer has to say so first: that one can be
-	// writing the response on its own goroutine. An abandoned c needs no asking: whoever abandoned it told the middleware.
-	timedOut(answer *wiretarget.TimeoutAnswer) bool
-	// giveUp leaves c to such a handler, as abandonTimedOut does for one that is a route handler, and returns err, or
-	// without one the status of the timeout response.
-	giveUp(err error) error
+	// timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
+	timeoutWatch() *wiretarget.TimeoutWatch
+	// leaveTimedOut abandons c if a handler that one of c's called on the request, such as the one of a nested app, was given
+	// up on after a timeout, as the timeout middleware abandons its own context: the handler may still use the request. It
+	// returns err, or without one the status of the timeout response.
+	leaveTimedOut(err error) error
 	// runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.
 	runningRoute() *Route
 	// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a

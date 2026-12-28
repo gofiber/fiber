@@ -773,9 +773,10 @@ func Test_Integration_TimeoutBehindAHandler(t *testing.T) {
 			app.Use(timeout.New(next, timeout.Config{Timeout: time.Hour}), front)
 			app.Use(call(nested.Handler()))
 		}},
-		"fasthttp handler": {status: fiber.StatusRequestTimeout, register: func(app *fiber.App, front fiber.Handler) {
-			app.Use(front)
-			app.Use(call(fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, limit, "slow")))
+		"fasthttp handler of a nested app": {status: fiber.StatusRequestTimeout, register: func(app *fiber.App, front fiber.Handler) {
+			slow := fiber.New()
+			slow.Get("/", fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, limit, "slow"))
+			app.Use(front, call(slow.Handler()))
 		}},
 	} {
 		for kind, newApp := range map[string]func(config ...fiber.Config) *fiber.App{
@@ -802,6 +803,25 @@ func Test_Integration_TimeoutBehindAHandler(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A fasthttp.TimeoutHandler around an app answers on a goroutine of its own while the app goes on, so the app does not ask
+// the RequestCtx whether a handler timed out: under -race, that is a race with the answer.
+func Test_Integration_AppBehindTimeoutHandler(t *testing.T) {
+	t.Parallel()
+	served := make(chan error, 1)
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		served <- err
+		return err
+	})
+	// Nothing the test does releases the handler: that would order the two for the race detector.
+	app.Get("/", func(fiber.Ctx) error { time.Sleep(200 * time.Millisecond); return nil })
+	app.Server().Handler = fasthttp.TimeoutHandler(app.Handler(), 10*time.Millisecond, "slow")
+
+	apptest.Expect(t, app, "/", fiber.StatusRequestTimeout)
+	require.NoError(t, apptest.Recv(t, served, 5*time.Second))
 }
 
 func integrationDomainGet(t *testing.T, app *fiber.App, host, path string, status int) *http.Response {

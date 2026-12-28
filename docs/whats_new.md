@@ -503,7 +503,7 @@ To align even closer with Express, you can also register handlers that accept th
 
 A fasthttp handler that answered with a timeout response of its own, such as `fasthttp.TimeoutHandler`, may still run on the request. Fiber then abandons the context, as the timeout middleware does, and `c.Next()` returns a `*fiber.Error` with the status of that response, so the middleware before it neither stores nor recycles what the handler still uses.
 
-The same goes for a handler that one of yours calls on `c.RequestCtx()`, such as the `Handler()` of another Fiber app in which the timeout middleware gave up on a request: the middleware in front of that call learns of the timeout as from one of its own app, where `c.Next()` used to return whatever your handler returned.
+The same goes for another Fiber app whose `Handler()` one of your handlers calls on `c.RequestCtx()`: when the timeout middleware of that app gives up on a request, the middleware in front of the call learns of it as from its own app, where `c.Next()` used to return whatever your handler returned.
 
 ### Route chaining
 

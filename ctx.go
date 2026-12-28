@@ -61,6 +61,7 @@ type DefaultCtx struct {
 	bind                   *Bind                        // Default bind reference
 	redirect               *Redirect                    // Default redirect reference
 	reclaim                atomic.Pointer[reclaimLatch] // Coordinates safe pool reclamation of an abandoned ctx; nil on the hot path
+	timeouts               *wiretarget.TimeoutWatch     // Tells of a timeout behind a handler; nil in a process without any
 	viewBindMap            Map                          // Default view map to bind template engine
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
@@ -81,7 +82,6 @@ type DefaultCtx struct {
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
-	isBehindTimeout        bool                         // The request came with the answer of a timeout.New, as in a nested app
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
 	pathSwapped            bool                         // A Path override took pathSpare in this request
@@ -373,20 +373,13 @@ func (c *DefaultCtx) Next() error {
 	// Increment handler index
 	c.indexHandler++
 
-	var answer *wiretarget.TimeoutAnswer
-	if c.isUserContextSet || c.isBehindTimeout {
-		answer = c.timeoutAnswer()
-	}
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
 		err := c.route.Handlers[c.indexHandler](c.ctxForHandlers())
-		if c.isAbandoned.Load() {
-			return err
+		if c.timeouts != nil {
+			err = c.leaveTimedOut(err)
 		}
-		if c.timedOut(answer) {
-			return c.giveUp(err)
-		}
-		if err == nil && c.isNextDone {
+		if err == nil && !c.isAbandoned.Load() && c.isNextDone {
 			c.nextOK()
 		}
 		return err
@@ -394,7 +387,7 @@ func (c *DefaultCtx) Next() error {
 
 	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
 	defer c.nextDone()                      // also when a handler panics
-	return c.nextRoute(answer)
+	return c.nextRoute()
 }
 
 // RestartRouting instead of going to the next handler. This may be useful after
@@ -409,11 +402,11 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.firstMatchIndex = -1
 	c.isNextDone, c.isNextOK = false, false
 	defer c.nextDone()
-	return c.nextRoute(c.timeoutAnswer())
+	return c.nextRoute()
 }
 
 // nextRoute runs the next route that matches, for Next and RestartRouting.
-func (c *DefaultCtx) nextRoute(answer *wiretarget.TimeoutAnswer) error {
+func (c *DefaultCtx) nextRoute() error {
 	var (
 		matched bool
 		err     error
@@ -423,11 +416,8 @@ func (c *DefaultCtx) nextRoute(answer *wiretarget.TimeoutAnswer) error {
 	} else {
 		matched, err = c.app.next(c)
 	}
-	if c.isAbandoned.Load() {
-		return err
-	}
-	if c.timedOut(answer) {
-		return c.giveUp(err)
+	if c.timeouts != nil {
+		err = c.leaveTimedOut(err)
 	}
 	if err == nil || !matched {
 		c.nextOK()
@@ -954,7 +944,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.isNextDone, c.isNextOK = false, false
 	c.sentHead = false
 	c.pathSwapped = false
-	c.isBehindTimeout = wiretarget.TimeoutAnswerOf(fctx) != nil
+	c.timeouts = wiretarget.WatchTimeouts(fctx)
 	if c.isIPAsked.Load() {
 		c.isIPAsked.Store(false)
 	}
@@ -992,6 +982,10 @@ func (c *DefaultCtx) release() {
 			c.fasthttp.SetUserValue(userContextKey, nil)
 		}
 		c.isUserContextSet = false
+	}
+	if c.timeouts != nil {
+		c.timeouts.Leave()
+		c.timeouts = nil
 	}
 	c.route = nil
 	c.fasthttp = nil
@@ -1263,31 +1257,23 @@ func (c *DefaultCtx) nextOK() {
 	}
 }
 
-// timeoutAnswer returns the answer of a timeout.New that runs the handlers of c on a goroutine of its own and may answer
-// the request meanwhile, or nil without one. Ask before a handler runs (see wiretarget.TimeoutAnswerOf).
-func (c *DefaultCtx) timeoutAnswer() *wiretarget.TimeoutAnswer {
-	if !c.isUserContextSet && !c.isBehindTimeout { // timeout.New sets a context
-		return nil
+// timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
+func (c *DefaultCtx) timeoutWatch() *wiretarget.TimeoutWatch {
+	return c.timeouts
+}
+
+// leaveTimedOut abandons c if a handler that one of c's called on the request, such as the one of a nested app, was given
+// up on after a timeout, as the timeout middleware abandons its own context: the handler may still use the request. It
+// returns err, or without one the status of the timeout response.
+func (c *DefaultCtx) leaveTimedOut(err error) error {
+	if c.timeouts == nil || c.timeouts.Status() == 0 || c.isAbandoned.Load() {
+		return err
 	}
-	return wiretarget.TimeoutAnswerOf(c.fasthttp)
-}
-
-// timedOut reports whether a handler that a handler of c called on the request, as one of a nested app, answered with a
-// timeout response and may still use the request. Behind a timeout.New, answer has to say so first: that one can be
-// writing the response on its own goroutine. An abandoned c needs no asking: whoever abandoned it told the middleware.
-func (c *DefaultCtx) timedOut(answer *wiretarget.TimeoutAnswer) bool {
-	return (answer == nil || answer.GaveUp()) && c.fasthttp.LastTimeoutErrorResponse() != nil
-}
-
-// giveUp leaves c to such a handler, as abandonTimedOut does for one that is a route handler, and returns err, or
-// without one the status of the timeout response.
-func (c *DefaultCtx) giveUp(err error) error {
-	status := c.fasthttp.LastTimeoutErrorResponse().StatusCode()
 	c.Abandon()
 	if err != nil {
 		return err
 	}
-	return NewError(status)
+	return NewError(c.timeouts.Status())
 }
 
 // runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.

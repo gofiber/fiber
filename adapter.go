@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"sync"
 
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -270,12 +271,11 @@ func abandonTimedOut(c Ctx) error {
 	if c.IsAbandoned() {
 		return nil
 	}
-	answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
-	if ok {
-		if !answer.Mu.TryLock() {
+	if mu, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*sync.Mutex); ok {
+		if !mu.TryLock() {
 			return nil
 		}
-		defer answer.Mu.Unlock()
+		defer mu.Unlock()
 	}
 	resp := c.RequestCtx().LastTimeoutErrorResponse()
 	if resp == nil {
@@ -283,9 +283,7 @@ func abandonTimedOut(c Ctx) error {
 	}
 	// Nothing tells when the handler is done, so c is left to the garbage collector, as fasthttp leaves the RequestCtx.
 	c.Abandon()
-	if ok {
-		answer.GiveUp()
-	}
+	c.timeoutWatch().GiveUp(resp.StatusCode()) // there is none in a process without a timeout.New
 	return NewError(resp.StatusCode())
 }
 
