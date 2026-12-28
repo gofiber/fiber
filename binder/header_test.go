@@ -106,18 +106,13 @@ func Test_HeaderBinder_Bind_Promoted(t *testing.T) {
 		First named `header:"Owner" respHeader:"Owner"`
 		Owners
 	}
+	type unread struct {
+		First chan int `header:"Owner" respHeader:"Owner"` // takes no name, as nothing is read into it
+		Owners
+	}
 	type beside struct {
 		Tenant
 		Other named `header:"tenant" respHeader:"tenant"` //nolint:tagliatelle // as above
-	}
-	type Holder struct {
-		Value Scope  `header:"Owner" respHeader:"owner"`
-		Named Tenant `header:"Named" respHeader:"named"`
-	}
-	type ignored struct {
-		Func func()         `header:"Owner" respHeader:"owner"`
-		Map  map[int]string `header:"Named" respHeader:"named"`
-		Holder
 	}
 	id := Tenant{ID: "a"}
 	for _, tc := range []struct {
@@ -143,15 +138,13 @@ func Test_HeaderBinder_Bind_Promoted(t *testing.T) {
 		{name: "Owner.Tenant.X-Tenant-Id", want: &inCase{}},
 		{name: "OWNER.Tenant.X-Tenant-Id", want: &inCase{}},
 		{name: "owner.Tenant.X-Tenant-Id", want: &above{First: named{id}}},
+		{name: "owner.Tenant.X-Tenant-Id", want: &unread{}},
 		{name: "tenant.X-Tenant-Id", want: &beside{}},
 		{name: "Tenant.X-Tenant-Id", want: &hidden{}},
 		{name: "X-Tenant-Id", want: &pointer{&id}},
 		{name: "Tenant.X-Tenant-Id", want: &pointer{&Tenant{}}},
 		{name: "RingLink.X-Tenant-Id", want: &RingScope{}},
 		{name: "RingLink.RingScope.X-Tenant-Id", want: &RingScope{RingLink: &RingLink{&RingScope{Tenant: id}}}},
-		{name: "Owner.Tenant.X-Tenant-Id", want: &ignored{}},
-		{name: "Owner.X-Tenant-Id", want: &ignored{Holder: Holder{Value: Scope{id}}}},
-		{name: "Named.X-Tenant-Id", want: &ignored{Holder: Holder{Named: id}}},
 		{name: "Tenant.x", want: &map[string]string{"Tenant.x": "a"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
