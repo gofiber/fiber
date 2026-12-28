@@ -145,6 +145,10 @@ func decryptRequestCookies(c fiber.Ctx, cfg *Config) {
 	}
 
 	if !decrypts {
+		// fasthttp reads no cookie whose value holds a quote or a backslash, but keeps the line it came on, which
+		// c.Get and an upstream read, until a cookie is changed. Deleting one, by a name that no cookie sent has,
+		// leaves only those it read, as the changes below do.
+		header.DelCookie("=")
 		return
 	}
 	// Rewritten in buffers of its own: a cookie read before, by keyauth say, keeps the value it was read with.

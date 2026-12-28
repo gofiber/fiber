@@ -141,7 +141,7 @@ func hasKey(keys [][]byte, key []byte) bool {
 }
 
 // Detach moves h into buffers of its own and leaves the old ones to the values read so far: fasthttp writes a line
-// added after a Del or a cookie parse into the taken line's buffers.
+// added after a Del or a change of the cookies into the taken line's buffers.
 func Detach(h *fasthttp.RequestHeader) {
 	var old fasthttp.RequestHeader // not pooled: the values read so far view its buffers
 	h.Swap(&old)
@@ -177,7 +177,7 @@ func ClearTrailers(req *fasthttp.Request) bool {
 	}
 
 	disabled := h.NormalizingDisabled()
-	// Not Reset: values read earlier view its buffers, and the joined cookies would parse back into other slots.
+	// Not Reset: values read earlier view its buffers.
 	*h = fasthttp.RequestHeader{}
 	if disabled {
 		h.DisableNormalizing()
@@ -190,8 +190,10 @@ func ClearTrailers(req *fasthttp.Request) bool {
 		case utils.EqualFold(name, fasthttp.HeaderTrailer),
 			utils.EqualFold(name, fasthttp.HeaderConnection) && utils.EqualFold(utils.UnsafeString(v), "close"):
 			// The announced names, and the close flag, which holds no line of the store.
-		case utils.EqualFold(name, fasthttp.HeaderConnection), utils.EqualFold(name, fasthttp.HeaderTransferEncoding):
-			// As stored: Add drops the framing field and folds a second Connection line into the first.
+		case utils.EqualFold(name, fasthttp.HeaderConnection), utils.EqualFold(name, fasthttp.HeaderTransferEncoding),
+			utils.EqualFold(name, fasthttp.HeaderCookie):
+			// As stored: Add drops the framing field, folds a second Connection line into the first and keeps of the
+			// cookies, which are on one line here, only those that parse.
 			h.DisableSpecialHeader()
 			h.AddBytesKV(k, v)
 			h.EnableSpecialHeader()
@@ -591,7 +593,7 @@ func rewriteInRankOrder(h *fasthttp.RequestHeader, lines []orderedLine) {
 }
 
 // Retain returns v, which a walk over a header yielded under name k, for a caller that keeps it past the walk. Only
-// Cookie is copied: fasthttp joins the parsed cookies in a scratch buffer that the next Set or Add reuses.
+// Cookie is copied: fasthttp joins the cookies in a scratch buffer that the next Set or Add reuses.
 func Retain(k, v []byte) []byte {
 	if len(k) == len(fasthttp.HeaderCookie) && utils.EqualFold(utils.UnsafeString(k), fasthttp.HeaderCookie) {
 		return bytes.Clone(v)

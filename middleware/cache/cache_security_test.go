@@ -1445,17 +1445,15 @@ func Test_Cache_Security_StreamIsNotBufferedToMeasureIt(t *testing.T) {
 // field lines.
 //
 // The Vary key is built twice per miss: once before the handler runs, and once
-// after, to store under. A handler that reads a cookie triggers collection in
-// between, and collection re-serializes every Cookie line into a single merged
-// entry. Peeking the raw lines on one side of that and the merged entry on the
-// other made the two keys differ, so the entry was stored under a key no lookup
-// would ever produce — every request missed, and each one stranded another
-// entry.
+// after, to store under. The cookies are collected in between, and collection
+// re-serializes every Cookie line into a single merged entry. Peeking the raw
+// lines on one side of that and the merged entry on the other made the two keys
+// differ, so the entry was stored under a key no lookup would ever produce —
+// every request missed, and each one stranded another entry.
 func Test_VaryCookie_KeyIsStableAcrossCookieCollection(t *testing.T) {
 	t.Parallel()
 	wire := cacheTestCWireOf(t, &Config{Expiration: time.Hour}, func(c fiber.Ctx) error {
 		c.Response().Header.Set(fiber.HeaderVary, fiber.HeaderCookie)
-		// Reading a cookie is what forces collection mid-request.
 		return c.SendString("page-for:" + c.Cookies("session"))
 	})
 
@@ -3102,6 +3100,35 @@ func Test_Cache_CookieTheCollectionDropsIsNotStored(t *testing.T) {
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/", fiber.HeaderCookie, `session="a\"b"`), cacheUnreachable, `cookie=session="a\"b"`)
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheMiss, "cookie=")
 		})
+	}
+}
+
+// The key holds the collected cookies, so the handler reads those as well, also on the first request for a page that turns
+// out to vary on them. Otherwise the page an upstream made of lang="de" would be served for lang=de.
+func Test_Cache_HandlerReadsTheCookiesOfTheKey(t *testing.T) {
+	t.Parallel()
+	for name, cfg := range map[string]Config{
+		"Vary":         {},
+		"KeyCookies":   {KeyCookies: []string{"lang"}},
+		"KeyHeaders":   {KeyHeaders: []string{fiber.HeaderCookie}},
+		"KeyGenerator": {KeyGenerator: func(c fiber.Ctx) string { return c.Cookies("lang") }},
+	} {
+		for _, field := range []string{fiber.HeaderCookie, "cookie"} {
+			t.Run(name+"/"+field, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{DisableHeaderNormalizing: field != fiber.HeaderCookie})
+				app.Use(New(cfg))
+				app.Get("/", func(c fiber.Ctx) error {
+					c.Set(fiber.HeaderVary, fiber.HeaderCookie)
+					return c.SendString(fmt.Sprintf("%q", c.GetAll(fiber.HeaderCookie)))
+				})
+				for _, lines := range [][]string{{"a=1", `lang="de"`}, {"a=1; lang=de"}} {
+					req := apptest.Req(fiber.MethodGet, "/")
+					req.Header[field] = lines
+					apptest.ExpectBody(t, app, req, fiber.StatusOK, `["a=1; lang=de"]`)
+				}
+			})
+		}
 	}
 }
 

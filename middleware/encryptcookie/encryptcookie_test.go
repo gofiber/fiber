@@ -579,6 +579,25 @@ func Test_Middleware_Mixed_Valid_Invalid_Cookies(t *testing.T) {
 	require.NotEmpty(t, ctx.Request.Header.Cookie("valid2"))
 }
 
+// Test_Middleware_Drops_Unread_Cookies pins that a cookie fasthttp does not read, one whose value holds a quote or a
+// backslash, is removed like any other that does not decrypt. The line it came on would show it to a handler that reads
+// the Cookie header, and to an upstream.
+func Test_Middleware_Drops_Unread_Cookies(t *testing.T) {
+	t.Parallel()
+	app := newApp(Config{Key: GenerateKey(32), Except: []string{"theme"}}, func(c fiber.Ctx) error {
+		return c.SendString(c.Get(fiber.HeaderCookie))
+	})
+	for sent, want := range map[string]string{
+		`session="a\"b"`:               "",
+		`session=a\b`:                  "",
+		`theme=dark; session="a\"b"`:   "theme=dark",
+		`session=plain; session="a\"b`: "",
+	} {
+		req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, sent))
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, want)
+	}
+}
+
 // Test_Middleware_Duplicate_Cookie_Names covers a Cookie header that carries
 // the same name more than once (RFC 6265 Section 5.4). The handler must see
 // one entry per name holding the first value that decrypts, as c.Cookies

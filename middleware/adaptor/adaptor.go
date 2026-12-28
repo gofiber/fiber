@@ -779,8 +779,8 @@ func snapshotHeaders(h http.Header) []headerPair {
 func clearCopiedHeaders(req *fasthttp.Request) {
 	fhdr := &req.Header
 	// Not sized from fhdr.Len(): that counts by walking every header, so
-	// pre-sizing would traverse them twice — and the walk also collects the
-	// cookie store and re-serializes it, on a per-request path.
+	// pre-sizing would traverse them twice — and the walk also joins the
+	// cookies into one line, on a per-request path.
 	var (
 		removed []string
 		over    bool
