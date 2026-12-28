@@ -1242,7 +1242,7 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 			root := sharedPathApp("root").config
 			for i, app := range []*App{New(root), ctxTestACustomApp(root), New(root), ctxTestACustomApp(root)} {
 				if i > 1 {
-					requestwatch.Attach[Ctx, BindData](app, &watchLog{}) // Next then does more
+					requestwatch.Attach[Ctx](app, &watchLog{}) // Next then does more
 				}
 				a := sharedPathApp("a")
 				a.Get("/a/ok", testEmptyHandler)
