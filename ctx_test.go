@@ -1623,6 +1623,28 @@ func Test_Ctx_Cookie_ValueRejected(t *testing.T) {
 	}
 }
 
+// A value is refused when net/http refuses it, whatever its length and the place of the byte: the scan takes
+// values from 8, 16 and 32 bytes on differently.
+func Test_Ctx_Cookie_Value_EveryByte(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	for _, length := range []int{1, 8, 16, 33} {
+		for at := range length {
+			for b := range 256 {
+				value := []byte(strings.Repeat("a", length))
+				value[at] = byte(b)
+				valid := (&http.Cookie{Name: "n", Value: string(value)}).Valid() == nil
+
+				c.Response().Header.Reset()
+				c.Res().Cookie(&Cookie{Name: "n", Value: string(value)})
+				if set := c.Res().Get(HeaderSetCookie) != ""; set != valid {
+					t.Fatalf("value %q: set %t, valid %t", value, set, valid)
+				}
+			}
+		}
+	}
+}
+
 // net/http reads back the values that were set.
 func Test_Ctx_Cookie_ValueQuoting_NetHTTP(t *testing.T) {
 	t.Parallel()
@@ -1707,6 +1729,18 @@ func Benchmark_Ctx_Cookie(b *testing.B) {
 		c.Cookie(&Cookie{Name: "John", Value: "Doe"})
 	}
 	require.Equal(b, "John=Doe; path=/; SameSite=Lax", app.toString(c.Response().Header.Peek("Set-Cookie")))
+}
+
+func Benchmark_Ctx_Cookie_JWT(b *testing.B) {
+	const token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ." +
+		"SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	c := apptest.CtxAs[*DefaultCtx](b, New())
+
+	b.ReportAllocs()
+	for b.Loop() {
+		c.Cookie(&Cookie{Name: "session", Value: token})
+	}
+	require.Equal(b, "session="+token+"; path=/; SameSite=Lax", string(c.Response().Header.Peek(HeaderSetCookie)))
 }
 
 func Test_Ctx_Cookies(t *testing.T) {
@@ -8792,12 +8826,12 @@ func Test_Ctx_Location_Escaped(t *testing.T) {
 	}
 }
 
-// The scan for what to escape reads a word at a time: every byte value is told apart at every place in a word and
-// in the bytes left over behind the last one.
+// The scan for what to escape takes a location from 8, 16 and 32 bytes on differently: every byte value is told
+// apart at every place in each.
 func Test_Ctx_Location_Escaped_EveryByte(t *testing.T) {
 	t.Parallel()
 	const digits = "0123456789ABCDEF"
-	for length := range 20 {
+	for _, length := range []int{1, 7, 8, 9, 15, 16, 17, 31, 32, 33} {
 		for at := range length {
 			for b := range 256 {
 				c := byte(b)
@@ -8813,7 +8847,7 @@ func Test_Ctx_Location_Escaped_EveryByte(t *testing.T) {
 			}
 		}
 	}
-	// Two escapes in one word, and one in each of two.
+	// Two escapes in a row, and three apart.
 	require.Equal(t, "a%20%20b", escapeLocation("a  b"))
 	require.Equal(t, "%20aaaaaaa%20aaaaaaa%20", escapeLocation(" aaaaaaa aaaaaaa "))
 }
@@ -9314,6 +9348,23 @@ func Benchmark_Ctx_Render_Engine(b *testing.B) {
 	}
 	require.NoError(b, err)
 	require.Equal(b, "<h1>Hello, World!</h1>", string(c.Response().Body()))
+}
+
+func Benchmark_Ctx_Location(b *testing.B) {
+	for _, tc := range []struct{ name, location string }{
+		{name: "path", location: "/users/42/orders"},
+		{name: "url", location: "https://shop.example.com/products/sneakers?color=blue&size=42"},
+		{name: "escapes", location: "/s\u00f8k/bl\u00e5b\u00e6r og jordb\u00e6r/\u00e6\u00f8\u00e5"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			c := apptest.CtxAs[*DefaultCtx](b, New())
+
+			b.ReportAllocs()
+			for b.Loop() {
+				c.Location(tc.location)
+			}
+		})
+	}
 }
 
 func Benchmark_Ctx_Get_Location_From_Route(b *testing.B) {

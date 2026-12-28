@@ -32,8 +32,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
-	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
@@ -528,9 +528,12 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 
 	// Validate before fasthttp's setters can silently replace CR/LF or semicolons;
 	// rejection, rather than mutation, is this API's existing contract.
+	// The value is checked apart: it can be long, and http.Cookie takes it a byte at a time.
+	if utils.IndexNotIn(value, cookieValueBytes) >= 0 {
+		return
+	}
 	hc := &http.Cookie{ //nolint:gosec // G124: http.Cookie missing or has insecure Secure, HttpOnly, or SameSite attribute
 		Name:        c.Name,
-		Value:       value,
 		Path:        c.Path,
 		Domain:      c.Domain,
 		Expires:     c.Expires,
@@ -551,7 +554,7 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 	fcookie.SetKey(hc.Name)
 	// net/http quotes a value with a space or comma, and so does this, although
 	// RFC 6265 §4.1.1 allows neither even in quotes. fasthttp drops the quotes on read.
-	wireValue := hc.Value
+	wireValue := value
 	if quoted || utils.IndexAny2(wireValue, ' ', ',') >= 0 {
 		wireValue = `"` + wireValue + `"`
 	}
@@ -579,6 +582,11 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 	header.SetCookie(fcookie)
 	fasthttp.ReleaseCookie(fcookie)
 }
+
+// cookieValueBytes holds the bytes http.Cookie.Valid allows in a value.
+var cookieValueBytes = simd.NewByteSet(func(c byte) bool {
+	return 0x20 <= c && c < 0x7f && c != '"' && c != ';' && c != '\\'
+})
 
 // unquoteCookieValue strips one pair of surrounding double quotes. A lone quote
 // is left for validation to reject.
@@ -1241,7 +1249,7 @@ func (r *DefaultRes) Location(path string) {
 // URL to the next, a backslash in the path of an http URL as a slash, so encoding
 // them would send it somewhere else than the same Location did before.
 func escapeLocation(location string) string {
-	i := locationEscapeIndex(location, 0)
+	i := utils.IndexIn(location, locationEscapes)
 	if i < 0 {
 		return location
 	}
@@ -1249,40 +1257,24 @@ func escapeLocation(location string) string {
 	const upperHex = "0123456789ABCDEF"
 	// Room for a few escapes; a location that needs more grows once.
 	escaped := make([]byte, 0, len(location)+16)
-	start := 0
 	for i >= 0 {
-		c := location[i]
-		escaped = append(escaped, location[start:i]...)
-		escaped = append(escaped, '%', upperHex[c>>4], upperHex[c&0x0F])
-		start = i + 1
-		i = locationEscapeIndex(location, start)
+		escaped = append(escaped, location[:i]...)
+		// These bytes often come in a row, as in a non-ASCII word, which a scan for each would make slow.
+		for ; i < len(location) && locationEscapes.Contains(location[i]); i++ {
+			escaped = append(escaped, '%', upperHex[location[i]>>4], upperHex[location[i]&0x0F])
+		}
+		location = location[i:]
+		i = utils.IndexIn(location, locationEscapes)
 	}
-	escaped = append(escaped, location[start:]...)
+	escaped = append(escaped, location...)
 	return utils.UnsafeString(escaped)
 }
 
-// locationEscapeIndex returns the index of the first byte of s, from i on, that
-// escapeLocation encodes, or -1. It scans eight bytes at a time: every redirect
-// and every link target passes through here, and nearly all of them hold none.
-func locationEscapeIndex(s string, i int) int {
-	n := len(s)
-	for ; i+swar.WordLen <= n; i += swar.WordLen {
-		w := swar.Load8(s, i)
-		// The lanes outside 0x21 to 0x7E, which are the controls, the space, DEL and the bytes
-		// outside ASCII, and the three bytes inside it.
-		m := swar.MatchRangeMask(w, 0x21, 0x7e) ^ swar.HighBits
-		m |= swar.MatchByteMask(w, '"') | swar.MatchByteMask(w, '<') | swar.MatchByteMask(w, '>')
-		if m != 0 {
-			return i + swar.FirstLane(m)
-		}
-	}
-	for ; i < n; i++ {
-		if c := s[i]; c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>' {
-			return i
-		}
-	}
-	return -1
-}
+// locationEscapes holds the bytes escapeLocation encodes. Every redirect and every link target is scanned for them,
+// and nearly all hold none.
+var locationEscapes = simd.NewByteSet(func(c byte) bool {
+	return c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>'
+})
 
 // OriginalURL contains the original request URL.
 // Returned value is only valid within the handler. Do not store any references.
