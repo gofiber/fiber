@@ -23,6 +23,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/static"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1170,6 +1171,52 @@ func Test_Compress_FlushedHandlerPanics(t *testing.T) {
 		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
 		require.NoError(t, err)
 		_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // the panic breaks the response off
+	}
+}
+
+// The response of a handler that is done after the deadline of a timeout.New in front is encoded, as cache and
+// idempotency store it. One that a handler may still write to is left alone.
+func Test_Compress_BehindTimeout(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 4000)
+	send := func(c fiber.Ctx) error { return c.SendString(body) }
+	stream := func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(body), len(body)) }
+	native := fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString(body) })
+	giveUp := func(c fiber.Ctx) error { c.RequestCtx().TimeoutError("late"); return send(c) }
+	for _, tc := range []struct {
+		handler        any
+		name, encoding string
+		noTimeout      bool // there is no timeout.New in front
+	}{
+		{name: "handler done", handler: send, encoding: "gzip"},
+		{name: "stream", handler: stream},           // encoded, it would have no length and not be stored
+		{name: "fasthttp handler", handler: native}, // it may have given up, as fasthttp.TimeoutHandler does
+		{name: "handler that gave up", handler: giveUp},
+		{name: "handler that gave up without a timeout in front", handler: giveUp, noTimeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			left := make(chan [2]string, 1)
+			app := fiber.New()
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				err := c.Next()
+				content, decodeErr := c.Response().BodyUncompressed()
+				require.NoError(t, decodeErr)
+				left <- [2]string{string(c.Response().Header.ContentEncoding()), string(content)}
+				return err
+			}, timeout.Config{
+				Timeout: time.Millisecond,
+				Next:    func(fiber.Ctx) bool { return tc.noTimeout },
+			}), New(), func(c fiber.Ctx) error {
+				for !tc.noTimeout && !c.IsAbandoned() { // until the timeout has answered
+					time.Sleep(time.Millisecond)
+				}
+				return c.Next()
+			}, tc.handler)
+
+			app.Handler()(benchRequest("gzip"))
+			require.Equal(t, [2]string{tc.encoding, body}, apptest.Recv(t, left, 5*time.Second))
+		})
 	}
 }
 
