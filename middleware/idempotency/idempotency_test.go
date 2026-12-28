@@ -2329,7 +2329,7 @@ func Test_Idempotency_TimedOutResponseIsNotStored(t *testing.T) {
 // still runs: the response is not stored either.
 func Test_Idempotency_FastHTTPTimeoutBehindTimeoutIsNotStored(t *testing.T) {
 	t.Parallel()
-	release, returned := make(chan struct{}), make(chan struct{})
+	release, returned, answered := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	defer close(release)
 	finish := sync.OnceFunc(func() { close(returned) })
 	var calls atomic.Int32
@@ -2345,9 +2345,8 @@ func Test_Idempotency_FastHTTPTimeoutBehindTimeoutIsNotStored(t *testing.T) {
 		if calls.Add(1) > 1 {
 			return c.SendString("done")
 		}
-		for !c.IsAbandoned() {
-			time.Sleep(time.Millisecond)
-		}
+		// Not before the server has sent the timeout response: fasthttp would write its own into the same field.
+		<-answered
 		return c.Next()
 	}, fasthttp.TimeoutHandler(func(fctx *fasthttp.RequestCtx) {
 		fctx.SetBodyString("partial secret")
@@ -2359,6 +2358,7 @@ func Test_Idempotency_FastHTTPTimeoutBehindTimeoutIsNotStored(t *testing.T) {
 		apptest.ExpectBody(t, app, req, status, body)
 	}
 	post(fiber.ErrServiceUnavailable.Message, fiber.StatusServiceUnavailable)
+	close(answered)
 	apptest.Recv(t, returned, 5*time.Second)
 	post("done", fiber.StatusOK)
 }
