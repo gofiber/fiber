@@ -913,7 +913,7 @@ func Test_Middleware_LeavesTimedOutResponse(t *testing.T) {
 // still runs.
 func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
 	t.Parallel()
-	release, returned, found := make(chan struct{}), make(chan struct{}), make(chan string, 1)
+	release, returned, answered, found := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan string, 1)
 	finish := sync.OnceFunc(func() { close(release) })
 	defer finish()
 	app := fiber.New()
@@ -922,9 +922,8 @@ func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
 		return c.Next()
 	}, timeout.Config{Timeout: 10 * time.Millisecond}), New(Config{Key: GenerateKey(32)}))
 	app.Get("/", func(c fiber.Ctx) error {
-		for !c.IsAbandoned() {
-			time.Sleep(time.Millisecond)
-		}
+		// Not before the server has sent the timeout response: fasthttp would write its own into the same field.
+		<-answered
 		return c.Next()
 	}, fasthttp.TimeoutHandler(func(fctx *fasthttp.RequestCtx) {
 		var cookie fasthttp.Cookie
@@ -936,6 +935,7 @@ func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
 	}, 10*time.Millisecond, "late"))
 
 	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	close(answered)
 	apptest.Recv(t, returned, 5*time.Second)
 	finish()
 	require.Equal(t, "late=plain", apptest.Recv(t, found, 5*time.Second), "the handler still owns the response")
