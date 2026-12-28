@@ -670,7 +670,12 @@ func (app *App) startupMessage(listenData *ListenData, cfg *ListenConfig) {
 
 	switch {
 	case cfg.ListenerNetwork == NetworkUnix:
-		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%sunix:%s%s", colors.Blue, listenData.Host, colors.Reset), 10)
+		// The address has no scheme that tells whether the socket serves TLS
+		suffix := ""
+		if listenData.TLS {
+			suffix = " (TLS)"
+		}
+		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%sunix:%s%s%s", colors.Blue, listenData.Host, colors.Reset, suffix), 10)
 	case listenData.Host == globalIpv4Addr:
 		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%s%s://127.0.0.1:%s%s (bound on host 0.0.0.0 and port %s)",
 			colors.Blue, scheme, listenData.Port, colors.Reset, listenData.Port), 10)

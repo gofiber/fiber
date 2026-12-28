@@ -1186,6 +1186,30 @@ func Test_Listen_Unix_Banner(t *testing.T) {
 		})
 	}
 
+	t.Run("TLS", func(t *testing.T) {
+		const certFile, keyFile = "./.github/testdata/ssl.pem", "./.github/testdata/ssl.key"
+		addr := filepath.Join(dir, "tls.sock")
+
+		var err error
+		listenCfg := cfg
+		listenCfg.ListenerNetwork = NetworkUnix
+		listenCfg.CertFile = certFile
+		listenCfg.CertKeyFile = keyFile
+		out := captureOutput(func() { err = New().Listen(addr, listenCfg) })
+		require.ErrorIs(t, err, errStop)
+		require.Contains(t, out, "unix:"+addr+" (TLS)\n")
+
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		require.NoError(t, err)
+		ln, err := net.Listen(NetworkUnix, addr)
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }() //nolint:errcheck // Listener may have closed it
+		tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+		out = captureOutput(func() { err = New().Listener(tlsLn, cfg) })
+		require.ErrorIs(t, err, errStop)
+		require.Contains(t, out, "unix:"+addr+" (TLS)\n")
+	})
+
 	t.Run("TCP listener with the unix network in the config", func(t *testing.T) {
 		ln, err := net.Listen(NetworkTCP4, "127.0.0.1:0")
 		require.NoError(t, err)
