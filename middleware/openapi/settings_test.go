@@ -120,6 +120,10 @@ func Test_OpenAPI_KeyAuthSettings(t *testing.T) {
 		},
 		{name: "a source OpenAPI has no scheme for", handlers: []any{keyAuthFrom(extractors.FromForm("key"))}},
 		{
+			name: "such a source beside another authentication", handlers: []any{chainBasicAuth(), keyAuthFrom(extractors.FromForm("key"))},
+			security: []any{needs("basicAuth")}, schemes: map[string]any{"basicAuth": basic},
+		},
+		{
 			name: "KeyAuthLookup wins", handlers: []any{keyAuthFrom(header)}, cfg: Config{KeyAuthLookup: &APIKeyLookup{In: "query", Name: "k"}},
 			security: []any{needs("apiKeyAuth")}, schemes: map[string]any{"apiKeyAuth": apiKey("query", "k")},
 		},
