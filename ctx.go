@@ -79,7 +79,7 @@ type DefaultCtx struct {
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
 	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
 	isBodyStreamed         atomic.Bool                  // The body came as a stream, and nobody has asked for it since
-	bodyMutex              sync.Mutex                   // Held while a body that came as a stream is read, see DefaultReq.rawBody
+	bodyMutex              sync.Mutex                   // Held while a body that came as a stream is read, see DefaultReq.streamedBody
 	hadBodyStream          bool                         // The request came with its body as a stream
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
