@@ -1,6 +1,8 @@
 package client
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
 	"net"
 	"sync"
@@ -204,6 +206,7 @@ func roundTripCancelable(watch *cancelContext, hc *fasthttp.HostClient, req *fas
 
 	br := hc.AcquireReader(conn)
 	err = resp.ReadLimitBody(br, hc.MaxResponseBodySize)
+	surplus := hasSurplus(br)
 	hc.ReleaseReader(br)
 	if err != nil {
 		// Not retried for ErrBodyTooLarge, which the same body would answer again.
@@ -211,8 +214,8 @@ func roundTripCancelable(watch *cancelContext, hc *fasthttp.HostClient, req *fas
 	}
 
 	// A context done once the response was read in full has closed the connection
-	// as well: it is not pooled, or the next request on it would fail. Nor is one that left HTTP.
-	if watch.detach() || resetConnection || req.ConnectionClose() || resp.ConnectionClose() || leftHTTP(req, resp) {
+	// as well: it is not pooled, or the next request on it would fail. Nor is one that left HTTP or holds a surplus.
+	if watch.detach() || resetConnection || req.ConnectionClose() || resp.ConnectionClose() || leftHTTP(req, resp) || surplus {
 		hc.CloseConn(cc)
 	} else {
 		// ReleaseConn records that the deadlines were touched, so fasthttp's own
@@ -220,6 +223,18 @@ func roundTripCancelable(watch *cancelContext, hc *fasthttp.HostClient, req *fas
 		hc.ReleaseConn(cc)
 	}
 	return false, nil
+}
+
+// hasSurplus mirrors fasthttp's transport: it reports whether br holds more after the end of a response than empty
+// lines. The server disagrees about where that response ended then, and the rest would be read as the next one (RFC
+// 9112 Section 9.2).
+func hasSurplus(br *bufio.Reader) bool {
+	n := br.Buffered()
+	if n == 0 {
+		return false
+	}
+	rest, err := br.Peek(n)
+	return err != nil || len("\r\n")*bytes.Count(rest, []byte("\r\n")) != n
 }
 
 // leftHTTP mirrors fasthttp's transport: after a 101 or a 2xx to CONNECT the connection is a tunnel.

@@ -66,12 +66,13 @@ func photo(length int) string {
 	return string(content)
 }
 
-// serve answers a request for path that carries fields, names and values in turn.
+// serve answers a request for path that carries fields, names and values in turn, the names as they are given.
 func serve(handler fasthttp.RequestHandler, method, path string, fields ...string) *fasthttp.Response {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Init(&fasthttp.Request{}, nil, discardLogger{})
 	ctx.Request.Header.SetMethod(method)
 	ctx.Request.SetRequestURI(path)
+	ctx.Request.Header.DisableNormalizing()
 	for name, value := range apptest.Pairs(fields) {
 		ctx.Request.Header.Set(name, value)
 	}
@@ -116,6 +117,7 @@ func Test_Handler_Encoding(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, method, accept, encoding, ranged string
+		lower                                  bool // the names are sent in lower case
 	}{
 		{name: "nothing accepted", method: fasthttp.MethodGet},
 		{name: "unknown coding", method: fasthttp.MethodGet, accept: "deflate, identity"},
@@ -125,6 +127,7 @@ func Test_Handler_Encoding(t *testing.T) {
 		{name: "br refused", method: fasthttp.MethodGet, accept: "br;q=0, gzip;q=0.5", encoding: "gzip"},
 		{name: "head", method: fasthttp.MethodHead, accept: "gzip", encoding: "gzip"},
 		{name: "part of the file", method: fasthttp.MethodGet, accept: "gzip", ranged: "bytes=0-9"},
+		{name: "part of the file, names in lower case", method: fasthttp.MethodGet, accept: "gzip", ranged: "bytes=0-9", lower: true},
 		{name: "head with a range", method: fasthttp.MethodHead, accept: "gzip", ranged: "bytes=0-9"},
 		{name: "range without a meaning", method: fasthttp.MethodPost, accept: "gzip", ranged: "bytes=0-9", encoding: "gzip"},
 	} {
@@ -136,6 +139,9 @@ func Test_Handler_Encoding(t *testing.T) {
 			}
 			if tc.ranged != "" {
 				fields = append(fields, fasthttp.HeaderRange, tc.ranged)
+			}
+			for i := 0; tc.lower && i < len(fields); i += 2 {
+				fields[i] = strings.ToLower(fields[i])
 			}
 			resp := serve(handler, tc.method, "/page.html", fields...)
 			require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
