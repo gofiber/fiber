@@ -11445,7 +11445,7 @@ func Test_Ctx_SendFile_StructAroundUncomparableFS(t *testing.T) {
 	require.Empty(t, sendFileCache(app))
 }
 
-// The first requests for a file share the handler that one of them makes, and with it the compressed copy.
+// Concurrent first requests for a file share the handler that one of them makes.
 func Test_Ctx_SendFile_FirstRequestsShareHandler(t *testing.T) {
 	t.Parallel()
 	files := fstest.MapFS{"hello.txt": &fstest.MapFile{Data: []byte("hello")}}
