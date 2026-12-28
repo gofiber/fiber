@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/gofiber/schema v1.11.4
-	github.com/gofiber/utils/v2 v2.6.7
+	github.com/gofiber/utils/v2 v2.6.8-0.20261228135606-5123077e074c
 	github.com/google/uuid v1.6.0
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-isatty v0.0.24
