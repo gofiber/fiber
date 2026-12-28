@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -170,13 +171,13 @@ func Test_observe(t *testing.T) {
 		{name: "a key that was nil", values: []any{fiber.Map{"a": nil}, fiber.Map{"a": shapeUser{}}}, want: "{a: shapeUser | null}"},
 		{name: "a map in a map", values: []any{fiber.Map{"a": fiber.Map{"b": true}}}, want: "{a: {b: bool}}"},
 		{name: "a map of untyped maps, whose keys are data", values: []any{map[string]fiber.Map{"a": {"b": true}, "c": {"b": true}}}, want: "{*: {b: bool}}"},
-		{name: "a map of structs with an untyped field", values: []any{map[string]shapeEnvelope{"alice.smith": {Data: 1}}, map[string]*shapeEnvelope{"bob_jones": {Data: "a"}}}, want: "{*: shapeEnvelope(Data: int | string, Meta: null)}"},
+		{name: "a map of structs with an untyped field", values: []any{map[string]shapeEnvelope{"alice.smith": {Data: 1}}, map[string]*shapeEnvelope{"bob_jones": {Data: "a"}}}, want: "{*: shapeEnvelope(Data: int | string, Meta: ?)}"},
 		{name: "an empty map of structs with an untyped field", values: []any{map[string]shapeEnvelope{}}, want: "{*: ?}"},
 		{name: "an untyped list", values: []any{[]any{1, "a", nil, 2}}, want: "[int | string | null]"},
 		{name: "an empty untyped list, then one with an element", values: []any{[]any{}, []any{1}}, want: "[int]"},
 		{name: "an empty untyped list", values: []any{[]any{}, []any(nil)}, want: "[?]"},
 		{name: "a list of maps", values: []any{[]fiber.Map{{"a": 1}, {"b": 1}}}, want: "[{a?: int, b?: int}]"},
-		{name: "a struct's untyped fields", values: []any{shapeEnvelope{Data: shapeUser{}}, &shapeEnvelope{Data: []shapeUser{}}}, want: "shapeEnvelope(Data: shapeUser | []shapeUser, Meta: null)"},
+		{name: "a struct's untyped fields", values: []any{shapeEnvelope{Data: shapeUser{}}, &shapeEnvelope{Data: []shapeUser{}}}, want: "shapeEnvelope(Data: shapeUser | []shapeUser, Meta: ?)"},
 		{name: "only the fields an encoder writes", values: []any{shapeWrapped{shapePage: shapePage{Items: 1}, Internal: 1, Hidden: 1}}, want: "shapeWrapped(Items: int)"},
 		{name: "a type that contains itself", values: []any{shapeNode{Value: 1, Next: []shapeNode{{Value: "a"}}}}, want: "shapeNode(Value: int, Next: [shapeNode(Value: string, Next: [?])])"},
 		{name: "a type that contains itself, without untyped data", values: []any{shapeTree{Children: []shapeTree{{Name: "a"}}}}, want: "shapeTree"},
@@ -235,6 +236,54 @@ func Test_observe_FieldsOfTheFormat(t *testing.T) {
 	require.Equal(t, "hiding", sketch(observe(nil, hiding{Page: &Page{Items: 1}}, tagJSON)), "the outer field takes the name")
 	require.Equal(t, "hiding(Items: int)", sketch(observe(nil, hiding{Page: &Page{Items: 1}}, tagCBOR)), "it has another name there")
 	require.Equal(t, "hiding(Items: ?)", sketch(observe(nil, hiding{}, tagCBOR)), "the embedded struct is missing")
+	type unfillable struct{ *shapePage }
+	require.Equal(t, "unfillable(Items: int)", sketch(observe(nil, unfillable{&shapePage{Items: 1}}, tagJSON)), "only decoders skip it")
+	require.Equal(t, "unfillable", sketch(observe(nil, unfillable{&shapePage{Items: 1}}, tagMsgPack)), "it skips unexported structs")
+}
+
+// shapeUnset is never sent as a field with omitzero.
+type shapeUnset struct {
+	Data any `json:"data"`
+}
+
+func (*shapeUnset) IsZero() bool { return true }
+
+// Test_observe_OmittedFields pins that a field that the encoder leaves out shows nothing.
+func Test_observe_OmittedFields(t *testing.T) {
+	t.Parallel()
+	type omitting struct {
+		Unset *shapeUnset `json:"unset,omitzero"`
+		Any   any         `json:"any,omitempty"`
+		Page  shapePage   `json:"page,omitempty"` //nolint:modernize // the option has no effect here, and the test pins that
+		Zero  shapePage   `json:"zero,omitzero"`
+		Map   fiber.Map   `json:"map,omitempty"`
+		Nil   fiber.Map   `json:"nil,omitzero"`
+	}
+	for _, tc := range []struct {
+		value            omitting
+		name, sent, want string
+	}{
+		{
+			name:  "left out",
+			value: omitting{Map: fiber.Map{}, Unset: &shapeUnset{Data: 1}},
+			sent:  `{"page":{"items":null}}`,
+			want:  "omitting(Any: ?, Page: shapePage(Items: null), Zero: ?, Map: ?, Nil: ?)",
+		},
+		{
+			name:  "sent",
+			value: omitting{Any: 1, Zero: shapePage{Items: 1}, Map: fiber.Map{"a": 1}, Nil: fiber.Map{}},
+			sent:  `{"any":1,"page":{"items":null},"zero":{"items":1},"map":{"a":1},"nil":{}}`,
+			want:  "omitting(Any: int, Page: shapePage(Items: null), Zero: shapePage(Items: int), Map: {a: int}, Nil: {})",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sent, err := json.Marshal(tc.value)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.sent, string(sent))
+			require.Equal(t, tc.want, sketch(observe(nil, tc.value, tagJSON)))
+		})
+	}
 }
 
 // numberedMap has n keys that look like field names.
@@ -550,7 +599,7 @@ func Test_valueShape_combine(t *testing.T) {
 		{name: "a key that is optional in either is", left: []any{fiber.Map{"a": 1}}, right: []any{fiber.Map{"a": 1}, fiber.Map{}}, want: "{a?: int}"},
 		{name: "a plain object replaces the keys", left: []any{fiber.Map{"a": 1}, 1}, right: []any{plain}, want: "object | int"},
 		{name: "a plain object stays one", left: []any{plain}, right: []any{fiber.Map{"a": 1}}, want: "object"},
-		{name: "untyped fields", left: []any{shapeEnvelope{Data: 1}}, right: []any{shapeEnvelope{Meta: "x"}}, want: "shapeEnvelope(Data: int | null, Meta: string | null)"},
+		{name: "untyped fields", left: []any{shapeEnvelope{Data: 1}}, right: []any{shapeEnvelope{Meta: "x"}}, want: "shapeEnvelope(Data: int | null, Meta: string)"},
 		{name: "a position of any value", left: []any{1}, right: []any{1, "a", true, 1.5, int8(1), uint(1), int16(1), int32(1), int64(1)}, want: "any"},
 		{name: "a response that reached its bound", left: []any{shapeUser{}}, right: []any{shapeEnvelope{Data: wideMap()}}, want: "shapeUser | shapeEnvelope"},
 		{name: "a response that had reached its bound", left: []any{shapeEnvelope{Data: wideMap()}}, right: []any{shapeEnvelope{Data: 1}, 1}, want: "shapeEnvelope | int"},

@@ -628,25 +628,6 @@ func Test_OpenAPI_LearnReadFormOfAMiddleware(t *testing.T) {
 	require.Empty(t, chainParams(t, op))
 }
 
-// Test_OpenAPI_LearnKnownReadAllocatesNothing stays sequential: testing.AllocsPerRun panics in a parallel test.
-func Test_OpenAPI_LearnKnownReadAllocatesNothing(t *testing.T) {
-	app := fiber.New()
-	Learn(app)
-	app.Get("/x/:id", learnReading(func(c fiber.Ctx) {
-		c.Query("page")
-		fiber.Params[int](c, "id")
-		c.Get("X-Tenant")
-		c.Get("User-Agent")
-		c.Cookies("theme")
-	}))
-	handler, fctx := app.Handler(), &fasthttp.RequestCtx{}
-	fctx.Request.SetRequestURI("/x/7?page=2")
-	serve := func() { handler(fctx); fctx.ResetUserValues() }
-	serve()
-	require.Zero(t, apptest.FewestAllocs(200, 1, serve)) // an average would count what sync.Pool drops under the race detector
-	require.NotZero(t, learnedRevision(app))
-}
-
 // Test_OpenAPI_LearnIgnoresWhatRunsAfterNext pins that nothing is documented for reads and binds after c.Next() has
 // returned or in the app's error handler, because c.Route() may then return the route of another handler.
 func Test_OpenAPI_LearnIgnoresWhatRunsAfterNext(t *testing.T) {

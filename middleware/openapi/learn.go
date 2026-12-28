@@ -5,6 +5,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -205,12 +206,15 @@ func compareTypesIn(a, b reflect.Type, compared map[[2]reflect.Type]bool) int {
 	}
 	compared[[2]reflect.Type{a, b}] = true
 	switch a.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+	case reflect.Map:
+		return cmp.Or(compareTypesIn(a.Key(), b.Key(), compared), compareTypesIn(a.Elem(), b.Elem(), compared))
+	case reflect.Pointer, reflect.Slice, reflect.Array:
 		return compareTypesIn(a.Elem(), b.Elem(), compared)
 	case reflect.Struct:
 		for i := range min(a.NumField(), b.NumField()) {
 			f, g := a.Field(i), b.Field(i)
-			if order := cmp.Or(cmp.Compare(f.Name, g.Name), cmp.Compare(f.Tag, g.Tag), compareTypesIn(f.Type, g.Type, compared)); order != 0 {
+			if order := cmp.Or(cmp.Compare(f.Name, g.Name), cmp.Compare(f.Tag, g.Tag),
+				cmp.Compare(strconv.FormatBool(f.Anonymous), strconv.FormatBool(g.Anonymous)), compareTypesIn(f.Type, g.Type, compared)); order != 0 {
 				return order
 			}
 		}

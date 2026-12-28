@@ -250,6 +250,20 @@ func Test_OpenAPI_LearnInAnyOrder(t *testing.T) {
 			case "word":
 				type code string
 				return c.JSON(code("a"))
+			case "embedded":
+				type Inner struct{ A int }
+				type outer struct{ Inner }
+				return c.JSON(fiber.Map{"outer": outer{}})
+			case "nested":
+				type Inner struct{ A int }
+				type outer struct{ Inner Inner }
+				return c.JSON(fiber.Map{"outer": outer{}})
+			case "names":
+				type table map[string]int
+				return c.JSON(fiber.Map{"table": table{}})
+			case "numbers":
+				type table map[int]int
+				return c.JSON(fiber.Map{"table": table{}})
 			case "v1":
 				type user struct{ One int }
 				return c.JSON(user{}, "application/vnd.acme.v1+json")
@@ -266,9 +280,13 @@ func Test_OpenAPI_LearnInAnyOrder(t *testing.T) {
 		}
 		return string(fetchSpecBody(t, app))
 	}
-	targets := []string{"/x", "/x?orders=1", "/x?kind=text", "/x?kind=one", "/x?kind=two", "/x?kind=both", "/x?kind=number", "/x?kind=word", "/x?kind=v1", "/x?kind=v2"}
+	targets := []string{"/x", "/x?orders=1"}
+	for _, kind := range []string{"text", "one", "two", "both", "number", "word", "embedded", "nested", "names", "numbers", "v1", "v2"} {
+		targets = append(targets, "/x?kind="+kind)
+	}
 	want := document(targets...)
 	require.Contains(t, want, "Optional here", "the later handler binds X-Tenant as tenantHeader does")
+	require.Contains(t, want, `"table":{"anyOf":[`, "the responses stay within the limits, so the order of their types shows")
 	for range targets {
 		targets = append(targets[1:], targets[0])
 		require.JSONEq(t, want, document(targets...), targets)
@@ -738,25 +756,41 @@ func Test_learnedStore_ClonesTheMediaType(t *testing.T) {
 	require.Equal(t, uint64(1), store.revision.Load(), "a media type in another case is the same")
 }
 
-// Test_OpenAPI_LearnKnownAnswerAllocatesNothing compares a request with and without Learn. It stays sequential:
-// testing.AllocsPerRun panics in a parallel test.
-func Test_OpenAPI_LearnKnownAnswerAllocatesNothing(t *testing.T) {
+// Test_OpenAPI_LearnKnownRequestAllocatesNothing compares a request that has nothing new to learn with and without Learn.
+// It stays sequential: testing.AllocsPerRun panics in a parallel test.
+func Test_OpenAPI_LearnKnownRequestAllocatesNothing(t *testing.T) {
+	answer := func(value any) fiber.Handler {
+		return func(c fiber.Ctx) error { return c.Status(fiber.StatusCreated).JSON(value) }
+	}
 	for _, tc := range []struct {
-		value any
-		name  string
-	}{{name: "a struct", value: &learnUser{}}, {name: "a map", value: fiber.Map{"data": &learnUser{}, "n": 1}}} {
+		handler fiber.Handler
+		name    string
+	}{
+		{name: "answers a struct", handler: answer(&learnUser{})},
+		{name: "answers a map", handler: answer(fiber.Map{"data": &learnUser{}, "n": 1})},
+		{name: "reads", handler: learnReading(func(c fiber.Ctx) {
+			c.Query("page")
+			fiber.Params[int](c, "id")
+			c.Get("X-Tenant")
+			c.Get("User-Agent")
+			c.Cookies("theme")
+		})},
+	} {
 		allocs := func(app *fiber.App) float64 {
-			app.Get("/x", func(c fiber.Ctx) error { return c.Status(fiber.StatusCreated).JSON(tc.value) })
+			app.Get("/x/:id", tc.handler)
 			handler, fctx := app.Handler(), &fasthttp.RequestCtx{}
-			fctx.Request.SetRequestURI("/x")
+			fctx.Request.SetRequestURI("/x/7?page=2")
 			serve := func() { handler(fctx); fctx.ResetUserValues() }
 			serve()
-			return apptest.FewestAllocs(200, 1, serve) // an average would round what sync.Pool drops under the race detector
+			learned := learnedRevision(app)
+			fewest := apptest.FewestAllocs(200, 1, serve) // an average would round what sync.Pool drops under the race detector
+			require.Equal(t, learned, learnedRevision(app), tc.name)
+			return fewest
 		}
 		plain, learning := fiber.New(), fiber.New()
 		Learn(learning)
 		require.InDelta(t, allocs(plain), allocs(learning), 0.5, tc.name)
-		require.Equal(t, uint64(1), learnedRevision(learning))
+		require.NotZero(t, learnedRevision(learning), tc.name)
 	}
 }
 
