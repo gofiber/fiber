@@ -99,6 +99,13 @@ func Test_HeaderBinder_Bind_Promoted(t *testing.T) {
 		First  Scope `header:"Owner" respHeader:"Owner"`
 		Second named `header:"owner" respHeader:"owner"` //nolint:tagliatelle // a name that differs in case only
 	}
+	type Owners struct {
+		Second Scope `header:"owner" respHeader:"owner"` //nolint:tagliatelle // as above
+	}
+	type above struct {
+		First named `header:"Owner" respHeader:"Owner"`
+		Owners
+	}
 	type beside struct {
 		Tenant
 		Other named `header:"tenant" respHeader:"tenant"` //nolint:tagliatelle // as above
@@ -126,6 +133,7 @@ func Test_HeaderBinder_Bind_Promoted(t *testing.T) {
 		{name: "owner.Tenant.X-Tenant-Id", want: &inCase{Second: named{id}}},
 		{name: "Owner.Tenant.X-Tenant-Id", want: &inCase{}},
 		{name: "OWNER.Tenant.X-Tenant-Id", want: &inCase{}},
+		{name: "owner.Tenant.X-Tenant-Id", want: &above{First: named{id}}},
 		{name: "tenant.X-Tenant-Id", want: &beside{}},
 		{name: "Tenant.X-Tenant-Id", want: &hidden{}},
 		{name: "X-Tenant-Id", want: &pointer{&id}},

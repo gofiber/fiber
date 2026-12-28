@@ -2,6 +2,7 @@ package binder
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -66,7 +67,8 @@ func nestedByName(fields []nestedField, name string) (reflect.Type, bool) {
 	return first, found
 }
 
-// nestedIn returns the fields of struct t, those of t itself before the ones that are promoted.
+// nestedIn returns the fields of struct t, those of t itself before the ones that are promoted. A promoted field gives
+// way to one above it that has its name in any case.
 func nestedIn(t reflect.Type, aliasTag string) []nestedField {
 	if fields, ok := nestedFields.Load(nestedKey{t, aliasTag}); ok {
 		return fields.([]nestedField) //nolint:errcheck,forcetypeassert // nothing else is stored
@@ -74,6 +76,7 @@ func nestedIn(t reflect.Type, aliasTag string) []nestedField {
 	var fields []nestedField
 	for level := []reflect.Type{t}; len(level) > 0; {
 		var embedded []reflect.Type
+		above := fields
 		for _, holder := range level {
 			for i := range holder.NumField() {
 				f := holder.Field(i)
@@ -86,7 +89,9 @@ func nestedIn(t reflect.Type, aliasTag string) []nestedField {
 					embedded = append(embedded, field)
 					field = nil
 				}
-				fields = append(fields, nestedField{t: field, name: name})
+				if !slices.ContainsFunc(above, func(f nestedField) bool { return utils.EqualFold(f.name, name) }) {
+					fields = append(fields, nestedField{t: field, name: name})
+				}
 			}
 		}
 		level = embedded
