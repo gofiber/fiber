@@ -297,12 +297,17 @@ func Test_OpenAPI_ValidationErrorsNameBodyFieldsByTheRequestsEncoding(t *testing
 func Test_OpenAPI_ValidationErrorKeepsTheDefaultErrorHandlerAnswer(t *testing.T) {
 	t.Parallel()
 	errs := fakeValidationErrors{fakeFieldError{namespace: "searchRequest.Q", field: "Q", tag: "required"}}
-	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}})
-	Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
-	apptest.ExpectBody(t, app, "/", fiber.StatusBadRequest, "Bad request: Key: 'searchRequest.Q' failed on 'required'")
+	for answer, err := range map[string]error{
+		"Bad request: Key: 'searchRequest.Q' failed on 'required'": errs,
+		"check the query": errors.Join(fiber.NewError(fiber.StatusBadRequest, "check the query"), errs),
+	} {
+		app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: err}})
+		Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
+		apptest.ExpectBody(t, app, "/", fiber.StatusBadRequest, answer)
+	}
 
 	var captured error
-	app = fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: func(c fiber.Ctx, err error) error {
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: func(c fiber.Ctx, err error) error {
 		captured = err
 		return fiber.DefaultErrorHandler(c, err)
 	}})

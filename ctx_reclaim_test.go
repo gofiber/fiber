@@ -47,6 +47,7 @@ func TestDefaultCtx_ScheduleReclaim_HappyPath(t *testing.T) {
 	t.Parallel()
 	app, c := acquireReclaimTestCtx(t)
 
+	c.timeouts = nil // as in a process that had no timeout.New when the request came in
 	handlerDone := make(chan struct{})
 	c.ScheduleReclaim(handlerDone, nil)
 	require.True(t, c.IsAbandoned(), "ScheduleReclaim must Abandon the ctx internally")

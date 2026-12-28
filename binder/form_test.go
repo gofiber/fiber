@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"strings"
@@ -389,31 +390,36 @@ func requireFile(t *testing.T, fh *multipart.FileHeader, filename, content strin
 	require.Equal(t, content, string(got))
 }
 
-func Test_FormBinder_BindMultipart_BodyLimitExceeded(t *testing.T) {
+// MaxDecompressedSize takes the place of MaxBodySize for a form that is sent compressed, unless it is 0.
+func Test_FormBinder_BindMultipart_CompressedLimit(t *testing.T) {
 	t.Parallel()
-	b := &FormBinding{MaxBodySize: 64}
+	name := strings.Repeat("a", 1024)
+	for limits, want := range map[FormBinding]error{
+		{MaxBodySize: 64}: fasthttp.ErrBodyTooLarge,
+		{MaxBodySize: 4096, MaxDecompressedSize: 64}: fasthttp.ErrBodyTooLarge,
+		{MaxBodySize: 64, MaxDecompressedSize: 4096}: nil,
+		{MaxBodySize: 4096, MaxDecompressedSize: -1}: ErrFormContentEncoding,
+	} {
+		t.Run(fmt.Sprintf("%d and %d", limits.MaxBodySize, limits.MaxDecompressedSize), func(t *testing.T) {
+			t.Parallel()
+			req := newMultipartRequestWith(t, func(mw *multipart.Writer) { require.NoError(t, mw.WriteField("name", name)) })
+			var compressed bytes.Buffer
+			gz := gzip.NewWriter(&compressed)
+			_, err := gz.Write(req.Body())
+			require.NoError(t, err)
+			require.NoError(t, gz.Close())
+			req.Header.SetContentEncoding("gzip")
+			req.SetBody(compressed.Bytes())
 
-	type User struct {
-		Name string `form:"name"`
+			var user struct {
+				Name string `form:"name"`
+			}
+			require.ErrorIs(t, limits.Bind(req, &user), want)
+			if want == nil {
+				require.Equal(t, name, user.Name)
+			}
+		})
 	}
-	var user User
-
-	req := newMultipartRequestWith(t, func(mw *multipart.Writer) {
-		require.NoError(t, mw.WriteField("name", strings.Repeat("a", 1024)))
-	})
-
-	var compressed bytes.Buffer
-	gz := gzip.NewWriter(&compressed)
-	_, err := gz.Write(req.Body())
-	require.NoError(t, err)
-	require.NoError(t, gz.Flush())
-	require.NoError(t, gz.Close())
-
-	req.Header.SetContentEncoding("gzip")
-	req.SetBody(compressed.Bytes())
-
-	err = b.Bind(req, &user)
-	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
 }
 
 // Test_FormBinder_Bind_StreamedBody pins how a body that is a stream of unknown
