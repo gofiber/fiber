@@ -876,6 +876,15 @@ func Test_ETag_MatchesGenerate(t *testing.T) {
 
 // Sequential: apptest.FewestAllocs wraps testing.AllocsPerRun, which panics in a parallel test.
 func Test_ETag_DoesNotAllocate(t *testing.T) {
+	// A request costs an allocation once another test of the process has called timeout.New.
+	plain, plainCtx := fiber.New(), &fasthttp.RequestCtx{}
+	plain.Get("/", etagTestHello)
+	plainHandler := plain.Handler()
+	plainCtx.Request.SetRequestURI("/")
+	without := apptest.FewestAllocs(200, 1, func() {
+		plainCtx.Response.Reset()
+		plainHandler(plainCtx)
+	})
 	for _, tc := range []struct {
 		name        string
 		ifNoneMatch string
@@ -904,7 +913,7 @@ func Test_ETag_DoesNotAllocate(t *testing.T) {
 			fctx.Response.Reset()
 			h(fctx)
 		})
-		require.Zero(t, allocs, tc.name)
+		require.Zero(t, allocs-without, tc.name)
 	}
 }
 
