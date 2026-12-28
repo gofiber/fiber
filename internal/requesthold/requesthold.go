@@ -29,6 +29,7 @@ package requesthold
 
 import (
 	"bufio"
+	"math"
 	"net"
 	"net/http"
 	"sync"
@@ -49,6 +50,37 @@ const (
 	// maxHeldDeclared is maxHeld for a response whose length the handler declared, which the stream keeps.
 	maxHeldDeclared = 64 << 10
 )
+
+// Whole is how much of the response body a middleware needs in memory, to store it or to make a tag of it. A net/http
+// handler behind one that asked for it has no response of that size streamed.
+type Whole int64
+
+// Everything is the Whole of a middleware that needs a response of any size.
+var Everything Whole = math.MaxInt64
+
+type wholeKey struct{}
+
+// adapts is set once the process adapts a net/http handler, which spares the requests of any other the asking.
+var adapts atomic.Bool
+
+// Adapts has Ask take effect. NewFastHTTPHandler calls it, too late for a handler that is adapted for each request.
+func Adapts() { adapts.Store(true) }
+
+// Ask asks for w of the response to ctx. The most that is asked for counts.
+func (w *Whole) Ask(ctx *fasthttp.RequestCtx) {
+	if adapts.Load() && wholeOf(ctx) < *w {
+		ctx.SetUserValue(wholeKey{}, w)
+	}
+}
+
+// wholeOf returns what was asked for of the response to ctx.
+func wholeOf(ctx *fasthttp.RequestCtx) Whole {
+	w, ok := ctx.UserValue(wholeKey{}).(*Whole)
+	if !ok {
+		return 0
+	}
+	return *w
+}
 
 type holdKey struct{}
 
@@ -141,6 +173,7 @@ func first(ctx *fasthttp.RequestCtx, hd *hold) {
 // answered for with an error the offer's Failure returns, rather than going on, and one of an h that hijacked the
 // connection ends with h (see Context.recordPanic).
 func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
+	Adapts()
 	adapted := fasthttpadaptor.NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// fasthttpadaptor hands the RequestCtx over under RequestCtxKey in the request's context.
 		ctx, ok := r.Context().Value(fasthttpadaptor.RequestCtxKey).(*fasthttp.RequestCtx)
@@ -159,6 +192,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		hc.writer.ResponseWriter = w
 		hc.writer.hold = hd
 		hc.writer.head = ctx.IsHead()
+		hc.writer.whole = int64(wholeOf(ctx))
 		defer hc.Release()
 		hc.writer.carried.carry(&ctx.Response.Header)
 		defer func() {
@@ -224,6 +258,7 @@ type watchedWriter struct {
 	hold     *hold         // the hold of the request, nil when there is none
 	carried  carriedHeader // the header the Fiber handlers in front left on the response
 	written  atomic.Int64  // how much of the body the handler wrote
+	whole    int64         // how much of it a middleware in front needs at once, see Whole
 	hijacked atomic.Bool   // the handler took the connection over
 	ended    atomic.Bool   // the handler returned or panicked: the response is no longer its to flush
 	outgrown atomic.Bool   // Write flushed the response, whose body outgrew what is held
@@ -256,20 +291,20 @@ func (w *watchedWriter) WriteHeader(code int) {
 }
 
 // Write writes as fasthttpadaptor's writer does, which holds the body in memory until the handler flushes or returns,
-// and flushes a body that outgrows maxHeld. The first one starts the response.
+// and flushes a body that outgrows maxHeld, or what a middleware in front needs. The first one starts the response.
 func (w *watchedWriter) Write(p []byte) (int, error) {
 	w.carried.started(w.ResponseWriter.Header())
+	held := int64(maxHeld)
+	if w.carried.length > 0 {
+		held = maxHeldDeclared
+	}
+	held = max(held, w.whole)
 	size := int64(len(p))
 	before := w.written.Add(size) - size
-	var room int64 // for the part of p that is still held; the rest is written to the stream
-	switch {
-	case w.carried.length > 0 && before <= maxHeldDeclared && size > maxHeldDeclared-before:
-		room = maxHeldDeclared - before
-	case before <= maxHeld && size > maxHeld-before:
-		room = maxHeld - before
-	default:
+	if before > held || size <= held-before {
 		return w.writeOn(p)
 	}
+	room := held - before // for the part of p that is still held; the rest is written to the stream
 	n, err := w.writeOn(p[:room])
 	if err != nil {
 		return n, err

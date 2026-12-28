@@ -19,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/log"
@@ -382,6 +383,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// Execute the request handler
+		requesthold.Everything.Ask(c.RequestCtx()) // a response is stored whatever its size
 		if err := c.Next(); err != nil {
 			// If the request handler returned an error, return it and skip idempotency
 			return err

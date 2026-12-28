@@ -2124,6 +2124,41 @@ func Test_Cache_UncacheableResponseDoesNotEvict(t *testing.T) {
 	cacheTestAExpect(t, app, "/a", cacheHit)
 }
 
+// The response of a net/http handler is stored up to MaxBytes, although the adaptor streams one of 1 MiB as long as no
+// middleware in front needs all of it. One that is not stored is not held in memory either.
+func Test_Cache_LargeNetHTTPResponse(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 2<<20)
+	for name, tc := range map[string]struct {
+		second   string // what the second request finds
+		maxBytes uint
+		streamed bool
+	}{
+		"fits":         {maxBytes: 4 << 20, second: cacheHit},
+		"does not fit": {maxBytes: 1 << 20, second: cacheUnreachable, streamed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var streamed atomic.Bool
+			app := fiber.New()
+			app.Use(New(Config{MaxBytes: tc.maxBytes}), func(c fiber.Ctx) error {
+				err := c.Next()
+				streamed.Store(c.Response().IsBodyStream())
+				return err
+			})
+			app.Get("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) })
+			for _, want := range []string{"", tc.second} {
+				resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+				require.True(t, body == apptest.Body(t, resp)) //nolint:testifylint // a diff of 2 MB is of no use
+				if want != "" {
+					require.Equal(t, want, resp.Header.Get("X-Cache"))
+				}
+			}
+			require.Equal(t, tc.streamed, streamed.Load())
+		})
+	}
+}
+
 // Body read a sized stream to its end and kept a read error as the body, which was then cached as a 200.
 func Test_Cache_SizedStreamIsStoredOnlyWhole(t *testing.T) {
 	t.Parallel()

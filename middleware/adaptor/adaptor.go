@@ -882,6 +882,7 @@ func isFramingHeader(name string) bool {
 // has returned, so what it does around its call to next (a deferred recover, a replaced r.Body, a deadline) misses them.
 // The context of its request lasts until they have returned as well.
 func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
+	requesthold.Adapts() // the handler is adapted for each request
 	return func(c fiber.Ctx) error {
 		var (
 			mu              sync.Mutex
