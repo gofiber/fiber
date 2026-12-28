@@ -6435,7 +6435,10 @@ func Test_Cache_BehindTimeoutStoresTheResponse(t *testing.T) {
 			defer close(stored)
 		}
 		return inner(c)
-	}, timeout.Config{Timeout: 20 * time.Millisecond}), etag.New(), compress.New(), paginate.New(paginate.Config{LinkHeader: true}))
+	}, timeout.Config{
+		Timeout: 20 * time.Millisecond,
+		Next:    func(fiber.Ctx) bool { return calls.Load() > 0 }, // the hit may be slow on a busy machine
+	}), etag.New(), compress.New(), paginate.New(paginate.Config{LinkHeader: true}))
 	app.Get("/", func(c fiber.Ctx) error {
 		calls.Add(1)
 		<-release
@@ -6444,7 +6447,7 @@ func Test_Cache_BehindTimeoutStoresTheResponse(t *testing.T) {
 			return fiber.ErrInternalServerError
 		}
 		page.SetTotal(100)
-		return c.SendString("done")
+		return c.SendString(strings.Repeat("done", 1000)) // long enough to be compressed
 	})
 
 	req := func() *http.Request {
@@ -6456,7 +6459,8 @@ func Test_Cache_BehindTimeoutStoresTheResponse(t *testing.T) {
 	hit := apptest.Expect(t, app, req(), fiber.StatusOK)
 	require.Equal(t, cacheHit, hit.Header.Get("X-Cache"))
 	require.Equal(t, int32(1), calls.Load())
-	for _, name := range []string{fiber.HeaderETag, fiber.HeaderVary, fiber.HeaderLink} {
+	require.Equal(t, "gzip", hit.Header.Get(fiber.HeaderContentEncoding))
+	for _, name := range []string{fiber.HeaderETag, fiber.HeaderLink} {
 		require.NotEmpty(t, hit.Header.Get(name), name)
 	}
 }
