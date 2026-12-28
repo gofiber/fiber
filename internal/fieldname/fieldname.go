@@ -844,6 +844,26 @@ func DelSetWithin(h Deleter, names []string, spare int) bool {
 	return true
 }
 
+// Without runs f with every line of names, in any spelling, kept from it, and puts h back as it was once f returned or
+// panicked: unlike after a Del and a Set, the lines are in their places and the values read from them earlier hold.
+// What f changes in h is lost, and a value that f reads there is not to be kept.
+//
+//nolint:revive // flag-parameter: canonical is a property of the header store
+func Without(h *fasthttp.RequestHeader, canonical bool, f func(), names ...string) {
+	// The request keeps its own header, out of reach of f, which runs on a pooled copy in its place.
+	kept := fasthttp.AcquireRequest()
+	h.Swap(&kept.Header)
+	defer func() {
+		h.Swap(&kept.Header)
+		fasthttp.ReleaseRequest(kept)
+	}()
+	kept.Header.CopyTo(h)
+	for _, name := range names {
+		Del(h, name, canonical)
+	}
+	f()
+}
+
 // ContainsFold reports whether needle equals any of haystack, case-insensitively.
 func ContainsFold(haystack []string, needle string) bool {
 	for _, h := range haystack {

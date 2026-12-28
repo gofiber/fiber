@@ -1033,10 +1033,8 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   download resumed with `Range: bytes=10-` and `If-Unmodified-Since`, or with `If-Match`, was answered `206` with
   bytes of the file as it is now and appended to what the client held of the old one. `If-Unmodified-Since` fails for
   a date earlier than the file's modification time; `If-Match` holds for `*`, and for a tag only when it is, compared
-  strongly, an `ETag` set on the response ahead of the file, so a tag the file server never sent is refused. Unless
-  `DisableHeaderNormalizing` is set, `If-Match` is looked for on its first field line only, so a request whose first
-  `If-Match` line is empty, and that carries no `If-Unmodified-Since`, is answered as before. Both come before
-  `If-None-Match`, `If-Modified-Since` and `Range`
+  strongly, an `ETag` set on the response ahead of the file, so a tag the file server never sent is refused. Both come
+  before `If-None-Match`, `If-Modified-Since` and `Range`
   ([Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)), and the `412` has no content and keeps the
   header fields set ahead, except the freshness of the file: a `412` and a `416` answer the conditions or the `Range`
   of one request, which no cache keys on, so an `Expires` in the future, an `X-Accel-Expires` other than zero, and a

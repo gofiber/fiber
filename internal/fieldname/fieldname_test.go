@@ -483,6 +483,32 @@ func Test_Detach(t *testing.T) {
 	})
 }
 
+// Test_Without pins that f runs without the named lines, whatever their spelling, and that the header is as it was
+// afterwards, with the values read before still holding what they held, also when f panics.
+func Test_Without(t *testing.T) {
+	t.Parallel()
+	const raw = "GET /f HTTP/1.1\r\nHost: app.example\r\nCookie: a=1\r\nRange: bytes=0-1\r\nX-Role: user\r\n" +
+		"range: bytes=2-3\r\nX-After: zz\r\n\r\n"
+	for _, canonical := range []bool{true, false} {
+		t.Run(fmt.Sprintf("canonical=%v", canonical), func(t *testing.T) {
+			t.Parallel()
+			h := &readRequest(t, raw, canonical).Header
+			before, role := h.String(), h.Peek("X-Role")
+			require.PanicsWithValue(t, "f", func() {
+				Without(h, canonical, func() {
+					require.Equal(t, "GET /f HTTP/1.1\r\nHost: app.example\r\nCookie: a=1\r\nX-After: zz\r\n\r\n", h.String())
+					h.Set("X-After", "changed")
+					panic("f")
+				}, "Range", "X-Role")
+			})
+			require.Equal(t, before, h.String())
+			require.Equal(t, "user", string(role))
+			h.Set("x-probe", "1")
+			require.Equal(t, !canonical, strings.Contains(h.String(), "x-probe:"))
+		})
+	}
+}
+
 func Test_DetachResponse(t *testing.T) {
 	t.Parallel()
 	// String appends fasthttp's cached server date, which can tick between the two calls.

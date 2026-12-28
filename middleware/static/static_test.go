@@ -2979,6 +2979,13 @@ func Test_Static_ByteRange_RFC9110(t *testing.T) {
 			}
 		})
 	}
+
+	// The file server reads a name in any spelling, so the rules apply to one that the app keeps as sent.
+	asSent := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	asSent.Get("/*", New(dir, Config{ByteRange: true}))
+	req := apptest.Req(fiber.MethodGet, "/file.txt")
+	req.Header["range"] = []string{"bytes= 0-4"}
+	apptest.ExpectBody(t, asSent, req, fiber.StatusPartialContent, "01234")
 }
 
 func Test_Static_NonGetMethod_PassesThrough(t *testing.T) {

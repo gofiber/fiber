@@ -265,33 +265,25 @@ func encodingQuality(accept, offer string) float64 {
 }
 
 // compressWith runs fasthttp's compressor for the negotiated encoding, handing
-// it the bare token, and restores the client's Accept-Encoding and the
+// it the bare token in place of the client's Accept-Encoding, and restores the
 // handler's Vary afterwards.
 func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding string) {
-	header := &c.Request().Header
-	lines := header.PeekAll(fiber.HeaderAcceptEncoding)
-	saved := make([][]byte, len(lines))
-	for i, line := range lines {
-		saved[i] = utils.CopyBytes(line)
-	}
 	// The compressor merges Accept-Encoding into the first Vary line byte for
 	// byte; the handler's lines go back as one list.
 	respHeader := &c.Response().Header
 	vary := string(headerlist.Join(respHeader.PeekAll(fiber.HeaderVary)))
 
+	// It reads nothing else of the request, whose own header is out of its way meanwhile.
+	header := &c.Request().Header
+	kept := fasthttp.AcquireRequest()
+	header.Swap(&kept.Header)
+	defer func() {
+		header.Swap(&kept.Header)
+		fasthttp.ReleaseRequest(kept)
+	}()
 	header.Set(fiber.HeaderAcceptEncoding, encoding)
 	compressor(c.RequestCtx())
 
-	if len(saved) == 0 {
-		// A spelling PeekAll misses (normalizing off): drop the line added above.
-		header.Del(fiber.HeaderAcceptEncoding)
-	} else {
-		// Set keeps the first line in place, where Del would swap the last header into it.
-		header.SetBytesV(fiber.HeaderAcceptEncoding, saved[0])
-		for _, line := range saved[1:] {
-			header.AddBytesV(fiber.HeaderAcceptEncoding, line)
-		}
-	}
 	if vary != "" {
 		respHeader.Set(fiber.HeaderVary, vary)
 	}

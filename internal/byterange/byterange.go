@@ -1,12 +1,12 @@
 // Package byterange adds the Range and If-Range rules (RFC 9110 §13.1.5, §14.2)
-// that fasthttp's file server lacks: it takes only a lower-case "bytes" unit,
-// applies Range to HEAD and matches If-Range by date alone.
-// It is shared by Ctx.SendFile and the static middleware.
+// that fasthttp's file server lacks: it applies Range to HEAD, reads no list
+// with spaces or empty elements, and holds the date of a file for a strong
+// validator however young it is, but not one that the caller set for a file
+// without a date. It is shared by Ctx.SendFile and the static middleware.
 package byterange
 
 import (
 	"bytes"
-	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -15,11 +15,8 @@ import (
 )
 
 const (
-	// unitBytes is the only unit the file server knows. Units are
-	// case-insensitive (RFC 9110 §14.1), its parser is not.
+	// unitBytes is the only unit the file server knows (RFC 9110 §14.1).
 	unitBytes = "bytes"
-
-	weakPrefix = "W/"
 
 	// A Last-Modified time is implicitly weak unless the server knows the file did
 	// not change twice within that second (§8.8.2.2), which it cannot. Two seconds
@@ -89,129 +86,82 @@ func classify(dst, field []byte) plan {
 // Range field handled as RFC 9110 asks. The field is ignored, and the whole file
 // sent, for a non-GET request, a unit other than "bytes", several ranges, or an
 // If-Range that does not match the response's ETag (when the caller set one) or
-// its Last-Modified.
-func Wrap(handler fasthttp.RequestHandler) fasthttp.RequestHandler {
+// its Last-Modified, which has to be a strong validator, see strongAfter.
+//
+// canonical says whether the request header stores its names in fasthttp's
+// canonical form. The file server reads them in any spelling.
+//
+//nolint:revive // flag-parameter: canonical is a property of the header store
+func Wrap(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		serveAt(ctx, handler, time.Now)
+		serveAt(ctx, handler, canonical, time.Now)
 	}
 }
 
-// serveAt is the handler Wrap returns, with the clock that ages a Last-Modified given.
-func serveAt(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, now func() time.Time) {
+// serveAt is the handler Wrap returns, with the clock that ages a date given.
+func serveAt(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, now func() time.Time) {
 	header := &ctx.Request.Header
-	field := header.Peek(fasthttp.HeaderRange)
+	field := fieldname.First(header, fasthttp.HeaderRange, canonical)
 	if len(field) == 0 {
 		handler(ctx)
 		return
 	}
+	ifRange := fieldname.First(header, fasthttp.HeaderIfRange, canonical)
 
-	// Only GET has range semantics (§14.2).
+	// Only GET has range semantics (§14.2), and a date that is no strong validator matches no file (§13.1.5).
 	var buf [64]byte
 	p := plan{verdict: ignore}
-	if ctx.IsGet() {
+	if ctx.IsGet() && !tooYoung(ifRange, now) {
 		p = classify(buf[:0], field)
 	}
+	p.serve(ctx, handler, canonical)
 
-	ifRange := header.Peek(fasthttp.HeaderIfRange)
-	if len(ifRange) == 0 || p.verdict == ignore {
-		p.serve(ctx, handler)
-		return
+	// The file server matches no date with a file that has none, as in an embed.FS. The one that the caller set is sent
+	// with it all the same, so the client that sends it back holds this file.
+	if p.verdict != ignore && len(ifRange) > 0 && ctx.Response.StatusCode() == fasthttp.StatusOK &&
+		bytes.Equal(lastModified(&ctx.Response.Header), ifRange) {
+		ctx.Response.ResetBody()
+		fieldname.Without(header, canonical, func() { p.serve(ctx, handler, canonical) }, fasthttp.HeaderIfRange)
 	}
-	// The value is copied because serving rearranges the request header's storage.
-	serveConditional(ctx, handler, p, utils.CopyBytes(ifRange), now)
 }
 
 // serve runs handler for the Range field as the plan has it.
-func (p plan) serve(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler) {
+func (p plan) serve(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool) {
 	switch p.verdict {
 	case pass:
 		handler(ctx)
 	case rewrite:
-		serveWithField(ctx, handler, p.canonical)
+		serveWithField(ctx, handler, canonical, p.canonical)
 	default:
-		serveWithField(ctx, handler, nil)
+		serveWithField(ctx, handler, canonical, nil)
 	}
 }
 
-// serveWithField runs handler with the Range field set to value, or removed when
-// value is nil, and puts the original back for the rest of the chain.
-func serveWithField(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, value []byte) {
+// serveWithField runs handler with the Range field set to value, or without one when value is nil.
+func serveWithField(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, value []byte) {
 	header := &ctx.Request.Header
-	original := utils.CopyBytes(header.Peek(fasthttp.HeaderRange))
-	defer header.SetBytesV(fasthttp.HeaderRange, original)
-
-	if value == nil {
-		header.Del(fasthttp.HeaderRange)
-	} else {
-		header.SetBytesV(fasthttp.HeaderRange, value)
-	}
-	handler(ctx)
-}
-
-// serveConditional serves a Range that comes with an If-Range. Only the response
-// has the validators to judge it by, so when they do not match, the whole file is
-// served in its place.
-func serveConditional(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, p plan, ifRange []byte, now func() time.Time) {
-	// A refusal wipes the response, so the headers the caller had set are kept to
-	// start the second attempt from.
-	callerHeader := &fasthttp.ResponseHeader{}
-	ctx.Response.Header.CopyTo(callerHeader)
-
-	// fasthttp only matches an If-Range date, so it must not see the field.
-	ctx.Request.Header.Del(fasthttp.HeaderIfRange)
-	defer ctx.Request.Header.SetBytesV(fasthttp.HeaderIfRange, ifRange)
-
-	p.serve(ctx, handler)
-
-	switch ctx.Response.StatusCode() {
-	case fasthttp.StatusPartialContent:
-		if !ifRangeMatches(ifRange, &ctx.Response, now()) {
-			serveWhole(ctx, handler, callerHeader)
+	fieldname.Without(header, canonical, func() {
+		if value != nil {
+			header.SetBytesV(fasthttp.HeaderRange, value)
 		}
-	case fasthttp.StatusRequestedRangeNotSatisfiable:
-		// The 416 has no validators. The whole file has, and is the answer when
-		// If-Range does not match.
-		contentRange := utils.CopyBytes(ctx.Response.Header.Peek(fasthttp.HeaderContentRange))
-		serveWhole(ctx, handler, callerHeader)
-		if ctx.Response.StatusCode() == fasthttp.StatusOK && ifRangeMatches(ifRange, &ctx.Response, now()) {
-			ctx.Error("Range Not Satisfiable", fasthttp.StatusRequestedRangeNotSatisfiable)
-			// Error wipes the header, and the whole file may be compressed: keep the file server's length.
-			ctx.Response.Header.SetBytesV(fasthttp.HeaderContentRange, contentRange)
-		}
-	}
+		handler(ctx)
+	}, fasthttp.HeaderRange)
 }
 
-// serveWhole discards the response and has handler send the whole file, from the
-// headers the caller had set.
-func serveWhole(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, callerHeader *fasthttp.ResponseHeader) {
-	ctx.Response.ResetBody()
-	callerHeader.CopyTo(&ctx.Response.Header)
-	serveWithField(ctx, handler, nil)
+// tooYoung reports whether ifRange is a date that is no strong validator at now, see strongAfter.
+func tooYoung(ifRange []byte, now func() time.Time) bool {
+	if len(ifRange) == 0 || ifRange[0] == '"' {
+		return false // the error for what is no date takes allocations
+	}
+	date, err := fasthttp.ParseHTTPDate(ifRange)
+	return err == nil && now().Sub(date) < strongAfter
 }
 
-// ifRangeMatches evaluates If-Range against the file server's response (§13.1.5):
-// an entity-tag must equal a strong ETag, a date the exact, strong Last-Modified,
-// judged at now. The file server sends no ETag of its own, and a weak tag never matches.
-func ifRangeMatches(ifRange []byte, resp *fasthttp.Response, now time.Time) bool {
-	ifRange = utils.TrimSpace(ifRange)
-	if len(ifRange) == 0 {
-		return false
+// lastModified returns the date h gives the file: the one that the file server wrote, or, for a file without one, the
+// one that the caller set, in whatever case it spelled the name.
+func lastModified(h *fasthttp.ResponseHeader) []byte {
+	if date := h.Peek(fasthttp.HeaderLastModified); len(date) > 0 {
+		return date
 	}
-
-	if ifRange[0] == '"' || strings.HasPrefix(utils.UnsafeString(ifRange), weakPrefix) {
-		// Whatever case the caller spelled the name in: field names are case-insensitive (RFC 9110 §5.1).
-		etag := fieldname.First(&resp.Header, fasthttp.HeaderETag, false)
-		return ifRange[0] == '"' && len(etag) > 0 && etag[0] == '"' && bytes.Equal(etag, ifRange)
-	}
-
-	// The file server's own line comes first; another spelling counts only when it wrote none.
-	lastModified := resp.Header.Peek(fasthttp.HeaderLastModified)
-	if len(lastModified) == 0 {
-		lastModified = fieldname.First(&resp.Header, fasthttp.HeaderLastModified, false)
-	}
-	if !bytes.Equal(lastModified, ifRange) {
-		return false
-	}
-	modified, err := fasthttp.ParseHTTPDate(lastModified)
-	return err == nil && now.Sub(modified) >= strongAfter
+	return fieldname.First(h, fasthttp.HeaderLastModified, false)
 }
