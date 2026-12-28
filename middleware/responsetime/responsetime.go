@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 )
 
@@ -24,8 +25,8 @@ func New(config ...Config) fiber.Handler {
 
 		err := c.Next()
 
-		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+		// A handler timeout.New gave up on may still write the response.
+		if answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 			return err
 		}
 

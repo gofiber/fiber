@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	internaletag "github.com/gofiber/fiber/v3/internal/etag"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/freshness"
@@ -13,7 +14,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
-	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -75,14 +75,14 @@ func New(config ...Config) fiber.Handler {
 			precondition.Defer(c.RequestCtx())
 		}
 
-		run := wiretarget.TimeoutRunOf(c.RequestCtx())
+		before := answer.Before(c.RequestCtx())
 		// Return err if next handler returns one
 		if err := c.Next(); err != nil {
 			return err
 		}
 
-		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+		// A handler timeout.New gave up on may still write the response.
+		if before.After(c.IsAbandoned()).Unfinished() {
 			return nil
 		}
 

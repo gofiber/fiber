@@ -1,0 +1,107 @@
+package answer_test
+
+import (
+	"net"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/answer"
+)
+
+func Test_Answer(t *testing.T) {
+	t.Parallel()
+	hijack := func(ctx *fasthttp.RequestCtx) { ctx.Hijack(func(net.Conn) {}) }
+	hijackAfter := func(method string, status int) func(*fasthttp.RequestCtx) {
+		return func(ctx *fasthttp.RequestCtx) {
+			ctx.Request.Header.SetMethod(method)
+			ctx.SetStatusCode(status)
+			hijack(ctx)
+		}
+	}
+	for _, tc := range []struct {
+		run       func(*fasthttp.RequestCtx)
+		name      string
+		abandoned bool
+		timedOut  bool
+		dropped   bool
+		noFinal   bool
+		unsent    bool
+	}{
+		{name: "answered", run: func(*fasthttp.RequestCtx) {}},
+		{name: "abandoned without a timeout", abandoned: true, run: func(*fasthttp.RequestCtx) {}},
+		{name: "timed out", abandoned: true, timedOut: true, run: func(ctx *fasthttp.RequestCtx) { ctx.TimeoutError("late") }},
+		{name: "dropped", dropped: true, noFinal: true, unsent: true, run: answer.MarkDropped},
+		{name: "dropped by a timed-out handler", abandoned: true, timedOut: true, unsent: true, run: func(ctx *fasthttp.RequestCtx) {
+			answer.MarkDropped(ctx)
+			ctx.TimeoutError("late")
+		}},
+		// What the hijack handler writes is not in the response, so a hijack fasthttp answers first is unsent as well.
+		{name: "hijacked after the response", unsent: true, run: hijack},
+		{name: "hijacked with no response", noFinal: true, unsent: true, run: func(ctx *fasthttp.RequestCtx) {
+			ctx.HijackSetNoResponse(true)
+			hijack(ctx)
+		}},
+		{name: "hijacked after MarkHijack", noFinal: true, unsent: true, run: func(ctx *fasthttp.RequestCtx) {
+			answer.MarkHijack(ctx)
+			ctx.HijackSetNoResponse(false)
+			hijack(ctx)
+		}},
+		{name: "MarkHijack without a hijack", run: answer.MarkHijack},
+		{name: "hijacked by a timed-out handler", abandoned: true, timedOut: true, unsent: true, run: func(ctx *fasthttp.RequestCtx) {
+			ctx.HijackSetNoResponse(true)
+			hijack(ctx)
+			ctx.TimeoutError("late")
+		}},
+		{name: "hijacked after a 101", noFinal: true, unsent: true, run: hijackAfter(fasthttp.MethodGet, fasthttp.StatusSwitchingProtocols)},
+		{name: "CONNECT hijacked after a 200", noFinal: true, unsent: true, run: hijackAfter(fasthttp.MethodConnect, fasthttp.StatusOK)},
+		{name: "CONNECT hijacked after a 407", unsent: true, run: hijackAfter(fasthttp.MethodConnect, fasthttp.StatusProxyAuthRequired)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := &fasthttp.RequestCtx{}
+			before := answer.Before(ctx)
+			tc.run(ctx)
+			after := before.After(tc.abandoned)
+			want := &ctx.Response
+			if tc.timedOut {
+				want = ctx.LastTimeoutErrorResponse()
+			}
+			require.Same(t, want, after.Response())
+			require.Equal(t, tc.timedOut, after.TimedOut())
+			require.Equal(t, tc.timedOut, after.Unfinished(), "no timeout.New is in front")
+			require.Equal(t, tc.dropped, after.Dropped())
+			require.Equal(t, tc.noFinal, after.NoFinal(ctx.Response.StatusCode()))
+			require.Equal(t, tc.unsent, after.Unsent())
+		})
+	}
+}
+
+// Behind a timeout.New the response is finished once c.Next returned, unless a handler further back was given up on.
+func Test_Result_BehindTimeout(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		inner                       func(*answer.Run)
+		name                        string
+		unfinished, maybeUnfinished bool
+	}{
+		{name: "handlers done", inner: func(*answer.Run) {}},
+		{name: "given up on", inner: (*answer.Run).GiveUp, unfinished: true, maybeUnfinished: true},
+		{name: "in doubt", inner: (*answer.Run).Doubt, maybeUnfinished: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, inner := &fasthttp.RequestCtx{}, new(answer.Run)
+			ctx.SetUserValue(answer.RunKey, new(answer.Run))
+			before := answer.Before(ctx)
+			tc.inner(inner)
+			answer.RunOf(ctx).Inherit(inner)
+			ctx.TimeoutError("late")
+			after := before.After(true)
+			require.True(t, after.TimedOut())
+			require.Equal(t, tc.unfinished, after.Unfinished())
+			require.Equal(t, tc.maybeUnfinished, after.MaybeUnfinished())
+		})
+	}
+}

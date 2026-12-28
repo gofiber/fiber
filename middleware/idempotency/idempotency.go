@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/redact"
 
 	"github.com/gofiber/utils/v2"
@@ -21,8 +22,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
-	"github.com/gofiber/fiber/v3/internal/unsent"
-	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -353,7 +352,7 @@ func New(config ...Config) fiber.Handler {
 		defer func() {
 			held.remove(storageKey)
 			// A handler timeout.New gave up on may still find the list, so it must not go to another request.
-			if !holding && (!c.IsAbandoned() || c.RequestCtx().LastTimeoutErrorResponse() == nil) {
+			if !holding && !answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 				c.RequestCtx().SetUserValue(localsKeyHeld, nil)
 				heldKeysPool.Put(held)
 			}
@@ -383,21 +382,22 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
-		run := wiretarget.TimeoutRunOf(c.RequestCtx())
+		before := answer.Before(c.RequestCtx())
 		// Execute the request handler
 		if err := c.Next(); err != nil {
 			// If the request handler returned an error, return it and skip idempotency
 			return err
 		}
 
-		// Its response is unfinished, also when a middleware in between answered the error.
-		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+		// A handler timeout.New gave up on may still write the response, also when a middleware in between answered its
+		// error.
+		after := before.After(c.IsAbandoned())
+		if after.Unfinished() {
 			return nil
 		}
 
 		// A dropped or hijacked connection is sent nothing, so there is no answer to replay.
-		if unsent.Is(c.RequestCtx()) {
+		if after.Unsent() {
 			return nil
 		}
 

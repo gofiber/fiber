@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/logtemplate"
 )
 
@@ -160,7 +161,7 @@ func New(config ...Config) fiber.Handler {
 		chainErr := c.Next()
 
 		data.ChainErr = chainErr
-		data.timeoutResp = timeoutResponse(c)
+		data.answer = answer.Of(c.IsAbandoned(), c.RequestCtx())
 		// The error handler of the app serving this request: one logger may be registered in several apps.
 		if chainErr != nil {
 			if err := c.App().ErrorHandler(c, chainErr); err != nil {
@@ -178,7 +179,7 @@ func New(config ...Config) fiber.Handler {
 
 		// Logger instance & update some logger data fields
 		err := cfg.LoggerFunc(c, data, &cfg)
-		if err == nil && data.timeoutResp != nil {
+		if err == nil && data.answer.TimedOut() {
 			// The error handler answered nothing, and the error keeps the middleware before us off the handler's response.
 			return chainErr
 		}

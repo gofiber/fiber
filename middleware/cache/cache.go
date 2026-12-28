@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/redact"
 
 	"github.com/gofiber/utils/v2"
@@ -31,8 +32,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
-	"github.com/gofiber/fiber/v3/internal/unsent"
-	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -544,7 +543,7 @@ func New(config ...Config) fiber.Handler {
 			slot := purges.slot(c.Host(), c.Path()) // before the handler, which may rewrite the path
 			err := c.Next()
 			// An abandoned write may still complete, so its entries end, its status unread as it may still be written.
-			if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+			if answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 				endPath(slot)
 				return err
 			}
@@ -1206,12 +1205,12 @@ func New(config ...Config) fiber.Handler {
 		// it (RFC 9110 section 7.6.1) while the key and Vary hold it as sent.
 		if connectionWithholdsHeader(&c.Request().Header, canonical) {
 			releaseEntry()
-			run := wiretarget.TimeoutRunOf(c.RequestCtx())
+			before := answer.Before(c.RequestCtx())
 			if err := c.Next(); err != nil {
 				return err
 			}
-			// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-			if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+			// A handler timeout.New gave up on may still write the response.
+			if before.After(c.IsAbandoned()).Unfinished() {
 				return nil
 			}
 			// Set after the handler: proxy replaces the response headers with the upstream's.
@@ -1341,14 +1340,14 @@ func New(config ...Config) fiber.Handler {
 			upstream = storableFieldLines(&c.Response().Header)
 		}
 
-		run := wiretarget.TimeoutRunOf(c.RequestCtx())
+		before := answer.Before(c.RequestCtx())
 		// Continue stack, return err to Fiber if exist
 		if err := c.Next(); err != nil {
 			// A handler that returns the refusal (fiber.ErrUnauthorized) writes no status.
 			if scope.entry && errorRefusesCredential(err) {
 				dropRefused()
-				// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-				if !c.IsAbandoned() || c.RequestCtx().LastTimeoutErrorResponse() == nil {
+				// A handler timeout.New gave up on may still write the response.
+				if !answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 					c.Set(cfg.CacheHeader, cacheUnreachable)
 				}
 			}
@@ -1356,9 +1355,10 @@ func New(config ...Config) fiber.Handler {
 			return err
 		}
 
-		// Its response is unfinished, also when a middleware in between answered the error.
-		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+		// A handler timeout.New gave up on may still write the response, also when a middleware in between answered its
+		// error.
+		after := before.After(c.IsAbandoned())
+		if after.Unfinished() {
 			releaseEntry()
 			return nil
 		}
@@ -1383,7 +1383,7 @@ func New(config ...Config) fiber.Handler {
 		refused := foundAtLookup && refusesCredential(status)
 
 		// A dropped or hijacked connection is sent nothing: only a refusal on it is a verdict.
-		if !refused && unsent.Is(c.RequestCtx()) {
+		if !refused && after.Unsent() {
 			markUnreachable()
 			return nil
 		}
