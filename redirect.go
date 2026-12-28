@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -33,7 +34,7 @@ var (
 	}
 	oldInputPool = sync.Pool{
 		New: func() any {
-			return make(map[string]string)
+			return make(map[string][]string)
 		},
 	}
 )
@@ -169,16 +170,16 @@ func (r *Redirect) release() {
 	r.c = nil
 }
 
-func acquireOldInput() map[string]string {
-	oldInput, ok := oldInputPool.Get().(map[string]string)
+func acquireOldInput() map[string][]string {
+	oldInput, ok := oldInputPool.Get().(map[string][]string)
 	if !ok {
-		return make(map[string]string)
+		return make(map[string][]string)
 	}
 
 	return oldInput
 }
 
-func releaseOldInput(oldInput map[string]string) {
+func releaseOldInput(oldInput map[string][]string) {
 	if len(oldInput) > maxPoolableMapSize {
 		return
 	}
@@ -250,12 +251,18 @@ func (r *Redirect) WithInput() *Redirect {
 	}
 
 	// Add old input data
-	for k, v := range oldInput {
-		r.messages = append(r.messages, redirectionMsg{
-			key:        k,
-			value:      v,
-			isOldInput: true,
-		})
+	splitting := r.c.app.config.EnableSplittingOnParsers
+	for k, values := range oldInput {
+		if splitting && len(values) > 1 {
+			values = []string{strings.Join(values, ",")}
+		}
+		for _, v := range values {
+			r.messages = append(r.messages, redirectionMsg{
+				key:        k,
+				value:      v,
+				isOldInput: true,
+			})
+		}
 	}
 
 	return r
@@ -358,7 +365,7 @@ func (r *Redirect) OldInputs() []OldInputData {
 func (r *Redirect) OldInput(key string) OldInputData {
 	msgs := r.c.flashMessages
 
-	for _, msg := range msgs {
+	for _, msg := range slices.Backward(msgs) {
 		if msg.key == key && msg.isOldInput {
 			return OldInputData{
 				Key:   msg.key,

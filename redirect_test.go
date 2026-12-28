@@ -638,6 +638,55 @@ func Test_Redirect_WithInput_ReusesClearedMap(t *testing.T) {
 	require.NotContains(t, c.redirect.messages, redirectionMsg{key: "first", value: "1", isOldInput: true})
 }
 
+func Test_Redirect_WithInput_RepeatedField(t *testing.T) {
+	t.Parallel()
+	const pairs = "name=Doe,%20John&color=red&color=blue"
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	require.NoError(t, writer.WriteField("name", "Doe, John"))
+	require.NoError(t, writer.WriteField("color", "red"))
+	require.NoError(t, writer.WriteField("color", "blue"))
+	require.NoError(t, writer.Close())
+
+	name := OldInputData{Key: "name", Value: "Doe, John"}
+	repeated := []OldInputData{name, {Key: "color", Value: "red"}, {Key: "color", Value: "blue"}}
+	joined := []OldInputData{name, {Key: "color", Value: "red,blue"}}
+
+	for _, tc := range []struct {
+		name  string
+		ctype string
+		query string
+		body  string
+		color string
+		want  []OldInputData
+		split bool
+	}{
+		{name: "query", query: pairs, want: repeated, color: "blue"},
+		{name: "form", ctype: MIMEApplicationForm, body: pairs, want: repeated, color: "blue"},
+		{name: "multipart form", ctype: writer.FormDataContentType(), body: body.String(), want: repeated, color: "blue"},
+		{name: "query with splitting", query: pairs, want: joined, color: "red,blue", split: true},
+		{name: "form with splitting", ctype: MIMEApplicationForm, body: pairs, want: joined, color: "red,blue", split: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{EnableSplittingOnParsers: tc.split})
+			c := apptest.CtxAs[*DefaultCtx](t, app)
+			c.Request().Header.SetMethod(MethodPost)
+			c.Request().Header.SetContentType(tc.ctype)
+			c.Request().URI().SetQueryString(tc.query)
+			c.Request().SetBodyString(tc.body)
+
+			require.NoError(t, c.Redirect().WithInput().To("/form"))
+
+			next := apptest.CtxAs[*DefaultCtx](t, app)
+			next.Request().Header.Set(HeaderCookie, c.GetRespHeader(HeaderSetCookie))
+			next.Redirect().parseAndClearFlashMessages()
+			require.ElementsMatch(t, tc.want, next.Redirect().OldInputs())
+			require.Equal(t, tc.color, next.Redirect().OldInput("color").Value)
+		})
+	}
+}
+
 func Test_Redirect_parseAndClearFlashMessages(t *testing.T) {
 	t.Parallel()
 	app := New()
