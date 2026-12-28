@@ -181,7 +181,7 @@ func Receive(req *fasthttp.Request, limit int) error {
 		return fasthttp.ErrBodyTooLarge
 	}
 	if size < 0 {
-		return receiveChunked(req, stream, limit)
+		return receiveChunked(req, body, stream, limit)
 	}
 	for len(body) < size {
 		if len(body) == cap(body) {
@@ -200,16 +200,20 @@ func Receive(req *fasthttp.Request, limit int) error {
 	return nil
 }
 
-// receiveChunked is Receive for a chunked body, whose length nobody declares but each chunk its own.
-func receiveChunked(req *fasthttp.Request, stream io.Reader, limit int) error {
+// receiveChunked is Receive for a chunked body, whose length nobody declares but each chunk its own. body is the empty
+// buffer of req, which it reads into.
+func receiveChunked(req *fasthttp.Request, body []byte, stream io.Reader, limit int) error {
 	w := acquire(limit)
 	defer buffers.Put(w)
-	if err := w.fill(stream); err != nil {
+	pooled := w.b
+	w.b = body
+	err := w.fill(stream)
+	body, w.b = w.b, pooled
+	if err != nil {
 		return err
 	}
-	// A copy, since the server drops the buffer of a request that has a chunked body next, while this one is kept.
-	req.SetBody(w.b)
-	if len(w.b) == 0 {
+	req.SwapBody(body)
+	if len(body) == 0 {
 		req.Header.SetContentLength(0) // as the server does
 	}
 	return nil

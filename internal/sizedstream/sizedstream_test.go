@@ -261,6 +261,27 @@ func Test_Receive(t *testing.T) {
 	}
 }
 
+func Test_Receive_ChunkedKeepsBuffer(t *testing.T) {
+	t.Parallel()
+	const size = 100 << 10
+	wire := fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", size, strings.Repeat("x", size))
+	var req fasthttp.Request
+	req.KeepBodyBuffer = true // as on fasthttp's server
+	var before *byte
+	for i := range 3 {
+		req.Header.SetMethod(fasthttp.MethodPost)
+		req.Header.SetContentLength(-1)
+		require.NoError(t, req.ContinueReadBodyStream(bufio.NewReader(strings.NewReader(wire)), 1, false))
+		require.NoError(t, Receive(&req, size))
+		require.Len(t, req.Body(), size)
+		if i > 0 {
+			require.Same(t, before, &req.Body()[0], "the next request reads into the same buffer")
+		}
+		before = &req.Body()[0]
+		req.Reset()
+	}
+}
+
 func Test_ReadFrom_DeclaredLengthDoesNotGrowAFullBuffer(t *testing.T) {
 	t.Parallel()
 	errBroken := errors.New("broken")
