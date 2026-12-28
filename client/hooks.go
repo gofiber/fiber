@@ -688,8 +688,13 @@ func writeMultipartBody(mw *multipart.Writer, req *Request) error {
 }
 
 func addFormFile(mw *multipart.Writer, f *File, fileBuf *[]byte) error {
-	// Keep the original path for FileByPath and derive the name anew after SetPath.
-	path, name := filepath.Clean(f.path), f.name
+	// Once a send infers the name, keep opening the cleaned path even after SetName.
+	// Otherwise leave symlinks and .. for the OS to resolve.
+	path, name := f.path, f.name
+	f.cleanPath = f.cleanPath || name == ""
+	if f.cleanPath {
+		path = filepath.Clean(path)
+	}
 	if name == "" {
 		name = filepath.Base(path)
 	}
