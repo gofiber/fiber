@@ -206,6 +206,10 @@ func (r *Response) readBody() ([]byte, error) {
 	if !r.IsStreaming() {
 		return r.RawResponse.Body(), nil
 	}
+	// Setting the stream again would be a write, a race for goroutines that share the response.
+	if failed, ok := r.RawResponse.BodyStream().(failedBody); ok {
+		return nil, fmt.Errorf("failed to read response body: %w", failed.err)
+	}
 
 	var buf bytes.Buffer
 	if err := r.RawResponse.BodyWriteTo(&buf); err != nil {

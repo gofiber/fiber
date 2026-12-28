@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 
@@ -491,12 +492,13 @@ func Test_Response_Body(t *testing.T) {
 // returned as an error, also by a second read, and that its text is never taken for the body.
 func Test_Response_Body_StreamFails(t *testing.T) {
 	t.Parallel()
-	reads := map[string]func(resp *Response) error{
-		"json": func(resp *Response) error { return resp.JSON(new(any)) },
-		"xml":  func(resp *Response) error { return resp.XML(new(any)) },
-		"cbor": func(resp *Response) error { return resp.CBOR(new(any)) },
-		"save": func(resp *Response) error { return resp.Save(io.Discard) },
-		"body": func(resp *Response) error {
+	reads := map[string]func(t *testing.T, resp *Response) error{
+		"json": func(_ *testing.T, resp *Response) error { return resp.JSON(new(any)) },
+		"xml":  func(_ *testing.T, resp *Response) error { return resp.XML(new(any)) },
+		"cbor": func(_ *testing.T, resp *Response) error { return resp.CBOR(new(any)) },
+		"save": func(_ *testing.T, resp *Response) error { return resp.Save(io.Discard) },
+		"body": func(t *testing.T, resp *Response) error {
+			t.Helper()
 			require.Empty(t, resp.Body())
 			require.Empty(t, resp.String())
 			_, err := io.ReadAll(resp.BodyStream())
@@ -510,11 +512,33 @@ func Test_Response_Body_StreamFails(t *testing.T) {
 			resp.setClient(New().SetCBORUnmarshal(cbor.Unmarshal))
 			resp.RawResponse.SetBodyStream(io.MultiReader(strings.NewReader(`{"name":"jo`), iotest.ErrReader(io.ErrUnexpectedEOF)), -1)
 
-			require.ErrorIs(t, read(resp), io.ErrUnexpectedEOF)
+			require.ErrorIs(t, read(t, resp), io.ErrUnexpectedEOF)
 			require.Empty(t, resp.Body())
 			require.ErrorIs(t, resp.JSON(new(any)), io.ErrUnexpectedEOF)
 		})
 	}
+}
+
+// Test_Response_Body_StreamFails_Concurrent checks that goroutines may share a response
+// whose stream has failed, as they may share one that was read to its end.
+func Test_Response_Body_StreamFails_Concurrent(t *testing.T) {
+	t.Parallel()
+	resp := clientTestBResponse(t)
+	resp.setClient(New())
+	resp.RawResponse.SetBodyStream(iotest.ErrReader(io.ErrUnexpectedEOF), -1)
+	require.Empty(t, resp.Body())
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 20 {
+				if err := resp.JSON(new(any)); !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("JSON returned %v", err)
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func Test_Response_DecodeHelpers_ClientNilSafety(t *testing.T) {
