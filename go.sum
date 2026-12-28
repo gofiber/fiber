@@ -2,8 +2,8 @@ github.com/fxamacker/cbor/v2 v2.10.0 h1:HVF3T5vYwLqO81ebPirWEPNv2SMrUMD3HLnKgEr6
 github.com/fxamacker/cbor/v2 v2.10.0/go.mod h1:uSwlToFuT9BZAKRxxVm3qQC8DR4tlWl7D6pf20iRYH4=
 github.com/gofiber/schema v1.11.4 h1:F1a+gCtrIFCKzLPG17fB9Dk8a8Vag5Ub3DSK6Afauf4=
 github.com/gofiber/schema v1.11.4/go.mod h1:ASG2TF6FMXQpbB295Zs79Tk8AVuMVq86OxRjJ14PKss=
-github.com/gofiber/utils/v2 v2.6.8-0.20261228135606-5123077e074c h1:ClOUnX4bKZ4MFndUEDq+U9vW1TMXU77LENahw0YiNAM=
-github.com/gofiber/utils/v2 v2.6.8-0.20261228135606-5123077e074c/go.mod h1:wKmcShCOXz6llY7bzCEFV1D07Zs0pGF4AHdMxJD9hqU=
+github.com/gofiber/utils/v2 v2.7.0 h1:1wvZLDFWL3jtfLPiSqn0n2ALfGDmLB0P9r2CTHSYhtM=
+github.com/gofiber/utils/v2 v2.7.0/go.mod h1:wKmcShCOXz6llY7bzCEFV1D07Zs0pGF4AHdMxJD9hqU=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
 github.com/klauspost/compress v1.21.0 h1:sGk6j2IOVftytfzKQhHFlCqk29knNsn5S4tp4k0vNGw=
