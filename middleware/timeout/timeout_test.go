@@ -1011,6 +1011,19 @@ func Test_Timeout_NestedInnerFirst(t *testing.T) {
 	releaseAndAwaitReclaim(t, c, release, "ctx was not reclaimed after both goroutines finished")
 }
 
+// Test_Timeout_OtherRequestsDoNotAllocate pins that a timeout.New costs the requests that do not run behind it no
+// allocation. It is sequential, as testing.AllocsPerRun panics in a parallel test.
+func Test_Timeout_OtherRequestsDoNotAllocate(t *testing.T) {
+	New(func(fiber.Ctx) error { return nil })
+	app := fiber.New()
+	app.Get("/", func(fiber.Ctx) error { return nil })
+	handler := app.Handler()
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Request.Header.SetMethod(fiber.MethodGet)
+	fctx.Request.SetRequestURI("/")
+	require.Zero(t, apptest.FewestAllocs(200, 1, func() { handler(fctx) }))
+}
+
 // An app that a handler given up on by an inner timeout has called goes on as if nothing happened: it is not in front of
 // that timeout, and under -race, asking for the answer is a race with it.
 func Test_Timeout_NestedInnerFirst_CalledApp(t *testing.T) {
