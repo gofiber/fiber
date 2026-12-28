@@ -1555,7 +1555,7 @@ func Test_Timeout_CopyCtx(t *testing.T) {
 // readCounter is a watcher that counts the reads by name. It looks for the endpoint of a request, as openapi.Learn does.
 type readCounter struct{ atomic.Int64 }
 
-func (*readCounter) Bind(fiber.Ctx, int, fiber.BindData)             {}
+func (*readCounter) Bind(fiber.Ctx, int, requestwatch.Bind)          {}
 func (r *readCounter) Read(c fiber.Ctx, _ requestwatch.Read)         { c.Endpoint(); r.Add(1) }
 func (*readCounter) Encode(c fiber.Ctx, _ any, _ *requestwatch.Note) { c.Endpoint() }
 func (*readCounter) Respond(c fiber.Ctx, _ *requestwatch.Note)       { c.Endpoint() }
@@ -1567,7 +1567,7 @@ func Test_Timeout_WatchedWhileTheHandlerRunsOn(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	var reads readCounter
-	requestwatch.Attach[fiber.Ctx, fiber.BindData](app, &reads)
+	requestwatch.Attach[fiber.Ctx](app, &reads)
 	running := make(chan struct{})
 	readLate := func(c fiber.Ctx) {
 		for range 20 {
@@ -1607,7 +1607,7 @@ func Test_Timeout_WatchedWhileRoutingGoesOn(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			app, done := fiber.New(), make(chan struct{})
-			requestwatch.Attach[fiber.Ctx, fiber.BindData](app, &readCounter{})
+			requestwatch.Attach[fiber.Ctx](app, &readCounter{})
 			app.Use("/slow", func(c fiber.Ctx) error {
 				if c.Next() != nil {
 					return routeOn(c)

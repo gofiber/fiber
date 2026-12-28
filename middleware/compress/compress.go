@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/bodyhold"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
@@ -133,14 +134,14 @@ func New(config ...Config) fiber.Handler {
 			precondition.SendForHead(c.RequestCtx())
 		}
 
-		run := wiretarget.TimeoutRunOf(c.RequestCtx())
+		before := answer.Before(c.RequestCtx())
 		// Continue stack
 		if err := c.Next(); err != nil {
 			return err
 		}
 
-		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if run.GaveUp(c.IsAbandoned(), c.RequestCtx()) {
+		// A handler timeout.New gave up on may still write the response.
+		if before.After(c.IsAbandoned()).Unfinished() {
 			return nil
 		}
 
@@ -166,7 +167,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		holdsValue := requestwatch.HoldsValue(c)
-		compressWith(c, run, compressor, encoding)
+		compressWith(c, before, compressor, encoding)
 		if holdsValue {
 			requestwatch.Recoded(c)
 		}
@@ -305,7 +306,7 @@ func appendAcceptEncoding(dst []headerLine, h *fasthttp.RequestHeader) []headerL
 // compressWith runs fasthttp's compressor for the negotiated encoding, handing
 // it the bare token in place of the client's Accept-Encoding, and restores the
 // handler's Vary afterwards.
-func compressWith(c fiber.Ctx, run *wiretarget.TimeoutRun, compressor fasthttp.RequestHandler, encoding string) {
+func compressWith(c fiber.Ctx, before answer.Pending, compressor fasthttp.RequestHandler, encoding string) {
 	// The compressor merges Accept-Encoding into the first Vary line byte for
 	// byte; the handler's lines go back as one list.
 	respHeader := &c.Response().Header
@@ -319,7 +320,7 @@ func compressWith(c fiber.Ctx, run *wiretarget.TimeoutRun, compressor fasthttp.R
 	for _, line := range saved {
 		header.Set(line.name, encoding)
 	}
-	compressBody(c, run, compressor, encoding)
+	compressBody(c, before, compressor, encoding)
 
 	for i, line := range saved {
 		if slices.ContainsFunc(saved[:i], func(l headerLine) bool { return l.name == line.name }) {
@@ -359,7 +360,7 @@ func encodesBuffer(resp *fasthttp.Response) bool {
 // Once the request has timed out, the compressor does nothing, as the handler may still run. If the handler is done,
 // the body is encoded on a fresh RequestCtx instead, for a middleware in front to store. A stream is left as it is: an
 // encoded one has no length, so it would not be stored.
-func compressBody(c fiber.Ctx, run *wiretarget.TimeoutRun, compressor fasthttp.RequestHandler, encoding string) {
+func compressBody(c fiber.Ctx, before answer.Pending, compressor fasthttp.RequestHandler, encoding string) {
 	ctx := c.RequestCtx()
 	resp := &ctx.Response
 	encodes := encodesBuffer(resp)
@@ -368,7 +369,7 @@ func compressBody(c fiber.Ctx, run *wiretarget.TimeoutRun, compressor fasthttp.R
 		old = moveBody(resp)
 	}
 	compressor(ctx)
-	if encodes && len(resp.Header.ContentEncoding()) == 0 && finishedLate(c, run) {
+	if encodes && len(resp.Header.ContentEncoding()) == 0 && finishedLate(c, before) {
 		fresh := new(fasthttp.RequestCtx)
 		fresh.Request.Header.Set(fiber.HeaderAcceptEncoding, encoding)
 		fresh.Response.SetBodyRaw(resp.Body())
@@ -385,14 +386,14 @@ func compressBody(c fiber.Ctx, run *wiretarget.TimeoutRun, compressor fasthttp.R
 
 // finishedLate reports whether the request has timed out but its response is finished: a timeout.New in front answered,
 // and no handler behind the middleware was given up on, or may have been.
-func finishedLate(c fiber.Ctx, run *wiretarget.TimeoutRun) bool {
+func finishedLate(c fiber.Ctx, before answer.Pending) bool {
 	ctx := c.RequestCtx()
-	if run.MayRun(c.IsAbandoned(), ctx) {
+	if before.After(c.IsAbandoned()).MaybeUnfinished() {
 		return false
 	}
 	// Not UserValue, which reads without a lock.
-	answer, ok := ctx.Value(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
-	return ok && answer.Sent() && !answer.Foreign(ctx)
+	inFront, ok := ctx.Value(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
+	return ok && inFront.Sent() && !inFront.Foreign(ctx)
 }
 
 // moveBody gives resp a spare buffer with a copy of its body, and returns the one the body was in. A body set with

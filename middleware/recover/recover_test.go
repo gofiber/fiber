@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
 )
@@ -85,4 +86,9 @@ func Test_Recover_DefaultStackTraceHandlerOutput(t *testing.T) {
 	// gotestsum reads a leading "panic: " as a crashed run and then skips
 	// --rerun-fails for every package, so the recovered panic must not use it.
 	require.False(t, strings.HasPrefix(string(out), "panic: "), "output must not look like a fatal panic")
+}
+
+func Test_Recover_TimedOutResponse(t *testing.T) {
+	t.Parallel()
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New() }})
 }
