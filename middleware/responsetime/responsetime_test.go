@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
-	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 )
 
@@ -128,22 +128,7 @@ func TestResponseTimeFormatsOnTheStack(t *testing.T) {
 	}
 }
 
-func TestResponseTimeLeavesTimedOutResponse(t *testing.T) {
+func TestResponseTimeTimedOutResponse(t *testing.T) {
 	t.Parallel()
-	app := fiber.New()
-	app.Use(New())
-	ctxCh := make(chan fiber.Ctx, 1)
-	release := make(chan struct{})
-	defer close(release)
-	app.Get("/", timeout.New(func(c fiber.Ctx) error {
-		<-c.Context().Done()
-		ctxCh <- c
-		<-release
-		c.Set("X-Late", "1")
-		return nil
-	}, timeout.Config{Timeout: 10 * time.Millisecond}))
-
-	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
-	c := <-ctxCh
-	require.Empty(t, c.GetRespHeader(fiber.HeaderXResponseTime), "the timed-out handler still owns the response")
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New() }})
 }

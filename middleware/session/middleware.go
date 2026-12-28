@@ -11,6 +11,7 @@ import (
 	"weak"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
@@ -217,8 +218,7 @@ func (m *Middleware) serve(c fiber.Ctx, cfg *Config) error {
 
 	// A handler timeout.New gave up on may still use m: neither save nor pool it or its session,
 	// but detach both from the request, whose context is reused once such handlers are done.
-	// IsAbandoned goes first: its atomic load orders the read after the timeout middleware's write.
-	if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+	if answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 		m.detachSoon(nil)
 		finished = true
 		return stackErr
