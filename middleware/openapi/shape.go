@@ -64,8 +64,9 @@ type shapeKey struct {
 
 type shapeField struct {
 	shape     *valueShape
-	path      []int // its index path, because it can be a field of an embedded struct
-	omitEmpty bool  // the options of its tag
+	path      []int   // its index path, because it can be a field of an embedded struct
+	parents   [][]int // the embedded structs around it that are left out with it if they are zero
+	omitEmpty bool    // the options of its tag
 	omitZero  bool
 }
 
@@ -79,6 +80,16 @@ func (f *shapeField) omitted(v reflect.Value) bool {
 	default:
 		return f.omitZero && v.IsZero() // a struct is never empty
 	}
+}
+
+// parentOmitted reports whether the encoder leaves the field out of struct v with an embedded one around it.
+func (f *shapeField) parentOmitted(v reflect.Value) bool {
+	for _, path := range f.parents {
+		if parent, ok := fieldAt(v, path); !ok || parent.IsZero() {
+			return true
+		}
+	}
+	return false
 }
 
 // observer adds encoded values to shapes.
@@ -160,7 +171,7 @@ func (o observer) atStruct(shape *valueShape, v reflect.Value, depth int) *value
 	for i := range form.fields {
 		field := form.fields[i]
 		value, ok := fieldAt(v, field.path)
-		if !ok || field.omitted(value) {
+		if !ok || field.omitted(value) || field.parentOmitted(v) {
 			continue
 		}
 		seen := o.at(field.shape, value, depth+1)
@@ -671,7 +682,15 @@ func untypedFields(t reflect.Type, tag string) []shapeField {
 		if !untyped(field.Type) || pathHas(t, written.path, hiddenField) || asksIsZero {
 			continue
 		}
-		fields = append(fields, shapeField{path: written.path, omitEmpty: info.omitEmpty, omitZero: info.omitZero})
+		shown := shapeField{path: written.path, omitEmpty: info.omitEmpty, omitZero: info.omitZero}
+		if tag == tagMsgPack {
+			for depth := 1; depth < len(written.path); depth++ {
+				if parent := t.FieldByIndex(written.path[:depth]); parseJSONTag(&parent, tag).omitEmpty {
+					shown.parents = append(shown.parents, written.path[:depth])
+				}
+			}
+		}
+		fields = append(fields, shown)
 	}
 	for _, format := range formats[1:] {
 		others := writtenFields(t, format)

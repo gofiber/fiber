@@ -821,6 +821,9 @@ func parseJSONTag(field *reflect.StructField, key string) jsonTagInfo {
 		return jsonTagInfo{} // encoding/xml flattens an embedded struct whatever its tag says
 	}
 	name, opts, _ := utils.CutByte(tag, ',')
+	if key == tagMsgPack && name == "-" {
+		return jsonTagInfo{skip: true} // whatever follows it, unlike encoding/json, for which "-," is a name
+	}
 	// Unusual names are resolved against the running encoding/json.
 	if key == tagJSON && name != "" && !isPlainJSONTagName(name) {
 		name = effectiveJSONTagName(name)

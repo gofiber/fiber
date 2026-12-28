@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -14,10 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/utils/v2"
 	"github.com/shamaton/msgpack/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -287,24 +290,57 @@ func Test_observe_OmittedFields(t *testing.T) {
 	}
 }
 
-// Test_observe_OmittedFields_MsgPack pins that omitempty leaves out only a zero value there, and omitzero nothing.
-func Test_observe_OmittedFields_MsgPack(t *testing.T) {
+// Test_observe_FieldsTheEncoderWrites compares with each encoder, for every option of a tag, on the field and on an
+// embedded struct around it: a field is learned from if it is sent, and only then.
+func Test_observe_FieldsTheEncoderWrites(t *testing.T) {
 	t.Parallel()
-	type omitting struct {
-		Zero  any         `msgpack:"zero,omitzero"`
-		Any   any         `msgpack:"any,omitempty"`
-		Unset *shapeUnset `msgpack:"unset,omitzero"`
-		Nil   fiber.Map   `msgpack:"nil,omitempty"`
-		Map   fiber.Map   `msgpack:"map,omitempty"`
-		Page  shapePage   `msgpack:"page,omitempty"`
+	values := []any{
+		struct{ V any }{},
+		struct{ V any }{V: 1},
+		struct{ V fiber.Map }{},
+		struct{ V fiber.Map }{V: fiber.Map{}},
+		struct{ V fiber.Map }{V: fiber.Map{"a": 1}},
+		struct{ V []any }{},
+		struct{ V []any }{V: []any{}},
+		struct{ V []any }{V: []any{1}},
+		struct{ V shapePage }{},
+		struct{ V shapePage }{V: shapePage{Items: 1}},
+		struct{ V *shapePage }{},
+		struct{ V *shapePage }{V: &shapePage{}},
 	}
-	value := omitting{Map: fiber.Map{}, Unset: &shapeUnset{Data: 1}}
-	body, err := msgpack.MarshalAsMap(value)
-	require.NoError(t, err)
-	var sent map[string]any
-	require.NoError(t, msgpack.Unmarshal(body, &sent))
-	require.ElementsMatch(t, []string{"zero", "unset", "map"}, slices.Collect(maps.Keys(sent)))
-	require.Equal(t, "omitting(Zero: null, Any: ?, Unset: shapeUnset(Data: int), Nil: ?, Map: {}, Page: ?)", sketch(observe(nil, value, tagMsgPack)))
+	options := []string{"", "-", "-,", "-,omitempty", "x", "x,omitempty", "x,omitzero", ",omitempty", ",omitzero", "x,omitempty,omitzero"}
+	for tag, marshal := range map[string]func(any) ([]byte, error){tagJSON: json.Marshal, tagCBOR: cbor.Marshal, tagMsgPack: msgpack.MarshalAsMap} {
+		t.Run(tag, func(t *testing.T) {
+			t.Parallel()
+			field := func(name, option string, typ reflect.Type, embedded bool) reflect.StructField {
+				return reflect.StructField{Name: name, Type: typ, Anonymous: embedded, Tag: reflect.StructTag(fmt.Sprintf("%s:%q", tag, option))}
+			}
+			check := func(v reflect.Value, name string) {
+				body, err := marshal(v.Interface())
+				require.NoError(t, err, name)
+				nothing, err := marshal(struct{}{})
+				require.NoError(t, err)
+				shown := false
+				for _, form := range observe(nil, v.Interface(), tag).forms {
+					shown = shown || slices.ContainsFunc(form.fields, func(f shapeField) bool { return f.shape != nil })
+				}
+				assert.Equal(t, !bytes.Equal(body, nothing), shown, name)
+			}
+			for _, value := range values {
+				held := reflect.ValueOf(value).Field(0)
+				for _, option := range options {
+					inner := reflect.New(reflect.StructOf([]reflect.StructField{field("V", option, held.Type(), false)})).Elem()
+					inner.Field(0).Set(held)
+					check(inner, fmt.Sprintf("%#v tagged %q", held, option))
+					for _, around := range []string{"", ",omitempty", ",omitzero"} {
+						outer := reflect.New(reflect.StructOf([]reflect.StructField{field("Embedded", around, inner.Type(), true)})).Elem()
+						outer.Field(0).Set(inner)
+						check(outer, fmt.Sprintf("%#v tagged %q, embedded with %q", held, option, around))
+					}
+				}
+			}
+		})
+	}
 }
 
 // numberedMap has n keys that look like field names.
