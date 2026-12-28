@@ -267,21 +267,18 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 // (fasthttp.TimeoutHandler) and so still runs on the request, as timeout.New does, and returns its status.
 func abandonTimedOut(c Ctx) error {
 	// In this order, as in wiretarget.restoreNative: a timeout.New in front answers for the request itself.
-	if c.IsAbandoned() {
-		// A timeout response that is not the one of timeout.New is the handler's, which then still runs.
-		answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
-		if ok && c.RequestCtx().LastTimeoutErrorResponse() != answer.Response {
+	abandoned := c.IsAbandoned()
+	answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
+	if ok && (abandoned || !answer.Mu.TryLock()) {
+		if answer.Foreign(c.RequestCtx()) {
 			wiretarget.TimeoutRunOf(c.RequestCtx()).GiveUp()
 		}
 		return nil
 	}
-	if answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer); ok {
-		if !answer.Mu.TryLock() {
-			// It is answering now, so the handler's response cannot be told from its own: the handler may still run.
-			wiretarget.TimeoutRunOf(c.RequestCtx()).GiveUp()
-			return nil
-		}
+	if ok {
 		defer answer.Mu.Unlock()
+	} else if abandoned {
+		return nil
 	}
 	resp := c.RequestCtx().LastTimeoutErrorResponse()
 	if resp == nil {

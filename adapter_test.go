@@ -1290,7 +1290,8 @@ func Test_abandonTimedOut(t *testing.T) {
 		{name: "neither gave up"},
 		{name: "handler done behind an answered timeout", answered: true},
 		{name: "handler given up behind an answered timeout", answered: true, gaveUp: true, want: true},
-		{name: "timeout answering now", locked: true, want: true},
+		{name: "handler done while the timeout answers", locked: true},
+		{name: "handler given up while the timeout answers", locked: true, gaveUp: true, want: true},
 		{name: "only the handler given up", gaveUp: true, want: true, wantErr: NewError(StatusRequestTimeout)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1300,8 +1301,7 @@ func Test_abandonTimedOut(t *testing.T) {
 			c.Locals(wiretarget.TimeoutAnswerKey, answer)
 			c.Locals(wiretarget.TimeoutRunKey, run)
 			if tc.answered {
-				c.RequestCtx().TimeoutErrorWithCode("timeout", StatusServiceUnavailable)
-				answer.Response = c.RequestCtx().LastTimeoutErrorResponse()
+				answer.Set(c.RequestCtx(), &fasthttp.Response{})
 				c.Abandon()
 			}
 			if tc.locked {

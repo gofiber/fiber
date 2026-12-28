@@ -2369,6 +2369,41 @@ func Test_Idempotency_FastHTTPTimeoutBehindTimeoutIsNotStored(t *testing.T) {
 	post("done", fiber.StatusOK)
 }
 
+// A fasthttp handler that is done while the timeout in front still answers has its response stored: the retry does not
+// run it again.
+func Test_Idempotency_FastHTTPHandlerDoneWhileTimeoutAnswers(t *testing.T) {
+	t.Parallel()
+	answering, returned := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	inner := New()
+	app := fiber.New()
+	app.Post("/", timeout.New(func(c fiber.Ctx) error {
+		if calls.Load() == 0 {
+			defer close(returned)
+		}
+		return inner(c)
+	}, timeout.Config{
+		Timeout: 10 * time.Millisecond,
+		Next:    func(fiber.Ctx) bool { return calls.Load() > 0 },
+		OnTimeout: func(c fiber.Ctx) error {
+			close(answering)
+			<-returned
+			return c.SendStatus(fiber.StatusServiceUnavailable)
+		},
+	}), fasthttp.RequestHandler(func(fctx *fasthttp.RequestCtx) {
+		calls.Add(1)
+		<-answering
+		fctx.SetBodyString("done")
+	}))
+
+	req := func() *http.Request {
+		return apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+	}
+	apptest.Expect(t, app, req(), fiber.StatusServiceUnavailable)
+	apptest.ExpectBody(t, app, req(), fiber.StatusOK, "done")
+	require.Equal(t, int32(1), calls.Load())
+}
+
 // With timeout in front, as the docs advise, c.Next returns once the timed-out handler is done: its response is stored,
 // and the retry does not run the handler again.
 func Test_Idempotency_BehindTimeoutStoresTheResponse(t *testing.T) {
