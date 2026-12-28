@@ -96,6 +96,20 @@ func (d *disk) Stat(name string) (fs.FileInfo, error) {
 	return info, errors.Join(err, root.Close())
 }
 
+// ReadDir implements fs.ReadDirFS, since an fs.FS may list a directory itself and not through the directory it opens.
+func (d *disk) ReadDir(name string) ([]fs.DirEntry, error) {
+	if d.fsys != nil {
+		return fs.ReadDir(d.fsys, cmp.Or(name, ".")) //nolint:wrapcheck // as above
+	}
+	return fs.ReadDir(opener(d.open), name) //nolint:wrapcheck // as above
+}
+
+// opener is the fs.FS of a function that opens its files.
+type opener func(name string) (fs.File, error)
+
+// Open implements fs.FS.
+func (o opener) Open(name string) (fs.File, error) { return o(name) }
+
 // openServed opens the file that the file server sends for the path of a request, which is the index of a directory
 // if it names one. It returns an error if there is none, as for a directory that the server lists.
 func (d *disk) openServed(request string) (fs.File, fs.FileInfo, error) {

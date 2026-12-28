@@ -552,6 +552,26 @@ func Test_Handler_Listing(t *testing.T) {
 	}
 }
 
+// listFS is an fs.FS that lists a directory itself, and not through the directory once it is open.
+type listFS struct{ fs.FS }
+
+func (f listFS) Open(name string) (fs.File, error) {
+	file, err := f.FS.Open(name)
+	return struct{ fs.File }{file}, err //nolint:wrapcheck // the error an fs.FS returns
+}
+
+func (f listFS) ReadDir(name string) ([]fs.DirEntry, error) { return fs.ReadDir(f.FS, name) } //nolint:wrapcheck // as above
+
+func Test_Handler_Listing_ReadDirFS(t *testing.T) {
+	t.Parallel()
+	files := &fasthttp.FS{
+		FS: listFS{fstest.MapFS{"docs/page.html": {Data: []byte(testPage)}}}, Compress: true, GenerateIndexPages: true,
+	}
+	resp := serve(newHandler(files, newCopies(maxKept)), fasthttp.MethodGet, "/docs/", testEncoding, "gzip")
+	require.Equal(t, "gzip", string(resp.Header.ContentEncoding()))
+	require.Contains(t, decoded(t, resp), ">page.html</a>")
+}
+
 // countingReader counts how often it is read.
 type countingReader struct {
 	io.ReaderAt
