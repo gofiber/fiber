@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,6 +131,24 @@ func Test_WatchedWriter_FlushMeetsPanic(t *testing.T) {
 		require.Nil(t, w.onRead)
 		require.Equal(t, "a", string(resp.Peek("X-Front")))
 	}
+}
+
+// Test_WatchedWriter_FlushWaitsForTheAnswer pins that the first flush does not return before it is known that the
+// response has no body: what the handler writes next would be dropped without an error.
+func Test_WatchedWriter_FlushWaitsForTheAnswer(t *testing.T) {
+	t.Parallel()
+	hc, _ := steppedContext(&steppedWriter{ResponseWriter: httptest.NewRecorder(), flush: func() {}})
+	hc.writer.answered.Add(1)
+	wrote := make(chan error, 1)
+	go func() {
+		assert.NoError(t, hc.writer.FlushError())
+		_, err := hc.writer.Write([]byte("k"))
+		wrote <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	hc.writer.bodiless.Store(true)
+	hc.writer.answered.Done()
+	require.ErrorIs(t, apptest.Recv(t, wrote, 10*time.Second, "the flush did not return"), http.ErrBodyNotAllowed)
 }
 
 // Test_CarriedHeader_Owned pins that what the handler was given is its own: Add does not write into the next field, and

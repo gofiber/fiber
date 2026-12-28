@@ -176,7 +176,13 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			hd = acquire()
 			first(ctx, hd)
 		}
+		if offered {
+			hc.writer.answered.Add(1)
+		}
 		defer func() {
+			if offered {
+				defer hc.writer.answered.Done()
+			}
 			if ctx.Hijacked() && ctx.HijackNoResponse() {
 				// fasthttpadaptor took the hold off the RequestCtx with the connection, or ended the exchange without a
 				// response. Put it back before the server can reset the request, so that the reset waits for the
@@ -191,7 +197,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				return
 			}
 			if offered && ctx.Response.IsBodyStream() && sendsNoBody(ctx) {
-				hc.writer.bodiless.Store(true) // first: the handler may write as soon as its context ends
+				hc.writer.bodiless.Store(true)
 				hc.end()
 			}
 			// A streamed response leaves the handler running: the hold stays until fasthttp closes it. Otherwise the
@@ -225,11 +231,12 @@ func sendsNoBody(ctx *fasthttp.RequestCtx) bool {
 // connection over through its Hijack, whether it asserts http.Hijacker or asks http.ResponseController.
 type watchedWriter struct {
 	http.ResponseWriter
-	hold     *hold         // the hold of the request, nil when there is none
-	carried  carriedHeader // the header the Fiber handlers in front left on the response
-	hijacked atomic.Bool   // the handler took the connection over
-	ended    atomic.Bool   // the handler returned or panicked: the response is no longer its to flush
-	bodiless atomic.Bool   // the response was flushed and has no body: nothing the handler still writes is sent
+	hold     *hold          // the hold of the request, nil when there is none
+	carried  carriedHeader  // the header the Fiber handlers in front left on the response
+	answered sync.WaitGroup // done once the adaptor returned and bodiless is set if it has to be
+	hijacked atomic.Bool    // the handler took the connection over
+	ended    atomic.Bool    // the handler returned or panicked: the response is no longer its to flush
+	bodiless atomic.Bool    // the response was flushed and has no body: nothing the handler still writes is sent
 }
 
 // tookOver reports whether the handler took the connection over, which is when fasthttpadaptor reads the RequestCtx
@@ -290,7 +297,9 @@ func (w *watchedWriter) FlushError() error {
 	if !ok {
 		return http.ErrNotSupported
 	}
-	w.carried.settle(w.ResponseWriter.Header(), flusher)
+	if w.carried.settle(w.ResponseWriter.Header(), flusher) {
+		w.answered.Wait() // so that the handler does not write ahead of bodiless; the adaptor returns on this flush
+	}
 	if w.ended.Load() {
 		return nil
 	}
