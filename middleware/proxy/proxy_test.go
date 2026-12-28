@@ -715,6 +715,24 @@ func Test_Proxy_ConnectionCannotRemoveForwardingHeaders(t *testing.T) {
 	}
 }
 
+// Test_Proxy_ConnectionCannotRemoveEarlyData checks that Early-Data reaches the upstream although the client lists it in
+// Connection: an intermediary MUST NOT remove it, and it MUST NOT be listed there (RFC 8470 Section 5.1).
+func Test_Proxy_ConnectionCannotRemoveEarlyData(t *testing.T) {
+	t.Parallel()
+	for _, tc := range trailerHandlers() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			addr, seen := proxyTestFieldLinesUpstream(t, "OK", fiber.HeaderEarlyData)
+			app := fiber.New()
+			app.Use(tc.build(addr))
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHost("example.com"),
+				apptest.WithHeader(fiber.HeaderEarlyData, "1"), apptest.WithHeader(fiber.HeaderConnection, "early-data"))
+			apptest.Expect(t, app, req, fiber.StatusOK)
+			require.Equal(t, []string{"Early-Data=1"}, <-seen)
+		})
+	}
+}
+
 // Test_Proxy_ConnectionListLimit checks that a request listing more names in
 // Connection than the proxy removes one by one is refused, not forwarded.
 func Test_Proxy_ConnectionListLimit(t *testing.T) {

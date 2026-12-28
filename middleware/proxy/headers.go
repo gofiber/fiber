@@ -85,8 +85,9 @@ func stripHopByHopRequestHeaders(req *fasthttp.Request, normalized bool, except 
 		if budget < 0 {
 			return false
 		}
-		// Nor is Host, which the request cannot be sent without.
-		if isForwardingHeader(name) || utils.EqualFold(name, fiber.HeaderHost) {
+		// Nor is Host, which the request cannot be sent without, or Early-Data, which an intermediary MUST NOT remove
+		// and MUST NOT be listed here (RFC 8470 Section 5.1).
+		if isForwardingHeader(name) || utils.EqualFold(name, fiber.HeaderHost) || utils.EqualFold(name, fiber.HeaderEarlyData) {
 			continue
 		}
 		if budget = fieldname.DelWithin(&req.Header, name, normalized, budget); budget < 0 {
