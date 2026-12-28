@@ -209,6 +209,58 @@ func Test_ReadRequest_ReplacedBodyKeepsItsBuffer(t *testing.T) {
 	}
 }
 
+// Receive reads a body that fasthttp's server streams as the server reads one by itself, whatever it has read ahead.
+func Test_Receive(t *testing.T) {
+	t.Parallel()
+	const limit = 100 << 10
+	body := func(size int) string { return strings.Repeat("0123456789", size/10+1)[:size] }
+	chunks := func(sizes ...int) string {
+		var wire strings.Builder
+		for _, size := range append(sizes, 0) {
+			fmt.Fprintf(&wire, "%x\r\n%s\r\n", size, body(size))
+		}
+		return wire.String()
+	}
+	for _, tc := range []struct {
+		wantErr error
+		name    string
+		wire    string
+		want    string
+		size    int // the declared length, -1 for a chunked body
+		length  int // what the header says in the end
+	}{
+		{name: "empty"},
+		{name: "one byte", size: 1, wire: "x", want: "x", length: 1},
+		{name: "short", size: 200, wire: body(200), want: body(200), length: 200},
+		{name: "long", size: limit, wire: body(limit), want: body(limit), length: limit},
+		{name: "over the limit", size: limit + 1, wire: body(limit + 1), length: limit + 1, wantErr: fasthttp.ErrBodyTooLarge},
+		{name: "cut short", size: 9000, wire: body(8999), length: 9000, wantErr: io.ErrUnexpectedEOF},
+		{name: "chunked", size: -1, wire: chunks(5, 4096), want: body(5) + body(4096), length: -1},
+		{name: "chunked, empty", size: -1, wire: chunks()},
+		{name: "chunked, at the limit", size: -1, wire: chunks(limit), want: body(limit), length: -1},
+		{name: "chunked, over the limit", size: -1, wire: chunks(limit, 1), length: -1, wantErr: fasthttp.ErrBodyTooLarge},
+		{name: "chunked, cut short", size: -1, wire: chunks(5)[:7], length: -1, wantErr: io.ErrUnexpectedEOF},
+	} {
+		for _, ahead := range []int{1, limit} { // how much of the body the server may read ahead, at most 8 KiB
+			t.Run(fmt.Sprintf("%s, ahead %d", tc.name, ahead), func(t *testing.T) {
+				t.Parallel()
+				var req fasthttp.Request
+				req.KeepBodyBuffer = true // as on fasthttp's server
+				for range 3 {             // the later ones find the buffer of the one before
+					req.Header.SetMethod(fasthttp.MethodPost)
+					req.Header.SetContentLength(tc.size)
+					require.NoError(t, req.ContinueReadBodyStream(bufio.NewReader(strings.NewReader(tc.wire)), ahead, false))
+					require.ErrorIs(t, Receive(&req, limit), tc.wantErr)
+					require.False(t, req.IsBodyStream())
+					require.Equal(t, tc.want, string(req.Body()))
+					require.Equal(t, tc.length, req.Header.ContentLength())
+					req.Reset()
+				}
+			})
+		}
+	}
+}
+
 func Test_ReadFrom_DeclaredLengthDoesNotGrowAFullBuffer(t *testing.T) {
 	t.Parallel()
 	errBroken := errors.New("broken")

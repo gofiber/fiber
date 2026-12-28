@@ -124,20 +124,8 @@ func Read(resp *fasthttp.Response, n int) bool {
 func ReadRequest(req *fasthttp.Request, limit int) error {
 	w := acquire(limit)
 	w.size = req.Header.ContentLength()
-	var err error
-	if w.size < 0 && cap(w.b) == 0 {
-		// No length to grow toward and no buffer in hand: io.ReadAll's exactly sized copy costs about twice the
-		// body, where doubling from nothing costs up to four times.
-		w.b, err = readAll(req.BodyStream(), limit)
-	} else {
-		_, err = w.ReadFrom(req.BodyStream())
-	}
-	if err != nil {
-		w.b = nil // it can hold limit bytes; as in Read, fasthttp's calibrated pool decides which sizes stay
+	if err := w.fill(req.BodyStream()); err != nil {
 		buffers.Put(w)
-		if errors.Is(err, errTooLong) {
-			return fasthttp.ErrBodyTooLarge
-		}
 		return err
 	}
 	// SwapBody keeps a multipart form already parsed off this stream; SetBodyRaw drops it.
@@ -152,6 +140,74 @@ func ReadRequest(req *fasthttp.Request, limit int) error {
 		return nil
 	}
 	buffers.Put(w)
+	return nil
+}
+
+// fill reads stream to its end, failing with fasthttp.ErrBodyTooLarge past the limit or with the stream's own error. A
+// failed read keeps no bytes: they can be as many as the limit, and as in Read, fasthttp's calibrated pool decides which
+// sizes stay around.
+func (w *buffer) fill(stream io.Reader) error {
+	var err error
+	if w.size < 0 && cap(w.b) == 0 {
+		// No length to grow toward and no buffer in hand: io.ReadAll's exactly sized copy costs about twice the
+		// body, where doubling from nothing costs up to four times.
+		w.b, err = readAll(stream, w.limit)
+	} else {
+		_, err = w.ReadFrom(stream)
+	}
+	if err != nil {
+		w.b = nil
+	}
+	if errors.Is(err, errTooLong) {
+		return fasthttp.ErrBodyTooLarge
+	}
+	return err
+}
+
+// Receive reads the body that fasthttp's server streams into req, untouched so far, into the body of req, as the server
+// does by itself when it does not stream, except for the memory: the server reserves the length that a client declares,
+// while this buffer at most doubles what has arrived. It fails as the server does, with fasthttp.ErrBodyTooLarge past
+// limit and with io.ErrUnexpectedEOF for a body that ends early, and then leaves req without a body.
+func Receive(req *fasthttp.Request, limit int) error {
+	stream, size := req.BodyStream(), req.Header.ContentLength()
+	req.CloseBodyStream() //nolint:errcheck // no io.Closer: the stream stays the server's
+	// The buffer of req holds what the server has read ahead, which the stream gives out again from the same place.
+	body := req.SwapBody(nil)[:0]
+	if size > limit {
+		return fasthttp.ErrBodyTooLarge
+	}
+	if size < 0 {
+		return receiveChunked(req, stream, limit)
+	}
+	for len(body) < size {
+		if len(body) == cap(body) {
+			body = append(make([]byte, 0, min(max(2*cap(body), 4096), size)), body...)
+		}
+		n, err := stream.Read(body[len(body):min(cap(body), size)])
+		body = body[:len(body)+n]
+		if err != nil && len(body) < size {
+			if errors.Is(err, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
+			return err //nolint:wrapcheck // the stream's own error, which the caller answers as the server does
+		}
+	}
+	req.SwapBody(body)
+	return nil
+}
+
+// receiveChunked is Receive for a chunked body, whose length nobody declares but each chunk its own.
+func receiveChunked(req *fasthttp.Request, stream io.Reader, limit int) error {
+	w := acquire(limit)
+	defer buffers.Put(w)
+	if err := w.fill(stream); err != nil {
+		return err
+	}
+	// A copy, since the server drops the buffer of a request that has a chunked body next, while this one is kept.
+	req.SetBody(w.b)
+	if len(w.b) == 0 {
+		req.Header.SetContentLength(0) // as the server does
+	}
 	return nil
 }
 

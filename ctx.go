@@ -753,8 +753,8 @@ func (c *DefaultCtx) ID() uint64 {
 	return c.fasthttp.ID()
 }
 
-// StartTime returns the time the server began handling this request. It is the
-// reference point Elapsed measures from.
+// StartTime returns the time the server began handling this request, before it
+// has read the request's body. It is the reference point Elapsed measures from.
 func (c *DefaultCtx) StartTime() time.Time {
 	return c.fasthttp.Time()
 }

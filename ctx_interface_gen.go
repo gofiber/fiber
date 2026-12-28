@@ -130,6 +130,7 @@ type Ctx interface {
 	// Its Method field is resolved like c.Method() (including the raw-header
 	// fallback for unregistered methods) so Route and Method always agree.
 	// Never inlined: inlining it would push Route over the inlining budget.
+	//
 	routeFallback() *Route
 	// Endpoint returns the route that will handle this request, without advancing the
 	// handler chain, so global middleware can read its Path or Name before calling
@@ -183,8 +184,8 @@ type Ctx interface {
 	// unlike RequestID, which reads a header. It is not unique across processes or
 	// restarts, so use it to correlate log lines within one server run.
 	ID() uint64
-	// StartTime returns the time the server began handling this request. It is the
-	// reference point Elapsed measures from.
+	// StartTime returns the time the server began handling this request, before it
+	// has read the request's body. It is the reference point Elapsed measures from.
 	StartTime() time.Time
 	// Elapsed returns how long this request has been handled so far, measured from
 	// StartTime. Called after the handler chain has run, it is the request latency.
