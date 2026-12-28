@@ -49,7 +49,9 @@ func Benchmark_WithRequestQuery(b *testing.B) {
 	for _, tc := range []struct{ name, query string }{
 		{name: "short", query: "page=42"},
 		{name: "long", query: "utm_source=newsletter&utm_medium=email&utm_campaign=black-friday-2026&utm_content=hero-banner&color=blue&size=42"},
-		{name: "escapes", query: "q=%E4%BD%A0%E5%A5%BD%E4%B8%96%E7%95%8C&sort=desc&from=2026%2D01%2D01"},
+		{name: "kept-escapes", query: "q=%E4%BD%A0%E5%A5%BD%E4%B8%96%E7%95%8C&sort=desc&from=2026%2D01%2D01"},
+		{name: "new-escapes", query: "tags[]=red|blue&filter={price}"},
+		{name: "new-escapes-in-a-row", query: "q=\u4f60\u597d\u4e16\u754c&sort=desc"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()

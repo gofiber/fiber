@@ -1061,6 +1061,10 @@ func escapeQuery(query string) string {
 func queryEscapeIndex(query string, i int) int {
 	for i < len(query) {
 		if query[i] != '%' {
+			// Bytes to encode often come in a row, as in a non-ASCII word. They need no scan.
+			if !queryChars.Contains(query[i]) {
+				return i
+			}
 			n := utils.IndexNotIn(query[i:], queryChars)
 			if n < 0 {
 				return -1
