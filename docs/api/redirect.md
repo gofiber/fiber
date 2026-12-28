@@ -339,9 +339,10 @@ The cookie is `HttpOnly`, and `Secure` when the request that produced it arrived
 over TLS, so script cannot read it and it is not replayed in the clear. Neither
 attribute protects the payload from whoever is at the browser.
 
-Browsers typically drop a cookie larger than about 4 KB, and Fiber sets no flash
-cookie at all when a redirect carries more than 256 entries (messages plus input
-fields), so a large form does not make the round trip.
+Browsers typically drop a cookie larger than about 4 KB, so a large form does not
+make the round trip. The cookie holds at most 256 entries (messages plus input
+values): Fiber drops the input values past that and keeps the messages. With more
+than 256 messages, it sets no flash cookie at all.
 
 :::
 

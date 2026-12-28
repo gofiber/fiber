@@ -687,6 +687,53 @@ func Test_Redirect_WithInput_RepeatedField(t *testing.T) {
 	}
 }
 
+func Test_Redirect_WithInput_DropsInputPastTheLimit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		redirect func(r *Redirect) *Redirect
+		name     string
+		values   int
+		want     int
+	}{
+		{
+			name:     "at the limit",
+			redirect: func(r *Redirect) *Redirect { return r.With("status", "invalid").WithInput() },
+			values:   maxPoolableMessages - 1,
+			want:     maxPoolableMessages - 1,
+		},
+		{
+			name:     "message before the input",
+			redirect: func(r *Redirect) *Redirect { return r.With("status", "invalid").WithInput() },
+			values:   maxPoolableMessages + 1,
+			want:     maxPoolableMessages - 1,
+		},
+		{
+			name:     "message after the input",
+			redirect: func(r *Redirect) *Redirect { return r.WithInput().With("status", "invalid") },
+			values:   maxPoolableMessages,
+			want:     maxPoolableMessages - 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.CtxAs[*DefaultCtx](t, New())
+			query := make([]string, tc.values)
+			want := redirectionMsgs{{key: "status", value: "invalid"}}
+			for i := range query {
+				query[i] = "id=" + strconv.Itoa(i)
+				if i < tc.want {
+					want = append(want, redirectionMsg{key: "id", value: strconv.Itoa(i), isOldInput: true})
+				}
+			}
+			c.Request().URI().SetQueryString(strings.Join(query, "&"))
+
+			require.NoError(t, tc.redirect(c.Redirect()).To("/form"))
+			require.NotEmpty(t, c.GetRespHeader(HeaderSetCookie))
+			require.ElementsMatch(t, want, redirFlashCookieMsgs(t, c))
+		})
+	}
+}
+
 func Test_Redirect_parseAndClearFlashMessages(t *testing.T) {
 	t.Parallel()
 	app := New()

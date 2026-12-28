@@ -41,7 +41,7 @@ var (
 
 const maxPoolableMapSize = 64
 
-// maxPoolableMessages matches the msgp arrays limit below: a redirect holding more sets no cookie.
+// maxPoolableMessages matches the msgp arrays limit below: a cookie cannot carry more.
 const maxPoolableMessages = 256
 
 // FlashCookieName Cookie name to send flash messages when to use redirection.
@@ -570,6 +570,27 @@ func (r *Redirect) parseAndClearFlashMessages() {
 	})
 }
 
+func limitOldInput(msgs redirectionMsgs) redirectionMsgs {
+	room := maxPoolableMessages
+	for _, msg := range msgs {
+		if !msg.isOldInput {
+			room--
+		}
+	}
+
+	kept := make(redirectionMsgs, 0, maxPoolableMessages)
+	for _, msg := range msgs {
+		if msg.isOldInput {
+			if room <= 0 {
+				continue
+			}
+			room--
+		}
+		kept = append(kept, msg)
+	}
+	return kept
+}
+
 // processFlashMessages sets the flash messages and old input data as cookies.
 //
 // The payload is hex-encoded, not signed, and WithInput copies the whole form
@@ -579,7 +600,12 @@ func (r *Redirect) processFlashMessages() {
 		return
 	}
 
-	val, err := r.messages.MarshalMsg(nil)
+	msgs := r.messages
+	if len(msgs) > maxPoolableMessages {
+		msgs = limitOldInput(msgs)
+	}
+
+	val, err := msgs.MarshalMsg(nil)
 	if err != nil {
 		return
 	}
