@@ -23,6 +23,8 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/compress"
+	"github.com/gofiber/fiber/v3/middleware/static"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -574,6 +576,68 @@ func Test_ETag_IfMatchOnAFile(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Test_ETag_FileAnswersCarryTheTag pins that the 304 and the 206 of a file carry the ETag and the fields its 200 does
+// (RFC 9110 Sections 15.4.5 and 15.3.7), also when a middleware between them gives the file another content.
+func Test_ETag_FileAnswersCarryTheTag(t *testing.T) {
+	t.Parallel()
+	content := strings.Repeat("Hello, file! ", 500)
+	path := filepath.Join(t.TempDir(), "f.txt")
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	modified := time.Date(2006, time.January, 2, 15, 4, 5, 0, time.UTC)
+	require.NoError(t, os.Chtimes(path, time.Time{}, modified))
+	date := modified.Format(http.TimeFormat)
+
+	guard := func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "private, no-cache")
+		return c.Next()
+	}
+	app := fiber.New()
+	app.Use(New(), guard)
+	app.Get("/file", func(c fiber.Ctx) error { return c.SendFile(path, fiber.SendFile{ByteRange: true, Compress: true}) })
+	app.Get("/static", static.New(path, static.Config{ByteRange: true, MaxAge: 60}))
+	app.Get("/compress", compress.New(), static.New(path, static.Config{ByteRange: true}))
+	app.Get("/upper", func(c fiber.Ctx) error {
+		if err := c.SendFile(path); err != nil {
+			return err
+		}
+		return c.SendString(strings.ToUpper(content))
+	})
+
+	for _, tc := range []struct {
+		target, coding, rangeField, body, contentRange string
+		status                                         int
+	}{
+		{target: "/file", status: 304},
+		{target: "/static", status: 304},
+		{target: "/compress", coding: "gzip", status: 304},
+		{target: "/upper", status: 304},
+		{target: "/file", rangeField: "bytes=7-11", status: 206, body: "file!", contentRange: "bytes 7-11/6500"},
+		{target: "/file", coding: "gzip", rangeField: "bytes=7-11", status: 206, body: "file!", contentRange: "bytes 7-11/6500"},
+		{target: "/static", rangeField: "bytes=-6", status: 206, body: "file! ", contentRange: "bytes 6494-6499/6500"},
+	} {
+		t.Run(fmt.Sprintf("%s %d %s", tc.target, tc.status, tc.coding), func(t *testing.T) {
+			t.Parallel()
+			coding := tc.coding
+			if tc.status == 206 {
+				coding = "" // a part is one of the file as it is stored
+			}
+			whole := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, tc.target, apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, coding)), 200)
+			// The file compress makes a stream of has no tag, so neither has its 304.
+			require.Equal(t, tc.target != "/compress", whole.Header.Get(fiber.HeaderETag) != "")
+
+			req := apptest.Req(fiber.MethodGet, tc.target, apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, tc.coding), apptest.WithHeaderIf(fiber.HeaderRange, tc.rangeField))
+			if tc.status == 304 {
+				req.Header.Set(fiber.HeaderIfModifiedSince, date)
+			}
+			resp := apptest.ExpectBody(t, app, req, tc.status, tc.body)
+			for _, name := range []string{fiber.HeaderETag, fiber.HeaderCacheControl, fiber.HeaderVary, fiber.HeaderLastModified} {
+				require.Equal(t, whole.Header.Values(name), resp.Header.Values(name), name)
+			}
+			require.Equal(t, tc.contentRange, resp.Header.Get(fiber.HeaderContentRange))
+		})
 	}
 }
 

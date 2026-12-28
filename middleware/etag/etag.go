@@ -64,6 +64,11 @@ func New(config ...Config) fiber.Handler {
 
 	normalizedHeaderETag := []byte("Etag")
 
+	generate := Generate
+	if cfg.Weak {
+		generate = GenerateWeak
+	}
+
 	// Return new handler
 	return func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true
@@ -83,6 +88,12 @@ func New(config ...Config) fiber.Handler {
 		ifMatch := isConditional(c.Method()) && sendsIfMatch(c)
 		if ifMatch {
 			precondition.Defer(c.RequestCtx())
+		}
+
+		// A file server among the handlers answers a date with 304 and a Range with 206. Both have to carry the tag that
+		// the 200 would (RFC 9110 Sections 15.4.5 and 15.3.7), which is made of the whole file.
+		if c.Method() == fiber.MethodGet && selectsFile(c) {
+			precondition.TagWith(c.RequestCtx(), generate)
 		}
 
 		before := answer.Before(c.RequestCtx())
@@ -112,7 +123,7 @@ func New(config ...Config) fiber.Handler {
 		// checks that, and the app's setting only saves the walk over the names.
 		respHeader := &c.Response().Header
 		if len(fieldname.Lines(respHeader, fiber.HeaderETag, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))) > 0 {
-			return nil
+			return answerDate(c)
 		}
 		body := tagSource(c)
 		if len(body) == 0 {
@@ -121,8 +132,9 @@ func New(config ...Config) fiber.Handler {
 			// also when a handler between them gave the file another body after the file server returned.
 			if ifMatch && precondition.Left(c.RequestCtx()) {
 				refuse(c)
+				return nil
 			}
-			return nil
+			return answerDate(c)
 		}
 
 		if uint64(len(body)) > uint64(math.MaxUint32) {
@@ -169,8 +181,18 @@ func New(config ...Config) fiber.Handler {
 			return c.SendStatus(fiber.StatusNotModified)
 		}
 
+		return answerDate(c)
+	}
+}
+
+// answerDate answers 304 for a file that a file server among the handlers sent whole in place of its own 304, to have
+// the tag made of it, see precondition.TagWith. The response may hold another date by now, so the date is judged again.
+func answerDate(c fiber.Ctx) error {
+	if !precondition.Unmodified(c.RequestCtx()) || !notModifiedSince(c) {
 		return nil
 	}
+	c.Res().ResetBody()
+	return c.SendStatus(fiber.StatusNotModified)
 }
 
 // tagSource returns the content of the response the entity tag is made of, or nil for a response the middleware makes
@@ -224,8 +246,22 @@ func isConditional(method string) bool {
 	return method == fiber.MethodGet || method == fiber.MethodHead
 }
 
-// ifMatchKey is the name If-Match is read under, spelled as fasthttp files it; shared and never written.
-var ifMatchKey = []byte(fiber.HeaderIfMatch)
+// The names read for every GET, spelled as fasthttp files them; shared and never written.
+var (
+	ifMatchKey         = []byte(fiber.HeaderIfMatch)
+	ifModifiedSinceKey = []byte(fiber.HeaderIfModifiedSince)
+	rangeKey           = []byte(fiber.HeaderRange)
+)
+
+// selectsFile reports whether the request carries a field that a file server answers with 304 or 206. It reads them as
+// sendsIfMatch reads its own.
+func selectsFile(c fiber.Ctx) bool {
+	h := &c.Request().Header
+	if headerlookup.Canonical(c) {
+		return len(h.PeekCanonical(ifModifiedSinceKey)) > 0 || len(h.PeekCanonical(rangeKey)) > 0
+	}
+	return len(fieldname.First(h, fiber.HeaderIfModifiedSince, false)) > 0 || len(fieldname.First(h, fiber.HeaderRange, false)) > 0
+}
 
 // sendsIfMatch reports whether the request carries an If-Match. It runs for every GET and HEAD, so a header that
 // keeps its names in canonical form is read as it is stored: a keyed read that normalizes its key first costs

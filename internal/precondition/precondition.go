@@ -26,6 +26,8 @@
 package precondition
 
 import (
+	"bytes"
+	"math"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -37,6 +39,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/sizedstream"
 )
 
 // deferKey is the user value under which Defer leaves the entity tags of If-Match to its caller.
@@ -89,6 +92,28 @@ func SendForHead(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(headKey{}, struct{}{})
 }
 
+type (
+	// tagKey is the user value under which TagWith leaves the function that makes the entity tag of a file.
+	tagKey struct{}
+	// unmodifiedKey is the user value under which the file server records that it sent a file in place of a 304.
+	unmodifiedKey struct{}
+)
+
+// TagWith tells the file server that runs for ctx that the caller gives a 200 the entity tag that tag makes of its
+// body, as the etag middleware does. A 304 and a 206 have to carry it as well (RFC 9110 Sections 15.4.5 and 15.3.7),
+// and it is made of the whole file, which neither holds, see serveTagged. An ETag set ahead of the file server stays
+// the tag of the file. tag returns nil for a body it makes no tag of, and is not asked for one over math.MaxUint32
+// bytes.
+func TagWith(ctx *fasthttp.RequestCtx, tag func(body []byte) []byte) {
+	ctx.SetUserValue(tagKey{}, tag)
+}
+
+// Unmodified reports whether a file server that ran for ctx sent the whole file where the If-Modified-Since of the
+// request asks for a 304, see TagWith. The caller answers the 304, with the tag it made.
+func Unmodified(ctx *fasthttp.RequestCtx) bool {
+	return ctx.UserValue(unmodifiedKey{}) != nil
+}
+
 // Wrap returns handler, a fasthttp file server, run under the preconditions of
 // the request. canonical says whether the request header stores its names in
 // fasthttp's canonical form, where a keyed read finds every spelling. The file
@@ -115,7 +140,12 @@ func SendForHead(ctx *fasthttp.RequestCtx) {
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func Wrap(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		serveHead(ctx, handler, canonical)
+		if tag, ok := ctx.UserValue(tagKey{}).(func([]byte) []byte); ok && ctx.IsGet() &&
+			ctx.Response.StatusCode() == fasthttp.StatusOK && !fieldname.Has(&ctx.Response.Header, fasthttp.HeaderETag) {
+			serveTagged(ctx, handler, canonical, tag)
+		} else {
+			serveHead(ctx, handler, canonical)
+		}
 		capLastModified(&ctx.Response)
 	}
 }
@@ -130,12 +160,80 @@ func serveHead(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canoni
 	serve(ctx, handler, canonical)
 }
 
+// serveTagged runs serve for a GET whose 200 the caller tags, see TagWith, and has its 304 and its 206 carry that tag.
+//
+// In place of a 304 the whole file is sent, for the caller to tag and to answer the 304 itself: a middleware between
+// them, as one that compresses, may give the file another content, and with it another tag. A 206 is cut from the file
+// as it is stored, so its tag is made here, of that file, and the part is cut from the bytes the tag was made of.
+func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, tag func([]byte) []byte) { //nolint:revive // flag-parameter: see Wrap
+	resp := &ctx.Response
+	ahead := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(ahead)
+	resp.Header.CopyTo(&ahead.Header)
+	serve(ctx, handler, canonical)
+
+	switch resp.StatusCode() {
+	case fasthttp.StatusNotModified:
+		serveAgain(ctx, handler, canonical, ahead, selecting)
+		if int64(resp.Header.ContentLength()) > math.MaxUint32 {
+			ctx.NotModified() // the caller makes no tag of it
+			return
+		}
+		ctx.SetUserValue(unmodifiedKey{}, struct{}{})
+	case fasthttp.StatusPartialContent:
+		start, size, ok := contentRange(resp.Header.Peek(fasthttp.HeaderContentRange))
+		end := start + resp.Header.ContentLength()
+		if !ok || end < start || end > size || int64(size) > math.MaxUint32 {
+			return
+		}
+		part := fasthttp.AcquireResponse()
+		defer fasthttp.ReleaseResponse(part)
+		resp.Header.CopyTo(&part.Header)
+		serveAgain(ctx, handler, canonical, ahead, stored)
+		// A file replaced since goes out whole: the part is one of another file.
+		if resp.StatusCode() != fasthttp.StatusOK || resp.Header.ContentLength() != size ||
+			!bytes.Equal(resp.Header.PeekCanonical(lastModifiedKey), part.Header.PeekCanonical(lastModifiedKey)) ||
+			(resp.IsBodyStream() && !sizedstream.Read(ctx, size)) {
+			return
+		}
+		body := resp.Body()
+		value := tag(body)
+		part.Header.CopyTo(&resp.Header)
+		resp.SetBody(body[start:end])
+		if value != nil {
+			resp.Header.SetCanonical(etagKey, value)
+		}
+	default:
+	}
+}
+
+// serveAgain runs handler for the file once more, without the request fields in names, on the response as it stood
+// ahead of the file server.
+func serveAgain(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, ahead *fasthttp.Response, names []string) { //nolint:revive // flag-parameter: see Wrap
+	// Dropping the body closes the file it streams.
+	ctx.Response.ResetBody()
+	ahead.Header.CopyTo(&ctx.Response.Header)
+	fieldname.Without(&ctx.Request.Header, canonical, func() { handler(ctx) }, names...)
+}
+
+// contentRange returns where the part of a 206 starts and the size of the file, of the Content-Range the file server
+// writes: "bytes start-end/size".
+func contentRange(field []byte) (start, size int, ok bool) { //nolint:nonamedreturns // gocritic unnamedResult requires naming them
+	field, found := bytes.CutPrefix(field, []byte("bytes "))
+	span, length, _ := bytes.Cut(field, []byte("/"))
+	first, _, _ := bytes.Cut(span, []byte("-"))
+	start, errStart := fasthttp.ParseUint(first)
+	size, errSize := fasthttp.ParseUint(length)
+	return start, size, found && errStart == nil && errSize == nil
+}
+
 // The names the wrapper reads on every request, spelled as fasthttp files them, so that a read skips normalizing
 // its key; shared and never written.
 var (
 	ifUnmodifiedSinceKey = []byte(fasthttp.HeaderIfUnmodifiedSince)
 	ifModifiedSinceKey   = []byte(fasthttp.HeaderIfModifiedSince)
 	lastModifiedKey      = []byte(fasthttp.HeaderLastModified)
+	etagKey              = []byte("Etag")
 )
 
 var (
@@ -143,6 +241,8 @@ var (
 	partial = []string{fasthttp.HeaderRange, fasthttp.HeaderIfRange, fasthttp.HeaderIfModifiedSince}
 	// selecting names those and the ones that make it refuse the request.
 	selecting = append([]string{fasthttp.HeaderIfMatch, fasthttp.HeaderIfUnmodifiedSince}, partial...)
+	// stored names those and the one that gives the file a coding, which a part of it never has.
+	stored = append([]string{fasthttp.HeaderAcceptEncoding}, selecting...)
 )
 
 // sendsCondition reports whether the request carries an If-Match or an If-Unmodified-Since. It runs for every

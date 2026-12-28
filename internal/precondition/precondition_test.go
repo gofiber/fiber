@@ -2,8 +2,11 @@ package precondition
 
 import (
 	"bytes"
+	"fmt"
+	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -559,5 +562,68 @@ func Test_sendsCondition_DoesNotAllocate(t *testing.T) {
 		}
 		require.Equal(t, tc.want, sendsCondition(&h, tc.canonical), "%+v", tc)
 		require.Zero(t, testing.AllocsPerRun(100, func() { sendsCondition(&h, tc.canonical) }), "%+v", tc)
+	}
+}
+
+// Test_TagWith pins what a file server asked for the tag of its files sends in place of a 304 and a 206.
+func Test_TagWith(t *testing.T) {
+	t.Parallel()
+	tooLarge := int64(math.MaxUint32) + 1
+	const date, later = "Mon, 02 Jan 2006 15:04:05 GMT", "Tue, 03 Jan 2006 15:04:05 GMT"
+	for _, tc := range []struct {
+		first, second                 func(ctx *fasthttp.RequestCtx)
+		name, field, ahead, body, tag string
+		status                        int
+		unmodified                    bool
+	}{
+		{name: "a 304", field: fasthttp.HeaderIfModifiedSince, first: (*fasthttp.RequestCtx).NotModified, second: tagTestWhole(date), status: 200, body: "0123456789", unmodified: true},
+		{name: "a 304 with a tag set ahead", field: fasthttp.HeaderIfModifiedSince, ahead: `"set"`, first: (*fasthttp.RequestCtx).NotModified, status: 304, tag: `"set"`},
+		{name: "a 304 for a file too large to tag", field: fasthttp.HeaderIfModifiedSince, first: (*fasthttp.RequestCtx).NotModified, second: func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.SetBodyStream(strings.NewReader(""), int(tooLarge))
+		}, status: 304},
+		{name: "a 206", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 206, body: "234", tag: `"10"`},
+		{name: "a 206 with a tag set ahead", field: fasthttp.HeaderRange, ahead: `"set"`, first: tagTestPart("bytes 2-4/10"), status: 206, body: "234", tag: `"set"`},
+		{name: "a 206 of a file too large to tag", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/4294967296"), status: 206, body: "234"},
+		{name: "a 206 without a range to read", field: fasthttp.HeaderRange, first: tagTestPart("bytes"), status: 206, body: "234"},
+		{name: "a 206 of a file replaced since", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(later), status: 200, body: "0123456789"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.Set(tc.field, date)
+			if tc.ahead != "" {
+				ctx.Response.Header.Set(fasthttp.HeaderETag, tc.ahead)
+			}
+			TagWith(&ctx, func(body []byte) []byte { return fmt.Appendf(nil, "%q", strconv.Itoa(len(body))) })
+			Wrap(func(ctx *fasthttp.RequestCtx) {
+				if len(ctx.Request.Header.Peek(tc.field)) > 0 {
+					tc.first(ctx)
+					return
+				}
+				tc.second(ctx)
+			}, true)(&ctx)
+			require.Equal(t, tc.status, ctx.Response.StatusCode())
+			require.Equal(t, tc.body, string(ctx.Response.Body()))
+			require.Equal(t, tc.unmodified, Unmodified(&ctx))
+			require.Equal(t, tc.tag, string(ctx.Response.Header.Peek(fasthttp.HeaderETag)))
+		})
+	}
+}
+
+// tagTestWhole returns a file server that sends a whole file of ten bytes, last modified at date.
+func tagTestWhole(date string) fasthttp.RequestHandler {
+	return func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set(fasthttp.HeaderLastModified, date)
+		ctx.Response.SetBodyStream(strings.NewReader("0123456789"), 10)
+	}
+}
+
+// tagTestPart returns a file server that sends the part contentRange of that file.
+func tagTestPart(contentRange string) fasthttp.RequestHandler {
+	return func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(fasthttp.StatusPartialContent)
+		ctx.Response.Header.Set(fasthttp.HeaderLastModified, "Mon, 02 Jan 2006 15:04:05 GMT")
+		ctx.Response.Header.Set(fasthttp.HeaderContentRange, contentRange)
+		ctx.Response.SetBodyStream(strings.NewReader("234"), 3)
 	}
 }

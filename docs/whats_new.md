@@ -2131,6 +2131,8 @@ A `GET` or `HEAD` that carries `If-Match` is answered `412 Precondition Failed`,
 
 The response to a `PUT` no longer gets an `ETag` from the middleware. The tag was made of what the handler answered, while a client reads it as that of the representation it saved ([RFC 9110, Section 9.3.4](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.4)). An `ETag` the handler sets is sent as before.
 
+The `304` and the `206` that `SendFile` and the static middleware send behind the etag middleware now carry the `ETag` their `200` does ([RFC 9110, Section 15.4.5](https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5) and [Section 15.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7)). The tag is made of the whole file, so a `GET` answered with either now reads all of it. Skip routes that serve large files in ranges with `Next`.
+
 ### Favicon
 
 The favicon middleware now caps cached favicon assets with a configurable `MaxBytes` limit (default `1 MiB`) and uses a limited reader to guard against oversized files when loading from disk.
