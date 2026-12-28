@@ -1854,7 +1854,7 @@ on a prefix that covers its path, documents itself:
 | `csrf` | `MiddlewareCSRF` | on unsafe methods, a `403` and the header, query parameter or cookie it reads its token from, which is required if it is the only source; `NewCrossOriginProtection` needs no token, so it only adds the `403` |
 | `limiter` | `MiddlewareLimiter` | the `X-RateLimit-*` headers on `2xx` responses and a `429` with `Retry-After`; if the limiter's `DisableHeaders` or the config's `DisableRateLimitHeaders` is set, only the `429` |
 | `requestid` | `MiddlewareRequestID` | the header it sets |
-| `etag` | `MiddlewareETag` | an `ETag` header on the `200`, and a `304` on `GET` and `HEAD` |
+| `etag` | `MiddlewareETag` | an `ETag` header on the `200`, except for `PUT`, and a `304` on `GET` and `HEAD` |
 | `cache` | `MiddlewareCache` | the header with the cache status |
 | `idempotency` | `MiddlewareIdempotency` | on unsafe methods, the header it reads its key from and its `ReplayHeader`; with `RequireKey`, the header is required and a `400` is added |
 | `session` | `MiddlewareSession` | the cookie, header or query parameter it reads the session ID from, and the `Set-Cookie` or other header it sends the ID back in |

@@ -3107,7 +3107,7 @@ app.Use(func(c fiber.Ctx) error {
     return err
   }
 
-  c.Set(fiber.HeaderETag, string(etag.Generate(c.Res().Body())))
+  c.Set(fiber.HeaderETag, string(etag.GenerateWeak(c.Res().Body())))
   return nil
 })
 ```

@@ -31,7 +31,7 @@ import (
 )
 
 // etagTestHello is the handler most tests serve. Its body hashes to the ETag
-// "13-1831710635".
+// W/"13-1831710635".
 func etagTestHello(c fiber.Ctx) error {
 	return c.SendString("Hello, World!")
 }
@@ -116,7 +116,7 @@ func Test_ETag_StreamOfUnknownLength(t *testing.T) {
 			return nil
 		}))
 
-		require.Equal(t, string(Generate([]byte("hello"))), string(fctx.Response.Header.Peek(fiber.HeaderETag)))
+		require.Equal(t, string(GenerateWeak([]byte("hello"))), string(fctx.Response.Header.Peek(fiber.HeaderETag)))
 	})
 
 	t.Run("declared length with an ETag", func(t *testing.T) {
@@ -143,7 +143,7 @@ func Test_ETag_LargeNetHTTPResponse(t *testing.T) {
 	app.Use(New())
 	app.Get("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) })
 	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
-	require.Equal(t, string(Generate([]byte(body))), resp.Header.Get(fiber.HeaderETag))
+	require.Equal(t, string(GenerateWeak([]byte(body))), resp.Header.Get(fiber.HeaderETag))
 }
 
 // Body keeps a read error as the body, and an outer cache would store it under this ETag.
@@ -209,8 +209,7 @@ func Test_ETag_ConditionalGet(t *testing.T) {
 		nonMatch string
 		cfg      []Config
 	}{
-		{name: "new etag", handler: etagTestHello, tag: `"13-1831710635"`, nonMatch: `"non-match"`},
-		{name: "weak etag", cfg: []Config{{Weak: true}}, handler: etagTestHello, tag: `W/"13-1831710635"`, nonMatch: `W/"non-match"`},
+		{name: "new etag", handler: etagTestHello, tag: `W/"13-1831710635"`, nonMatch: `W/"non-match"`},
 		{
 			name: "custom etag",
 			handler: func(c fiber.Ctx) error {
@@ -285,7 +284,7 @@ func Benchmark_Etag(b *testing.B) {
 	}
 
 	require.Equal(b, 200, fctx.Response.Header.StatusCode())
-	require.Equal(b, `"13-1831710635"`, string(fctx.Response.Header.Peek(fiber.HeaderETag)))
+	require.Equal(b, `W/"13-1831710635"`, string(fctx.Response.Header.Peek(fiber.HeaderETag)))
 }
 
 func Benchmark_Etag_Generate(b *testing.B) {
@@ -294,7 +293,7 @@ func Benchmark_Etag_Generate(b *testing.B) {
 		want string
 		cfg  Config
 	}{
-		{name: "strong", want: `"13-1831710635"`},
+		{name: "strong", want: `W/"13-1831710635"`}, // the names chart both values of Weak, which has no effect
 		{name: "weak", cfg: Config{Weak: true}, want: `W/"13-1831710635"`},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
@@ -320,31 +319,26 @@ func Test_ETag_WeakComparison(t *testing.T) {
 	testCases := []struct {
 		name           string
 		ifNoneMatch    string
-		weak           bool
 		expectedStatus int
 	}{
-		{name: "weak client tag matches strong server tag", ifNoneMatch: `W/"13-1831710635"`, weak: false, expectedStatus: fiber.StatusNotModified},
-		{name: "strong client tag matches weak server tag", ifNoneMatch: `"13-1831710635"`, weak: true, expectedStatus: fiber.StatusNotModified},
-		{name: "match in list after weak tag", ifNoneMatch: `W/"non-match", "13-1831710635"`, weak: false, expectedStatus: fiber.StatusNotModified},
-		{name: "weak match in list", ifNoneMatch: `"non-match", W/"13-1831710635"`, weak: false, expectedStatus: fiber.StatusNotModified},
-		{name: "wildcard", ifNoneMatch: `*`, weak: false, expectedStatus: fiber.StatusNotModified},
-		{name: "no match in list", ifNoneMatch: `W/"non-match", "other"`, weak: false, expectedStatus: fiber.StatusOK},
-		{name: "unquoted tag never matches", ifNoneMatch: `13-1831710635`, weak: false, expectedStatus: fiber.StatusOK},
+		{name: "weak client tag", ifNoneMatch: `W/"13-1831710635"`, expectedStatus: fiber.StatusNotModified},
+		{name: "strong client tag", ifNoneMatch: `"13-1831710635"`, expectedStatus: fiber.StatusNotModified},
+		{name: "match in list after weak tag", ifNoneMatch: `W/"non-match", "13-1831710635"`, expectedStatus: fiber.StatusNotModified},
+		{name: "weak match in list", ifNoneMatch: `"non-match", W/"13-1831710635"`, expectedStatus: fiber.StatusNotModified},
+		{name: "wildcard", ifNoneMatch: `*`, expectedStatus: fiber.StatusNotModified},
+		{name: "no match in list", ifNoneMatch: `W/"non-match", "other"`, expectedStatus: fiber.StatusOK},
+		{name: "unquoted tag never matches", ifNoneMatch: `13-1831710635`, expectedStatus: fiber.StatusOK},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			app := etagTestApp(etagTestHello, Config{Weak: tc.weak})
+			app := etagTestApp(etagTestHello)
 
 			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderIfNoneMatch, tc.ifNoneMatch))
 			resp := apptest.Expect(t, app, req, tc.expectedStatus)
 
-			expectedTag := `"13-1831710635"`
-			if tc.weak {
-				expectedTag = `W/"13-1831710635"`
-			}
-			require.Equal(t, expectedTag, resp.Header.Get(fiber.HeaderETag))
+			require.Equal(t, `W/"13-1831710635"`, resp.Header.Get(fiber.HeaderETag))
 
 			if tc.expectedStatus == fiber.StatusNotModified {
 				b := apptest.BodyBytes(t, resp)
@@ -357,7 +351,7 @@ func Test_ETag_WeakComparison(t *testing.T) {
 func Test_ETag_IfNoneMatchOnlyForGetHead(t *testing.T) {
 	t.Parallel()
 	// RFC 9110 §13.1.2 reserves 304 for GET and HEAD, and §9.3.4 allows no validator of the answer to a PUT.
-	const tag = `"13-1831710635"`
+	const tag = `W/"13-1831710635"`
 	testCases := []struct {
 		method         string
 		tag            string
@@ -392,11 +386,11 @@ func Test_ETag_IfNoneMatchOnlyForGetHead(t *testing.T) {
 	}
 }
 
-// Test_ETag_IfMatch pins that the tag made of the response is what an If-Match is judged by, strongly and
-// ahead of If-None-Match (RFC 9110 Sections 13.1.1, 13.2.2).
+// Test_ETag_IfMatch pins that an If-Match is judged ahead of If-None-Match (RFC 9110 Section 13.2.2) and strongly (Section 13.1.1): the
+// middleware makes a weak tag, which no tag the request names matches, while "*" holds.
 func Test_ETag_IfMatch(t *testing.T) {
 	t.Parallel()
-	const tag = `"13-1831710635"`
+	const tag = `W/"13-1831710635"`
 	gzipped := func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderContentEncoding, "gzip")
 		return etagTestHello(c)
@@ -412,29 +406,25 @@ func Test_ETag_IfMatch(t *testing.T) {
 		method  string
 		body    string
 		fields  []string
-		cfg     []Config
 		status  int
 	}{
-		{name: "the tag", fields: []string{fiber.HeaderIfMatch, tag}, status: 200, body: "Hello, World!"},
-		{name: "one of the tags", fields: []string{fiber.HeaderIfMatch, `"other", ` + tag}, status: 200, body: "Hello, World!"},
+		{name: "the tag", fields: []string{fiber.HeaderIfMatch, tag}, status: 412},
+		{name: "the strong form of the tag", fields: []string{fiber.HeaderIfMatch, strings.TrimPrefix(tag, "W/")}, status: 412},
 		{name: "any representation", fields: []string{fiber.HeaderIfMatch, "*"}, status: 200, body: "Hello, World!"},
 		{name: "another tag", fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 412},
-		{name: "a weak tag never matches", fields: []string{fiber.HeaderIfMatch, "W/" + tag}, status: 412},
-		{name: "a weak tag of the middleware never matches", cfg: []Config{{Weak: true}}, fields: []string{fiber.HeaderIfMatch, "W/" + tag}, status: 412},
 		{name: "another tag on a HEAD", method: fiber.MethodHead, fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 412},
 		{name: "another tag comes before a tag that is held", fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfNoneMatch, tag}, status: 412},
-		{name: "the tag, then a tag that is held", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfNoneMatch, tag}, status: 304},
+		{name: "any representation, then a tag that is held", fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfNoneMatch, tag}, status: 304},
 		{name: "another tag, the content coded", handler: gzipped, fields: []string{fiber.HeaderIfMatch, `"other"`}, status: 412},
 		// Without an If-None-Match, the If-Modified-Since comes after an If-Match that holds (RFC 9110 §13.2.2).
-		{name: "the tag, then the date of the response", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, status: 304},
-		{name: "the tag, then a later date", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Tue, 03 Jan 2006 15:04:05 GMT"}, status: 304},
-		{name: "the tag, then the date in the RFC 850 format", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Monday, 02-Jan-06 15:04:05 GMT"}, status: 304},
-		{name: "the tag, then the date, on a HEAD", method: fiber.MethodHead, handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, status: 304},
-		{name: "any representation, then the date", handler: dated, fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, modified}, status: 304},
-		{name: "the tag, then an earlier date", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Sun, 01 Jan 2006 15:04:05 GMT"}, status: 200, body: "Hello, World!"},
-		{name: "the tag, then a date that is none", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "yesterday"}, status: 200, body: "Hello, World!"},
-		{name: "the tag, then a date, the response without one", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
-		{name: "the tag and a tag not held, then the date", handler: dated, fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfNoneMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
+		{name: "any representation, then the date of the response", handler: dated, fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, modified}, status: 304},
+		{name: "any representation, then a later date", handler: dated, fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, "Tue, 03 Jan 2006 15:04:05 GMT"}, status: 304},
+		{name: "any representation, then the date in the RFC 850 format", handler: dated, fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, "Monday, 02-Jan-06 15:04:05 GMT"}, status: 304},
+		{name: "any representation, then the date, on a HEAD", method: fiber.MethodHead, handler: dated, fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, modified}, status: 304},
+		{name: "any representation, then an earlier date", handler: dated, fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, "Sun, 01 Jan 2006 15:04:05 GMT"}, status: 200, body: "Hello, World!"},
+		{name: "any representation, then a date that is none", handler: dated, fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, "yesterday"}, status: 200, body: "Hello, World!"},
+		{name: "any representation, then a date, the response without one", fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
+		{name: "any representation and a tag not held, then the date", handler: dated, fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfNoneMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
 		{name: "another tag, then the date", handler: dated, fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, status: 412},
 		// The handler answers the date of a request without If-Match itself, so it is not judged here.
 		{name: "the date alone", handler: dated, fields: []string{fiber.HeaderIfModifiedSince, modified}, status: 200, body: "Hello, World!"},
@@ -444,7 +434,7 @@ func Test_ETag_IfMatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New()
-			app.Use(New(tc.cfg...))
+			app.Use(New())
 			handler := tc.handler
 			if handler == nil {
 				handler = etagTestHello
@@ -515,7 +505,7 @@ func Test_ETag_IfMatchRefusalWithholdsFreshness(t *testing.T) {
 			require.Equal(t, tc.refused, resp.Header.Get(fiber.HeaderCacheControl))
 			require.Empty(t, resp.Header.Get(fiber.HeaderExpires))
 			require.Empty(t, resp.Header.Get("CDN-Cache-Control"))
-			require.Equal(t, `"13-1831710635"`, resp.Header.Get(fiber.HeaderETag))
+			require.Equal(t, `W/"13-1831710635"`, resp.Header.Get(fiber.HeaderETag))
 		})
 	}
 }
@@ -530,7 +520,7 @@ func Test_ETag_IfMatchOnAFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	modified := time.Date(2006, time.January, 2, 15, 4, 5, 0, time.UTC)
 	require.NoError(t, os.Chtimes(path, time.Time{}, modified))
-	date, tag := modified.Format(http.TimeFormat), string(Generate([]byte(content)))
+	date, tag := modified.Format(http.TimeFormat), string(GenerateWeak([]byte(content)))
 	app := fiber.New()
 	app.Use(New())
 	app.Get("/", func(c fiber.Ctx) error { return c.SendFile(path) })
@@ -543,11 +533,10 @@ func Test_ETag_IfMatchOnAFile(t *testing.T) {
 		tagged   bool
 		headOnly bool
 	}{
-		{name: "the tag", fields: []string{im, tag}, status: 200, tagged: true},
+		{name: "the tag", fields: []string{im, tag}, status: 412, tagged: true},
 		{name: "another tag", fields: []string{im, `"other"`}, status: 412, tagged: true},
-		{name: "the tag, then the date", fields: []string{im, tag, ims, date}, status: 304, tagged: true},
 		{name: "another tag, then the date", fields: []string{im, `"other"`, ims, date}, status: 412, tagged: true},
-		{name: "the tag, then a tag that is held", fields: []string{im, tag, inm, tag}, status: 304, tagged: true},
+		{name: "the tag, then a tag that is held", fields: []string{im, tag, inm, tag}, status: 412, tagged: true},
 		{name: "no condition", status: 200, headOnly: true},
 		{name: "the date alone", fields: []string{ims, date}, status: 304, headOnly: true},
 	} {
@@ -708,18 +697,18 @@ func Test_ETag_IfMatchOnAFileAHandlerChanges(t *testing.T) {
 	app.Get("/file/:name", func(c fiber.Ctx) error { return c.SendFile(filepath.Join(dir, c.Params("name"))) })
 	app.Get("/none", func(c fiber.Ctx) error { return c.SendString("") })
 
-	wrapped, wrappedFile := string(Generate([]byte("layout:"))), string(Generate([]byte("layout:file")))
+	wrapped, wrappedFile := string(GenerateWeak([]byte("layout:"))), string(GenerateWeak([]byte("layout:file")))
 	get, head := fiber.MethodGet, fiber.MethodHead
 	for _, tc := range []struct {
 		method, target, ifMatch string
 		body, tag               string // the content and the ETag the response carries
 		status                  int
 	}{
-		{method: get, target: "/file/empty.txt", ifMatch: wrapped, status: 200, body: "layout:", tag: wrapped},
-		{method: head, target: "/file/empty.txt", ifMatch: wrapped, status: 200, tag: wrapped},
+		{method: get, target: "/file/empty.txt", ifMatch: "*", status: 200, body: "layout:", tag: wrapped},
+		{method: head, target: "/file/empty.txt", ifMatch: wrapped, status: 412, tag: wrapped},
 		{method: get, target: "/file/empty.txt", ifMatch: `"other"`, status: 412, tag: wrapped},
-		{method: get, target: "/file/f.txt", ifMatch: wrappedFile, status: 200, body: "layout:file", tag: wrappedFile},
-		{method: get, target: "/file/f.txt?strip=1", ifMatch: string(Generate([]byte("file"))), status: 412},
+		{method: get, target: "/file/f.txt", ifMatch: wrappedFile, status: 412, tag: wrappedFile},
+		{method: get, target: "/file/f.txt?strip=1", ifMatch: string(GenerateWeak([]byte("file"))), status: 412},
 		{method: head, target: "/file/f.txt?strip=1", ifMatch: `"other"`, status: 412},
 		{method: get, target: "/file/f.txt?strip=1", ifMatch: "*", status: 200},
 		{method: get, target: "/none?strip=1", ifMatch: `"other"`, status: 200},
@@ -900,6 +889,7 @@ func Test_Generate_WeakAndOwnership(t *testing.T) {
 	}
 }
 
+// Test_ETag_MatchesGenerate pins that the tag is the weak one of GenerateWeak, whatever Config.Weak says.
 func Test_ETag_MatchesGenerate(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -912,11 +902,7 @@ func Test_ETag_MatchesGenerate(t *testing.T) {
 		{name: "1KiB", body: bytes.Repeat([]byte("fiber-etag-"), 100)},
 	} {
 		for _, weak := range []bool{false, true} {
-			name := tc.name + "/strong"
-			if weak {
-				name = tc.name + "/weak"
-			}
-			t.Run(name, func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s, Weak %v", tc.name, weak), func(t *testing.T) {
 				t.Parallel()
 				app := etagTestApp(func(c fiber.Ctx) error { return c.Send(tc.body) }, Config{Weak: weak})
 
@@ -926,10 +912,7 @@ func Test_ETag_MatchesGenerate(t *testing.T) {
 					return
 				}
 
-				want := string(Generate(tc.body))
-				if weak {
-					want = string(GenerateWeak(tc.body))
-				}
+				want := string(GenerateWeak(tc.body))
 				require.Equal(t, want, resp.Header.Get(fiber.HeaderETag))
 
 				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderIfNoneMatch, want))
@@ -946,15 +929,12 @@ func Test_ETag_DoesNotAllocate(t *testing.T) {
 		name        string
 		ifNoneMatch string
 		want        string
-		cfg         Config
 		status      int
 	}{
-		{name: "strong", want: `"13-1831710635"`, status: fiber.StatusOK},
-		{name: "weak", cfg: Config{Weak: true}, want: `W/"13-1831710635"`, status: fiber.StatusOK},
-		{name: "strong 304", ifNoneMatch: `"13-1831710635"`, want: `"13-1831710635"`, status: fiber.StatusNotModified},
-		{name: "weak 304", cfg: Config{Weak: true}, ifNoneMatch: `W/"13-1831710635"`, want: `W/"13-1831710635"`, status: fiber.StatusNotModified},
+		{name: "200", want: `W/"13-1831710635"`, status: fiber.StatusOK},
+		{name: "304", ifNoneMatch: `W/"13-1831710635"`, want: `W/"13-1831710635"`, status: fiber.StatusNotModified},
 	} {
-		h := etagTestApp(etagTestHello, tc.cfg).Handler()
+		h := etagTestApp(etagTestHello).Handler()
 		fctx := &fasthttp.RequestCtx{}
 		fctx.Request.Header.SetMethod(fiber.MethodGet)
 		fctx.Request.SetRequestURI("/")

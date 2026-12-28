@@ -2242,16 +2242,17 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 		// Unchanged: the tag still names the file, and the 304 says so.
 		require.Equal(t, tag, get(t, app, fiber.StatusNotModified, validators...).Header.Get(fiber.HeaderETag))
 		// An If-Match that holds leaves the date to be judged after it (RFC 9110 §13.2.2), once the file is sent
-		// whole for the middleware to make the tag of.
-		ifMatch := apptest.WithHeader(fiber.HeaderIfMatch, tag)
-		require.Equal(t, tag, get(t, app, fiber.StatusNotModified, ifMatch, validators[1]).Header.Get(fiber.HeaderETag))
+		// whole for the middleware to make the tag of. That tag is weak, so an If-Match that names it does not hold.
+		anyTag := apptest.WithHeader(fiber.HeaderIfMatch, "*")
+		require.Equal(t, tag, get(t, app, fiber.StatusNotModified, anyTag, validators[1]).Header.Get(fiber.HeaderETag))
+		get(t, app, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, tag), validators[1])
 		get(t, app, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"other"`), validators[1])
 		// A HEAD is answered as the GET is, the file read for the middleware to make the tag of and not sent.
-		head := func(t *testing.T, status int, opts ...apptest.Option) *http.Response {
+		head := func(t *testing.T, status int, opts ...apptest.Option) {
 			t.Helper()
-			return apptest.ExpectBody(t, app, apptest.Req(fiber.MethodHead, "/a.css", opts...), status, "")
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodHead, "/a.css", opts...), status, "")
 		}
-		require.Equal(t, tag, head(t, fiber.StatusNotModified, ifMatch, validators[1]).Header.Get(fiber.HeaderETag))
+		head(t, fiber.StatusNotModified, anyTag, validators[1])
 		head(t, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"other"`), validators[1])
 
 		// Replaced with the date kept: the tag decides, not the date.
@@ -2424,19 +2425,16 @@ func Test_Static_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		require.NotEmpty(t, tag)
 		held := apptest.WithHeader(fiber.HeaderIfMatch, tag)
 
-		// The tag is made of the whole file, so that is what a request that names it is answered with.
-		require.Equal(t, tag, get(t, fiber.StatusOK, first, held).Header.Get(fiber.HeaderETag))
-		require.Equal(t, tag, get(t, fiber.StatusOK, first, held, resume).Header.Get(fiber.HeaderETag))
+		// The tag is weak, which no If-Match matches, and is made of the whole file, whatever the Range.
+		require.Equal(t, tag, get(t, fiber.StatusPreconditionFailed, "", held).Header.Get(fiber.HeaderETag))
+		require.Equal(t, tag, get(t, fiber.StatusPreconditionFailed, "", held, resume).Header.Get(fiber.HeaderETag))
 		get(t, fiber.StatusPreconditionFailed, "", apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`), resume)
-		// So is a HEAD, without the content: the file is read for the tag, whatever the Range, as for the GET.
+		// A HEAD is answered as the GET: the file is read for the tag.
 		head := func(t *testing.T, status int, opts ...apptest.Option) *http.Response {
 			t.Helper()
 			return apptest.ExpectBody(t, app, apptest.Req(fiber.MethodHead, "/video.bin", opts...), status, "")
 		}
-		whole := head(t, fiber.StatusOK, held, resume)
-		require.Equal(t, tag, whole.Header.Get(fiber.HeaderETag))
-		require.Equal(t, int64(len(first)), whole.ContentLength)
-		require.Empty(t, whole.Header.Get(fiber.HeaderContentRange))
+		require.Equal(t, tag, head(t, fiber.StatusPreconditionFailed, held, resume).Header.Get(fiber.HeaderETag))
 		head(t, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`), resume)
 
 		// The middleware makes no tag of a file without content, so it refuses a tag the request names, as the file
@@ -2475,10 +2473,10 @@ func Test_Static_IfMatchOfAnUntaggedFileBehindETag(t *testing.T) {
 	gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
 	ifMatch := func(value string) apptest.Option { return apptest.WithHeader(fiber.HeaderIfMatch, value) }
 
-	// Sent as it is stored, the file is tagged, and judged by its tag.
+	// Sent as it is stored, the file is tagged, with a weak tag no If-Match matches.
 	tag := apptest.ExpectBody(t, app, "/a.txt", fiber.StatusOK, content).Header.Get(fiber.HeaderETag)
 	require.NotEmpty(t, tag)
-	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/a.txt", ifMatch(tag)), fiber.StatusOK, content)
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/a.txt", ifMatch(tag)), fiber.StatusPreconditionFailed, "")
 
 	// Compressed, it is a stream the middleware does not read, so it has no tag the request could name.
 	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/a.txt", gzipped, ifMatch("*")), fiber.StatusOK)

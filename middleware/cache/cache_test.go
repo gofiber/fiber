@@ -843,7 +843,6 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 	t.Parallel()
 	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
 	const ownTag = `"v1"`
-	tag := string(etag.Generate([]byte("hello")))
 	for _, tc := range []struct {
 		name   string
 		body   string
@@ -861,11 +860,11 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 			name:   "another tag beside the stored date",
 			fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusPreconditionFailed,
 		},
-		{name: "the tag beside any tag", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfNoneMatch, "*"}, want: fiber.StatusNotModified},
-		{name: "the tag beside the stored date", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified},
+		{name: "any tag beside any tag", fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfNoneMatch, "*"}, want: fiber.StatusNotModified},
+		{name: "any tag beside the stored date", fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified},
 		{
-			name:   "the tag beside an earlier date",
-			fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Sun, 01 Jan 2006 15:04:05 GMT"}, want: fiber.StatusOK, body: "hello",
+			name:   "any tag beside an earlier date",
+			fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, "Sun, 01 Jan 2006 15:04:05 GMT"}, want: fiber.StatusOK, body: "hello",
 		},
 		{name: "any tag", fields: []string{fiber.HeaderIfNoneMatch, "*"}, want: fiber.StatusNotModified},
 		{name: "the stored date", fields: []string{fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified},
@@ -971,7 +970,7 @@ func Test_Cache_HitWithETagOnEitherSide(t *testing.T) {
 				}
 				tag := cacheTestAExpectStatus(t, app, "/", cacheMiss, fiber.StatusOK).Header.Get(fiber.HeaderETag)
 				require.NotEmpty(t, tag)
-				for _, noneMatch := range []string{tag, "W/" + tag} {
+				for _, noneMatch := range []string{tag, strings.TrimPrefix(tag, "W/")} {
 					resp := cacheTestAExpectStatus(t, app, holding(noneMatch), cacheHit, fiber.StatusNotModified)
 					require.Equal(t, tag, resp.Header.Get(fiber.HeaderETag))
 					require.Empty(t, resp.Header.Values(fiber.HeaderContentLength))

@@ -26,7 +26,9 @@ const maxTagLen = 25
 // Castagnoli polynomials, and another polynomial here would change every tag.
 var crc32q = simd.NewCRC32(0xD5828281)
 
-// Generate returns a strong ETag for body.
+// Generate returns an ETag for body in the strong form, without the W/ prefix. It is made of the length and a CRC-32,
+// which two bodies can share, so it is no strong validator (RFC 9110 Section 8.8.1): send the tag of GenerateWeak, as
+// the middleware does, or one of your own that changes with every change of the content.
 func Generate(body []byte) []byte {
 	if uint64(len(body)) > uint64(math.MaxUint32) {
 		return nil
@@ -64,11 +66,6 @@ func New(config ...Config) fiber.Handler {
 
 	normalizedHeaderETag := []byte("Etag")
 
-	generate := Generate
-	if cfg.Weak {
-		generate = GenerateWeak
-	}
-
 	// Return new handler
 	return func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true
@@ -82,9 +79,9 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		// An If-Match that names entity tags is judged below, against the tag made of the response. A file server
-		// among the handlers has no tag to compare and would refuse the request, so it is told to send the whole
-		// file, which the tag is made of, to read it for a HEAD as well, and to leave the condition to this middleware.
+		// An If-Match is judged below, once the response is there. A file server among the handlers would refuse one
+		// that names entity tags without the tag the 200 has, so it is told to send the whole file, which the tag is
+		// made of, to read it for a HEAD as well, and to leave the condition to this middleware.
 		ifMatch := isConditional(c.Method()) && sendsIfMatch(c)
 		if ifMatch {
 			precondition.Defer(c.RequestCtx())
@@ -93,7 +90,7 @@ func New(config ...Config) fiber.Handler {
 		// A file server among the handlers answers a date with 304 and a Range with 206. Both have to carry the tag that
 		// the 200 would (RFC 9110 Sections 15.4.5 and 15.3.7), which is made of the whole file.
 		if c.Method() == fiber.MethodGet && selectsFile(c) {
-			precondition.TagWith(c.RequestCtx(), generate)
+			precondition.TagWith(c.RequestCtx(), GenerateWeak)
 		}
 
 		before := answer.Before(c.RequestCtx())
@@ -142,7 +139,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		var buf [maxTagLen]byte
-		etag := appendTag(buf[:0], body, cfg.Weak)
+		etag := appendTag(buf[:0], body, true)
 
 		// The ETag header is sent on both 200 and 304 responses (RFC 9110 §15.4.5).
 		respHeader.SetCanonical(normalizedHeaderETag, etag)
@@ -153,8 +150,8 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// If-Match comes before If-None-Match (RFC 9110 §13.2.2) and has to match strongly (§13.1.1): "*" holds
-		// for the representation there is, a weak tag for none.
-		if ifMatch && !matches(c, etag) {
+		// for the representation there is, and no tag the request names for the weak one made here.
+		if ifMatch && !matchesAny(c) {
 			refuse(c)
 			return nil
 		}
@@ -275,13 +272,11 @@ func sendsIfMatch(c fiber.Ctx) bool {
 	return len(fieldname.First(h, fiber.HeaderIfMatch, false)) > 0
 }
 
-// matches reports whether the If-Match of the request holds for etag, the entity tag made of the response.
-// If-Match is a list field, so repeated lines are one combined list (RFC 9110 Section 5.2).
-func matches(c fiber.Ctx, etag []byte) bool {
+// matchesAny reports whether the If-Match of the request is "*". It is a list field, so repeated lines are one
+// combined list (RFC 9110 Section 5.2).
+func matchesAny(c fiber.Ctx) bool {
 	wanted := headerlist.Join(fieldname.Lines(&c.Request().Header, fiber.HeaderIfMatch, headerlookup.Canonical(c)))
-	// Both slices are only read for the duration of the comparison.
-	return internaletag.Wildcard(utils.UnsafeString(wanted)) ||
-		internaletag.AnyStrongMatch(utils.UnsafeString(wanted), utils.UnsafeString(etag))
+	return internaletag.Wildcard(utils.UnsafeString(wanted)) // only read for the duration of the comparison
 }
 
 // appendUint appends n to dst and returns the extended dst.
