@@ -129,6 +129,7 @@ type Redirect struct {
 	seen     string          // Copy of the request's flash cookie as last decoded
 	messages redirectionMsgs // Flash messages and old input data
 	status   int             // Status code of redirection. Default: 303 StatusSeeOther
+	parsed   bool            // Whether the request's flash cookie was decoded, seen can be empty then
 }
 
 // RedirectConfig A config to use with Redirect().Route()
@@ -171,6 +172,7 @@ func (r *Redirect) release() {
 	clear(r.messages[:cap(r.messages)])
 	r.messages = r.messages[:0]
 	r.seen = ""
+	r.parsed = false
 	r.c = nil
 }
 
@@ -562,13 +564,13 @@ func (r *Redirect) parseFlashMessages() {
 	}
 
 	r.seen = strings.Clone(cookie)
+	r.parsed = true
 }
 
 // reparseFlashMessages decodes the flash cookie again once middleware has rewritten or removed it, as encryptcookie
-// does: Fiber reads the cookie before any middleware runs. With Config.DisableFlashMessages it never does, so seen
-// is empty.
+// does: Fiber reads the cookie before any middleware runs, but not with Config.DisableFlashMessages.
 func (r *Redirect) reparseFlashMessages() {
-	if r.seen != "" && r.seen != r.c.Cookies(FlashCookieName) {
+	if r.parsed && r.seen != r.c.Cookies(FlashCookieName) {
 		r.parseFlashMessages()
 	}
 }

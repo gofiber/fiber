@@ -676,13 +676,14 @@ func Test_Redirect_release_ZeroesMessages(t *testing.T) {
 	r := AcquireRedirect()
 	r.With("password", "hunter2")
 	r.With("token", "s3cr3t")
-	r.seen = "sealed"
+	r.seen, r.parsed = "sealed", true
 	require.Len(t, r.messages, 2)
 
 	full := r.messages[:cap(r.messages)]
 	r.release()
 
 	require.Empty(t, r.seen)
+	require.False(t, r.parsed)
 	for i := range full {
 		require.Equal(t, redirectionMsg{}, full[i], "index %d survived release", i)
 	}
@@ -1445,6 +1446,28 @@ func Test_Redirect_FlashMessages_DecodedByMiddleware(t *testing.T) {
 			resp := apptest.Do(t, app, apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderCookie, FlashCookieName+"="+sealed)))
 			assertFlashCookieCleared(t, resp.Header.Get(HeaderSetCookie))
 			require.JSONEq(t, tc.want, apptest.Body(t, resp))
+		})
+	}
+}
+
+// Test_Redirect_FlashMessages_CookieComesBack covers a flash cookie that reads as empty before middleware sets it.
+func Test_Redirect_FlashMessages_CookieComesBack(t *testing.T) {
+	t.Parallel()
+	plain := strings.TrimPrefix(redirFlashCookie(t), FlashCookieName+"=")
+	for name, cookie := range map[string]string{"removed": plain, "empty": ""} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Use(func(c Ctx) error {
+				c.Request().Header.DelCookie(FlashCookieName)
+				require.Empty(t, c.Redirect().OldInput("name").Value, "read without the cookie")
+				c.Request().Header.SetCookie(FlashCookieName, plain)
+				return c.Next()
+			})
+			app.Get("/", func(c Ctx) error { return c.SendString(c.Redirect().OldInput("name").Value) })
+
+			req := apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderCookie, FlashCookieName+"="+cookie))
+			require.Equal(t, "tom", apptest.Body(t, apptest.Do(t, app, req)))
 		})
 	}
 }
