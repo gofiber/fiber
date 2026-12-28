@@ -1,6 +1,7 @@
 package fiber
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1159,6 +1162,63 @@ func Test_Adapter_FastHTTP_DispatchAllocations(t *testing.T) {
 				require.LessOrEqual(t, got, base+extra, "%s %s immutable=%v", name, target, immutable)
 			}
 		}
+	}
+}
+
+// A large response of a net/http handler is sent as the handler writes it, and not held in memory until it returns. One
+// whose length the handler declared, as http.FileServer does, is sent so from 64 KiB on and keeps the length.
+func Test_Adapter_HTTP_LargeResponse(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		size     int
+		piece    int // how much of the body one Write is given
+		declared bool
+		flushed  bool // by the handler, after each piece
+		streamed bool
+	}{
+		{name: "declared, small", size: 64 << 10, piece: 1 << 10, declared: true},
+		{name: "declared, large", size: 64<<10 + 1, piece: 1 << 10, declared: true, streamed: true},
+		{name: "declared, in one piece", size: 4 << 20, piece: 4 << 20, declared: true, streamed: true},
+		{name: "declared, flushed", size: 100, piece: 10, declared: true, flushed: true, streamed: true},
+		{name: "not declared, small", size: 1 << 20, piece: 32 << 10},
+		{name: "not declared, large", size: 1<<20 + 1, piece: 32 << 10, streamed: true},
+		{name: "not declared, in one piece", size: 4 << 20, piece: 4 << 20, streamed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := bytes.Repeat([]byte("<p>x</p>"), tc.size/8+1)[:tc.size]
+			app := New()
+			streamed := make(chan bool, 1)
+			app.Use(func(c Ctx) error {
+				err := c.Next()
+				streamed <- c.Response().IsBodyStream()
+				return err
+			})
+			app.Get("/", func(w http.ResponseWriter, _ *http.Request) {
+				if tc.declared {
+					w.Header().Set(HeaderContentLength, strconv.Itoa(tc.size))
+				}
+				for piece := range slices.Chunk(body, tc.piece) {
+					n, err := w.Write(piece)
+					assert.NoError(t, err)
+					assert.Len(t, piece, n)
+					if tc.flushed {
+						assert.NoError(t, http.NewResponseController(w).Flush())
+					}
+				}
+			})
+
+			resp := apptest.Expect(t, app, "/", StatusOK)
+			require.Equal(t, tc.streamed, apptest.Recv(t, streamed, time.Second))
+			require.Equal(t, "text/html; charset=utf-8", resp.Header.Get(HeaderContentType))
+			length := int64(tc.size)
+			if tc.streamed && !tc.declared {
+				length = -1
+			}
+			require.Equal(t, length, resp.ContentLength)
+			require.True(t, bytes.Equal(body, apptest.BodyBytes(t, resp)))
+		})
 	}
 }
 

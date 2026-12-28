@@ -41,6 +41,15 @@ import (
 	"github.com/valyala/fasthttp/fasthttpadaptor"
 )
 
+const (
+	// maxHeld is how much of a response body is held in memory until the handler returns. A larger one is streamed, as
+	// if the handler had flushed it there. Its length is not known then, which is what some middleware need to work on
+	// a stream, so it is a size few responses have.
+	maxHeld = 1 << 20
+	// maxHeldDeclared is maxHeld for a response whose length the handler declared, which the stream keeps.
+	maxHeldDeclared = 64 << 10
+)
+
 type holdKey struct{}
 
 // hold counts the net/http handler of one request that is still running.
@@ -199,6 +208,10 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			defer func() { hc.contain(recover()) }()
 		}
 		adapted(ctx)
+		if offered && ctx.Response.IsBodyStream() && hc.writer.carried.length > 0 {
+			// fasthttpadaptor leaves the length of a flushed response out, where net/http sends the one declared.
+			ctx.Response.Header.SetContentLength(hc.writer.carried.length)
+		}
 	}
 }
 
@@ -209,6 +222,7 @@ type watchedWriter struct {
 	http.ResponseWriter
 	hold     *hold         // the hold of the request, nil when there is none
 	carried  carriedHeader // the header the Fiber handlers in front left on the response
+	written  atomic.Int64  // how much of the body the handler wrote
 	hijacked atomic.Bool   // the handler took the connection over
 	ended    atomic.Bool   // the handler returned or panicked: the response is no longer its to flush
 }
@@ -238,10 +252,28 @@ func (w *watchedWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
-// Write writes as fasthttpadaptor's writer does. The first one starts the response.
+// Write writes as fasthttpadaptor's writer does, which holds the body in memory until the handler flushes or returns,
+// and flushes a body that outgrows maxHeld. The first one starts the response.
 func (w *watchedWriter) Write(p []byte) (int, error) {
 	w.carried.started(w.ResponseWriter.Header())
-	return w.ResponseWriter.Write(p) //nolint:wrapcheck // the adaptor's own
+	size := int64(len(p))
+	before := w.written.Add(size) - size
+	var room int64 // for the part of p that is still held; the rest is written to the stream
+	switch {
+	case w.carried.length > 0 && before <= maxHeldDeclared && size > maxHeldDeclared-before:
+		room = maxHeldDeclared - before
+	case before <= maxHeld && size > maxHeld-before:
+		room = maxHeld - before
+	default:
+		return w.ResponseWriter.Write(p) //nolint:wrapcheck // the adaptor's own
+	}
+	n, err := w.ResponseWriter.Write(p[:room])
+	if err != nil {
+		return n, err //nolint:wrapcheck // the adaptor's own
+	}
+	w.Flush()
+	rest, err := w.ResponseWriter.Write(p[room:])
+	return n + rest, err //nolint:wrapcheck // the adaptor's own
 }
 
 // Flush flushes as fasthttpadaptor's writer does, which streams the response from the first flush on. Once the handler
