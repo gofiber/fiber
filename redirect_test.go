@@ -1122,6 +1122,21 @@ func Benchmark_Redirect_OldInput(b *testing.B) {
 	require.Equal(b, OldInputData{Key: "name", Value: "tom"}, input)
 }
 
+// A redirect that needs more than a cookie may take leaves no message, also none of a redirect before it.
+func Test_Redirect_FlashCookie_Limit_Replaced(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		if err := c.Redirect().With("status", "small").To("/"); err != nil {
+			return err
+		}
+		return c.Redirect().With("status", strings.Repeat("a", maxFlashCookie)).To("/")
+	})
+	for _, cookie := range apptest.Expect(t, app, "/", StatusSeeOther).Cookies() {
+		require.Negative(t, cookie.MaxAge, "the client keeps %s=%s", cookie.Name, cookie.Value)
+	}
+}
+
 // A browser drops a cookie whose name and value take more than 4096 bytes, so a redirect that needs more sets none.
 func Test_Redirect_FlashCookie_Limit(t *testing.T) {
 	t.Parallel()

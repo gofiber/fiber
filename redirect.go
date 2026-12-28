@@ -556,6 +556,11 @@ func (r *Redirect) parseAndClearFlashMessages() {
 	// Expire the cookie whatever the payload turned out to be, including the
 	// hex-decode failure above. A value this application cannot decode it never
 	// will, so leaving it means re-running hex and msgp on every later request.
+	r.expireFlashCookie()
+}
+
+// expireFlashCookie has the client drop its flash messages.
+func (r *Redirect) expireFlashCookie() {
 	r.c.Cookie(&Cookie{
 		Name:     FlashCookieName,
 		Value:    "",
@@ -577,6 +582,9 @@ func (r *Redirect) processFlashMessages() {
 
 	val, err := r.messages.MarshalMsg(nil)
 	if err != nil || len(FlashCookieName)+hex.EncodedLen(len(val)) > maxFlashCookie {
+		if len(r.c.fasthttp.Response.Header.PeekCookie(FlashCookieName)) > 0 {
+			r.expireFlashCookie() // the messages of a redirect before this one
+		}
 		return
 	}
 
