@@ -2055,6 +2055,8 @@ An IPv6 host matches in any spelling, in `TrustedOrigins`, in the `Origin` and `
 
 A host outside ASCII in `TrustedOrigins`, of `csrf.New` and of `csrf.NewCrossOriginProtection`, is converted to the Punycode form that `Origin` and `Referer` carry: `https://münchen.example` trusts `Origin: https://xn--mnchen-3ya.example`, which it never matched before.
 
+An `Origin` or `Referer` without a host, such as `https://:443`, no longer matches a request whose `Host` is missing or names only a port.
+
 ### Idempotency
 
 A request whose handler closes the connection with `c.Drop()`, or hijacks it, is no longer stored as the empty `200` left on the context, so the retry with its key runs the handler. That includes a hijack fasthttp sent the response before, since what the hijack handler writes after it is not part of that response.
