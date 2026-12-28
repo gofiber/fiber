@@ -81,7 +81,7 @@ func nestedIn(t reflect.Type, aliasTag string) []nestedField {
 			for i := range holder.NumField() {
 				f := holder.Field(i)
 				name, field := fieldAlias(&f, aliasTag), unwrapType(f.Type)
-				if name == "-" {
+				if name == "-" || !takesName(f.Type) {
 					continue
 				}
 				if f.Anonymous && field.Kind() == reflect.Struct && !decodesWhole(field) &&
@@ -98,6 +98,21 @@ func nestedIn(t reflect.Type, aliasTag string) []nestedField {
 	}
 	nestedFields.Store(nestedKey{t, aliasTag}, fields)
 	return fields
+}
+
+// takesName reports whether schema gives a field of type t its name. One of a kind it never decodes hides no other field.
+func takesName(t reflect.Type) bool {
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Func, reflect.Chan, reflect.Interface, reflect.Complex64, reflect.Complex128, reflect.UnsafePointer:
+		return false
+	case reflect.Map:
+		return t.Key().Kind() == reflect.String
+	default:
+		return true
+	}
 }
 
 // leadsTo reports whether a struct of type t holds one of type target. Through an embedded pointer that leads back to
