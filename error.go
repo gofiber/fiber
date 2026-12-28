@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/gofiber/schema"
+	"github.com/valyala/fasthttp"
 )
 
 // Wrap and return this for unreachable code if panicking is undesirable (i.e., in a handler).
@@ -55,6 +56,16 @@ var (
 
 // Binder errors
 var ErrCustomBinderNotFound = errors.New("binder: custom binder not found, please be sure to enter the right name")
+
+// formTooLargeError is the error of a form past BodyLimit: ErrRequestEntityTooLarge, as for any other body, and still
+// fasthttp.ErrBodyTooLarge.
+type formTooLargeError struct{}
+
+func (formTooLargeError) Error() string { return ErrRequestEntityTooLarge.Error() }
+
+func (formTooLargeError) Unwrap() []error {
+	return []error{ErrRequestEntityTooLarge, fasthttp.ErrBodyTooLarge}
+}
 
 // Format errors
 var (

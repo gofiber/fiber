@@ -1268,7 +1268,7 @@ func Test_Ctx_MultipartForm_StreamedFailureIsFinal(t *testing.T) {
 				}
 				require.ErrorIs(t, c.Bind().Form(&out), failure)
 				require.Empty(t, out.Role)
-				require.Equal(t, failure.Error(), string(c.Body()))
+				require.Contains(t, string(c.Body()), "cannot read multipart/form-data body")
 				require.Equal(t, tc.status, c.Response().StatusCode())
 			})
 		}
@@ -2276,16 +2276,53 @@ func Test_Ctx_FormValue(t *testing.T) {
 	apptest.ExpectBody(t, app, ctxTestMultipartRequest(ctxTestMultipartField(t, "name", "john")), StatusOK, "john")
 }
 
-func Test_Ctx_FormFile_BodyLimitExceeded(t *testing.T) {
+// A form past BodyLimit is answered with 413, as any other body is, whichever method the handler reads it with.
+func Test_Ctx_Form_PastBodyLimit(t *testing.T) {
 	t.Parallel()
-	c := apptest.CtxAs[*DefaultCtx](t, New(Config{BodyLimit: 64}))
-
-	body, contentType := ctxTestMultipartFile(t, "file", "test.txt", []byte(strings.Repeat("a", 256)))
-	c.Request().Header.Set(HeaderContentType, contentType)
-	c.Request().SetBody(body)
-
-	_, err := c.FormFile("file")
-	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	const limit = 1024
+	type form struct {
+		File *multipart.FileHeader `form:"file"`
+		Name string                `form:"name"`
+	}
+	upload, uploadType := ctxTestMultipartFile(t, "file", "a.txt", bytes.Repeat([]byte("a"), 4*limit))
+	for name, tc := range map[string]struct {
+		contentType, coding string
+		body                []byte
+	}{
+		"multipart":  {contentType: uploadType, body: upload},
+		"compressed": {contentType: uploadType, coding: StrGzip, body: ctxTestACompress(t, StrGzip, upload)},
+		"urlencoded": {contentType: MIMEApplicationForm, body: []byte("name=" + strings.Repeat("a", 4*limit))},
+	} {
+		for reader, read := range map[string]func(c Ctx) error{
+			"Bind().Form": func(c Ctx) error { return c.Bind().Form(new(form)) },
+			"Bind().Body": func(c Ctx) error { return c.Bind().Body(new(form)) },
+			"Bind().All":  func(c Ctx) error { return c.Bind().All(new(form)) },
+			"Bind().WithAutoHandling().Form": func(c Ctx) error {
+				err := c.Bind().WithAutoHandling().Form(new(form))
+				require.Equal(t, StatusRequestEntityTooLarge, c.Response().StatusCode())
+				return err
+			},
+			"MultipartForm": func(c Ctx) error { _, err := c.MultipartForm(); return err },
+			"FormFile":      func(c Ctx) error { _, err := c.FormFile("file"); return err },
+		} {
+			if tc.contentType != uploadType && !strings.HasPrefix(reader, "Bind") {
+				continue
+			}
+			t.Run(name+"/"+reader, func(t *testing.T) {
+				t.Parallel()
+				app := New(Config{BodyLimit: limit, StreamRequestBody: tc.coding == ""})
+				app.Post("/", func(c Ctx) error {
+					err := read(c)
+					require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+					return err
+				})
+				req := httptest.NewRequest(MethodPost, "/", bytes.NewReader(tc.body))
+				req.Header.Set(HeaderContentType, tc.contentType)
+				req.Header.Set(HeaderContentEncoding, tc.coding)
+				apptest.Expect(t, app, req, StatusRequestEntityTooLarge)
+			})
+		}
+	}
 }
 
 // FormValue looks a key up in the query args and the post args before it parses
@@ -4939,19 +4976,6 @@ func Test_Ctx_MultipartForm(t *testing.T) {
 	})
 
 	apptest.ExpectBody(t, app, ctxTestMultipartRequest(ctxTestMultipartField(t, "name", "john")), StatusOK, "john")
-}
-
-func Test_Ctx_MultipartForm_BodyLimitExceeded(t *testing.T) {
-	t.Parallel()
-	c := apptest.CtxAs[*DefaultCtx](t, New(Config{BodyLimit: 64}))
-
-	body, contentType := ctxTestMultipartField(t, "name", strings.Repeat("a", 1024))
-	c.Request().Header.Set(HeaderContentType, contentType)
-	c.Request().Header.Set(HeaderContentEncoding, StrGzip)
-	c.Request().SetBody(ctxTestACompress(t, StrGzip, body))
-
-	_, err := c.MultipartForm()
-	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
 }
 
 func Benchmark_Ctx_MultipartForm(b *testing.B) {

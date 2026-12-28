@@ -1347,6 +1347,7 @@ func (r *DefaultReq) IsIdempotent() bool {
 
 // MultipartForm parse form entries from binary.
 // This returns a map[string][]string, so given a key, the value will be a string slice.
+// A form past BodyLimit fails with an error that wraps ErrRequestEntityTooLarge.
 //
 // On a form request this lowercases the case-insensitive parts of the request's
 // own Content-Type, so a value obtained earlier from Get(HeaderContentType) —
@@ -1363,7 +1364,11 @@ func (r *DefaultReq) MultipartForm() (*multipart.Form, error) {
 		return nil, ErrUnsupportedMediaType
 	}
 
-	return bodystream.MultipartForm(&r.c.fasthttp.Request, r.c.app.config.BodyLimit)
+	form, err := bodystream.MultipartForm(&r.c.fasthttp.Request, r.c.app.config.BodyLimit)
+	if errors.Is(err, fasthttp.ErrBodyTooLarge) {
+		return nil, formTooLargeError{}
+	}
+	return form, err
 }
 
 // OriginalURL contains the original request URL.
