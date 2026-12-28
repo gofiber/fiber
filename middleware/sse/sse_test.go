@@ -139,6 +139,7 @@ func Test_SSE_EventFrames(t *testing.T) {
 		// Only an id must not hold NUL: a client keeps it in an event name or the data.
 		{name: "keeps NUL in name and data", event: Event{Name: "a\x00b", Data: "c\x00d"}, want: "event: a\x00b\ndata: c\x00d\n\n"},
 		{name: "writes UTF-8 id", event: Event{ID: "évé-1", Data: "x"}, want: "id: évé-1\ndata: x\n\n"},
+		{name: "trims tabs around id only", event: Event{ID: "\t 4\t2 \t", Data: "x"}, want: "id: 4\t2\ndata: x\n\n"},
 		{name: "writes raw JSON data", event: Event{Data: json.RawMessage(`{"hello":"world"}`)}, want: "data: {\"hello\":\"world\"}\n\n"},
 		{name: "writes byte slice data", event: Event{Data: []byte("hello\nworld")}, want: "data: hello\ndata: world\n\n"},
 		{name: "writes typed nil byte slice", event: Event{Data: []byte(nil)}, want: "data: \n\n"},
@@ -250,9 +251,12 @@ func Test_SSE_EventRejectsFieldInjection(t *testing.T) {
 		{name: "invalid id", event: Event{ID: "42\nretry: 1", Data: "ignored"}, want: errInvalidField},
 		{name: "invalid name", event: Event{ID: "42", Name: "update\rretry: 1", Data: "ignored"}, want: errInvalidField},
 		// A client ignores an id that holds NUL, and decodes one that is not UTF-8 into
-		// another, so neither comes back in Last-Event-ID as it was written.
+		// another, so neither comes back in Last-Event-ID as it was written. The server answers
+		// one that holds another control character with 400, and EventSource then gives up.
 		{name: "id with NUL", event: Event{ID: "4\x002", Data: "ignored"}, want: errInvalidID},
 		{name: "id not UTF-8", event: Event{ID: "42\xff", Data: "ignored"}, want: errInvalidID},
+		{name: "id with control character", event: Event{ID: "4\x012", Data: "ignored"}, want: errInvalidID},
+		{name: "id with DEL", event: Event{ID: "4\x7f2", Data: "ignored"}, want: errInvalidID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
