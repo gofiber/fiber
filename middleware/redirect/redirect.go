@@ -262,13 +262,17 @@ func New(config ...Config) fiber.Handler {
 				continue
 			}
 
+			// Without UnescapePath a capture may hold what the client should have
+			// escaped, which leaves the location no URI reference either.
+			placed := placedCaptures{captures: captures, escape: !unescaped && holdsNonURIBytes(path)}
+
 			// In the query of a target a capture stays one value in either mode:
 			// a raw "&", "=" or "+" of the request path is data there too.
 			var location string
 			if rule.query != nil {
-				location = rule.query.replace(captures)
+				location = rule.query.replace(placed)
 			} else {
-				location = captures.Replace(rule.target)
+				location = placed.replace(rule.target)
 			}
 			// Normalize on every branch: the bytes removed are never meaningful
 			// and the client drops them anyway, so the guard below always runs
@@ -301,6 +305,48 @@ func New(config ...Config) fiber.Handler {
 		}
 		return c.Next()
 	}
+}
+
+// placedCaptures places the captures of one match in the text of a target.
+type placedCaptures struct {
+	captures *rulematch.Captures
+	// escape is set when the path they were cut from holds bytes no URI does.
+	escape bool
+}
+
+// replace is captures.Replace on text. Under escape it percent-encodes the bytes
+// of each capture that no URI holds: a sender must not generate a field value
+// outside its grammar (RFC 9110 Section 2.2), and a Location is a URI reference
+// (Section 10.2.2). The author's own text stays as written.
+func (p placedCaptures) replace(text string) string {
+	if !p.escape {
+		return p.captures.Replace(text)
+	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(text); i++ {
+		n := placeholderEnd(text[i:])
+		if n < 0 {
+			continue
+		}
+		b.WriteString(text[last:i]) //nolint:errcheck // strings.Builder cannot fail
+		// Carried as a query a value has just those bytes escaped, since a query
+		// holds every byte a path does. The "?" put in front of it comes off.
+		value := wiretarget.WithRequestQuery("", p.captures.Replace(text[i:i+n]))
+		b.WriteString(strings.TrimPrefix(value, "?")) //nolint:errcheck // strings.Builder cannot fail
+		last = i + n
+		i = last - 1
+	}
+	b.WriteString(text[last:]) //nolint:errcheck // strings.Builder cannot fail
+	return b.String()
+}
+
+// holdsNonURIBytes reports whether path, as the client sent it, holds a "%" that
+// starts no escape or another byte no URI path holds (RFC 3986 Section 3.3). The
+// controls, spaces, non-ASCII bytes and `"<>` are left out: Redirect().To()
+// escapes those.
+func holdsNonURIBytes(path string) bool {
+	return strings.ContainsAny(path, "\\^`{|}[]") || wiretarget.HasStrayPercent(path)
 }
 
 // cutTokenQuery returns target cut at the "$N" tokens of its query, or nil
@@ -344,16 +390,16 @@ var queryDelimiters = strings.NewReplacer("&", "%26", "+", "%2B", "=", "%3D", ";
 // stands for has them escaped as well. Without that "/find?q=$1" sent
 // "/old/a%26admin=1" on to "/find?q=a&admin=1", with a parameter the request
 // added.
-func (q *tokenQuery) replace(captures *rulematch.Captures) string {
-	location := []byte(captures.Replace(q.head))
+func (q *tokenQuery) replace(captures placedCaptures) string {
+	location := []byte(captures.replace(q.head))
 	for i, piece := range q.pieces {
 		if i%2 == 1 {
 			// One token at a time, so that the delimiters the author wrote stay.
-			piece = queryDelimiters.Replace(captures.Replace(piece))
+			piece = queryDelimiters.Replace(captures.replace(piece))
 		}
 		location = append(location, piece...)
 	}
-	location = append(location, captures.Replace(q.tail)...)
+	location = append(location, captures.replace(q.tail)...)
 	return utils.UnsafeString(location)
 }
 
@@ -523,7 +569,15 @@ func keepSameOrigin(location string) string {
 	for n < len(location) && (location[n] == '/' || location[n] == '\\') {
 		n++
 	}
-	if n == 0 || (n == 1 && location[0] == '/') {
+	if n == 0 {
+		// A relative path whose first segment holds a colon is no URI reference:
+		// a "./" has to precede it (RFC 3986 Section 4.2).
+		if i := strings.IndexAny(location, ":/?#"); i >= 0 && location[i] == ':' {
+			return "./" + location
+		}
+		return location
+	}
+	if n == 1 && location[0] == '/' {
 		return location
 	}
 	// Collapse to the single slash the target asked for. Backslashes count as

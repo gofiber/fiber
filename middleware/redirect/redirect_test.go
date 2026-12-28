@@ -197,7 +197,7 @@ func Test_Redirect_SameOriginTargets_Unescaped(t *testing.T) {
 		// request's, as it is without UnescapePath.
 		{"leading space", "/r/*", "$1", "/r/%20//evil.com", "%20//evil.com"},
 		{"leading tab", "/r/*", "$1", "/r/%09//evil.com", "%09//evil.com"},
-		{"tab before scheme", "/r/*", "$1", "/r/%09https://evil.com", "%09https://evil.com"},
+		{"tab before scheme", "/r/*", "$1", "/r/%09https://evil.com", "./%09https://evil.com"},
 		{"interior tab", "/api/*", "/$1", "/api/%09/evil.com", "/%09/evil.com"},
 		{"interior space", "/api/*", "/$1", "/api/%20/evil.com", "/%20/evil.com"},
 		{"leading backslashes", "/r/*", "$1", "/r/%5C%5Cevil.com", "%5C%5Cevil.com"},
@@ -695,6 +695,36 @@ func Test_Redirect_UnescapePathCaptureInAPath(t *testing.T) {
 	})
 }
 
+// Test_Redirect_LocationIsAURIReference pins that what the request path supplies cannot make the Location something
+// other than a URI reference (RFC 9110 Section 10.2.2), whether or not UnescapePath decodes the path.
+func Test_Redirect_LocationIsAURIReference(t *testing.T) {
+	t.Parallel()
+	for _, unescape := range []bool{false, true} {
+		app := testApp(Config{RuleList: []Rule{
+			{From: "/old/*", To: "/new/$1"},
+			{From: "/find/*", To: "/find?q=$1&r={a}#$1"},
+			{From: "/r/*", To: "$1"},
+		}}, unescape)
+		for _, tc := range []struct{ request, want string }{
+			// A byte no path holds, and a "%" that starts no escape (RFC 3986 Section 2.1, Section 3.3).
+			{"/old/a|b^c\\d`e{f}[1]", "/new/a%7Cb%5Ec%5Cd%60e%7Bf%7D%5B1%5D"},
+			{"/old/100%", "/new/100%25"},
+			{"/old/%zz%20|", "/new/%25zz%20%7C"},
+			{"/find/a|b&c%", "/find?q=a%7Cb%26c%25&r={a}#a%7Cb&c%25"},
+			// A colon in the first segment of a relative-path reference (RFC 3986 Section 4.2).
+			{"/r/10:30", "./10:30"},
+			{"/r/10:30/x?y=1", "./10:30/x?y=1"},
+			{"/r/a/10:30", "a/10:30"},
+			{"/r/a?t=10:30", "a?t=10:30"},
+		} {
+			// The target goes out as written, which httptest would escape.
+			req := apptest.Req(fiber.MethodGet, "/")
+			req.URL.Opaque = tc.request
+			require.Equal(t, tc.want, apptest.Do(t, app, req).Header.Get("Location"), "%s, UnescapePath %t", tc.request, unescape)
+		}
+	}
+}
+
 // Test_Redirect_DeprecatedMapHeuristicIsNotExact records what the deprecated
 // map cannot do. Its order is read off the path text a rule pins, so two rules
 // separated only by regexp syntax can order the wrong way round: "[a-z]" spells
@@ -816,16 +846,15 @@ func Test_Redirect_ThirdSlashUnderNonSpecialScheme(t *testing.T) {
 	})
 }
 
-// Test_Redirect_FileAuthorityOpensOnBackslashes covers "file:/$1", where a captured "\evil.com/share" names a host.
+// Test_Redirect_FileAuthorityOpensOnBackslashes covers "file:/$1", where "\evil.com/share" placed raw names a host.
 func Test_Redirect_FileAuthorityOpensOnBackslashes(t *testing.T) {
 	t.Parallel()
-	// The backslash reaches the location as one when the request spells it out. The target goes out as written,
-	// which httptest would escape.
+	// A backslash the request spells out is sent as its escape, which no client folds into a slash. The target goes
+	// out as written, which httptest would escape.
 	app := testApp(Config{RuleList: []Rule{{From: "/r/*", To: "file:/$1"}}}, false)
 	for _, tc := range []struct{ request, want string }{
-		{`/r/\evil.com/share`, ""},
-		// A third slash closes the authority empty, like "file:///tmp".
-		{`/r/\\evil.com/share`, `file:/\\evil.com/share`},
+		{`/r/\evil.com/share`, "file:/%5Cevil.com/share"},
+		{`/r/\\evil.com/share`, "file:/%5C%5Cevil.com/share"},
 	} {
 		req := apptest.Req(fiber.MethodGet, "/")
 		req.URL.Opaque = tc.request
