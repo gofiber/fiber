@@ -380,9 +380,10 @@ func (h *Hooks) runRouteHooks(route *Route, handlersOf func(*Hooks) []OnRouteHan
 	cloned := *route
 	if server, mountPath := h.app.servedBy(); mountPath != "" {
 		// As the start that expands the mount does, so Path, Params and URL agree with the route served then.
-		// The copy matches no request: its regex() patterns are left uncompiled.
-		var uncompiled []*deferredConstraint
-		server.addPrefixToRoute(mountPath, &cloned, &deferringRegexHandler{pending: &uncompiled}, nil)
+		// The copy matches no request, only a URL with adjacent parameters: each regex() pattern is compiled at its
+		// first match, in the hook, which holds no lock.
+		served := h.app.servedConstraints()
+		server.addPrefixToRoute(mountPath, &cloned, &deferringRegexHandler{handler: served.regexHandler}, served.prefix, served.customs...)
 	}
 
 	for _, v := range handlers {

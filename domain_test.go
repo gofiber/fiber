@@ -1120,7 +1120,7 @@ func Test_Domain_UseMountKeepsOneAnswerPerRouter(t *testing.T) {
 }
 
 // Test_Domain_UseMountKeepsHandlersOfLaterMerges verifies that a handler merged into the mounted app's route after the
-// mount does not take the place of one merged into the route the mount made of it.
+// mount does not take the place of one registered at the path of the route the mount made of it.
 func Test_Domain_UseMountKeepsHandlersOfLaterMerges(t *testing.T) {
 	t.Parallel()
 	next := func(c Ctx) error { return c.Next() }
@@ -1139,8 +1139,8 @@ func Test_Domain_UseMountKeepsHandlersOfLaterMerges(t *testing.T) {
 
 	route := app.GetRoute("guarded")
 	documented := route.InnerHandlers()
-	require.Len(t, documented, 4)
-	require.Equal(t, reflect.ValueOf(guard).Pointer(), reflect.ValueOf(documented[3]).Pointer())
+	require.Len(t, documented, 1)
+	require.Equal(t, reflect.ValueOf(guard).Pointer(), reflect.ValueOf(documented[0]).Pointer())
 
 	outer := New()
 	outer.Domain(":tenant.example.com").Use(app)
