@@ -12,6 +12,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/fiber/v3/middleware/healthcheck"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/utils/v2"
@@ -335,7 +336,7 @@ func Test_learnedStore_IgnoresWhatNoStructDocuments(t *testing.T) {
 			t.Parallel()
 			app := fiber.New()
 			var store learnedStore
-			serveRoute(app, func(c fiber.Ctx) { store.Bind(c, 0, fiber.BindData{Out: out, Source: fiber.BindSourceHeader}) })
+			serveRoute(app, func(c fiber.Ctx) { store.Bind(c, 0, requestwatch.Bind{Out: out, Source: fiber.BindSourceHeader}) })
 			require.Zero(t, store.revision.Load())
 			require.Empty(t, store.snapshot())
 		})
@@ -346,7 +347,7 @@ func Test_learnedStore_IgnoresWhatNoStructDocuments(t *testing.T) {
 func Test_learnedStore_KnownBindAllocatesNothing(t *testing.T) {
 	app := fiber.New()
 	var store learnedStore
-	data := fiber.BindData{Out: &tagFilter{}, Source: fiber.BindSourceQuery}
+	data := requestwatch.Bind{Out: &tagFilter{}, Source: fiber.BindSourceQuery}
 	serveRoute(app, func(c fiber.Ctx) {
 		store.Bind(c, 1, data)
 		require.Zero(t, apptest.FewestAllocs(3, 100, func() { store.Bind(c, 1, data) }), "a known bind is a lookup")
@@ -364,7 +365,7 @@ func Test_learnedStore_KnownBindAllocatesNothing(t *testing.T) {
 func Benchmark_OpenAPI_LearnBindings(b *testing.B) {
 	app := fiber.New()
 	var store learnedStore
-	data := fiber.BindData{Out: &orderHeaders{}, Source: fiber.BindSourceHeader}
+	data := requestwatch.Bind{Out: &orderHeaders{}, Source: fiber.BindSourceHeader}
 	serveRoute(app, func(c fiber.Ctx) {
 		store.Bind(c, 0, data)
 		b.ReportAllocs()

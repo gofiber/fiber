@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -640,16 +641,17 @@ func Test_Redirect_WithInput_ReusesClearedMap(t *testing.T) {
 
 func Test_Redirect_WithInput_RepeatedField(t *testing.T) {
 	t.Parallel()
-	const pairs = "name=Doe,%20John&color=red&color=blue"
+	const pairs = "name=Doe,%20John&color=red&color=green&color=blue"
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
 	require.NoError(t, writer.WriteField("name", "Doe, John"))
 	require.NoError(t, writer.WriteField("color", "red"))
+	require.NoError(t, writer.WriteField("color", "green"))
 	require.NoError(t, writer.WriteField("color", "blue"))
 	require.NoError(t, writer.Close())
 
 	name := OldInputData{Key: "name", Value: "Doe, John"}
-	repeated := []OldInputData{name, {Key: "color", Value: "red"}, {Key: "color", Value: "blue"}}
+	colors := []OldInputData{{Key: "color", Value: "red"}, {Key: "color", Value: "green"}, {Key: "color", Value: "blue"}}
 
 	for _, tc := range []struct {
 		name  string
@@ -679,7 +681,9 @@ func Test_Redirect_WithInput_RepeatedField(t *testing.T) {
 			next := apptest.CtxAs[*DefaultCtx](t, app)
 			next.Request().Header.Set(HeaderCookie, c.GetRespHeader(HeaderSetCookie))
 			next.Redirect().parseAndClearFlashMessages()
-			require.ElementsMatch(t, repeated, next.Redirect().OldInputs())
+			oldInputs := next.Redirect().OldInputs()
+			require.Contains(t, oldInputs, name)
+			require.Equal(t, colors, slices.DeleteFunc(oldInputs, func(input OldInputData) bool { return input == name }))
 			require.Equal(t, "blue", next.Redirect().OldInput("color").Value)
 		})
 	}

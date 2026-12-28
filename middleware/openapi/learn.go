@@ -80,7 +80,7 @@ func Learn(app *fiber.App, config ...Config) {
 	requestwatch.Attach(app, store)
 }
 
-var _ requestwatch.Watcher[fiber.Ctx, fiber.BindData] = (*learnedStore)(nil)
+var _ requestwatch.Watcher[fiber.Ctx] = (*learnedStore)(nil)
 
 // learnedStoreOf returns the store Learn gave app, or nil.
 func learnedStoreOf(app *fiber.App) *learnedStore {
@@ -225,7 +225,7 @@ func compareTypesIn(a, b reflect.Type, compared map[[2]reflect.Type]bool) int {
 }
 
 // Bind stores a bind the first time its route makes it.
-func (s *learnedStore) Bind(c fiber.Ctx, handler int, data fiber.BindData) {
+func (s *learnedStore) Bind(c fiber.Ctx, handler int, data requestwatch.Bind) {
 	t := reflect.TypeOf(data.Out)
 	if t == nil || t.Kind() != reflect.Pointer {
 		return
