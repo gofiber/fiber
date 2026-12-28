@@ -1424,10 +1424,9 @@ func Test_abandonTimedOut(t *testing.T) {
 		locked    bool // it is answering now
 		gaveUp    bool // the fasthttp handler answered with a timeout response of its own
 		want      bool
-		wantDoubt bool // nothing tells whether the fasthttp handler gave up
 	}{
 		{name: "neither gave up"},
-		{name: "handler done behind an answered timeout", answered: true, wantDoubt: true},
+		{name: "handler done behind an answered timeout", answered: true},
 		{name: "abandoned without a timeout", abandoned: true},
 		{name: "handler given up behind an answered timeout", answered: true, gaveUp: true, want: true},
 		{name: "handler done while the timeout answers", locked: true},
@@ -1458,7 +1457,6 @@ func Test_abandonTimedOut(t *testing.T) {
 
 			require.Equal(t, tc.wantErr, abandonTimedOut(c))
 			require.Equal(t, tc.want, run.GaveUp(c.IsAbandoned(), c.RequestCtx()))
-			require.Equal(t, tc.want || tc.wantDoubt, run.MayRun(c.IsAbandoned(), c.RequestCtx()))
 			require.Equal(t, tc.answered || tc.abandoned || tc.wantErr != nil, c.IsAbandoned())
 		})
 	}

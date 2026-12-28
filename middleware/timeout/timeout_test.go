@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 )
 
@@ -760,6 +761,66 @@ func Test_Timeout_LeavesRequestToFastHTTPHandlerThatGaveUp(t *testing.T) {
 			require.True(t, apptest.Recv(t, kept, 5*time.Second), "the values of the request were reset under the handler")
 			require.Equal(t, fiber.StatusRequestTimeout, resp.StatusCode)
 			require.Equal(t, "busy", apptest.Body(t, resp))
+		})
+	}
+}
+
+// A fasthttp.TimeoutHandler that gives up once timeout.New has answered leaves no response of its own, as fasthttp keeps
+// the first one. The middleware in front learns of it all the same, and the request stays open for the handler that still
+// runs. If none does, it is closed as usual, but not before the middleware in front are done.
+func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
+	t.Parallel()
+	const ms = time.Millisecond
+	type outcome struct{ gaveUp, closed bool }
+	for name, tc := range map[string]struct {
+		timeout time.Duration // of timeout.New
+		limit   time.Duration // of the fasthttp.TimeoutHandler
+		after   time.Duration // how long the middleware in front goes on
+		answer  time.Duration // how long one in front of timeout.New holds the answer back
+		status  int
+		runsOn  bool // the fasthttp handler does not come back
+		wrapped bool // the app itself is behind another fasthttp.TimeoutHandler
+		want    outcome
+	}{
+		"which gives up after the answer":        {timeout: 20 * ms, limit: 200 * ms, runsOn: true, status: fiber.StatusServiceUnavailable, want: outcome{gaveUp: true}},
+		"which comes back after the answer":      {timeout: 20 * ms, limit: time.Hour, status: fiber.StatusServiceUnavailable},
+		"which comes back, in an app behind one": {timeout: 20 * ms, limit: time.Hour, answer: 200 * ms, wrapped: true, status: fiber.StatusServiceUnavailable},
+		"which answers first, but is done last":  {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, status: fiber.StatusRequestTimeout, want: outcome{gaveUp: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var closed atomic.Bool
+			release, seen := make(chan struct{}), make(chan outcome, 1)
+			t.Cleanup(func() { close(release) })
+			app := fiber.New()
+			if tc.wrapped {
+				app.Server().Handler = fasthttp.TimeoutHandler(app.Handler(), time.Hour, "")
+			}
+			app.Use(func(c fiber.Ctx) error {
+				defer time.Sleep(tc.answer)
+				return c.Next()
+			}, outerTimeout(Config{Timeout: tc.timeout}), func(c fiber.Ctx) error {
+				c.Locals("resource", closerFunc(func() { closed.Store(true) }))
+				run := wiretarget.TimeoutRunOf(c.RequestCtx())
+				err := c.Next()
+				time.Sleep(tc.after)
+				seen <- outcome{gaveUp: run.GaveUp(c.IsAbandoned(), c.RequestCtx()), closed: closed.Load()}
+				return err
+			})
+			app.Get("/", fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) {
+				if tc.runsOn {
+					<-release
+				}
+				time.Sleep(150 * ms)
+			}, tc.limit, "late"))
+
+			apptest.Expect(t, app, "/", tc.status)
+			require.Equal(t, tc.want, apptest.Recv(t, seen, 5*time.Second))
+			if tc.want.gaveUp {
+				require.Never(t, closed.Load, 100*ms, 5*ms, "closed while the handler may still run")
+			} else {
+				require.Eventually(t, closed.Load, time.Second, 5*ms, "not closed")
+			}
 		})
 	}
 }

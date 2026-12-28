@@ -270,11 +270,10 @@ func abandonTimedOut(c Ctx) error {
 	abandoned := c.IsAbandoned()
 	answer, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
 	if ok && (abandoned || !answer.Mu.TryLock()) {
-		run := wiretarget.TimeoutRunOf(c.RequestCtx())
-		if answer.Foreign(c.RequestCtx()) {
-			run.GiveUp()
-		} else if answer.Sent() {
-			run.Doubt()
+		fctx := c.RequestCtx()
+		if answer.Foreign(fctx) || answer.Sent() && wiretarget.TimeoutHandlerRuns(fctx) {
+			wiretarget.TimeoutRunOf(fctx).GiveUp()
+			c.timeoutWatch().Keep()
 		}
 		return nil
 	}

@@ -295,7 +295,9 @@ func handleTimeout(
 	}
 	if held != nil {
 		// That handler still runs on the request: leave the context to the garbage collector, as abandonTimedOut does.
+		// The request too: fasthttp would close it once that handler is done, but the ones in front of it still run here.
 		req.held = held
+		ctx.RequestCtx().TimeoutErrorWithResponse(held)
 		ctx.Abandon()
 		cancel()
 		return fiber.NewError(held.StatusCode())

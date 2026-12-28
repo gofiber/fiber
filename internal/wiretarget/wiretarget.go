@@ -6,9 +6,12 @@ package wiretarget
 import (
 	"bytes"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
+	"unsafe"
 
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/ipv6host"
@@ -50,8 +53,8 @@ func (a *TimeoutAnswer) Set(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) {
 }
 
 // Foreign reports whether ctx holds a timeout response that Set did not leave there: a fasthttp handler, such as
-// fasthttp.TimeoutHandler, answered with it and may still run. A TimeoutHandler that gives up after Set is missed:
-// fasthttp keeps the first response.
+// fasthttp.TimeoutHandler, answered with it and may still run. A TimeoutHandler that gives up after Set is missed, as
+// fasthttp keeps the first response: see TimeoutHandlerRuns.
 func (a *TimeoutAnswer) Foreign(ctx *fasthttp.RequestCtx) bool {
 	a.set.Lock()
 	defer a.set.Unlock()
@@ -64,6 +67,29 @@ func (a *TimeoutAnswer) Sent() bool {
 	a.set.Lock()
 	defer a.set.Unlock()
 	return a.response != nil
+}
+
+// timeoutHandlers is the count that fasthttp keeps in a RequestCtx of the handlers that a fasthttp.TimeoutHandler runs.
+var timeoutHandlers, countsTimeoutHandlers = reflect.TypeFor[fasthttp.RequestCtx]().FieldByName("timeoutHandlers")
+
+// TimeoutHandlerRuns reports whether a fasthttp.TimeoutHandler gave up on a handler that may still run on ctx, for a
+// handler that came back once Set had left its response.
+//
+// Bridge until fasthttp has an accessor for its count, which is one less once its server has let go of ctx, and so
+// negative when nothing runs any more. The server does soon after the answer, as does a TimeoutHandler around the app,
+// so this waits a little for them.
+func TimeoutHandlerRuns(ctx *fasthttp.RequestCtx) bool {
+	if !countsTimeoutHandlers || timeoutHandlers.Type != reflect.TypeFor[atomic.Int32]() {
+		return true
+	}
+	count := (*atomic.Int32)(unsafe.Add(unsafe.Pointer(ctx), timeoutHandlers.Offset)) //nolint:gosec // G103: see above
+	if ctx.ConnRequestNum() == 0 {
+		return count.Load() > 0 // no server serves it
+	}
+	for wait := time.Millisecond; count.Load() >= 0 && wait < 100*time.Millisecond; wait *= 2 {
+		time.Sleep(wait)
+	}
+	return count.Load() >= 0
 }
 
 // SetBeforeAnswer sets a user value of ctx, unless timeout.New has answered the request: it does so on another goroutine
@@ -92,9 +118,7 @@ var TimeoutRunKey any = timeoutRunKey{}
 // TimeoutRun is the handlers one timeout.New runs on a goroutine of its own. When that timeout.New answers, c.Next
 // still returns there only once the handlers behind are done, so their response is finished and the caller's to use.
 type TimeoutRun struct {
-	// Only the goroutine of the run uses these.
-	gaveUp bool
-	doubt  bool
+	gaveUp bool // only the goroutine of the run uses it
 }
 
 // TimeoutRunOf returns the run c.Next is about to be called in, or nil if no timeout.New is in front. Ask before c.Next:
@@ -117,20 +141,10 @@ func (r *TimeoutRun) GiveUp() {
 	}
 }
 
-// Doubt records that a fasthttp handler behind the caller may have been given up on, which nothing tells.
-func (r *TimeoutRun) Doubt() {
-	if r != nil {
-		r.doubt = true
-	}
-}
-
 // Inherit records what inner, a run the caller waited for, did.
 func (r *TimeoutRun) Inherit(inner *TimeoutRun) {
 	if inner.gaveUp {
 		r.GiveUp()
-	}
-	if inner.doubt {
-		r.Doubt()
 	}
 }
 
@@ -141,11 +155,6 @@ func (r *TimeoutRun) GaveUp(abandoned bool, ctx *fasthttp.RequestCtx) bool {
 		return r.gaveUp
 	}
 	return abandoned && ctx.LastTimeoutErrorResponse() != nil
-}
-
-// MayRun is GaveUp, but also true if nothing tells whether a handler behind the caller still runs (see Doubt).
-func (r *TimeoutRun) MayRun(abandoned bool, ctx *fasthttp.RequestCtx) bool {
-	return r.GaveUp(abandoned, ctx) || r != nil && r.doubt
 }
 
 type timeoutWatchKey struct{}
@@ -255,6 +264,13 @@ func (w *TimeoutWatch) Hold(run func(done []func())) {
 		}
 	}
 	end.users.Add(1)
+}
+
+// Keep has the request never end: a handler that nothing tells the end of may still run on it.
+func (w *TimeoutWatch) Keep() {
+	if w != nil {
+		w.Hold(func([]func()) {})
+	}
 }
 
 // Done records that the context of w, which called Hold, is done with the request.
