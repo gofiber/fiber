@@ -375,6 +375,11 @@ func Test_Deprecation_InvalidConfig(t *testing.T) {
 		{name: "bare network-path link", msg: badLink, cfg: []Config{{Link: "//"}}},
 		{name: "stray percent in the query", msg: badLink, cfg: []Config{{Link: "https://x/?q=%zz"}}},
 		{name: "trailing percent", msg: badLink, cfg: []Config{{Link: "https://example.com/search?q=100%"}}},
+		{name: "brackets in the path", msg: badLink, cfg: []Config{{Link: "https://[::1]/a[::1]"}}},
+		{name: "brackets in the query", msg: badLink, cfg: []Config{{Link: "/docs?filter[version]=1"}}},
+		{name: "brackets in an opaque part", msg: badLink, cfg: []Config{{Link: "mailto:a[b]"}}},
+		{name: "IPv6 zone identifier", msg: badLink, cfg: []Config{{Link: "https://[fe80::1%25en0]/docs"}}},
+		{name: "second number sign", msg: badLink, cfg: []Config{{Link: "/docs#a#b"}}},
 		{
 			name: "deprecation below an sf-integer",
 			msg:  "deprecation: Deprecation is out of the range of a Structured Field Date",
@@ -412,8 +417,8 @@ func Test_Deprecation_ValidConfig(t *testing.T) {
 		{Link: "/docs/%41%2F%25?q=%20"},
 		{Link: "urn:example:deprecation"},
 		{Link: "mailto:api@example.com"},
-		// Every punctuation byte RFC 3986 allows.
-		{Link: "/a-._~:@!$&'()*+,;=%41?/#[]"},
+		// Every punctuation byte RFC 3986 allows after the authority.
+		{Link: "/a-._~:@!$&'()*+,;=%41?/?#/?"},
 	} {
 		require.NotPanics(t, func() { New(cfg) }, "%+v", cfg)
 	}

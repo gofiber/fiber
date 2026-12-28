@@ -2091,7 +2091,7 @@ The new `MaxEntries` option bounds the default in-memory storage to that many re
 
 ### Deprecation
 
-A new deprecation middleware marks routes as deprecated. It sends the `Deprecation` header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)), the `Sunset` header ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)), or both, and can add `Link` relations to the deprecation and sunset documentation, also on their own to publish a policy. See the [deprecation middleware](./middleware/deprecation.md) docs.
+A new deprecation middleware marks routes as deprecated. It sends the `Deprecation` header ([RFC 9745](https://www.rfc-editor.org/rfc/rfc9745)), the `Sunset` header ([RFC 8594](https://www.rfc-editor.org/rfc/rfc8594)), or both, and can add `Link` relations to the deprecation and sunset documentation, also on their own to publish a policy. See the [deprecation middleware](./middleware/deprecation.md) docs. `New` now also panics on a link that [RFC 3986](https://www.rfc-editor.org/rfc/rfc3986) does not allow because it holds an IPv6 zone identifier, a second `#`, or `[` or `]` outside an IPv6 host. Percent-encode the brackets, as in `?filter%5Bv%5D=1`, and the second `#`.
 
 ### EarlyData
 
