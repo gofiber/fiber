@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -557,6 +558,26 @@ func Test_App_CustomConstraint(t *testing.T) {
 	} {
 		apptest.Expect(t, app, path, status)
 	}
+}
+
+type customRegexConstraint struct{}
+
+func (*customRegexConstraint) Name() string { return ConstraintRegex }
+func (*customRegexConstraint) Execute(param string, args ...string) bool {
+	return len(args) == 1 && regexp.MustCompile(args[0]).MatchString(param)
+}
+
+func Test_App_CustomConstraint_RegexKeepsPattern(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.RegisterCustomConstraint(&customRegexConstraint{})
+	app.Get(`/digits/:id<regex(^\d+$)>`, func(c Ctx) error { return c.SendString(c.Params("id")) })
+	app.Get(`/range/:id<regex(^\d{1,3}$)>`, func(c Ctx) error { return c.SendString(c.Params("id")) })
+
+	apptest.ExpectBody(t, app, "/digits/1234", StatusOK, "1234")
+	apptest.Expect(t, app, "/digits/abcd", StatusNotFound)
+	apptest.ExpectBody(t, app, "/range/123", StatusOK, "123")
+	apptest.Expect(t, app, "/range/1234", StatusNotFound)
 }
 
 func Test_App_ErrorHandler_Custom(t *testing.T) {
