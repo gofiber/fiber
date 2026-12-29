@@ -600,7 +600,40 @@ func (r *Redirect) expireFlashCookie() {
 	})
 }
 
-// processFlashMessages sets the flash messages and old input data as cookies, unless they take more than a cookie may.
+func trimOldInput(msgs redirectionMsgs) redirectionMsgs {
+	const maxPayload = (maxFlashCookie - len(FlashCookieName)) / 2
+
+	var kept redirectionMsgs
+	for _, msg := range msgs {
+		if !msg.isOldInput {
+			kept = append(kept, msg)
+		}
+	}
+	buf, err := kept.MarshalMsg(nil)
+	if err != nil {
+		return nil
+	}
+
+	const maxArrayHeaderGrowth = 2
+	size := len(buf) + maxArrayHeaderGrowth
+	for i := range msgs {
+		if !msgs[i].isOldInput || size+len(msgs[i].key)+len(msgs[i].value) > maxPayload {
+			continue
+		}
+		if buf, err = msgs[i].MarshalMsg(buf[:0]); err == nil && size+len(buf) <= maxPayload {
+			size += len(buf)
+			kept = append(kept, msgs[i])
+		}
+	}
+	return kept
+}
+
+func flashCookieFits(payload []byte) bool {
+	return len(FlashCookieName)+hex.EncodedLen(len(payload)) <= maxFlashCookie
+}
+
+// processFlashMessages sets the flash messages and old input data as cookies. Old input data that
+// does not fit in a cookie with the messages is left out, and no cookie is set if the messages alone do not fit.
 //
 // The payload is hex-encoded, not signed, and WithInput copies the whole form
 // into it — so the cookie is HTTPOnly, and Secure whenever the request was TLS.
@@ -610,7 +643,12 @@ func (r *Redirect) processFlashMessages() {
 	}
 
 	val, err := r.messages.MarshalMsg(nil)
-	if err != nil || len(FlashCookieName)+hex.EncodedLen(len(val)) > maxFlashCookie {
+	if err != nil || !flashCookieFits(val) {
+		if msgs := trimOldInput(r.messages); len(msgs) > 0 {
+			val, err = msgs.MarshalMsg(nil)
+		}
+	}
+	if err != nil || !flashCookieFits(val) {
 		if len(r.c.fasthttp.Response.Header.PeekCookie(FlashCookieName)) > 0 {
 			r.expireFlashCookie() // the messages of a redirect before this one
 		}
