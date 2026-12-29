@@ -1,72 +1,97 @@
 package openapi
 
 import (
+	"cmp"
+	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"weak"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 )
 
-// LearnBindings learns, from now on, the structs each route of app binds, for the documents the middleware serves for
-// app. Call it during setup, on the root app; a second call does nothing.
+// Learn makes the documents that the middleware serves for app show what each route binds, reads and answers, as
+// requests come in. Call it during setup, on the root app. A second call does nothing. Of the config, it only uses
+// InferParameter and InferKey, and stores nothing that they refuse. They then run while requests are served, so they have
+// to be fast and safe for concurrent use.
 //
-// It registers an OnBind hook on app. The first time a route binds a struct from a source, with a media type and an
-// auto handling setting, the bind is stored for the route, under its method, path pattern and host patterns rather
-// than the URL of the request. The route then documents the struct as the route helpers would: a parameter source as
-// Params documents it, a body as Accepts does, and All split by tags as a typed request is. What the route declares
-// wins a clash, and a bind with auto handling documents the 400 it answers. The served document is built again on its
-// next request, without moving App.RoutesRevision. A later bind of the same struct is a lookup that allocates nothing.
-// Every struct a route binds is published, internal fields included: tag a field openapi:"-" to keep it out.
+// A struct that a route binds is documented the way the route helpers would do it: a parameter source like Params, a
+// body like Accepts, and All split by tags like a typed request. A bind with auto handling documents the 400 it
+// answers. Every struct that a route binds is published, including its internal fields. Tag a field openapi:"-" to keep
+// it out.
 //
-// The route is the one the router matched last, which c.Route() returns. A Use handler that binds after c.Next()
-// returns stores its bind under the route c.Next() reached. An error handler that binds for a request no endpoint
-// matched stores its bind under the last Use route the request passed, whose binds then cover its prefix: register
-// the middleware after the routes, so that such binds land on its own route, which covers nothing, or keep binds out
-// of the error handler. Not stored are binds on a context with no route, binds into anything but a struct, the binds
-// of a typed route's own handlers, which document their request already, and those of automatic HEAD routes, which
-// are not documented. [Generate] leaves learned binds out.
-func LearnBindings(app *fiber.App) {
+// A value that a handler reads by name, as with c.Query or fiber.Query, becomes an optional parameter of the type it is
+// parsed into, or a field or a file of a form, unless something else documents it already. Headers that clients send on
+// their own are left out, and so are names that look like data. All other names are published. Config.InferParameter
+// keeps one out.
+//
+// A response is learned once it is complete: its status, its media type, whether it has a Location header, and the
+// value that JSON, XML, CBOR or MsgPack encoded for it. It is documented on the route the request was for, whether a
+// handler of the route, the app's error handler or a Use handler that refused the request sent it. If a Use handler in
+// front of the route answers successfully, for example with a file or a cached copy, nothing is learned.
+//
+// A value of a Go type is documented like Returns documents it. Data without a Go type, such as a fiber.Map or a field
+// of type any, is documented by the keys and types it held, and never by its values. These keys are published as well,
+// also those of a map that a handler sends back to a client, which any client can add to. Config.InferKey keeps a key
+// out. A map with a key that does not look like a field name becomes a plain object, and so does one with too many keys.
+// Give the config to Learn as well, so that the keys it refuses do not count. A body that Fiber did not encode is
+// documented by its media type, as text or as bytes.
+//
+// What the route declares takes precedence, followed by what the config documents for it. What they leave open is
+// filled in, such as the body of a Response that only has a description.
+//
+// Everything is stored under the method, path pattern and host patterns of the route, never under the URL of a request.
+// There are limits to what is kept of a route, so a client cannot make the document grow. Nothing is allocated for what
+// a route has shown before, unless the response changes after a value was encoded for it. The document is rebuilt on its
+// next request, and App.RoutesRevision does not change.
+//
+// The order of the requests makes no difference, with two exceptions. A route that reaches a limit, such as 64 names it
+// reads or 8 media types per status, keeps the first ones, so that no client can push them out. And if a handler sets the
+// status or the media type after it encoded the value, the first response with them can be documented without its schema.
+// The next one adds it.
+//
+// Do not bind or read in a goroutine while the handler that started it calls c.Next(). That is a data race, and what the
+// goroutine binds or reads can end up on another route or be missed.
+//
+// Not learned are:
+//
+//   - binds and reads after c.Next() has returned or in the app's error handler, because c.Route() may then return the
+//     route of another handler;
+//   - binds on a context without a route, binds into anything but a struct, and binds by the handlers of a typed route,
+//     which documents its request already;
+//   - reads by Fiber's own middleware;
+//   - answers to a request that matched no endpoint, answers of a handler that a timeout gave up on, and answers on a
+//     dropped or hijacked connection;
+//   - anything about an automatic HEAD route, because it is not documented.
+//
+// [Generate] leaves out what was learned.
+func Learn(app *fiber.App, config ...Config) {
 	if app == nil {
-		panic("openapi: LearnBindings needs an app")
-	}
-	learnedStores.mu.Lock()
-	defer learnedStores.mu.Unlock()
-	key := weak.Make(app)
-	if learnedStores.byApp[key].Value() != nil {
-		return
-	}
-	for stale := range learnedStores.byApp {
-		if stale.Value() == nil {
-			delete(learnedStores.byApp, stale)
-		}
-	}
-	if learnedStores.byApp == nil {
-		learnedStores.byApp = make(map[weak.Pointer[fiber.App]]weak.Pointer[learnedStore])
+		panic("openapi: Learn needs an app")
 	}
 	store := &learnedStore{}
-	learnedStores.byApp[key] = weak.Make(store)
-	app.Hooks().OnBind(func(c fiber.Ctx, data fiber.BindData) { store.learn(c.Route(), data) })
+	if len(config) > 0 {
+		store.inferParameter, store.inferKey = config[0].InferParameter, config[0].InferKey
+	}
+	requestwatch.Attach(app, store)
 }
 
-// learnedStores finds the store of each app LearnBindings was called for. It keeps neither alive: the app holds its
-// store through the OnBind hook, and the store holds the app's routes.
-var learnedStores struct {
-	byApp map[weak.Pointer[fiber.App]]weak.Pointer[learnedStore]
-	mu    sync.Mutex
-}
+var _ requestwatch.Watcher[fiber.Ctx] = (*learnedStore)(nil)
 
-// learnedStoreOf returns the store LearnBindings gave app, or nil.
+// learnedStoreOf returns the store Learn gave app, or nil.
 func learnedStoreOf(app *fiber.App) *learnedStore {
-	learnedStores.mu.Lock()
-	defer learnedStores.mu.Unlock()
-	return learnedStores.byApp[weak.Make(app)].Value()
+	store, ok := requestwatch.Of(app).(*learnedStore)
+	if !ok {
+		return nil
+	}
+	return store
 }
 
-// learnedRevision is moved on by each bind learned for app; 0 without LearnBindings.
+// learnedRevision returns a number that increases whenever something new is learned for app. It is 0 without Learn.
 func learnedRevision(app *fiber.App) uint64 {
 	if store := learnedStoreOf(app); store != nil {
 		return store.revision.Load()
@@ -74,8 +99,8 @@ func learnedRevision(app *fiber.App) uint64 {
 	return 0
 }
 
-// learnedSnapshot returns the binds learned for the routes of app, for one document; nil without LearnBindings.
-func learnedSnapshot(app *fiber.App) map[learnedKey][]bindDoc {
+// learnedSnapshot returns what was learned for the routes of app, for one document; nil without Learn.
+func learnedSnapshot(app *fiber.App) map[learnedKey]learnedDocs {
 	if store := learnedStoreOf(app); store != nil {
 		return store.snapshot()
 	}
@@ -101,45 +126,106 @@ func learnedKeyOf(r *fiber.Route) learnedKey {
 	return key
 }
 
-// learnedBinds returns the binds learned for a route, in the order they were first made.
-func learnedBinds(learned map[learnedKey][]bindDoc, r *fiber.Route) []bindDoc {
+// learnedFor returns what was learned for a route.
+func learnedFor(learned map[learnedKey]learnedDocs, r *fiber.Route) learnedDocs {
 	if len(learned) == 0 {
-		return nil
+		return learnedDocs{}
 	}
 	return learned[learnedKeyOf(r)]
 }
 
-// learnedStore is what LearnBindings learned for one app: what is stored is bounded by the app's routes and the
-// structs they bind, never by what a request holds.
+// learnedDocs is what was learned for a route.
+type learnedDocs struct {
+	binds     []bindDoc         // in the order of compareBinds
+	responses []learnedResponse // in the order of their status and media type
+	reads     []learnedRead     // in the order of compareReads
+}
+
+// learnedStore is the watcher of an app that Learn was called for. The app holds it. Its size depends on the routes of
+// the app, the types they bind and send and the limits of a shape, and not on what requests contain.
 type learnedStore struct {
-	routes   sync.Map        // the *learnedRoute of each *fiber.Route a struct was bound for, read without a lock
-	learned  []*learnedRoute // the routes with a bind, in the order of their first one; guarded by mu
-	revision atomic.Uint64   // moved on by each bind stored
-	mu       sync.Mutex      // serializes the writers and the snapshots
+	inferParameter func(route *fiber.Route, in ParamLocation, name string) bool // of the config given to Learn, or nil
+	inferKey       func(route *fiber.Route, key string) bool                    // likewise
+	routes         sync.Map                                                     // the *learnedRoute of each *fiber.Route seen, read without a lock
+	learned        []*learnedRoute                                              // the routes something was learned for, in that order; guarded by mu
+	revision       atomic.Uint64                                                // increases with each new bind, read or answer that is stored
+	mu             sync.Mutex                                                   // serializes the writers and the snapshots
 }
 
 // learnedRoute is what a route learned, with the route and what its first sighting read of it.
 type learnedRoute struct {
-	binds atomic.Pointer[[]bindDoc] // replaced under the store's mutex, never changed in place
+	binds     atomic.Pointer[[]bindDoc]         // replaced under the store's mutex, never changed in place
+	responses atomic.Pointer[[]learnedResponse] // likewise
+	reads     atomic.Pointer[[]learnedRead]     // likewise
 	// route is the route the binds were made on, whose key snapshot reads: a registration of its method, path and
 	// hosts that merges into it later moves its handlers to another array.
 	route *fiber.Route
-	// ignored is set for a typed route, whose binds fill the views of the request it documents itself, and for an
-	// automatic HEAD route, which is not documented: their binds are not stored.
-	ignored bool
+	// settled tells which handlers of the route are Fiber's own middleware. Their reads are not learned.
+	settled []bool
+	// typed is set for a typed route. Its binds only fill parts of the request that the route documents itself, so they
+	// are not stored. undocumented is set for an automatic HEAD route, for which nothing is stored.
+	typed        bool
+	undocumented bool
+	listed       bool        // the route is in the store's learned; guarded by its mutex
+	restates     atomic.Bool // a handler sets the status or the media type after encoding, so a value is not compared with what is known of the current ones
 }
 
-// learnedBind tells learned binds apart. It holds the struct's type, not a value of it: a value with a slice or a
-// map field cannot be compared.
-type learnedBind struct {
-	typ          reflect.Type
-	source       string
-	mediaType    string
-	autoHandling bool
+// compareBinds orders the binds of a route by the handler that makes them, so that the last of its handlers wins if two
+// bind the same parameter. What one handler binds has an order that does not depend on the requests either. JSON is the
+// first of its bodies, because only the first one is documented.
+func compareBinds(a, b bindDoc) int { //nolint:gocritic // hugeParam: slices.SortFunc passes the binds by value
+	format := func(bind *bindDoc) string {
+		if bind.mediaType == fiber.MIMEApplicationJSON {
+			return ""
+		}
+		return "-" + bind.mediaType
+	}
+	return cmp.Or(cmp.Compare(a.handler, b.handler), cmp.Compare(a.source, b.source), cmp.Compare(format(&a), format(&b)),
+		compareTypes(reflect.TypeOf(a.model), reflect.TypeOf(b.model)))
 }
 
-// learn stores a bind of route the first time the route makes it.
-func (s *learnedStore) learn(route *fiber.Route, data fiber.BindData) {
+// compareTypes orders types by what tells them apart in a document. nil comes first. Functions can each declare a type of
+// the same name, so types are also compared by what they are made of.
+func compareTypes(a, b reflect.Type) int { return compareTypesIn(a, b, nil) }
+
+func compareTypesIn(a, b reflect.Type, compared map[[2]reflect.Type]bool) int {
+	switch {
+	case a == b || compared[[2]reflect.Type{a, b}]:
+		return 0
+	case a == nil:
+		return -1
+	case b == nil:
+		return 1
+	}
+	if order := cmp.Or(cmp.Compare(a.String(), b.String()), cmp.Compare(a.PkgPath(), b.PkgPath()), cmp.Compare(a.Kind(), b.Kind())); order != 0 {
+		return order
+	}
+	compared = maps.Clone(compared)
+	if compared == nil {
+		compared = make(map[[2]reflect.Type]bool)
+	}
+	compared[[2]reflect.Type{a, b}] = true
+	switch a.Kind() {
+	case reflect.Map:
+		return cmp.Or(compareTypesIn(a.Key(), b.Key(), compared), compareTypesIn(a.Elem(), b.Elem(), compared))
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return compareTypesIn(a.Elem(), b.Elem(), compared)
+	case reflect.Struct:
+		for i := range min(a.NumField(), b.NumField()) {
+			f, g := a.Field(i), b.Field(i)
+			if order := cmp.Or(cmp.Compare(f.Name, g.Name), cmp.Compare(f.Tag, g.Tag),
+				cmp.Compare(strconv.FormatBool(f.Anonymous), strconv.FormatBool(g.Anonymous)), compareTypesIn(f.Type, g.Type, compared)); order != 0 {
+				return order
+			}
+		}
+		return cmp.Compare(a.NumField(), b.NumField())
+	default:
+		return 0
+	}
+}
+
+// Bind stores a bind the first time its route makes it.
+func (s *learnedStore) Bind(c fiber.Ctx, handler int, data requestwatch.Bind) {
 	t := reflect.TypeOf(data.Out)
 	if t == nil || t.Kind() != reflect.Pointer {
 		return
@@ -147,17 +233,33 @@ func (s *learnedStore) learn(route *fiber.Route, data fiber.BindData) {
 	if t = derefType(t); t.Kind() != reflect.Struct {
 		return // a map, such as the one the logger's ${reqHeaders} binds, or another value no struct documents
 	}
-	// On a context with no route, c.Route() makes a route without handlers for each call, from the request's path:
-	// storing it would let clients grow the store.
-	if route == nil || len(route.Handlers) == 0 {
+	entry := s.route(c.Route())
+	if entry.typed || entry.undocumented {
 		return
 	}
-	entry := s.route(route)
-	bind := learnedBind{typ: t, source: data.Source, mediaType: data.MediaType, autoHandling: data.AutoHandling}
-	if entry.ignored || entry.has(bind) {
+	bind := bindDoc{source: data.Source, mediaType: data.MediaType, handler: handler, autoHandling: data.AutoHandling}
+	if hasBind(loaded(&entry.binds), t, &bind) {
 		return
 	}
-	s.add(entry, bind)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	binds := loaded(&entry.binds)
+	if hasBind(binds, t, &bind) {
+		return // another request has stored it in the meantime
+	}
+	bind.model = reflect.Zero(t).Interface()
+	next := append(slices.Clone(binds), bind) // a document may be reading the current array
+	entry.binds.Store(&next)
+	s.changed(entry)
+}
+
+// hasBind reports whether the binds of a route include this one of a struct t. Two handlers that make the same bind have
+// one each, because their order decides which bind of a parameter wins.
+func hasBind(binds []bindDoc, t reflect.Type, bind *bindDoc) bool {
+	return slices.ContainsFunc(binds, func(known bindDoc) bool {
+		return known.handler == bind.handler && reflect.TypeOf(known.model) == t && known.source == bind.source &&
+			known.mediaType == bind.mediaType && known.autoHandling == bind.autoHandling
+	})
 }
 
 // route returns the entry of a route, made at its first sighting.
@@ -169,7 +271,9 @@ func (s *learnedStore) route(route *fiber.Route) *learnedRoute {
 	}
 	op := OperationOf(route)
 	// An automatic HEAD route is a copy of its GET route without its documentation, so it is not known as typed.
-	entry := &learnedRoute{route: route, ignored: route.IsAutoHead() || (op != nil && op.handlerName != "")}
+	entry := &learnedRoute{
+		route: route, settled: settledHandlers(route), typed: op != nil && op.handlerName != "", undocumented: route.IsAutoHead(),
+	}
 	if v, loaded := s.routes.LoadOrStore(route, entry); loaded {
 		if first, ok := v.(*learnedRoute); ok {
 			return first // a concurrent request saw the route first
@@ -178,55 +282,42 @@ func (s *learnedStore) route(route *fiber.Route) *learnedRoute {
 	return entry
 }
 
-// has reports whether the route stored the bind already.
-func (r *learnedRoute) has(bind learnedBind) bool {
-	binds := r.binds.Load()
-	if binds == nil {
-		return false
-	}
-	for i := range *binds {
-		known := &(*binds)[i]
-		if (learnedBind{reflect.TypeOf(known.model), known.source, known.mediaType, known.autoHandling}) == bind {
-			return true
-		}
-	}
-	return false
-}
-
-// add stores a bind for the route of entry, unless a concurrent request stored it first, and moves the revision on
-// once the bind is stored: a document built for the new revision finds it.
-func (s *learnedStore) add(entry *learnedRoute, bind learnedBind) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if entry.has(bind) {
-		return
-	}
-	var binds []bindDoc
-	if current := entry.binds.Load(); current != nil {
-		binds = *current
-	} else {
+// changed lists the route of entry among the learned ones and increases the revision. Call it after storing what was
+// learned.
+func (s *learnedStore) changed(entry *learnedRoute) {
+	if !entry.listed {
+		entry.listed = true
 		s.learned = append(s.learned, entry)
 	}
-	// Clip makes append copy: a document may be reading the current array.
-	next := append(slices.Clip(binds), bindDoc{
-		model:        reflect.Zero(bind.typ).Interface(),
-		source:       bind.source,
-		mediaType:    bind.mediaType,
-		autoHandling: bind.autoHandling,
-	})
-	entry.binds.Store(&next)
 	s.revision.Add(1)
 }
 
-// snapshot returns the learned binds by route key, for one document: the key of each route as it is now, which the
-// copies GetRoutes makes for the document share.
-func (s *learnedStore) snapshot() map[learnedKey][]bindDoc {
+// loaded returns the slice stored at p, or nil.
+func loaded[T any](p *atomic.Pointer[[]T]) []T {
+	if stored := p.Load(); stored != nil {
+		return *stored
+	}
+	return nil
+}
+
+// snapshot returns what was learned for one document, by route key. It uses the key that each route has now, because
+// the copies that GetRoutes makes for the document have the same one.
+func (s *learnedStore) snapshot() map[learnedKey]learnedDocs {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	learned := make(map[learnedKey][]bindDoc, len(s.learned))
+	learned := make(map[learnedKey]learnedDocs, len(s.learned))
 	for _, entry := range s.learned {
 		key := learnedKeyOf(entry.route)
-		learned[key] = append(learned[key], *entry.binds.Load()...)
+		docs := learned[key]
+		docs.binds = append(docs.binds, loaded(&entry.binds)...)
+		docs.responses = append(docs.responses, loaded(&entry.responses)...)
+		docs.reads = append(docs.reads, loaded(&entry.reads)...)
+		slices.SortFunc(docs.binds, compareBinds)
+		slices.SortFunc(docs.reads, compareReads)
+		slices.SortFunc(docs.responses, func(a, b learnedResponse) int {
+			return cmp.Or(cmp.Compare(a.status, b.status), cmp.Compare(a.mediaType, b.mediaType))
+		})
+		learned[key] = docs
 	}
 	return learned
 }

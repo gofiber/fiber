@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/clientip"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/valyala/fasthttp"
 )
 
@@ -97,6 +98,12 @@ type Ctx interface {
 	ClientHelloInfo() *tls.ClientHelloInfo
 	// Next executes the next method in the stack that matches the current route.
 	Next() error
+	// nextRoute runs the next route that matches the request, and reports whether there is one.
+	nextRoute() (matched bool, err error)
+	// nextKeepingParams runs the next route for a c.route that has parameters. A route writes its parameters to c.values even
+	// if it turns out not to match, and so do the routes of other methods that are tried for a 405. If no route runs, c.route
+	// stays, so its parameters get their values back.
+	nextKeepingParams() error
 	// RestartRouting instead of going to the next handler. This may be useful after
 	// changing the request path. Note that handlers might be executed again.
 	RestartRouting() error
@@ -126,11 +133,6 @@ type Ctx interface {
 	ViewBind(vars Map) error
 	// Route returns the matched Route struct.
 	Route() *Route
-	// routeFallback builds the synthetic route for the fasthttp error handler.
-	// Its Method field is resolved like c.Method() (including the raw-header
-	// fallback for unregistered methods) so Route and Method always agree.
-	// Never inlined: inlining it would push Route over the inlining budget.
-	routeFallback() *Route
 	// Endpoint returns the route that will handle this request, without advancing the
 	// handler chain, so global middleware can read its Path or Name before calling
 	// Next. Returns nil when no endpoint will run: 404, 405, and while the error
@@ -183,8 +185,8 @@ type Ctx interface {
 	// unlike RequestID, which reads a header. It is not unique across processes or
 	// restarts, so use it to correlate log lines within one server run.
 	ID() uint64
-	// StartTime returns the time the server began handling this request. It is the
-	// reference point Elapsed measures from.
+	// StartTime returns the time the server began handling this request, before it
+	// has read the request's body. It is the reference point Elapsed measures from.
 	StartTime() time.Time
 	// Elapsed returns how long this request has been handled so far, measured from
 	// StartTime. Called after the handler chain has run, it is the request latency.
@@ -295,6 +297,12 @@ type Ctx interface {
 	nextDone()
 	// nextOK notes that an error from now on is not one of the last route.
 	nextOK()
+	// timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
+	timeoutWatch() *wiretarget.TimeoutWatch
+	// leaveTimedOut abandons c if a handler that one of c's called on the request, such as the one of a nested app, was given
+	// up on after a timeout, as the timeout middleware abandons its own context: the handler may still use the request. It
+	// returns err, or without one the status of the timeout response.
+	leaveTimedOut(err error) error
 	// runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.
 	runningRoute() *Route
 	// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a
@@ -638,6 +646,11 @@ type Ctx interface {
 	// failed, where getBody returns its text. It answers nothing.
 	rawBody() ([]byte, error)
 	getBody() []byte
+	// streamedBody returns a body that came as a stream, which buffer reads first if nobody has. Goroutines of a handler may
+	// ask for it at once. Any other body is spared the lock, as every app would pay for it.
+	streamedBody(buffer func(*DefaultReq) error) ([]byte, error)
+	// bufferBody reads a streamed body into memory, up to BodyLimit.
+	bufferBody() error
 	// bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.
 	bufferBodyStream() error
 	// Append the specified value to the HTTP response header field.
@@ -656,10 +669,12 @@ type Ctx interface {
 	storedUnderOtherSpelling(key string, existing []byte) bool
 	// Add appends the value as a new field line, where Append folds values into one
 	// comma-separated line. The headers fasthttp keeps in a slot of their own are
-	// the exception: Content-Type, Content-Encoding, Content-Length, Connection and
-	// Server are replaced, and Transfer-Encoding and Date are ignored because fasthttp
-	// writes them itself. Set-Cookie is slotted too but does append, though Cookie
-	// builds that field value for you. Trailer accumulates, extending the announced set.
+	// the exception: Content-Type, Content-Encoding, Content-Length, Connection,
+	// Server and Date are replaced, and Transfer-Encoding is ignored because fasthttp
+	// writes it itself. Fiber's server sends the Date set here only with
+	// Config.DisableDefaultDate, and the current one in its place otherwise. Set-Cookie is
+	// slotted too but does append, though Cookie builds that field value for you. Trailer
+	// accumulates, extending the announced set.
 	// A key that is not a token is logged and not added; see Set.
 	Add(key, val string)
 	// Attachment sets the HTTP response Content-Disposition header field to attachment.
@@ -792,6 +807,9 @@ type Ctx interface {
 	// This is a HTTP/2+ feature but all browsers will either understand it or safely ignore it.
 	//
 	// NOTE: Older HTTP/1.1 non-browser clients may face compatibility issues.
+	//
+	// Once the timeout middleware has answered for the handler, no hints are sent for an HTTP/1.1 request, and a call
+	// with a hint to send returns fasthttp.ErrTimeout. A blank string does not count as a hint.
 	//
 	// See: https://developer.chrome.com/docs/web-platform/early-hints and
 	// https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax

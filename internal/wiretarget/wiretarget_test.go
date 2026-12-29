@@ -780,3 +780,28 @@ func Test_Serve_KeepsQueryArgsChange(t *testing.T) {
 		})
 	}
 }
+
+// Test_TimeoutWatch_Kept pins that a context keeps its watch for the next request only if nobody else can still have it.
+func Test_TimeoutWatch_Kept(t *testing.T) {
+	t.Parallel()
+	wiretarget.UseTimeouts()
+	other := func() *fasthttp.RequestCtx { return new(fasthttp.RequestCtx) }
+	ctx := other()
+	w := wiretarget.WatchTimeouts(ctx, nil)
+	require.True(t, w.Leave(ctx))
+	require.Nil(t, wiretarget.TimeoutWatchOf(ctx))
+	require.Same(t, w, wiretarget.WatchTimeouts(ctx, w))
+
+	called := wiretarget.WatchTimeouts(ctx, nil) // of an app that a handler of the context calls
+	require.False(t, called.Leave(ctx))
+	require.NotSame(t, w, wiretarget.WatchTimeouts(other(), w), "another one has it in front")
+	require.False(t, w.Leave(ctx))
+
+	next := wiretarget.WatchTimeouts(ctx, nil)
+	require.Same(t, next, wiretarget.WatchTimeouts(ctx, next), "the context was reset, and not released")
+	next.GiveUp(fiber.StatusServiceUnavailable) // does not end if the watch is in front of itself
+	require.Zero(t, w.Status(), "it has left")
+	require.NotSame(t, next, wiretarget.WatchTimeouts(other(), next), "a handler was given up on")
+	require.False(t, next.Leave(ctx))
+	require.False(t, wiretarget.WatchTimeouts(other(), nil).Leave(nil), "the context was abandoned")
+}

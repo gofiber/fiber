@@ -414,7 +414,8 @@ func clientFieldPath(namespace string, req reflect.Type, bodyTag string, sources
 				continue
 			}
 		}
-		if embedsStruct(&field) && fieldTag(&field, tag) == "" && index == "" && !byName {
+		promoted := fieldTag(&field, tag) == "" || (!readsEmbedded(tag) && !readsText(t))
+		if embedsStruct(&field) && promoted && index == "" && !byName {
 			continue // its fields are promoted, so it is no segment of the path
 		}
 		if top {

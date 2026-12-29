@@ -30,6 +30,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
@@ -1617,6 +1618,62 @@ func Test_Logger_TimedOutRequestLeavesRequestToHandler(t *testing.T) {
 			require.NotContains(t, colored.String(), "10.0.0.1")
 		})
 	}
+}
+
+type loggerTestResponseCtx struct {
+	response *fasthttp.Response
+	fiber.DefaultCtx
+}
+
+func (c *loggerTestResponseCtx) Response() *fasthttp.Response { return c.response }
+
+// The tags read the response a custom context returns.
+func Test_Logger_CustomCtxResponse(t *testing.T) {
+	t.Parallel()
+	logged, response := loggerTestBuf(), new(fasthttp.Response)
+	response.SetStatusCode(fiber.StatusAccepted)
+	response.Header.Set("X-A", "own")
+	app := fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx {
+		return &loggerTestResponseCtx{DefaultCtx: *fiber.NewDefaultCtx(app), response: response}
+	})
+	app.Use(New(Config{Format: "${status} ${respHeader:X-A}", DisableColors: true, Stream: logged}))
+	app.Get("/", func(fiber.Ctx) error { return nil })
+	apptest.Do(t, app, "/")
+	require.Equal(t, "202 own", logged.String())
+}
+
+// A LoggerFunc may hand the tags a Data of its own.
+func Test_Logger_LoggerFuncWithItsOwnData(t *testing.T) {
+	t.Parallel()
+	logged := loggerTestBuf()
+	app := fiber.New()
+	app.Use(New(Config{
+		Format:        "${status} ${bytesSent} ${respHeader:X-A}",
+		DisableColors: true,
+		LoggerFunc: func(c fiber.Ctx, data *Data, _ *Config) error {
+			for i, tag := range data.LogFuncChain {
+				if tag == nil {
+					_, err := logged.Write(data.TemplateChain[i])
+					require.NoError(t, err)
+					continue
+				}
+				_, err := tag(logged, c, &Data{}, string(data.TemplateChain[i]))
+				require.NoError(t, err)
+			}
+			return nil
+		},
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Set("X-A", "1")
+		return c.SendStatus(fiber.StatusCreated)
+	})
+	apptest.Expect(t, app, "/", fiber.StatusCreated)
+	require.Equal(t, "201 0 1", logged.String())
+}
+
+func Test_Logger_TimedOutResponse(t *testing.T) {
+	t.Parallel()
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New(Config{Stream: io.Discard}) }})
 }
 
 func Test_Logger_TimedOutRequestLogsTimeoutResponse(t *testing.T) {

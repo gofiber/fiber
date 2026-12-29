@@ -47,6 +47,7 @@ import (
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/shamaton/msgpack/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
@@ -1202,6 +1203,33 @@ func Test_Ctx_Body_StreamedBodyLimit(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+// Goroutines of a handler may read a streamed body at once, whatever has put it, or another one, into the request.
+func Test_Ctx_BodyRaw_StreamedBodyReadAtOnce(t *testing.T) {
+	t.Parallel()
+	for name, put := range map[string]func(c Ctx) error{
+		"by Bind":                      func(c Ctx) error { return c.Bind().Form(&struct{}{}) },
+		"by fasthttp":                  func(c Ctx) error { c.Request().SetBodyString("a=b"); return nil },
+		"by the goroutines themselves": func(Ctx) error { return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetContentType(MIMEApplicationForm)
+			fctx.Request.SetBodyStream(strings.NewReader("a=b"), 3)
+			c := apptest.CtxFor(t, New(), fctx)
+			require.NoError(t, put(c))
+
+			var wg sync.WaitGroup
+			var read [2]string
+			for i := range read {
+				wg.Go(func() { read[i] = string(c.BodyRaw()) })
+			}
+			wg.Wait()
+			require.Equal(t, [2]string{"a=b", "a=b"}, read)
 		})
 	}
 }
@@ -5786,6 +5814,20 @@ func Benchmark_Ctx_Endpoint(b *testing.B) {
 	require.NotNil(b, route)
 }
 
+// Benchmark_Ctx_Endpoint_SharedPrefix looks ahead in a bucket of 100 resources.
+func Benchmark_Ctx_Endpoint_SharedPrefix(b *testing.B) {
+	app := sharedPrefixApp()
+	app.startupProcess()
+	c := acquireDefaultCtxForRouterBenchmark(b, app, routerBenchCtx(MethodGet, "/api/v1/res99/42"))
+
+	var route *Route
+	b.ReportAllocs()
+	for b.Loop() {
+		route = c.Endpoint()
+	}
+	require.NotNil(b, route)
+}
+
 // serverErrorHandler replays the chain for protocol-level errors with
 // shouldSkipNonUseRoutes set, and next() then runs no endpoint at all.
 func Test_Ctx_Endpoint_NilWhenNoEndpointCanRun(t *testing.T) {
@@ -5830,6 +5872,12 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 	// and the sweep has to notice if it ever stops doing so.
 	app.Use("/repos", func(c Ctx) error { return c.Next() })
 	registerDummyRoutes(app)
+	// An indexed bucket, in which a Domain route declines ahead of each route that runs.
+	for i := range segIndexMinBucket {
+		path := "/api/v1/res" + strconv.Itoa(i) + "/:id"
+		app.Domain("www.example.com").Get(path, testEmptyHandler)
+		app.Get(path, testEmptyHandler)
+	}
 	// Record what really ran, from inside the endpoint's own chain position.
 	for _, r := range app.stack {
 		for _, route := range r {
@@ -5844,8 +5892,11 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 		}
 	}
 
-	for i := range routesFixture.TestRoutes {
-		tr := routesFixture.TestRoutes[i]
+	requests := slices.Clone(routesFixture.TestRoutes)
+	for _, i := range []int{0, 1, segIndexMinBucket - 1, segIndexMinBucket} {
+		requests = append(requests, testRoute{Method: MethodGet, Path: "/api/v1/res" + strconv.Itoa(i) + "/42"})
+	}
+	for _, tr := range requests {
 		predicted, actual = nil, nil
 
 		req := httptest.NewRequest(tr.Method, tr.Path, http.NoBody)
@@ -5857,6 +5908,8 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 			"%s %s: look-ahead named %v but %v ran", tr.Method, tr.Path,
 			routeName(predicted), routeName(actual))
 	}
+	_, filter := routerTestBucket(app, MethodGet, "/ap")
+	require.NotNil(t, filter.index, "the look-ahead must have gone through a segIndex")
 }
 
 func routeName(r *Route) any {
@@ -7134,6 +7187,7 @@ func Test_Ctx_SendFile_ErrorKeepsHeaders(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("0123456789"), 0o600))
 	app := New()
 	app.Get("/*", func(c Ctx) error {
+		c.Set(HeaderETag, `"v1"`)
 		c.Set(HeaderCacheControl, "private")
 		c.Cookie(&Cookie{Name: "session", Value: "s1"})
 		return c.SendFile(dir+"/"+c.Params("*"), SendFile{ByteRange: true})
@@ -7146,6 +7200,11 @@ func Test_Ctx_SendFile_ErrorKeepsHeaders(t *testing.T) {
 		{req: apptest.Req(MethodGet, "/"), status: StatusForbidden},
 		{
 			req:    apptest.Req(MethodGet, "/a.txt", apptest.WithHeader(HeaderRange, "bytes=20-30")),
+			status: StatusRequestedRangeNotSatisfiable,
+		},
+		{
+			req: apptest.Req(MethodGet, "/a.txt",
+				apptest.WithHeader(HeaderRange, "bytes=20-30"), apptest.WithHeader(HeaderIfRange, `"v1"`)),
 			status: StatusRequestedRangeNotSatisfiable,
 		},
 	} {
@@ -7654,12 +7713,15 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 	since := time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC).Format(http.TimeFormat)
 
 	for _, tc := range []struct {
-		name   string
-		config Config
-		tag    string // the If-None-Match field name as the client spells it
+		name      string
+		config    Config
+		tag, date string // the names of If-None-Match and If-Modified-Since as the client spells them
 	}{
-		{name: "canonical names", tag: HeaderIfNoneMatch},
-		{name: "names as the peer spelled them", config: Config{DisableHeaderNormalizing: true}, tag: "if-none-match"},
+		{name: "canonical names", tag: HeaderIfNoneMatch, date: HeaderIfModifiedSince},
+		{
+			name: "names as the peer spelled them", config: Config{DisableHeaderNormalizing: true},
+			tag: "if-none-match", date: "if-modified-since",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -7669,7 +7731,7 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 				c.Set(HeaderETag, `"v2"`)
 				c.Set(HeaderCacheControl, "private, no-store")
 				err := c.SendFile(fixture)
-				after = c.Get(HeaderIfModifiedSince)
+				after = c.Get(tc.date)
 				return err
 			}
 			app.Get("/file", serve)
@@ -7684,15 +7746,16 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			}
 
 			// The date alone is judged as before.
-			apptest.Expect(t, app, request(HeaderIfModifiedSince, since), StatusNotModified)
+			resp := apptest.Expect(t, app, request(tc.date, since), StatusNotModified)
+			require.Equal(t, "private, no-store", resp.Header.Get(HeaderCacheControl))
 
-			resp := apptest.ExpectBody(t, app, request(tc.tag, `"v1"`, HeaderIfModifiedSince, since), StatusOK, byteRangeContent)
+			resp = apptest.ExpectBody(t, app, request(tc.tag, `"v1"`, tc.date, since), StatusOK, byteRangeContent)
 			require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag))
 			require.Equal(t, since, after, "the handler reads the request as it arrived")
 
 			// The tag set ahead is judged in place of the date, and without one.
 			for _, method := range []string{MethodGet, MethodHead} {
-				for _, fields := range [][]string{{tc.tag, `"v2"`, HeaderIfModifiedSince, since}, {tc.tag, `"v2"`}} {
+				for _, fields := range [][]string{{tc.tag, `"v2"`, tc.date, since}, {tc.tag, `"v2"`}} {
 					req := request(fields...)
 					req.Method = method
 					header := apptest.Expect(t, app, req, StatusNotModified).Header
@@ -7701,12 +7764,12 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 				}
 			}
 			// An error page goes out whole (RFC 9110 Section 13.2.1).
-			req := request(tc.tag, `"v2"`)
+			req := request(tc.tag, `"v2"`, tc.date, since)
 			req.URL.Path = "/error"
 			apptest.ExpectBody(t, app, req, StatusNotFound, byteRangeContent)
 			// A 304 answers a GET or a HEAD only (RFC 9110 Section 13.1.2): a POST has acted by the time its
 			// file is sent, so the file goes out.
-			req = request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
+			req = request(tc.tag, `"v2"`, tc.date, since)
 			req.Method = MethodPost
 			apptest.ExpectBody(t, app, req, StatusOK, byteRangeContent)
 		})
@@ -7739,6 +7802,11 @@ func Test_SendFile_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		{
 			name: "an earlier tag as the peer spelled the name", config: Config{DisableHeaderNormalizing: true},
 			fields: []string{"if-match", `"v1"`}, status: 412, tag: `"v2"`,
+		},
+		// Only a GET has ranges (RFC 9110 Section 14.2).
+		{
+			name: "a range on a HEAD as the peer spelled the name", config: Config{DisableHeaderNormalizing: true}, method: MethodHead,
+			fields: []string{"range", "bytes=10-"}, status: 200, tag: `"v2"`,
 		},
 		// The conditions are about a GET or HEAD that would succeed.
 		{name: "an error page", path: "/page", fields: []string{HeaderIfMatch, `"v1"`, HeaderIfUnmodifiedSince, byteRangeStale}, status: 404, body: byteRangeContent, tag: `"v2"`},
@@ -11414,6 +11482,31 @@ func Test_Ctx_SendFile_StructAroundUncomparableFS(t *testing.T) {
 	require.Empty(t, sendFileCache(app))
 }
 
+// Concurrent first requests for a file share the handler that one of them makes.
+func Test_Ctx_SendFile_FirstRequestsShareHandler(t *testing.T) {
+	t.Parallel()
+	files := fstest.MapFS{"hello.txt": &fstest.MapFile{Data: []byte("hello")}}
+	for range 50 {
+		app := New()
+		app.Get("/", func(c Ctx) error { return c.SendFile("hello.txt", SendFile{FS: files, Compress: true}) })
+		app.Handler()
+		start := make(chan struct{})
+		var requests sync.WaitGroup
+		for range 8 {
+			requests.Go(func() {
+				<-start
+				resp, err := app.Test(httptest.NewRequest(MethodGet, "/", http.NoBody))
+				if assert.NoError(t, err) {
+					assert.Equal(t, StatusOK, resp.StatusCode)
+				}
+			})
+		}
+		close(start)
+		requests.Wait()
+		require.Len(t, sendFileCache(app), 1)
+	}
+}
+
 func Test_Ctx_SendFile_FreshConfigPerCallDoesNotGrowHandlerCache(t *testing.T) {
 	t.Parallel()
 	files := fstest.MapFS{"public/hello.txt": &fstest.MapFile{Data: []byte("hello")}}
@@ -11650,7 +11743,8 @@ func Test_Ctx_Body_With_Compression_TooManyCodings(t *testing.T) {
 	}
 }
 
-// Body and BodyRaw results alias the request body buffer, so decoding must not hand it back to the pool.
+// Body and BodyRaw results alias the request body, so decoding must leave it in place, and no result may alias the
+// request a chain is decoded on, which goes back to the pool.
 func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 	t.Parallel()
 	plain := []byte("john=doe")
@@ -11667,7 +11761,6 @@ func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 		{encoding: "gzip, gzip", sent: gzipLayers(t, plain, 2), want: plain},
 		{encoding: "unknown, gzip", sent: gzipLayers(t, plain, 1), want: []byte(ErrUnsupportedMediaType.Error())},
 	} {
-		// A bare RequestCtx does not keep its body buffer, like ReduceMemoryUsage or the adaptor.
 		c := app.AcquireCtx(&fasthttp.RequestCtx{})
 		c.Request().Header.Set(HeaderContentEncoding, tc.encoding)
 		c.Request().SetBody(tc.sent)
@@ -11923,7 +12016,7 @@ func Test_Ctx_PathSlashCount(t *testing.T) {
 					want := strings.Count(string(c.detectionPath), "/")
 					name := fmt.Sprintf("cs=%v/sr=%v/unescape=%v %q (detection %q)",
 						caseSensitive, strictRouting, unescape, path, c.detectionPath)
-					require.Contains(t, []int{0, want}, c.pathSlashes, "cached count: %s", name)
+					require.Contains(t, []int32{0, int32(want)}, c.pathSlashes, "cached count: %s", name)
 					require.Equal(t, want, c.pathSlashCount(app), "count: %s", name)
 					app.ReleaseCtx(c)
 				}

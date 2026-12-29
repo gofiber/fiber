@@ -61,6 +61,8 @@ type DefaultCtx struct {
 	bind                   *Bind                        // Default bind reference
 	redirect               *Redirect                    // Default redirect reference
 	reclaim                atomic.Pointer[reclaimLatch] // Coordinates safe pool reclamation of an abandoned ctx; nil on the hot path
+	timeouts               *wiretarget.TimeoutWatch     // Tells of a timeout behind a handler; nil in a process without any
+	watched                *watchState                  // What the request keeps for the watcher of its app; nil without one
 	viewBindMap            Map                          // Default view map to bind template engine
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
@@ -69,15 +71,18 @@ type DefaultCtx struct {
 	path                   []byte                       // HTTP path with the modifications by the configuration
 	detectionPath          []byte                       // Route detection path
 	pathSpare              []byte                       // Buffer the first Path override of a request writes to
-	treePathHash           int                          // Hash of the path for the search in the tree
-	pathSlashes            int                          // Number of '/' in the detection path, used to quick-reject routes
 	pathPrint              uint64                       // Fingerprint of the detection path; 0 until the route scan hashes it
 	indexRoute             int                          // Index of the current route
 	indexHandler           int                          // Index of the current handler
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
+	treePathHash           uint32                       // Hash of the path for the search in the tree
+	pathSlashes            int32                        // Number of '/' in the detection path, used to quick-reject routes
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
 	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
+	isBodyStreamed         atomic.Bool                  // The body came as a stream, and nobody has asked for it since
+	bodyMutex              sync.Mutex                   // Held while a body that came as a stream is read, see DefaultReq.streamedBody
+	hadBodyStream          bool                         // The request came with its body as a stream
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
@@ -369,30 +374,65 @@ func (c *DefaultCtx) ClientHelloInfo() *tls.ClientHelloInfo {
 
 // Next executes the next method in the stack that matches the current route.
 func (c *DefaultCtx) Next() error {
+	if c.watched != nil && c.watched.entersNext() {
+		return c.watchedNext()
+	}
 	// Increment handler index
 	c.indexHandler++
 
 	// Did we execute all route handlers?
 	if c.indexHandler < len(c.route.Handlers) {
 		err := c.route.Handlers[c.indexHandler](c.ctxForHandlers())
+		if c.timeouts != nil {
+			err = c.leaveTimedOut(err)
+		}
 		if err == nil && !c.isAbandoned.Load() && c.isNextDone {
 			c.nextOK()
 		}
 		return err
 	}
 
+	if len(c.route.Params) > 0 {
+		return c.nextKeepingParams()
+	}
+	_, err := c.nextRoute()
+	return err
+}
+
+// nextRoute runs the next route that matches the request, and reports whether there is one.
+func (c *DefaultCtx) nextRoute() (matched bool, err error) { //nolint:nonamedreturns // both branches set them
 	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
 	defer c.nextDone()                      // also when a handler panics
 	if c.handlerCtx != nil {
-		matched, err := c.app.nextCustom(c.handlerCtx)
-		if err == nil || !matched {
-			c.nextOK()
-		}
-		return err
+		matched, err = c.app.nextCustom(c.handlerCtx)
+	} else {
+		matched, err = c.app.next(c)
 	}
-	matched, err := c.app.next(c)
+	if c.timeouts != nil {
+		err = c.leaveTimedOut(err)
+	}
 	if err == nil || !matched {
 		c.nextOK()
+	}
+	return matched, err
+}
+
+// nextKeepingParams runs the next route for a c.route that has parameters. A route writes its parameters to c.values even
+// if it turns out not to match, and so do the routes of other methods that are tried for a 405. If no route runs, c.route
+// stays, so its parameters get their values back.
+func (c *DefaultCtx) nextKeepingParams() error {
+	const few = 4 // most routes have no more, and copying all maxParams values takes twice as long
+	var values []string
+	if len(c.route.Params) <= few {
+		kept := [few]string(c.values[:few])
+		values = kept[:]
+	} else {
+		kept := c.values
+		values = kept[:]
+	}
+	matched, err := c.nextRoute()
+	if !matched && !c.isAbandoned.Load() { // others may read the values by now, as in nextDone
+		copy(c.values[:], values)
 	}
 	return err
 }
@@ -404,22 +444,16 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.methodInt == -1 {
 		return ErrNotImplemented
 	}
+	if c.watched != nil {
+		defer c.watchNextDone(c.watchNext())
+	}
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
-	c.isNextDone, c.isNextOK = false, false
-	defer c.nextDone()
-	if c.handlerCtx != nil {
-		matched, err := c.app.nextCustom(c.handlerCtx)
-		if err == nil || !matched {
-			c.nextOK()
-		}
-		return err
+	if c.route != nil && len(c.route.Params) > 0 {
+		return c.nextKeepingParams()
 	}
-	matched, err := c.app.next(c)
-	if err == nil || !matched {
-		c.nextOK()
-	}
+	_, err := c.nextRoute()
 	return err
 }
 
@@ -499,7 +533,7 @@ func (c *DefaultCtx) ViewBind(vars Map) error {
 func (c *DefaultCtx) Route() *Route {
 	if c.route == nil {
 		// Cold path kept out of line so Route stays within the inlining budget.
-		return c.routeFallback()
+		return routeFallback(c)
 	}
 	return c.route
 }
@@ -508,9 +542,12 @@ func (c *DefaultCtx) Route() *Route {
 // Its Method field is resolved like c.Method() (including the raw-header
 // fallback for unregistered methods) so Route and Method always agree.
 // Never inlined: inlining it would push Route over the inlining budget.
+// It is a package-level function (not a method) to stay off the generated Ctx
+// interface: what ifacemaker writes for a method with a directive depends on
+// the Go version it was built with.
 //
 //go:noinline
-func (c *DefaultCtx) routeFallback() *Route {
+func routeFallback(c *DefaultCtx) *Route {
 	return &Route{
 		path:     c.pathOriginal,
 		Path:     c.pathOriginal,
@@ -548,7 +585,7 @@ func (c *DefaultCtx) Endpoint() *Route {
 		return nil
 	}
 
-	tree, _ := c.app.treeIndex[c.methodInt].lookup(c.treePathHash)
+	tree, filter := c.app.treeIndex[c.methodInt].lookup(int(c.treePathHash))
 	detectionPath := utils.UnsafeString(c.detectionPath)
 	path := utils.UnsafeString(c.path)
 	head := pathHeadWord(detectionPath)
@@ -570,12 +607,21 @@ func (c *DefaultCtx) Endpoint() *Route {
 
 	// Starting past indexRoute follows the chain, which is why the result needs no
 	// cache: every mutation that would invalidate one already moves a field read here.
-	for i := c.indexRoute + 1; i < len(tree); i++ {
-		route := tree[i]
-		if route.mount || route.use {
-			continue
+	// The scan rules routes out as next does, a filtered bucket's before loading them.
+	var scan routeScan
+	start := c.indexRoute + 1
+	for i := start; i < len(tree); i++ {
+		if filter != nil && i >= start+inlineCandidates {
+			if scan.slash == 0 { // init always sets a bit
+				scan.init(detectionPath, head, pathSlashes)
+				pathSlashes = skipSlashFilters // skip applies them
+			}
+			if i = scan.skip(filter, i, start, &c.pathPrint); i >= len(tree) {
+				break
+			}
 		}
-		if route.prefixRejects(head) {
+		route := tree[i]
+		if route.mount || route.use || route.prefixRejects(head) {
 			continue
 		}
 		// A Domain route declines a request for another hostname, and next() then
@@ -753,8 +799,8 @@ func (c *DefaultCtx) ID() uint64 {
 	return c.fasthttp.ID()
 }
 
-// StartTime returns the time the server began handling this request. It is the
-// reference point Elapsed measures from.
+// StartTime returns the time the server began handling this request, before it
+// has read the request's body. It is the reference point Elapsed measures from.
 func (c *DefaultCtx) StartTime() time.Time {
 	return c.fasthttp.Time()
 }
@@ -894,15 +940,15 @@ func (c *DefaultCtx) configDependentPaths() {
 	// since the first three characters area select a list of routes
 	c.treePathHash = 0
 	if len(c.detectionPath) >= maxDetectionPaths {
-		c.treePathHash = int(c.detectionPath[0])<<16 |
-			int(c.detectionPath[1])<<8 |
-			int(c.detectionPath[2])
+		c.treePathHash = uint32(c.detectionPath[0])<<16 |
+			uint32(c.detectionPath[1])<<8 |
+			uint32(c.detectionPath[2])
 	}
 
 	// The slash count of the detection path, or 0 when it was not counted
 	// above, in which case pathSlashCount counts it when route matching first
 	// needs it.
-	c.pathSlashes = slashes
+	c.pathSlashes = int32(slashes)
 	c.pathPrint = 0
 }
 
@@ -933,6 +979,27 @@ func pathNeedsNormalization(normalizedLen int, path string) bool {
 
 // Reset is a method to reset context fields by given request when to use server handlers.
 func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
+	// What c.Body() and c.Response().Body() return is the handler's until it is done. Where fasthttp keeps no buffers
+	// between requests, as with ReduceMemoryUsage or behind the adaptor, replacing a body would otherwise pool its buffer
+	// at once, for another request to write into. Both stay set after the handler, which can outlive the Ctx: whoever
+	// resets the request clears them to get the buffers back, as fasthttp's server does.
+	//
+	// Not yet for a streamed upload: the stream still reads from the buffer what the server had read ahead, so another
+	// body needs another buffer, and fasthttp leaves this one to the stream. keepBody sets it once that is over.
+	//
+	// Only written where it differs, so that goroutines that share one RequestCtx, as the parallel benchmarks of the router
+	// do, go on without waiting for each other.
+	streamed := fctx.Request.IsBodyStream()
+	if fctx.Request.KeepBodyBuffer == streamed {
+		fctx.Request.KeepBodyBuffer = !streamed
+	}
+	if !fctx.Response.KeepBodyBuffer {
+		fctx.Response.KeepBodyBuffer = true
+	}
+	c.hadBodyStream = streamed
+	if streamed {
+		c.isBodyStreamed.Store(true) // left on for a later request, it does no harm
+	}
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
@@ -942,11 +1009,15 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.isNextDone, c.isNextOK = false, false
 	c.sentHead = false
 	c.pathSwapped = false
+	c.timeouts = wiretarget.WatchTimeouts(fctx, c.timeouts)
 	if c.isIPAsked.Load() {
 		c.isIPAsked.Store(false)
 	}
 	c.firstMatchIndex = -1
 	c.route = nil
+	if watching.Load() {
+		c.watch()
+	}
 	// Set paths
 	if target := fctx.Request.Header.RequestURI(); len(target) > 1 && target[0] == '/' && target[1] == '/' && !isCopied(fctx) {
 		// The URI of a copy was read so by the request's own Reset, and holds what its handlers changed since.
@@ -979,6 +1050,9 @@ func (c *DefaultCtx) release() {
 			c.fasthttp.SetUserValue(userContextKey, nil)
 		}
 		c.isUserContextSet = false
+	}
+	if c.timeouts != nil && !c.timeouts.Leave(c.fasthttp) {
+		c.timeouts = nil
 	}
 	c.route = nil
 	c.fasthttp = nil
@@ -1031,6 +1105,10 @@ type reclaimLatch struct {
 // ScheduleReclaim, which arranges a race-free ForceRelease once the handler has
 // finished and the request handler has released the context.
 func (c *DefaultCtx) Abandon() {
+	if c.watched != nil {
+		c.watched.mu.Lock() // the handler that a timeout gives up on may be telling the watcher something
+		defer c.watched.mu.Unlock()
+	}
 	c.isAbandoned.Store(true)
 }
 
@@ -1054,6 +1132,10 @@ func (c *DefaultCtx) ForceRelease() {
 }
 
 func (c *DefaultCtx) releaseAbandoned() {
+	if c.timeouts != nil {
+		c.timeouts.Leave(nil)
+		c.timeouts = nil
+	}
 	// Promoted to a custom ctx, c is only its embedded DefaultCtx: pool the ctx the app built.
 	if c.handlerCtx != nil {
 		c.app.ReleaseCtx(c.handlerCtx)
@@ -1149,6 +1231,9 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 // reclaim-armed context (event b). It is a no-op when reclamation was not armed
 // and is safe to call multiple times.
 func (c *DefaultCtx) signalReleased() {
+	if c.watched != nil {
+		c.watched.isReleased.Store(true)
+	}
 	if latch := c.reclaim.Load(); latch != nil {
 		latch.once.Do(func() {
 			close(latch.releasedCh)
@@ -1202,7 +1287,7 @@ func (c *DefaultCtx) getIndexRoute() int {
 }
 
 func (c *DefaultCtx) getTreePathHash() int {
-	return c.treePathHash
+	return int(c.treePathHash)
 }
 
 // pathSlashCount lazily counts the '/' bytes of the detection path and caches
@@ -1214,9 +1299,9 @@ func (c *DefaultCtx) getTreePathHash() int {
 // Route.match skip the quick-reject entirely.
 func (c *DefaultCtx) pathSlashCount(app *App) int {
 	if c.pathSlashes == 0 && app.hasParamRoutes {
-		c.pathSlashes = bytes.Count(c.detectionPath, slashDelimiterBytes)
+		c.pathSlashes = int32(bytes.Count(c.detectionPath, slashDelimiterBytes)) //nolint:gosec // G115 - a request line is far shorter
 	}
-	return c.pathSlashes
+	return int(c.pathSlashes)
 }
 
 func (c *DefaultCtx) getDetectionPath() string {
@@ -1248,6 +1333,25 @@ func (c *DefaultCtx) nextOK() {
 	if !c.isAbandoned.Load() {
 		c.isNextOK = true
 	}
+}
+
+// timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
+func (c *DefaultCtx) timeoutWatch() *wiretarget.TimeoutWatch {
+	return c.timeouts
+}
+
+// leaveTimedOut abandons c if a handler that one of c's called on the request, such as the one of a nested app, was given
+// up on after a timeout, as the timeout middleware abandons its own context: the handler may still use the request. It
+// returns err, or without one the status of the timeout response.
+func (c *DefaultCtx) leaveTimedOut(err error) error {
+	if c.timeouts == nil || c.timeouts.Status() == 0 || c.isAbandoned.Load() {
+		return err
+	}
+	c.Abandon()
+	if err != nil {
+		return err
+	}
+	return NewError(c.timeouts.Status())
 }
 
 // runningRoute returns the route whose handler runs, or nil when that is not known or the router found no route.

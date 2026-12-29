@@ -14,6 +14,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	originpkg "github.com/gofiber/fiber/v3/internal/origin"
 	"github.com/gofiber/fiber/v3/internal/redact"
@@ -118,7 +119,7 @@ func New(config ...Config) fiber.Handler {
 	}
 
 	// Return new handler
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -242,7 +243,7 @@ func New(config ...Config) fiber.Handler {
 
 		// Continue stack
 		return c.Next()
-	}
+	}, &handlerinfo.Info{Sources: handlerinfo.SourcesOf(cfg.Extractor), Cookie: cfg.CookieName})
 }
 
 func registerLogContextTags() {
@@ -279,10 +280,13 @@ func HandlerFromContext(ctx any) *Handler {
 // getRawFromStorage returns the raw value from the storage for the given token
 // returns nil if the token does not exist, is expired or is invalid
 func getRawFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) ([]byte, error) {
+	var raw []byte
+	var err error
 	if cfg.Session != nil {
-		return sessionManager.getRaw(c, token, dummyValue), nil
+		raw, err = sessionManager.getRaw(c, token, dummyValue)
+	} else {
+		raw, err = storageManager.getRaw(c, token)
 	}
-	raw, err := storageManager.getRaw(c, token)
 	if err != nil {
 		return nil, fmt.Errorf("csrf: failed to fetch token from storage: %w", err)
 	}
@@ -292,7 +296,11 @@ func getRawFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *s
 // createOrExtendTokenInStorage creates or extends the token in the storage and returns when it expires.
 func createOrExtendTokenInStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) (time.Time, error) {
 	if cfg.Session != nil {
-		return sessionManager.setRaw(c, token, dummyValue, cfg.IdleTimeout), nil
+		expires, err := sessionManager.setRaw(c, token, dummyValue, cfg.IdleTimeout)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("csrf: failed to store token in storage: %w", err)
+		}
+		return expires, nil
 	}
 	if err := storageManager.setRaw(c, token, dummyValue, cfg.IdleTimeout); err != nil {
 		return time.Time{}, fmt.Errorf("csrf: failed to store token in storage: %w", err)
@@ -301,11 +309,13 @@ func createOrExtendTokenInStorage(c fiber.Ctx, token string, cfg *Config, sessio
 }
 
 func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) error {
+	var err error
 	if cfg.Session != nil {
-		sessionManager.delRaw(c)
-		return nil
+		err = sessionManager.delRaw(c)
+	} else {
+		err = storageManager.delRaw(c, token)
 	}
-	if err := storageManager.delRaw(c, token); err != nil {
+	if err != nil {
 		return fmt.Errorf("csrf: failed to delete token from storage: %w", err)
 	}
 	return nil
@@ -335,8 +345,9 @@ func setCSRFCookie(c fiber.Ctx, cfg *Config, token string, expires time.Time) {
 	c.Cookie(cookie)
 }
 
-// DeleteToken removes the token found in the context from the storage
-// and expires the CSRF cookie
+// DeleteToken removes the token found in the context from the storage or session
+// and expires the CSRF cookie. When the token cannot be removed, the cookie is kept
+// and the result of the ErrorHandler is returned.
 func (handler *Handler) DeleteToken(c fiber.Ctx) error {
 	// Extract token from the client request cookie
 	cookieToken := c.Cookies(handler.config.CookieName)

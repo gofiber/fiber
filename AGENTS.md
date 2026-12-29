@@ -12,6 +12,7 @@
 - Keep test files compact: no blank line right after `t.Parallel()`; a function literal whose body is a single statement goes on one line (`app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })`); table rows and short literals or calls go on one line when it stays within 120 columns (tabs count 4); assert `require.NoError(t, f())` instead of going through an `err` variable that is not used again; and do not add `// go test -run ...` hint comments. Benchmarks keep their names (CI charts them by name) and their timed loops; share only their setup.
 - `internal/testconventions` checks these conventions on every `_test.go` file (`go test ./internal/testconventions`): `t.Parallel()` first in every test and subtest, no blank line after it, no `// go test -run` hints, response bodies read through `apptest.Body`, no hand-written `fiber.Storage` fakes, and no timed loop in a benchmark helper. A justified exception takes a `// conventions:ignore <rule>: <reason>` comment on the line above the test, benchmark helper or statement (rules: `parallel`, `blank-line`, `run-hint`, `body-read`, `storage-fake`, `bench-loop`); the reason is required, and a marker above a test also covers its subtests. A marker that silences nothing fails the check, so delete it when the exception goes away. Tests that were sequential before the rule carry a `legacy` marker: make such a test parallel and delete its marker, and never write a new `legacy` one.
 - Prefer `github.com/gofiber/utils/v2` helpers (for example, `utils.Trim`) when performing common operations such as string manipulation, whenever it is practical and appropriate for the surrounding code.
+- A middleware that reads or writes the response after `c.Next()` asks `internal/answer` first (`answer.Before` in front of the call, `After` behind it): a handler that timed out may still write that response, the client may get another one, or none. Its tests call `answertest.Run`, which `Test_MiddlewaresAsk` checks.
 - Keep all protocol behavior RFC-compliant (e.g., HTTP/1.1 requirements) and document any intentional deviations.
 - Protect hot paths from regressions: profile changes.
 - Apply secure-by-default choices (validation, timeouts, sanitization) and ensure new code hardens attack surfaces.
@@ -59,7 +60,7 @@ which trip up the patterns below:
   go install mvdan.cc/gofumpt@latest                       # code formatter
   go install github.com/tinylib/msgp@latest                # msgp codegen
   go install github.com/vburenin/ifacemaker@f30b6f9bdbed4b5c4804ec9ba4a04a999525c202  # interface impls
-  go install github.com/dkorunic/betteralign/cmd/betteralign@latest  # struct alignment
+  go install github.com/dkorunic/betteralign/cmd/betteralign@v0.16.3  # struct alignment
   go mod tidy                                              # clean up go.mod & go.sum
   ```
 
@@ -75,7 +76,9 @@ Use `make help` to list all available commands. Common targets include:
 - **test**: run the test suite with `gotestsum`.
 - **longtest**: run the test suite 15 times with shuffling enabled.
 - **tidy**: clean and tidy dependencies.
-- **betteralign**: optimize struct field alignment.
+- **betteralign**: optimize struct field alignment. To keep a deliberate field order, put
+  `//nolint:govet // <reason>` on the line above the type and `// betteralign:ignore - <reason>` on the line
+  of its opening brace, as `Route` in `router.go` does: both are read only at the start of a comment.
 - **generate**: run `go generate` after installing msgp and ifacemaker. On a pull request a maintainer
   can get the same result without a local toolchain by commenting `/generate`, which runs the target
   and pushes the regenerated files onto the branch.

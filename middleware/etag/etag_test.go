@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
@@ -129,6 +130,18 @@ func Test_ETag_StreamOfUnknownLength(t *testing.T) {
 		require.Zero(t, stream.readCalls)
 		require.Equal(t, `"v1"`, string(fctx.Response.Header.Peek(fiber.HeaderETag)))
 	})
+}
+
+// The response of a net/http handler is tagged whatever its size, although the adaptor streams one of that size as long
+// as no middleware in front needs all of it.
+func Test_ETag_LargeNetHTTPResponse(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 2<<20)
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, body) })
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.Equal(t, string(Generate([]byte(body))), resp.Header.Get(fiber.HeaderETag))
 }
 
 // Body keeps a read error as the body, and an outer cache would store it under this ETag.
@@ -915,4 +928,9 @@ func Benchmark_GenerateWeak(b *testing.B) {
 	for b.Loop() {
 		_ = GenerateWeak(body)
 	}
+}
+
+func Test_ETag_TimedOutResponse(t *testing.T) {
+	t.Parallel()
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New() }, Changes: "Etag"})
 }
