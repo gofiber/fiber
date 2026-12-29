@@ -174,21 +174,21 @@ func decoded(text string, unescaped bool) string { //nolint:revive // flag-param
 type Tree struct {
 	texts map[string]*Tree // what follows a literal segment
 	param *Tree            // what follows a {name}
-	here  uint64           // the bits of the patterns that end here
-	slash uint64           // of those that go on with {$}
-	below uint64           // of those that go on with {name...} or a slash
+	here  []string         // the methods of the patterns that end here
+	slash []string         // of those that go on with {$}
+	below []string         // of those that go on with {name...} or a slash
 }
 
-// Add has Find return bits for the paths p matches.
-func (t *Tree) Add(p Pattern, bits uint64) {
+// Add has Find return method for the paths p matches.
+func (t *Tree) Add(p Pattern, method string) {
 	for _, seg := range p {
 		var next *Tree
 		switch seg.kind {
 		case rest:
-			t.below |= bits
+			t.below = append(t.below, method)
 			return
 		case end:
-			t.slash |= bits
+			t.slash = append(t.slash, method)
 			return
 		case param:
 			if t.param == nil {
@@ -206,30 +206,28 @@ func (t *Tree) Add(p Pattern, bits uint64) {
 		}
 		t = next
 	}
-	t.here |= bits
+	t.here = append(t.here, method)
 }
 
-// Find returns the bits of all patterns that match path, or that ServeMux would redirect it to with a slash at its end.
-// unescaped is that of Match.
-func (t *Tree) Find(path string, unescaped bool) uint64 { //nolint:revive // flag-parameter: mirrors UnescapePath
+// Find appends to found the methods of all patterns that match path, or that ServeMux would redirect it to with a slash
+// at its end. It may add one several times. unescaped is that of Match. A nil Tree has no patterns.
+func (t *Tree) Find(found []string, path string, unescaped bool) []string { //nolint:revive // flag-parameter: mirrors UnescapePath
+	if t == nil {
+		return found
+	}
+	found = append(found, t.below...)
 	switch path {
 	case "":
-		return t.here | t.slash | t.below
+		return append(append(found, t.here...), t.slash...)
 	case "/":
-		return t.slash | t.below
+		return append(found, t.slash...)
 	}
-	text, found := path[1:], t.below
-	path = ""
+	text, path := path[1:], ""
 	if i := strings.IndexByte(text, '/'); i >= 0 {
 		text, path = text[:i], text[i:]
 	}
-	if next := t.texts[decoded(text, unescaped)]; next != nil {
-		found |= next.Find(path, unescaped)
-	}
-	if t.param != nil {
-		found |= t.param.Find(path, unescaped)
-	}
-	return found
+	found = t.texts[decoded(text, unescaped)].Find(found, path, unescaped)
+	return t.param.Find(found, path, unescaped)
 }
 
 // fiberLiteral escapes what Fiber's parser reads in literal text; url.PathEscape has encoded the other signs.

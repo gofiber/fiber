@@ -27,6 +27,7 @@ func Test_ServeMux_AnswersAsNetHTTP(t *testing.T) {
 		{MethodGet, "/{$}"},
 		{MethodGet, "/users/{id}"},
 		{MethodPost, "/users/{id}"},
+		{MethodDelete, "/users/{id}"},
 		{MethodGet, "/users/new"},
 		{MethodHead, "/users/new"},
 		{MethodGet, "/files/{path...}"},
@@ -40,6 +41,7 @@ func Test_ServeMux_AnswersAsNetHTTP(t *testing.T) {
 		{MethodDelete, "/only/delete"},
 		{MethodGet, "/x/a/{id}"}, // it and the next one match "/x/a/b" alike, which ServeMux takes for two methods only
 		{MethodPost, "/x/{org}/b"},
+		{MethodConnect, "/tree/"},
 	} {
 		body := func(value func(name string) string) string {
 			return fmt.Sprintf("%s %s %q %q %q", route.method, route.path, value("id"), value("org"), value("path"))
@@ -65,9 +67,9 @@ func Test_ServeMux_AnswersAsNetHTTP(t *testing.T) {
 		"/", "/users/7", "/users/new", "/users", "/users/", "/users/7/", "/Users/7", "/users/a%2Fb", "/users/a%20b",
 		"//users/7", "/users//7?q=1", "/files", "/files/", "/files/a/b%2Fc", "/images", "/images?q=1", "/images/a/b",
 		"/any/1", "/any/special", "/orgs/acme/repos/7", "/caf%C3%A9/7", "/caf%c3%a9/7", "/a%2Fb", "/a%2fb", "/a/b",
-		"/v1/name:verb", "/v1/name%3Averb", "/only/delete", "/nope", "//nope", "/x/a/b", "/x/a/c", "/x/c/b", "/x/c/c",
+		"/v1/name:verb", "/v1/name%3Averb", "/only/delete", "/nope", "//nope", "/x/a/b", "/x/a/c", "/x/c/b", "/x/c/c", "/tree", "/tree/", "/tree/a",
 	} {
-		for _, method := range []string{MethodGet, MethodHead, MethodPost, MethodPut, MethodDelete, MethodOptions} {
+		for _, method := range []string{MethodGet, MethodHead, MethodPost, MethodPut, MethodDelete, MethodOptions, MethodConnect} {
 			want := httptest.NewRecorder()
 			mux.ServeHTTP(want, apptest.Req(method, target))
 			got := apptest.Do(t, app, apptest.Req(method, target))
@@ -75,7 +77,7 @@ func Test_ServeMux_AnswersAsNetHTTP(t *testing.T) {
 			for _, name := range []string{HeaderAllow, HeaderLocation} {
 				require.Equal(t, want.Header().Get(name), got.Header.Get(name), "%s of %s %s", name, method, target)
 			}
-			if want.Code == StatusOK && method != MethodHead {
+			if want.Code == StatusOK && method != MethodHead && method != MethodConnect { // neither has a body
 				require.Equal(t, want.Body.String(), apptest.Body(t, got), "%s %s", method, target)
 			}
 		}
@@ -280,6 +282,54 @@ func Test_ServeMux_RedirectKeepsParams(t *testing.T) {
 	app.Use("/{a}/{b}/other", func(c Ctx) error { return c.Next() })
 	app.Get("/orgs/{org}/", func(c Ctx) error { return c.SendString("org") })
 	require.Equal(t, "acme", apptest.Expect(t, app, "/orgs/acme", StatusTemporaryRedirect).Header.Get("X-Org"))
+}
+
+// Test_ServeMux_RequestChanges pins that what a handler changes about the request counts for what comes behind it: the host
+// for the route, as with Fiber's own router, and the query for a redirect.
+func Test_ServeMux_RequestChanges(t *testing.T) {
+	t.Parallel()
+	for name, router := range map[string]RouterEngine{"fiber": RouterFiber, "servemux": RouterServeMux} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{Router: router})
+			app.Use(func(c Ctx) error {
+				if host := c.Get("X-Host"); host != "" {
+					c.Request().SetHost(host)
+				}
+				return c.Next()
+			})
+			for _, host := range []string{"a.example", "b.example", "longer.example"} {
+				app.Domain(host).Get("/x", func(c Ctx) error { return c.SendString(host) })
+			}
+			for _, from := range []string{"a.example", "b.example", "longer.example", "z.example"} {
+				for _, to := range []string{"a.example", "b.example", "longer.example"} {
+					apptest.ExpectBody(t, app, apptest.Req(MethodGet, "/x", apptest.WithHost(from), apptest.WithHeader("X-Host", to)), StatusOK, to)
+				}
+				apptest.Expect(t, app, apptest.Req(MethodGet, "/x", apptest.WithHost(from), apptest.WithHeader("X-Host", "z.example")), StatusNotFound)
+			}
+		})
+	}
+	for change, want := range map[string]string{
+		"":     "/images/?old=1&b=a%20b&c", // as the client spelled it
+		"args": "/images/?b=a+b&c",
+		"text": "/images/?new=2",
+	} {
+		app := New(Config{Router: RouterServeMux})
+		app.Use(func(c Ctx) error {
+			switch uri := c.Request().URI(); change {
+			case "args":
+				uri.QueryArgs().Del("old")
+			case "text":
+				uri.SetQueryString("new=2")
+			default:
+				require.Equal(t, "1", c.Query("old"))
+			}
+			return c.Next()
+		})
+		app.Get("/images/", func(c Ctx) error { return c.SendString("images") })
+		resp := apptest.Expect(t, app, "/images?old=1&b=a%20b&c", StatusTemporaryRedirect)
+		require.Equal(t, want, resp.Header.Get(HeaderLocation), change)
+	}
 }
 
 func Test_ServeMux_SkipUnmatchedRoutes(t *testing.T) {

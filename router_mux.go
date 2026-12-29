@@ -1,6 +1,7 @@
 package fiber
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
+	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/muxpattern"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -40,11 +42,10 @@ var muxReadsPatterns = sync.OnceValue(func() bool {
 // answers a request, and the Use routes run around it.
 type muxRouter struct {
 	mux      *http.ServeMux
-	routes   map[string]*muxRoute // by the pattern the mux knows them by
-	methods  []string             // in the order of an Allow header
-	chains   []muxChain           // the Use routes of each method
-	paths    muxpattern.Tree      // of the routes that name a method, with the methodBit of each
-	hasHosts bool                 // a route is registered through Domain
+	routes   map[string]*muxRoute        // by the pattern the mux knows them by
+	paths    map[string]*muxpattern.Tree // of the routes that name a method, by their host
+	chains   []muxChain                  // the Use routes of each method
+	hasHosts bool                        // a route is registered through Domain
 }
 
 // muxChain holds the Use routes of a method in the order they were registered in.
@@ -87,12 +88,13 @@ type muxState struct {
 	req        http.Request
 	route      *muxRoute           // the route that answers, or that a redirect leads to
 	passed     map[string]struct{} // the places of the Use routes that lie behind a request that changed chains
-	location   string              // of a redirect
+	host       []byte              // the mux was asked about, if a route has one
 	url        url.URL
-	status     int // of a redirect, or 400
-	method     int // the method the mux was asked about
+	method     int // the mux was asked about
 	chain      int // the method whose Use routes the route index of the context counts
 	isResolved bool
+	isRedirect bool
+	isBad      bool // net/http's server answers the path with a 400
 	hasStarted bool
 	hasRun     bool // the route, or the redirect in its place
 }
@@ -109,38 +111,35 @@ func (s *muxState) restart() {
 	clear(s.passed)
 }
 
-// resolve asks the mux about the request, unless it has since the method or the path last changed.
+// resolve asks the mux about the request, unless it has since the method, the host or the path last changed.
 func (s *muxState) resolve(app *App, c CustomCtx) {
-	method := c.getMethodInt()
-	if s.isResolved && s.method == method {
+	method, host := c.getMethodInt(), ""
+	if app.mux.hasHosts { // as a Domain router reads the hostname
+		host = utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.'))
+	}
+	if s.isResolved && s.method == method && string(s.host) == host {
 		return
 	}
-	s.isResolved, s.method = true, method
-	s.route, s.location, s.status = nil, "", 0
+	s.isResolved, s.method, s.host = true, method, append(s.host[:0], host...) // a copy: the next host can take its memory
+	s.route, s.isRedirect, s.isBad = nil, false, false
 
 	// The path the Use routes are matched against, so that they and the mux agree about it. UnescapePath leaves nothing
 	// to decode; otherwise the mux gets the path with its escapes, which it reads segment by segment.
 	path := c.getPath()
-	s.url = url.URL{Path: path, RawQuery: utils.UnsafeString(c.RequestCtx().URI().QueryString())}
+	s.url = url.URL{Path: path}
 	if !app.config.UnescapePath && strings.IndexByte(path, '%') >= 0 {
 		plain, err := url.PathUnescape(path)
-		if err != nil { // net/http's server answers it before the mux is asked
-			s.status = StatusBadRequest
+		if err != nil {
+			s.isBad = true
 			return
 		}
 		s.url.Path, s.url.RawPath = plain, wiretarget.EscapePath(path) // net/url does not read a RawPath that holds "é"
 	}
-	s.req.Method, s.req.URL = app.method(method), &s.url
-	if app.mux.hasHosts { // as a Domain router reads the hostname
-		s.req.Host = utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.'))
-	}
+	s.req.Method, s.req.URL, s.req.Host = app.method(method), &s.url, utils.UnsafeString(s.host)
 	handler, pattern := app.mux.mux.Handler(&s.req)
 	route, ok := handler.(*muxRoute) // nil if there is none, see buildMux
 	if !ok {
-		answer := muxAnswer{header: http.Header{}}
-		handler.ServeHTTP(&answer, &s.req)
-		s.status, s.location = answer.status, answer.header.Get(HeaderLocation)
-		route = app.mux.routes[pattern]
+		s.isRedirect, route = true, app.mux.routes[pattern]
 	}
 	s.route = route
 }
@@ -190,7 +189,7 @@ func (s *muxState) position(app *App, at int) int {
 // for the endpoint of another method and go on with the one it had.
 func (s *muxState) endpoint(app *App, c CustomCtx) *Route {
 	s.resolve(app, c)
-	if s.route == nil || s.location != "" || s.hasRun || s.position(app, c.getIndexRoute()) >= s.route.behind[s.method] {
+	if s.route == nil || s.isRedirect || s.hasRun || s.position(app, c.getIndexRoute()) >= s.route.behind[s.method] {
 		return nil
 	}
 	return s.route.copies[s.method]
@@ -200,9 +199,13 @@ func (s *muxState) endpoint(app *App, c CustomCtx) *Route {
 // already or lies behind the request.
 func (s *muxState) answer(app *App, c CustomCtx) error {
 	switch {
-	case s.location != "":
-		return c.Redirect().Status(s.status).To(s.location)
-	case s.status == StatusBadRequest:
+	case s.isRedirect:
+		s.url.RawQuery = queryLeft(c.RequestCtx().URI())
+		handler, _ := app.mux.mux.Handler(&s.req)
+		answer := muxAnswer{header: http.Header{}}
+		handler.ServeHTTP(&answer, &s.req)
+		return c.Redirect().Status(answer.status).To(answer.header.Get(HeaderLocation))
+	case s.isBad:
 		return ErrBadRequest
 	case s.route == nil && s.allow(app, c):
 		return ErrMethodNotAllowed
@@ -212,27 +215,31 @@ func (s *muxState) answer(app *App, c CustomCtx) error {
 }
 
 // allow puts the methods that have a route for the path into the Allow header, and reports whether there are any, which
-// tells a 405 from a 404. The mux is asked only about methods that can have one.
+// tells a 405 from a 404.
 func (s *muxState) allow(app *App, c CustomCtx) bool {
-	found, isAllowed := app.mux.paths.Find(c.getPath(), app.config.UnescapePath), false
-	if found == 0 {
+	path, unescaped := c.getPath(), app.config.UnescapePath
+	methods := app.mux.paths[""].Find(nil, path, unescaped)
+	if len(s.host) > 0 {
+		methods = app.mux.paths[string(s.host)].Find(methods, path, unescaped)
+	}
+	if len(methods) == 0 {
 		return false
 	}
-	for _, method := range app.mux.methods {
-		if found&methodBit(app.methodInt(method)) == 0 {
-			continue
-		}
-		s.req.Method = method
-		if _, pattern := app.mux.mux.Handler(&s.req); app.mux.routes[pattern] != nil {
-			c.Append(HeaderAllow, method)
-			isAllowed = true
-		}
-	}
-	return isAllowed
+	slices.Sort(methods)
+	c.Append(HeaderAllow, methods...) // each one once
+	return true
 }
 
-// methodBit returns the bit of the method m in muxRouter.paths. An app with more than 64 methods has some share one.
-func methodBit(m int) uint64 { return 1 << (m % 64) }
+// queryLeft returns the query of the request as the handlers left it, which is as the client spelled it unless one of
+// them changed the arguments.
+func queryLeft(uri *fasthttp.URI) string {
+	var sent fasthttp.Args
+	sent.ParseBytes(uri.QueryString())
+	if left := uri.QueryArgs().QueryString(); !bytes.Equal(left, sent.QueryString()) {
+		return string(left)
+	}
+	return string(uri.QueryString())
+}
 
 // nextMux stands in for App.next and App.nextCustom in an app that routes with http.ServeMux. It runs the next Use
 // route that covers the path, or the route the mux picked once the Use routes registered before that one had their turn.
@@ -253,7 +260,7 @@ func (app *App) nextMux(c CustomCtx) (bool, error) {
 	for i := max(c.getIndexRoute()+1, 0); i <= len(chain.routes); i++ {
 		if route != nil && route.behind[method] == i && !s.hasRun && !skipRoute {
 			s.hasRun = true
-			if s.location != "" { // in the place of the route it leads to
+			if s.isRedirect { // in the place of the route it leads to
 				return false, s.answer(app, c)
 			}
 			if _, ok := route.pattern.Match(path, app.config.UnescapePath, values); ok {
@@ -294,7 +301,7 @@ func (app *App) buildMux() {
 	methods, get, head := app.config.RequestMethods, app.methodInt(MethodGet), app.methodInt(MethodHead)
 	router := &muxRouter{
 		mux: http.NewServeMux(), routes: make(map[string]*muxRoute), chains: make([]muxChain, len(methods)),
-		methods: slices.Sorted(slices.Values(methods)),
+		paths: make(map[string]*muxpattern.Tree),
 	}
 	byPlace := make(map[string]*muxRoute)
 	var order []*muxRoute
@@ -346,9 +353,12 @@ func (app *App) buildMux() {
 				}
 			}
 			router.add(pattern, r)
-			router.paths.Add(r.pattern, methodBit(m))
+			if router.paths[r.host] == nil {
+				router.paths[r.host] = &muxpattern.Tree{}
+			}
+			router.paths[r.host].Add(r.pattern, methods[m])
 			if m == get && head >= 0 {
-				router.paths.Add(r.pattern, methodBit(head))
+				router.paths[r.host].Add(r.pattern, MethodHead)
 			}
 		}
 	}
