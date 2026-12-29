@@ -514,6 +514,7 @@ func (c *DefaultCtx) Redirect() *Redirect {
 		c.redirect = AcquireRedirect()
 		c.redirect.c = c
 	}
+	c.redirect.reparseFlashMessages()
 
 	return c.redirect
 }
