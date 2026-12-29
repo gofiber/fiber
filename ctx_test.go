@@ -5090,7 +5090,7 @@ func Test_Ctx_MultipartForm(t *testing.T) {
 	apptest.ExpectBody(t, app, ctxTestMultipartRequest(ctxTestMultipartField(t, "name", "john")), StatusOK, "john")
 }
 
-func Benchmark_Ctx_MultipartForm_Parse(b *testing.B) {
+func Benchmark_Ctx_MultipartForm(b *testing.B) {
 	app := New()
 
 	app.Post("/", func(c Ctx) error {
