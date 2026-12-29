@@ -12,11 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
-	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -1150,27 +1149,15 @@ func Test_PageInfo_KeptPastTheRequest(t *testing.T) {
 	require.Equal(t, []SortField{{Field: "name", Order: ASC}}, pages[0].Sort)
 }
 
-// A handler timeout.New gave up on still owns the response, also when a middleware in between answers its error.
-func Test_Paginate_LeavesTimedOutResponse(t *testing.T) {
+func Test_Paginate_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	app := fiber.New()
-	app.Use(New(Config{LinkHeader: true}), func(c fiber.Ctx) error {
-		_ = c.Next() //nolint:errcheck // the point of the test: the error does not reach the middleware in front
-		return nil
+	answertest.Run(t, &answertest.Case{
+		New:     func() fiber.Handler { return New(Config{LinkHeader: true}) },
+		Changes: fiber.HeaderLink,
+		Handler: func(c fiber.Ctx) {
+			if pageInfo, ok := FromContext(c); ok {
+				pageInfo.SetTotal(100)
+			}
+		},
 	})
-	ctxCh, release := make(chan fiber.Ctx, 1), make(chan struct{})
-	defer close(release)
-	app.Get("/", timeout.New(func(c fiber.Ctx) error {
-		pageInfo, ok := FromContext(c)
-		if ok {
-			pageInfo.SetTotal(100)
-		}
-		err := c.SendString("partial")
-		ctxCh <- c
-		<-release
-		return err
-	}, timeout.Config{Timeout: 20 * time.Millisecond}))
-
-	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
-	require.Empty(t, (<-ctxCh).GetRespHeader(fiber.HeaderLink), "the timed-out handler still owns the response")
 }

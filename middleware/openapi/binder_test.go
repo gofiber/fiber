@@ -632,7 +632,9 @@ type unexportedShadow struct {
 }
 
 // cookieShadow tags one field with the Go name of another. The cookie of that name fills the tagged one.
-type cookieShadow struct { //nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing; betteralign:ignore
+//
+//nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing
+type cookieShadow struct { // betteralign:ignore - see above
 	Second int `cookie:"First"`
 	First  string
 }
@@ -1047,6 +1049,7 @@ type wireNames struct {
 	JSONTag string `json:"json_tag,omitempty"`
 	wireBase
 	Num    int       `json:"num" cbor:"n,omitempty" msgpack:"m,omitempty"`
+	Zero   int       `json:"zero" cbor:"o,omitzero" msgpack:"o,omitzero"`
 	Quoted int       `json:"quoted,string"`
 	NoJSON int       `json:"-" cbor:"no_json" msgpack:"-"`
 	Nested wireChild `json:"nested"`
@@ -1090,7 +1093,7 @@ func Test_OpenAPI_CBORAndMsgPackNames(t *testing.T) {
 			require.Equal(t, componentRef(tc.component), requireMap(t, requireMap(t, response[tc.mediaType])["schema"])["items"])
 
 			// The document has the names the encoder of the format writes.
-			data, err := tc.encode(wireNames{Num: 1, JSONTag: "a"})
+			data, err := tc.encode(wireNames{Num: 1, Zero: 1, JSONTag: "a"})
 			require.NoError(t, err)
 			var written map[string]any
 			require.NoError(t, tc.decode(data, &written))
@@ -1313,7 +1316,9 @@ func Test_OpenAPI_CBORArrays(t *testing.T) {
 
 // cborKeys has names that only the rules of cbor tell apart: an integer key is no text key, 01 is the key 1, and a tag
 // with nothing but options counts as one.
-type cborKeys struct { //nolint:govet // the test needs this order of the fields; betteralign:ignore
+//
+//nolint:govet // the test needs this order of the fields
+type cborKeys struct { // betteralign:ignore - see above
 	_         struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
 	Integer   int      `cbor:"1,keyasint"`
 	Text      string   `cbor:"1"` //nolint:revive // the integer key above is another one
@@ -2287,7 +2292,9 @@ func Test_OpenAPI_MsgPackBodyLeavesOutParameters(t *testing.T) {
 }
 
 // typedCookieShadow is cookieShadow for a typed route, which binds only tagged fields.
-type typedCookieShadow struct { //nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing; betteralign:ignore
+//
+//nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing
+type typedCookieShadow struct { // betteralign:ignore - see above
 	Second int    `cookie:"First"`
 	First  string `cookie:",omitempty"`
 }

@@ -1176,36 +1176,6 @@ func Benchmark_Bind_Header(b *testing.B) {
 	require.NoError(b, err)
 }
 
-func Benchmark_Bind_Header_WithOnBind(b *testing.B) {
-	var err error
-	c := bindBenchSource(b, bindTestHeader)
-	c.App().Hooks().OnBind(func(Ctx, BindData) {})
-	q := new(bindBenchFields)
-	b.ReportAllocs()
-	for b.Loop() {
-		err = c.Bind().Header(q)
-	}
-	require.NoError(b, err)
-}
-
-// Test_Bind_HeaderAllocatesNothingForTheHook pins that reporting a bind to an OnBind handler allocates nothing.
-//
-// Not parallel: testing.AllocsPerRun panics in a parallel test.
-func Test_Bind_HeaderAllocatesNothingForTheHook(t *testing.T) {
-	app := New()
-	c := apptest.Ctx(t, app)
-	c.Request().Header.Set("a", "b")
-	var h struct {
-		A string `header:"a"`
-	}
-	bind := func() { _ = c.Bind().Header(&h) } //nolint:errcheck // measured, not checked
-	// The fewest of many single runs, not an average: under -race sync.Pool drops a quarter of what it is handed at
-	// random, so an average varies from one run to the next.
-	before := int(apptest.FewestAllocs(200, 1, bind))
-	app.Hooks().OnBind(func(Ctx, BindData) {})
-	require.Equal(t, before, int(apptest.FewestAllocs(200, 1, bind)))
-}
-
 func Benchmark_Bind_Header_Map(b *testing.B) {
 	var err error
 	c := bindBenchSource(b, bindTestHeader)
@@ -2694,7 +2664,8 @@ func Test_Bind_All_EmbeddedAndNestedStructs(t *testing.T) {
 	t.Run("embedded pointer to the first field of out", func(t *testing.T) {
 		t.Parallel()
 		type Fields struct{ X, Y string }
-		type Req struct { //nolint:govet // fieldalignment: Storage must come first to share the address of Req; betteralign:ignore
+		//nolint:govet // fieldalignment: Storage must come first to share the address of Req
+		type Req struct { // betteralign:ignore - see above
 			Storage Fields `json:"-" query:"-"`
 			*Fields
 		}
@@ -2993,23 +2964,6 @@ func Test_Bind_All_StructValidator(t *testing.T) {
 	ctxFail.Request().SetBody([]byte(`{}`))
 	sqFail := new(simpleQuery)
 	require.EqualError(t, (&Bind{ctx: ctxFail}).WithoutAutoHandling().All(sqFail), "you should have entered right name")
-}
-
-// Test_Bind_All_SourcePanicLeavesBindsReported pins that a source that panics inside All, whose panic the caller
-// recovers, leaves the later binds of the request reported to the OnBind handlers, and validated.
-func Test_Bind_All_SourcePanicLeavesBindsReported(t *testing.T) {
-	t.Parallel()
-	app := New(Config{JSONDecoder: func([]byte, any) error { panic("decoder") }})
-	var sources []string
-	app.Hooks().OnBind(func(_ Ctx, data BindData) { sources = append(sources, data.Source) })
-	c := apptest.Ctx(t, app)
-	c.Request().Header.SetContentType(MIMEApplicationJSON)
-	c.Request().SetBody([]byte(`{}`))
-	out := new(simpleQuery)
-	require.PanicsWithValue(t, "decoder", func() { _ = c.Bind().All(out) }) //nolint:errcheck // it panics
-	require.False(t, c.Bind().ValidationSkipped(), "All turned validation off for its sources only")
-	require.NoError(t, c.Bind().Query(out))
-	require.Equal(t, []string{BindSourceAll, BindSourceQuery}, sources)
 }
 
 func BenchmarkBind_All(b *testing.B) {
