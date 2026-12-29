@@ -787,7 +787,9 @@ func DefaultErrorHandler(c Ctx, err error) error {
 	}
 	c.Set(HeaderContentType, MIMETextPlainCharsetUTF8)
 	// The message is not encoded, whatever the failed handler set (RFC 9110 §8.4).
-	c.Response().Header.Del(HeaderContentEncoding)
+	if h := &c.Response().Header; len(h.ContentEncoding()) > 0 {
+		h.Del(HeaderContentEncoding)
+	}
 	return c.Status(code).SendString(message)
 }
 
