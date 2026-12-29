@@ -278,9 +278,12 @@ func New(config ...Config) fiber.Handler {
 		fiber.StoreInContext(c, tokenKey, token)
 
 		// A single-use replacement write may finish after the request context ended;
-		// keep the replacement but do not run the handler after the deadline.
-		if err := c.Context().Err(); err != nil {
-			return cfg.ErrorHandler(c, err)
+		// keep the replacement but do not run the handler after the deadline. Other
+		// requests only fail when the storage itself reports the context error.
+		if consumedToken {
+			if err := c.Context().Err(); err != nil {
+				return cfg.ErrorHandler(c, err)
+			}
 		}
 
 		// Continue stack
