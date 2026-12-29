@@ -1,8 +1,13 @@
 package etag
 
 import (
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
+	"io"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer"
@@ -24,7 +29,12 @@ const maxTagLen = 25
 
 // crc32q computes the checksum in a tag. hash/crc32 is fast only for the IEEE and
 // Castagnoli polynomials, and another polynomial here would change every tag.
-var crc32q = simd.NewCRC32(0xD5828281)
+var crc32q = simd.NewCRC32(polynomial)
+
+const polynomial = 0xD5828281
+
+// blocks holds the buffers tagFile reads a file through.
+var blocks = sync.Pool{New: func() any { return new([64 << 10]byte) }}
 
 // Generate returns an ETag for body in the strong form, without the W/ prefix. It is made of the length and a CRC-32,
 // which two bodies can share, so it is no strong validator (RFC 9110 Section 8.8.1): send the tag of GenerateWeak, as
@@ -34,7 +44,7 @@ func Generate(body []byte) []byte {
 		return nil
 	}
 	var buf [maxTagLen]byte
-	return slices.Clone(appendTag(buf[:0], body, false))
+	return slices.Clone(appendTag(buf[:0], len(body), crc32q.Checksum(body), false))
 }
 
 // GenerateWeak returns a weak ETag for body.
@@ -43,19 +53,53 @@ func GenerateWeak(body []byte) []byte {
 		return nil
 	}
 	var buf [maxTagLen]byte
-	return slices.Clone(appendTag(buf[:0], body, true))
+	return slices.Clone(appendTag(buf[:0], len(body), crc32q.Checksum(body), true))
 }
 
-// appendTag appends a strong or weak ETag for body to dst.
-// The caller must verify that len(body) <= math.MaxUint32.
-func appendTag(dst, body []byte, weak bool) []byte { //nolint:revive // flag-parameter: selects strong or weak ETag format
+// tagFile returns the tag GenerateWeak makes of the size bytes of file, which it reads in blocks, or nil if file
+// delivers any other number of bytes.
+func tagFile(file io.Reader, size int) []byte {
+	block, ok := blocks.Get().(*[64 << 10]byte)
+	if !ok {
+		block = new([64 << 10]byte)
+	}
+	defer blocks.Put(block)
+
+	var sum uint32
+	read := 0
+	for {
+		n, err := io.ReadFull(file, block[:])
+		sum = update(sum, block[:n])
+		read += n
+		if err != nil {
+			if read != size || (!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)) {
+				return nil
+			}
+			return appendTag(nil, size, sum, true)
+		}
+	}
+}
+
+// update adds p to sum, the checksum of what came before it, and overwrites the start of p. The checksum of the whole
+// is that of p alone with sum added to its first four bytes, as the CRC-32 starts out by adding all ones there.
+func update(sum uint32, p []byte) uint32 {
+	if len(p) < 4 {
+		return crc32.Update(sum, crc32.MakeTable(polynomial), p)
+	}
+	binary.LittleEndian.PutUint32(p, binary.LittleEndian.Uint32(p)^sum)
+	return crc32q.Checksum(p)
+}
+
+// appendTag appends a strong or weak ETag for a body of size bytes with the checksum sum to dst.
+// The caller must verify that size <= math.MaxUint32.
+func appendTag(dst []byte, size int, sum uint32, weak bool) []byte { //nolint:revive // flag-parameter: selects strong or weak ETag format
 	if weak {
 		dst = append(dst, 'W', '/')
 	}
 	dst = append(dst, '"')
-	dst = appendUint(dst, uint32(len(body))) // #nosec G115 -- length checked by caller
+	dst = appendUint(dst, uint32(size)) // #nosec G115 -- length checked by caller
 	dst = append(dst, '-')
-	dst = appendUint(dst, crc32q.Checksum(body))
+	dst = appendUint(dst, sum)
 	return append(dst, '"')
 }
 
@@ -90,7 +134,7 @@ func New(config ...Config) fiber.Handler {
 		// A file server among the handlers answers a date with 304 and a Range with 206. Both have to carry the tag that
 		// the 200 would (RFC 9110 Sections 15.4.5 and 15.3.7), which is made of the whole file.
 		if c.Method() == fiber.MethodGet && selectsFile(c) {
-			precondition.TagWith(c.RequestCtx(), GenerateWeak)
+			precondition.TagWith(c.RequestCtx(), tagFile)
 		}
 
 		before := answer.Before(c.RequestCtx())
@@ -139,7 +183,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		var buf [maxTagLen]byte
-		etag := appendTag(buf[:0], body, true)
+		etag := appendTag(buf[:0], len(body), crc32q.Checksum(body), true)
 
 		// The ETag header is sent on both 200 and 304 responses (RFC 9110 §15.4.5).
 		respHeader.SetCanonical(normalizedHeaderETag, etag)

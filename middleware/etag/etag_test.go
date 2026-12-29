@@ -630,6 +630,32 @@ func Test_ETag_FileAnswersCarryTheTag(t *testing.T) {
 	}
 }
 
+// Test_ETag_IfNoneMatchBeforeRangeOfAFile pins that a tag the client holds is answered 304 ahead of the Range (RFC 9110
+// Section 13.2.2).
+func Test_ETag_IfNoneMatchBeforeRangeOfAFile(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "f.txt")
+	require.NoError(t, os.WriteFile(path, []byte("Hello, file!"), 0o600))
+	tag := string(GenerateWeak([]byte("Hello, file!")))
+	app := etagTestApp(func(c fiber.Ctx) error { return c.SendFile(path, fiber.SendFile{ByteRange: true}) })
+	for _, tc := range []struct {
+		noneMatch, body string
+		status          int
+	}{
+		{noneMatch: tag, status: 304},
+		{noneMatch: "*", status: 304},
+		{noneMatch: `"other"`, status: 206, body: "file!"},
+	} {
+		t.Run(tc.noneMatch, func(t *testing.T) {
+			t.Parallel()
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderRange, "bytes=7-11"), apptest.WithHeader(fiber.HeaderIfNoneMatch, tc.noneMatch))
+			resp := apptest.ExpectBody(t, app, req, tc.status, tc.body)
+			require.Equal(t, tag, resp.Header.Get(fiber.HeaderETag))
+			require.Equal(t, tc.status == 206, resp.Header.Get(fiber.HeaderContentRange) != "")
+		})
+	}
+}
+
 // Test_ETag_IfMatchOnAnEmptyFile pins that the middleware judges the If-Match SendFile leaves to it for a file without
 // content, of which it makes no tag, as SendFile does without the middleware: no tag the request names can match the
 // file, so the request is refused with 412 before its If-Modified-Since is looked at (RFC 9110 Section 13.1.1 and
@@ -838,11 +864,13 @@ func Test_Generate_MatchesCRC(t *testing.T) {
 		}
 		want := `"` + strconv.Itoa(n) + "-" + strconv.FormatUint(uint64(crc32.Checksum(body, tab)), 10) + `"`
 		require.Equal(t, want, string(Generate(body)), "length %d", n)
+		require.Equal(t, "W/"+want, string(tagFile(bytes.NewReader(body), n)), "length %d", n)
+		require.Nil(t, tagFile(bytes.NewReader(body), n+1), "length %d", n)
 	}
 	for n := range 300 {
 		check(n)
 	}
-	for _, n := range []int{1 << 10, 4<<10 + 3, 64<<10 - 1} {
+	for _, n := range []int{1 << 10, 4<<10 + 3, 64<<10 - 1, 64 << 10, 64<<10 + 3, 200<<10 + 5} {
 		check(n)
 	}
 }

@@ -3,6 +3,7 @@ package precondition
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"slices"
@@ -573,6 +574,7 @@ func Test_TagWith(t *testing.T) {
 	for _, tc := range []struct {
 		first, second                 func(ctx *fasthttp.RequestCtx)
 		name, field, ahead, body, tag string
+		noneMatch                     string
 		status                        int
 		unmodified                    bool
 	}{
@@ -582,6 +584,12 @@ func Test_TagWith(t *testing.T) {
 			ctx.Response.SetBodyStream(strings.NewReader(""), int(tooLarge))
 		}, status: 304},
 		{name: "a 206", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 206, body: "234", tag: `"10"`},
+		{name: "a 206 whose tag the client holds", field: fasthttp.HeaderRange, noneMatch: `"10"`, first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 200, body: "0123456789"},
+		{name: "a 206 of a file that fails to be read", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/10"), second: func(ctx *fasthttp.RequestCtx) {
+			tagTestWhole(date)(ctx)
+			ctx.Response.SetBodyStream(strings.NewReader("01234"), 10)
+		}, status: 206, body: "234"},
+		{name: "a 206 of a file replaced once it was read", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/10", "bytes 2-4/11"), second: tagTestWhole(date), status: 200, body: "0123456789"},
 		{name: "a 206 with a tag set ahead", field: fasthttp.HeaderRange, ahead: `"set"`, first: tagTestPart("bytes 2-4/10"), status: 206, body: "234", tag: `"set"`},
 		{name: "a 206 of a file too large to tag", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/4294967296"), status: 206, body: "234"},
 		{name: "a 206 without a range to read", field: fasthttp.HeaderRange, first: tagTestPart("bytes"), status: 206, body: "234"},
@@ -591,10 +599,18 @@ func Test_TagWith(t *testing.T) {
 			t.Parallel()
 			var ctx fasthttp.RequestCtx
 			ctx.Request.Header.Set(tc.field, date)
+			if tc.noneMatch != "" {
+				ctx.Request.Header.Set(fasthttp.HeaderIfNoneMatch, tc.noneMatch)
+			}
 			if tc.ahead != "" {
 				ctx.Response.Header.Set(fasthttp.HeaderETag, tc.ahead)
 			}
-			TagWith(&ctx, func(body []byte) []byte { return fmt.Appendf(nil, "%q", strconv.Itoa(len(body))) })
+			TagWith(&ctx, func(file io.Reader, size int) []byte {
+				if n, err := io.Copy(io.Discard, file); err != nil || n != int64(size) {
+					return nil
+				}
+				return fmt.Appendf(nil, "%q", strconv.Itoa(size))
+			})
 			Wrap(func(ctx *fasthttp.RequestCtx) {
 				if len(ctx.Request.Header.Peek(tc.field)) > 0 {
 					tc.first(ctx)
@@ -618,9 +634,12 @@ func tagTestWhole(date string) fasthttp.RequestHandler {
 	}
 }
 
-// tagTestPart returns a file server that sends the part contentRange of that file.
-func tagTestPart(contentRange string) fasthttp.RequestHandler {
+// tagTestPart returns a file server that sends a part of that file, under each of contentRanges in turn.
+func tagTestPart(contentRanges ...string) fasthttp.RequestHandler {
+	calls := 0
 	return func(ctx *fasthttp.RequestCtx) {
+		contentRange := contentRanges[min(calls, len(contentRanges)-1)]
+		calls++
 		ctx.SetStatusCode(fasthttp.StatusPartialContent)
 		ctx.Response.Header.Set(fasthttp.HeaderLastModified, "Mon, 02 Jan 2006 15:04:05 GMT")
 		ctx.Response.Header.Set(fasthttp.HeaderContentRange, contentRange)

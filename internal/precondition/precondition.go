@@ -27,6 +27,7 @@ package precondition
 
 import (
 	"bytes"
+	"io"
 	"math"
 	"net/http"
 	"sync/atomic"
@@ -39,7 +40,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
-	"github.com/gofiber/fiber/v3/internal/sizedstream"
 )
 
 // deferKey is the user value under which Defer leaves the entity tags of If-Match to its caller.
@@ -99,12 +99,14 @@ type (
 	unmodifiedKey struct{}
 )
 
+// Tagger makes the entity tag of a file, see TagWith.
+type Tagger func(file io.Reader, size int) []byte
+
 // TagWith tells the file server that runs for ctx that the caller gives a 200 the entity tag that tag makes of its
 // body, as the etag middleware does. A 304 and a 206 have to carry it as well (RFC 9110 Sections 15.4.5 and 15.3.7),
 // and it is made of the whole file, which neither holds, see serveTagged. An ETag set ahead of the file server stays
-// the tag of the file. tag returns nil for a body it makes no tag of, and is not asked for one over math.MaxUint32
-// bytes.
-func TagWith(ctx *fasthttp.RequestCtx, tag func(body []byte) []byte) {
+// the tag of the file. tag reads a file of size bytes, at most math.MaxUint32, and returns nil if it does not get them.
+func TagWith(ctx *fasthttp.RequestCtx, tag Tagger) {
 	ctx.SetUserValue(tagKey{}, tag)
 }
 
@@ -140,7 +142,7 @@ func Unmodified(ctx *fasthttp.RequestCtx) bool {
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func Wrap(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		if tag, ok := ctx.UserValue(tagKey{}).(func([]byte) []byte); ok && ctx.IsGet() &&
+		if tag, ok := ctx.UserValue(tagKey{}).(Tagger); ok && ctx.IsGet() &&
 			ctx.Response.StatusCode() == fasthttp.StatusOK && !fieldname.Has(&ctx.Response.Header, fasthttp.HeaderETag) {
 			serveTagged(ctx, handler, canonical, tag)
 		} else {
@@ -163,9 +165,10 @@ func serveHead(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canoni
 // serveTagged runs serve for a GET whose 200 the caller tags, see TagWith, and has its 304 and its 206 carry that tag.
 //
 // In place of a 304 the whole file is sent, for the caller to tag and to answer the 304 itself: a middleware between
-// them, as one that compresses, may give the file another content, and with it another tag. A 206 is cut from the file
-// as it is stored, so its tag is made here, of that file, and the part is cut from the bytes the tag was made of.
-func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, tag func([]byte) []byte) { //nolint:revive // flag-parameter: see Wrap
+// them, as one that compresses, may give the file another content, and with it another tag. So it is for a 206 whose
+// If-None-Match names the tag, which comes before the Range (§13.2.2). Any other 206 is cut from the file as it is
+// stored, so its tag is made here, of that file, which is read in blocks and not kept.
+func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, tag Tagger) { //nolint:revive // flag-parameter: see Wrap
 	resp := &ctx.Response
 	ahead := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(ahead)
@@ -181,28 +184,39 @@ func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, cano
 		}
 		ctx.SetUserValue(unmodifiedKey{}, struct{}{})
 	case fasthttp.StatusPartialContent:
-		start, size, ok := contentRange(resp.Header.Peek(fasthttp.HeaderContentRange))
-		end := start + resp.Header.ContentLength()
-		if !ok || end < start || end > size || int64(size) > math.MaxUint32 {
+		size := rangeSize(resp)
+		if size < 0 || int64(size) > math.MaxUint32 {
 			return
 		}
-		part := fasthttp.AcquireResponse()
-		defer fasthttp.ReleaseResponse(part)
-		resp.Header.CopyTo(&part.Header)
+		date := string(resp.Header.PeekCanonical(lastModifiedKey))
 		serveAgain(ctx, handler, canonical, ahead, stored)
-		// A file replaced since goes out whole: the part is one of another file.
+		// A file replaced since goes out whole, here and below: the part is one of another file.
 		if resp.StatusCode() != fasthttp.StatusOK || resp.Header.ContentLength() != size ||
-			!bytes.Equal(resp.Header.PeekCanonical(lastModifiedKey), part.Header.PeekCanonical(lastModifiedKey)) ||
-			(resp.IsBodyStream() && !sizedstream.Read(ctx, size)) {
+			string(resp.Header.PeekCanonical(lastModifiedKey)) != date {
 			return
 		}
-		body := resp.Body()
-		value := tag(body)
-		part.Header.CopyTo(&resp.Header)
-		resp.SetBody(body[start:end])
-		if value != nil {
-			resp.Header.SetCanonical(etagKey, value)
+		file := resp.BodyStream()
+		if file == nil {
+			file = bytes.NewReader(resp.Body())
 		}
+		value := tag(file, size)
+		noneMatch := headerlist.Join(fieldname.Lines(&ctx.Request.Header, fasthttp.HeaderIfNoneMatch, canonical))
+		if etag.AnyMatch(utils.UnsafeString(noneMatch), utils.UnsafeString(value)) {
+			serveAgain(ctx, handler, canonical, ahead, stored)
+			return
+		}
+
+		resp.ResetBody()
+		ahead.Header.CopyTo(&resp.Header)
+		serve(ctx, handler, canonical)
+		if value == nil || resp.StatusCode() != fasthttp.StatusPartialContent {
+			return
+		}
+		if rangeSize(resp) != size || string(resp.Header.PeekCanonical(lastModifiedKey)) != date {
+			serveAgain(ctx, handler, canonical, ahead, stored)
+			return
+		}
+		resp.Header.SetCanonical(etagKey, value)
 	default:
 	}
 }
@@ -216,15 +230,15 @@ func serveAgain(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canon
 	fieldname.Without(&ctx.Request.Header, canonical, func() { handler(ctx) }, names...)
 }
 
-// contentRange returns where the part of a 206 starts and the size of the file, of the Content-Range the file server
-// writes: "bytes start-end/size".
-func contentRange(field []byte) (start, size int, ok bool) { //nolint:nonamedreturns // gocritic unnamedResult requires naming them
-	field, found := bytes.CutPrefix(field, []byte("bytes "))
-	span, length, _ := bytes.Cut(field, []byte("/"))
-	first, _, _ := bytes.Cut(span, []byte("-"))
-	start, errStart := fasthttp.ParseUint(first)
-	size, errSize := fasthttp.ParseUint(length)
-	return start, size, found && errStart == nil && errSize == nil
+// rangeSize returns the size of the file a 206 is cut from, of the Content-Range the file server writes on it, "bytes
+// start-end/size", or -1.
+func rangeSize(resp *fasthttp.Response) int {
+	_, length, _ := bytes.Cut(resp.Header.Peek(fasthttp.HeaderContentRange), []byte("/"))
+	size, err := fasthttp.ParseUint(length)
+	if err != nil {
+		return -1
+	}
+	return size
 }
 
 // The names the wrapper reads on every request, spelled as fasthttp files them, so that a read skips normalizing
