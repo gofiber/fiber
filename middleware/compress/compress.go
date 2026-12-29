@@ -132,7 +132,7 @@ func New(config ...Config) fiber.Handler {
 		// A file has one date for its encoded and its unencoded form, so a client that holds a part of the encoded one
 		// would be sent the rest of the other.
 		if hasDatedRange(c) {
-			byterange.WeakenDate(c.RequestCtx(), encodesType)
+			byterange.WeakenDate(c.RequestCtx(), encodesFile)
 		}
 
 		// The file server reads no file for a HEAD, which would leave nothing here to give the coding of the GET,
@@ -405,6 +405,12 @@ func encodesType(contentType []byte) bool {
 		}
 	}
 	return false
+}
+
+// encodesFile reports whether the middleware encodes a file of contentType. A file is sent as a stream, so its size does
+// not matter.
+func encodesFile(contentType []byte) bool {
+	return !mediatype.IsEventStream(contentType) && encodesType(contentType)
 }
 
 // encodesBuffer reports whether fasthttp's compressors encode the body of resp and pool its buffer. They leave the buffer

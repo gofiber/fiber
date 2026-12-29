@@ -540,15 +540,16 @@ func Test_Compress_IfRange(t *testing.T) {
 	date := modified.UTC().Format(http.TimeFormat)
 	files := fstest.MapFS{"f.txt": {Data: filedata, ModTime: modified}, "f.mp4": {Data: filedata, ModTime: modified}}
 	for _, tc := range []struct {
-		name, target, ifRange, encoding string
-		cfg                             Config
-		wantStatus                      int
-		disableNormalizing              bool
+		name, target, contentType, ifRange, encoding string
+		cfg                                          Config
+		wantStatus                                   int
+		disableNormalizing                           bool
 	}{
 		{name: "date", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusOK},
 		{name: "date, names not normalized", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusOK, disableNormalizing: true},
 		{name: "date, no coding accepted", ifRange: date, wantStatus: fiber.StatusOK},
 		{name: "date, a type that is not encoded", target: "/f.mp4", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusPartialContent},
+		{name: "date, an event stream", contentType: "text/event-stream", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusPartialContent},
 		{name: "another date", target: "/f.mp4", ifRange: "Mon, 02 Jan 2006 15:04:05 GMT", encoding: "gzip", wantStatus: fiber.StatusOK},
 		{name: "date, disabled", ifRange: date, encoding: "gzip", cfg: Config{Level: LevelDisabled}, wantStatus: fiber.StatusPartialContent},
 		{name: "date, skipped by Next", ifRange: date, encoding: "gzip", cfg: Config{Next: func(fiber.Ctx) bool { return true }}, wantStatus: fiber.StatusPartialContent},
@@ -570,6 +571,9 @@ func Test_Compress_IfRange(t *testing.T) {
 				return err
 			}, New(tc.cfg), func(c fiber.Ctx) error {
 				c.Set(fiber.HeaderETag, `"v1"`)
+				if tc.contentType != "" {
+					c.Set(fiber.HeaderContentType, tc.contentType)
+				}
 				c.Request().Header.Add("X-Behind", "bytes=9-9") // may not end up in the value read in front
 				return c.Next()
 			}, static.New("", static.Config{FS: files, ByteRange: true}))
