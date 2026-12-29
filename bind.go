@@ -73,10 +73,20 @@ type BindError struct {
 }
 
 func (e *BindError) Error() string {
-	if e.Field != "" {
+	if e.Field == "" {
+		return fmt.Sprintf("bind from %s: %v", e.Source, e.Err)
+	}
+
+	// MultiError.Error leads with the error of any of its fields, which need not be Field.
+	multiErr, ok := e.Err.(schema.MultiError) //nolint:errorlint // a wrapped MultiError keeps the text around it
+	if !ok || len(multiErr) < 2 || multiErr[e.Field] == nil {
 		return fmt.Sprintf("bind %q from %s: %v", e.Field, e.Source, e.Err)
 	}
-	return fmt.Sprintf("bind from %s: %v", e.Source, e.Err)
+	others := "1 other error"
+	if n := len(multiErr) - 1; n > 1 {
+		others = fmt.Sprintf("%d other errors", n)
+	}
+	return fmt.Sprintf("bind %q from %s: %v (and %s)", e.Field, e.Source, multiErr[e.Field], others)
 }
 
 func (e *BindError) Unwrap() error {
@@ -402,8 +412,12 @@ func (b *Bind) Cookie(out any) error {
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 func (b *Bind) Query(out any) error {
 	b.report(BindSourceQuery, "", out)
+	return b.query(out, b.ctx.App().config.EnableSplittingOnParsers)
+}
+
+func (b *Bind) query(out any, splitting bool) error { //nolint:revive // confusing-naming: the twin of Query that WithInput calls
 	bind := binder.GetFromThePool[*binder.QueryBinding](&binder.QueryBinderPool)
-	bind.EnableSplitting = b.ctx.App().config.EnableSplittingOnParsers
+	bind.EnableSplitting = splitting
 
 	defer releasePooledBinder(&binder.QueryBinderPool, bind)
 
@@ -495,16 +509,16 @@ func (b *Bind) xml(out any) error { //nolint:revive // confusing-naming: the twi
 // Multipart file fields are supported using *multipart.FileHeader, []*multipart.FileHeader, or *[]*multipart.FileHeader.
 func (b *Bind) Form(out any) error {
 	b.report(BindSourceBody, MIMEApplicationForm, out)
-	return b.form(out)
+	return b.form(out, b.ctx.App().config.EnableSplittingOnParsers)
 }
 
-// form is Form without the report, for Body, which reports itself.
-func (b *Bind) form(out any) error { //nolint:revive // confusing-naming: the twin of Form that Body calls
+// form is Form without the report, for Body and WithInput, which report themselves.
+func (b *Bind) form(out any, splitting bool) error { //nolint:revive // confusing-naming: the twin of Form that Body calls
 	// The Content-Type is deliberately not normalized here: FormBinding.Bind opens
 	// by doing it itself, so a fold here would be a second pass over the same
 	// header. Body still folds, because it must read the media type to dispatch.
 	bind := binder.GetFromThePool[*binder.FormBinding](&binder.FormBinderPool)
-	bind.EnableSplitting = b.ctx.App().config.EnableSplittingOnParsers
+	bind.EnableSplitting = splitting
 	bind.MaxBodySize = b.ctx.App().config.BodyLimit
 	bind.MaxDecompressedSize = b.ctx.App().config.DecompressedBodyLimit
 
@@ -667,7 +681,7 @@ func (b *Bind) Body(out any) error {
 	case MIMEApplicationCBOR:
 		return b.cbor(out)
 	case MIMEApplicationForm, MIMEMultipartForm:
-		return b.form(out)
+		return b.form(out, b.ctx.App().config.EnableSplittingOnParsers)
 	}
 
 	// No suitable content type found

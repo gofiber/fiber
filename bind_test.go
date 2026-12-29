@@ -279,6 +279,39 @@ func Test_BindError_ErrorFormat(t *testing.T) {
 		be := &BindError{Source: BindSourceBody, Field: "", Err: errors.New("parse failed")}
 		require.Equal(t, "bind from body: parse failed", be.Error())
 	})
+
+	// Several fields failed: the message names Field, so it has to give the error of that field.
+	for _, tc := range []struct {
+		name   string
+		suffix string
+		fields []string
+	}{
+		{name: "two fields", fields: []string{"name", "email"}, suffix: "(and 1 other error)"},
+		{name: "three fields", fields: []string{"name", "email", "city"}, suffix: "(and 2 other errors)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			multiErr := make(MultiError, len(tc.fields))
+			for _, field := range tc.fields {
+				multiErr[field] = schema.EmptyFieldError{Key: field}
+			}
+			for _, field := range tc.fields {
+				be := &BindError{Source: BindSourceQuery, Field: field, Err: multiErr}
+				want := fmt.Sprintf("bind %q from query: %s is empty %s", field, field, tc.suffix)
+				// Map iteration is random, so one call can be right by chance.
+				for range 50 {
+					require.Equal(t, want, be.Error())
+				}
+			}
+		})
+	}
+
+	t.Run("field not in the MultiError", func(t *testing.T) {
+		t.Parallel()
+		multiErr := MultiError{"a": errors.New("failed"), "b": errors.New("failed")}
+		be := &BindError{Source: BindSourceQuery, Field: "c", Err: multiErr}
+		require.Equal(t, `bind "c" from query: failed (and 1 other error)`, be.Error())
+	})
 }
 
 func Test_BindError_FieldExtraction(t *testing.T) {
