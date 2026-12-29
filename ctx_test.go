@@ -11579,7 +11579,8 @@ func Test_Ctx_SendFile_CompressedValidators(t *testing.T) {
 			app := New()
 			app.Get("/", func(c Ctx) error {
 				c.Set(HeaderETag, `"v1"`)
-				return c.SendFile(filepath.Join(dir, file), SendFile{Compress: tc.compress, ByteRange: true})
+				// Without the file cache, which keeps the file open, and Windows cannot remove the directory then.
+				return c.SendFile(filepath.Join(dir, file), SendFile{Compress: tc.compress, ByteRange: true, CacheDuration: -1})
 			})
 			part := ""
 			if tc.ranged {
