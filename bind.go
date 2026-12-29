@@ -249,8 +249,15 @@ func (b *Bind) returnErr(err error) error {
 
 // returnBindErr runs returnErr and, if the result is not a *Error, wraps it in *BindError.
 // Use for binding parse failures; use returnErr directly for Custom and validation errors.
+// A form past BodyLimit is a 413 in both modes.
 func (b *Bind) returnBindErr(err error, source string) error {
 	if retErr := b.returnErr(err); retErr != nil {
+		if errors.Is(err, formTooLargeError{}) {
+			if !b.shouldSkipErrHandling {
+				b.ctx.Status(StatusRequestEntityTooLarge)
+			}
+			return formTooLargeError{}
+		}
 		var fiberErr *Error
 		if errors.As(retErr, &fiberErr) && fiberErr != nil {
 			return fiberErr
@@ -483,6 +490,7 @@ func (b *Bind) xml(out any) error { //nolint:revive // confusing-naming: the twi
 
 // Form binds the form into the struct, map[string]string and map[string][]string.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
+// A form past BodyLimit fails with an error that wraps ErrRequestEntityTooLarge in both.
 // If Content-Type is "application/x-www-form-urlencoded" or "multipart/form-data", it will bind the form values.
 // Multipart file fields are supported using *multipart.FileHeader, []*multipart.FileHeader, or *[]*multipart.FileHeader.
 func (b *Bind) Form(out any) error {
@@ -507,7 +515,7 @@ func (b *Bind) form(out any) error { //nolint:revive // confusing-naming: the tw
 	if bind.MaxDecompressedSize < 0 && errors.Is(bindErr, binder.ErrFormContentEncoding) && isCompressed(&req.Header) {
 		return b.returnBodyErr(ErrUnsupportedMediaType) // as Ctx.Body refuses any other compressed body
 	}
-	if err := b.returnBindErr(bindErr, BindSourceBody); err != nil {
+	if err := b.returnBindErr(formError(bindErr), BindSourceBody); err != nil {
 		return err
 	}
 
@@ -745,9 +753,8 @@ func getBindingPrecedence(t reflect.Type) ([]bindSource, error) {
 
 // hasBodySource reports whether All binds the body: both Content-Type and body are set.
 // Content-Type goes first, so a streamed body All does not bind stays unread. A streamed body that cannot be read
-// fails All here, before Body runs, and so for a custom context as well, whose own Body is not asked: a body past
-// BodyLimit with 413 where Body decodes what Ctx.Body returns, as Body fails it for DefaultCtx, and with a parse
-// failure where Body hands it to the form parser or a custom binder.
+// fails All here, before Body runs, and so for a custom context as well, whose own Body is not asked: past BodyLimit
+// with 413, whichever binder it is for.
 func (b *Bind) hasBodySource() (bool, error) {
 	req := b.ctx.Request()
 	if len(req.Header.ContentType()) == 0 {
@@ -757,7 +764,7 @@ func (b *Bind) hasBodySource() (bool, error) {
 		if b.decodesRequestBody(bindMediaType(&req.Header)) {
 			return false, b.returnBodyErr(err)
 		}
-		return false, b.returnBindErr(err, BindSourceBody)
+		return false, b.returnBindErr(formError(err), BindSourceBody)
 	}
 	return len(req.Body()) > 0, nil
 }
@@ -782,7 +789,7 @@ func (b *Bind) decodesRequestBody(ctype string) bool {
 // headers, and cookies into the provided struct in precedence order.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
 // A streamed body that cannot be read fails it before Body runs, for a custom context as well: one past BodyLimit
-// with ErrRequestEntityTooLarge in both modes where Body would decode it as JSON, XML, MsgPack or CBOR.
+// with an error that is or wraps ErrRequestEntityTooLarge, in both modes.
 func (b *Bind) All(out any) error {
 	b.report(requestwatch.SourceAll, "", out)
 	outVal := reflect.ValueOf(out)

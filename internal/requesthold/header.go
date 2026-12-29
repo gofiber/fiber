@@ -100,6 +100,11 @@ func (h *carriedHeader) started(adapted http.Header) {
 	h.start.Do(func() {
 		defer func() { h.length = declaredLength(adapted) }()
 		if h.own == nil {
+			for _, name := range [...]string{fasthttp.HeaderContentEncoding, fasthttp.HeaderConnection} {
+				if values := adapted[name]; len(values) > 1 {
+					adapted[name] = joined(name, values)
+				}
+			}
 			return
 		}
 		// Cleared after an interim response and not asked for since: the lines are kept, see header. They are not put
@@ -126,6 +131,7 @@ func (h *carriedHeader) started(adapted http.Header) {
 // that is there already: a goroutine of the handler may have fasthttpadaptor read adapted for a Write meanwhile.
 func (h *carriedHeader) pass(adapted http.Header) {
 	for name, values := range h.own {
+		values = joined(name, values)
 		if now, ok := adapted[name]; !h.fixed(name) && (!ok || !slices.Equal(now, values)) {
 			adapted[name] = values
 		}
@@ -135,6 +141,15 @@ func (h *carriedHeader) pass(adapted http.Header) {
 			delete(adapted, name)
 		}
 	}
+}
+
+// joined returns the values of the field name on one line if it is a list fasthttp keeps the last line of alone, which
+// would leave out a coding of the body (RFC 9110 Section 8.4) or an option of the connection (Section 7.6.1).
+func joined(name string, values []string) []string {
+	if len(values) > 1 && (name == fasthttp.HeaderContentEncoding || name == fasthttp.HeaderConnection) {
+		return []string{strings.Join(values, ", ")}
+	}
+	return values
 }
 
 // fixed reports whether name was set in front and is not one the handler sends as a trailer.

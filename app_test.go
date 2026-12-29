@@ -228,7 +228,7 @@ func Test_App_RegisterNetHTTPHandler(t *testing.T) {
 		{name: "Post", register: (*App).Post, method: http.MethodPost, expectBody: true},
 		{name: "Put", register: (*App).Put, method: http.MethodPut, expectBody: true},
 		{name: "Delete", register: (*App).Delete, method: http.MethodDelete, expectBody: true},
-		{name: "Connect", register: (*App).Connect, method: http.MethodConnect, expectBody: true},
+		{name: "Connect", register: (*App).Connect, method: http.MethodConnect},
 		{name: "Options", register: (*App).Options, method: http.MethodOptions, expectBody: true},
 		{name: "Trace", register: (*App).Trace, method: http.MethodTrace, expectBody: true},
 		{name: "Patch", register: (*App).Patch, method: http.MethodPatch, expectBody: true},
@@ -640,6 +640,20 @@ func Test_DefaultErrorHandler(t *testing.T) {
 			require.Equal(t, tc.wantBody, string(c.fasthttp.Response.Body()))
 		})
 	}
+}
+
+// The body DefaultErrorHandler writes is not encoded, so a Content-Encoding the failed handler set must not describe it
+// (RFC 9110 Section 8.4).
+func Test_DefaultErrorHandler_DropsContentEncoding(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.Set(HeaderContentEncoding, "gzip")
+		return errors.New("boom")
+	})
+
+	resp := apptest.ExpectBody(t, app, "/", StatusInternalServerError, "boom")
+	require.Empty(t, resp.Header.Values(HeaderContentEncoding))
 }
 
 func Test_App_serverErrorHandler(t *testing.T) {

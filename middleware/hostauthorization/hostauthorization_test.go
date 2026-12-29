@@ -389,24 +389,25 @@ func Test_HostAuthorization_Hosts(t *testing.T) {
 		{name: "ipv6 entry ipv4-mapped dotted", allowed: []string{"[::ffff:127.0.0.1]"}, host: "127.0.0.1", status: fiber.StatusOK},
 		{name: "ipv6 other address", allowed: loopback6, host: "[0:0:0:0:0:0:0:2]", status: fiber.StatusForbidden},
 		{name: "ipv6 other address, same prefix", allowed: docIPv6, host: "[2001:db8::1:0]", status: fiber.StatusForbidden},
-		// A request host is not folded, as app.Domain would not see the name it folds to.
+		// A request host is not folded, as app.Domain would not see the name it folds to. One outside ASCII, or with a
+		// zone, is no valid Host, and Fiber answers it before the middleware runs.
 		{name: "ipv4-mapped dotted", allowed: loopback4, host: "[::ffff:127.0.0.1]", status: fiber.StatusForbidden},
 		{name: "ipv4-mapped hex", allowed: loopback4, host: "[::ffff:7f00:1]:8080", status: fiber.StatusForbidden},
 		{name: "ipv4-mapped other address", allowed: loopback4, host: "[::ffff:127.0.0.2]", status: fiber.StatusForbidden},
 		{name: "ipv4-mapped to allowed hosts func", fn: func(string) bool { return true }, host: "[::ffff:7f00:1]", status: fiber.StatusForbidden},
-		{name: "idn utf-8 request", allowed: []string{"münchen.example.com"}, host: "münchen.example.com", status: fiber.StatusForbidden},
-		{name: "full-width letter", allowed: example, host: "\uff45xample.com", status: fiber.StatusForbidden},
-		{name: "ideographic full stop", allowed: example, host: "example\u3002com", status: fiber.StatusForbidden},
+		{name: "idn utf-8 request", allowed: []string{"münchen.example.com"}, host: "münchen.example.com", status: fiber.StatusBadRequest},
+		{name: "full-width letter", allowed: example, host: "\uff45xample.com", status: fiber.StatusBadRequest},
+		{name: "ideographic full stop", allowed: example, host: "example\u3002com", status: fiber.StatusBadRequest},
 		// An embedded IPv4 spelling must not leave a dotted tail for a subdomain rule.
 		{name: "ipv4 wildcard skips nat64 literal", allowed: ipWildcard, host: "[64:ff9b::1.2.3.4]", status: fiber.StatusForbidden},
 		{name: "ipv4 wildcard skips ipv4-compatible literal", allowed: ipWildcard, host: "[::1.2.3.4]:443", status: fiber.StatusForbidden},
 		{name: "ipv4 wildcard skips ipv4-mapped literal", allowed: ipWildcard, host: "[::ffff:1.2.3.4]", status: fiber.StatusForbidden},
 
 		// Canonicalization must not drop a zone, and Unmap does for a mapped one.
-		{name: "ipv6 zoned", allowed: linkLocal, host: "[fe80::1%25eth0]", status: fiber.StatusForbidden},
-		{name: "ipv6 zoned uncompressed", allowed: linkLocal, host: "[FE80:0:0:0:0:0:0:1%25eth0]:80", status: fiber.StatusForbidden},
-		{name: "ipv4-mapped zoned", allowed: loopback4, host: "[::ffff:127.0.0.1%25eth0]", status: fiber.StatusForbidden},
-		{name: "ipv4-mapped hex zoned", allowed: loopback4, host: "[::ffff:7f00:1%25eth0]:8080", status: fiber.StatusForbidden},
+		{name: "ipv6 zoned", allowed: linkLocal, host: "[fe80::1%25eth0]", status: fiber.StatusBadRequest},
+		{name: "ipv6 zoned uncompressed", allowed: linkLocal, host: "[FE80:0:0:0:0:0:0:1%25eth0]:80", status: fiber.StatusBadRequest},
+		{name: "ipv4-mapped zoned", allowed: loopback4, host: "[::ffff:127.0.0.1%25eth0]", status: fiber.StatusBadRequest},
+		{name: "ipv4-mapped hex zoned", allowed: loopback4, host: "[::ffff:7f00:1%25eth0]:8080", status: fiber.StatusBadRequest},
 
 		{name: "subdomain wildcard allowed", allowed: wildcard, host: "api.myapp.com", status: fiber.StatusOK},
 		{name: "subdomain wildcard bare domain rejected", allowed: wildcard, host: "myapp.com", status: fiber.StatusForbidden},
@@ -494,6 +495,8 @@ func Test_HostAuthorization_XForwardedHost(t *testing.T) {
 		{"trust proxy, bracketed name rejected", "allowed.com", "proxy.internal", "[allowed.com]", fiber.StatusForbidden, true},
 		{"trust proxy, bracketed ipv4 rejected", "127.0.0.1", "proxy.internal", "[127.0.0.1]", fiber.StatusForbidden, true},
 		{"trust proxy, ipv4-compatible literal skips ipv4 wildcard", "*.2.3.4", "proxy.internal", "[::1.2.3.4]:443", fiber.StatusForbidden, true},
+		{"trust proxy, host outside ASCII rejected", "xn--mnchen-3ya.de", "proxy.internal", "münchen.de", fiber.StatusForbidden, true},
+		{"trust proxy, zoned ipv6 rejected", "[fe80::1]", "proxy.internal", "[fe80::1%25eth0]", fiber.StatusForbidden, true},
 		// X-Forwarded-Host should be ignored without TrustProxy.
 		{"no trust proxy, forwarded host ignored", "example.com", "example.com", "evil.com", fiber.StatusOK, false},
 	} {
@@ -552,8 +555,8 @@ func Test_HostAuthorization_DomainGuardSeesAdmittedHost(t *testing.T) {
 	for host, status := range map[string]int{
 		"admin.example.com": fiber.StatusUnauthorized, "ADMIN.example.com.": fiber.StatusUnauthorized,
 		"xn--mnchen-3ya.example.com": fiber.StatusUnauthorized, "10.0.0.5:80": fiber.StatusUnauthorized,
-		"\uff41dmin.example.com": fiber.StatusForbidden, "admin\u3002example.com": fiber.StatusForbidden,
-		"münchen.example.com": fiber.StatusForbidden, "[::ffff:10.0.0.5]": fiber.StatusForbidden,
+		"%EF%BD%81dmin.example.com": fiber.StatusForbidden, "admin%E3%80%82example.com": fiber.StatusForbidden,
+		"m%C3%BCnchen.example.com": fiber.StatusForbidden, "[::ffff:10.0.0.5]": fiber.StatusForbidden,
 		"[::ffff:a00:5]:80": fiber.StatusForbidden,
 	} {
 		fctx := &fasthttp.RequestCtx{}

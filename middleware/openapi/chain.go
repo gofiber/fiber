@@ -599,7 +599,8 @@ func applyMiddlewareResponses(responses map[string]response, method string, fact
 			addHeader(&resp, cfg.RateLimitHeaders.Remaining, headerObject("Requests left in the window", schemaTypeInteger))
 			addHeader(&resp, cfg.RateLimitHeaders.Reset, headerObject("Seconds until the window resets", schemaTypeInteger))
 		}
-		if set.has(kindETag) && (status == "200" || (status == "304" && readsOnly)) {
+		// etag makes no tag of the response to a PUT.
+		if set.has(kindETag) && method != fiber.MethodPut && (status == "200" || (status == "304" && readsOnly)) {
 			addHeader(&resp, fiber.HeaderETag, headerObject("The entity tag of the response", schemaTypeString))
 		}
 		for _, name := range sessionHeaders(cfg, facts) {

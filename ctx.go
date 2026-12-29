@@ -21,7 +21,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
 
@@ -89,6 +88,7 @@ type DefaultCtx struct {
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
+	sentConnect            bool                         // The client sent CONNECT, whatever a Method override made of it
 	pathSwapped            bool                         // A Path override took pathSpare in this request
 	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
 	isNextOK               bool                         // Next has returned without an error, or found no route
@@ -764,8 +764,10 @@ func (c *DefaultCtx) SaveFileToStorage(fileheader *multipart.FileHeader, path st
 		return fmt.Errorf("%w: %q: %w", ErrFileRead, fileheader.Filename, fasthttp.ErrBodyTooLarge)
 	}
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	// The storage may keep the bytes, so they get memory of their own. It fits the announced size with room for the
+	// read that finds the end, or grows if that size is wrong.
+	size := min(max(fileheader.Size, 0), int64(maxUploadSize))
+	buf := bytes.NewBuffer(make([]byte, 0, size+bytes.MinRead))
 
 	limitedReader := io.LimitReader(file, int64(min(maxUploadSize, math.MaxInt-1)+1)) // one more, to see that there is more
 	if _, err = buf.ReadFrom(limitedReader); err != nil {
@@ -776,9 +778,7 @@ func (c *DefaultCtx) SaveFileToStorage(fileheader *multipart.FileHeader, path st
 		return fmt.Errorf("%w: %q: %w", ErrFileRead, fileheader.Filename, fasthttp.ErrBodyTooLarge)
 	}
 
-	data := append([]byte(nil), buf.Bytes()...)
-
-	if err := storage.SetWithContext(c.Context(), path, data, 0); err != nil {
+	if err := storage.SetWithContext(c.Context(), path, buf.Bytes(), 0); err != nil {
 		return fmt.Errorf("%w: %q to %q: %w", ErrFileStore, fileheader.Filename, path, err)
 	}
 
@@ -854,11 +854,9 @@ func (c *DefaultCtx) Hijacked() bool {
 //
 // The returned value may be useful for logging.
 func (c *DefaultCtx) String() string {
-	// Get buffer from pool
-	buf := bytebufferpool.Get()
+	buf := make([]byte, 0, 256) // stays on the stack unless the URI is long
 
 	// Start with the ID, converting it to a hex string without fmt.Sprintf
-	buf.WriteByte('#')
 	const hex = "0123456789abcdef"
 	var id [16]byte
 	ctxID := c.fasthttp.ID()
@@ -866,28 +864,22 @@ func (c *DefaultCtx) String() string {
 		id[i] = hex[ctxID&0xf]
 		ctxID >>= 4
 	}
-	buf.Write(id[:])
-	buf.WriteString(" - ")
+	buf = append(buf, '#')
+	buf = append(buf, id[:]...)
+	buf = append(buf, " - "...)
 
 	// Add local and remote addresses directly
-	buf.WriteString(c.fasthttp.LocalAddr().String())
-	buf.WriteString(" <-> ")
-	buf.WriteString(c.fasthttp.RemoteAddr().String())
-	buf.WriteString(" - ")
+	buf = append(buf, c.fasthttp.LocalAddr().String()...)
+	buf = append(buf, " <-> "...)
+	buf = append(buf, c.fasthttp.RemoteAddr().String()...)
+	buf = append(buf, " - "...)
 
 	// Add method and URI
-	buf.Write(c.fasthttp.Request.Header.Method())
-	buf.WriteByte(' ')
-	buf.Write(c.fasthttp.URI().FullURI())
+	buf = append(buf, c.fasthttp.Request.Header.Method()...)
+	buf = append(buf, ' ')
+	buf = append(buf, c.fasthttp.URI().FullURI()...)
 
-	// Allocate string
-	str := buf.String()
-
-	// Reset buffer
-	buf.Reset()
-	bytebufferpool.Put(buf)
-
-	return str
+	return string(buf)
 }
 
 // Value makes it possible to retrieve values (Locals) under keys scoped to the request
@@ -1033,6 +1025,10 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 		wiretarget.ReadAsOriginForm(fctx, target)
 	}
 	uri := fctx.URI()
+	c.sentConnect = fctx.Request.Header.IsConnect()
+	if c.sentConnect && !isCopied(fctx) {
+		wiretarget.SetConnectHost(fctx)
+	}
 	c.pathOriginal = c.app.toString(uri.PathOriginal())
 	if uri.DisablePathNormalizing {
 		c.pathNeedsNorm = needsPathNormalization(c.pathOriginal)

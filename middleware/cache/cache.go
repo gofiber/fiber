@@ -103,11 +103,12 @@ const (
 // stamped with its entry's generation, and StoreResponseHeaders leaves out the
 // lines of middleware before the cache. v9: the key holds the raw target, the body
 // of every request that carries one and a bodyless Content-Encoding; entries carry
-// keptHeaders and stored. Bump this whenever what a key stands for, or what its entry
-// carries, changes; the cost is one cold cache after a deploy. Additive bookkeeping fields such as
+// keptHeaders and stored. v10: the metadata keyed with a body gained Content-Language and Content-Location.
+// Bump this whenever what a key stands for, or what its entry carries, changes; the
+// cost is one cold cache after a deploy. Additive bookkeeping fields such as
 // heapgen need no bump: old entries decode with generation zero, and older
 // readers skip the new field without changing the response or key semantics.
-const cacheKeyVersion = "v9"
+const cacheKeyVersion = "v10"
 
 // bodyStampLen is the size of the generation an external Storage keeps in front of a body. A Storage
 // takes the body and the metadata in two unlocked writes, so two stores of one key can leave one's body
@@ -278,12 +279,12 @@ func invalidates(invalidator func(fiber.Ctx) bool, c fiber.Ctx, m *manager, e *i
 	return invalidated
 }
 
-// leftToETag reports whether an etag middleware in front judges the request's If-Match by the tag it makes of the
-// response, see precondition.Defer. That middleware makes no tag of a response without content, of an event stream
+// leftToETag reports whether an etag middleware in front tags the response, and so answers the validators of the
+// request, see precondition.TagWith. That middleware makes no tag of a response without content, of an event stream
 // or of one with an ETag of its own, as one the handler set, so it is asked here as it asks itself, of the response
 // built from the entry and of the stored body.
 func leftToETag(c fiber.Ctx, canonical bool, body []byte) bool {
-	if !precondition.Deferred(c.RequestCtx()) || len(body) == 0 {
+	if !precondition.Tagged(c.RequestCtx()) || len(body) == 0 {
 		return false
 	}
 	respHeader := &c.Response().Header
@@ -1116,12 +1117,16 @@ func New(config ...Config) fiber.Handler {
 					// no earlier than the Last-Modified (RFC 9110 Section 13.2.2). Fresh judges that by the response
 					// built above, so the 304 says what the 200 would (Section 15.4.5). It walks every request
 					// header, so it is asked only about a request that sends one of the two fields. An etag
-					// middleware in front that judges an If-Match by the tag it makes of the 200 is sent the 200,
-					// since that condition comes before these (Section 13.2.2). It makes none of a 200 without
+					// middleware in front is sent the 200 and answers the 304 itself: with the tag it makes of the
+					// 200 (Section 15.4.5), and after an If-Match, which comes first (Section 13.2.2). It makes none of a 200 without
 					// content, of an event stream or of one with an ETag of its own, which is answered as without that
 					// middleware: a cache leaves an If-Match alone (RFC 9111 Section 4.3.2).
 					notModified := e.status == fiber.StatusOK &&
-						sendsValidator(&c.Request().Header, canonical) && c.Fresh() && !leftToETag(c, canonical, e.body)
+						sendsValidator(&c.Request().Header, canonical) && c.Fresh()
+					if notModified && leftToETag(c, canonical, e.body) {
+						precondition.LeaveUnmodified(c.RequestCtx())
+						notModified = false
+					}
 					if !notModified {
 						// Copied, so a middleware that edits the body in place cannot edit the entry.
 						c.Response().SetBody(e.body)
@@ -1399,6 +1404,21 @@ func New(config ...Config) fiber.Handler {
 			refusals.forget(reqCtx, recordKey)
 		}
 
+		// A 304 for the entry found carries its current header fields, which the entry must not go on without
+		// (RFC 9111 Section 4.3.4). It is ended rather than updated: the next request stores the response anew.
+		if status == fiber.StatusNotModified && entryFound {
+			current, err := manager.get(reqCtx, key)
+			if err == nil {
+				changed := changesEntry(&c.Response().Header, current)
+				manager.release(current)
+				if changed {
+					dropUnlessReplaced()
+				}
+			} else if !errors.Is(err, errCacheMiss) {
+				log.Warnf("cache: failed to verify cached response for key %q: %v", maskKey(key), err)
+			}
+		}
+
 		if _, cacheable := cacheableStatusCodes[status]; !cacheable && !refused {
 			markUnreachable()
 			return nil
@@ -1561,20 +1581,24 @@ func New(config ...Config) fiber.Handler {
 		e.stored = began
 		e.date = 0
 
+		now := cfg.now().UTC()
+		nowUnix := safeUnixSeconds(now)
 		ageVal := uint64(0)
 		if b := fieldname.First(&c.Response().Header, fiber.HeaderAge, respCanonical); len(b) > 0 {
 			// Age is a delta-seconds too, and of one sent as a list the first member counts (RFC 9111 Section 5.1).
 			first := headerlist.First(utils.UnsafeString(b))
 			if v, ok := parseUintDirective(utils.UnsafeBytes(first)); ok {
 				ageVal = v
+				// It counts from when the request was sent, not from when its response came (Section 4.2.3).
+				if nowUnix > ts {
+					ageVal += min(nowUnix-ts, math.MaxUint64-v)
+				}
 			}
 		} else {
 			setFieldLine(&c.Response().Header, fiber.HeaderAge, []byte("0"), respCanonical)
 		}
 		e.age = ageVal
 		e.shareable = isSharedCacheAllowed
-		now := cfg.now().UTC()
-		nowUnix := safeUnixSeconds(now)
 		dateHeader := fieldname.First(&c.Response().Header, fiber.HeaderDate, respCanonical)
 		// The second result says whether the date parsed, which is not asked: an
 		// absent or unparsable Date leaves parsedDate zero, which clampDateSeconds
@@ -1615,7 +1639,9 @@ func New(config ...Config) fiber.Handler {
 				if isIgnoredHeader(key) {
 					continue
 				}
-			} else if !isKeptHeader(key) { // no kept name is ignored, so the one lookup settles both
+			} else if !isKeptHeader(key) && // no kept name is ignored, so the one lookup settles both
+				// A 405 must carry Allow (RFC 9110 Section 15.5.6).
+				(status != fiber.StatusMethodNotAllowed || !utils.EqualFold(utils.UnsafeString(key), fiber.HeaderAllow)) {
 				continue
 			}
 			if personal.Has(key) || (connection != "" && headerlist.ContainsFold(connection, utils.UnsafeString(key))) {
@@ -1661,11 +1687,12 @@ func New(config ...Config) fiber.Handler {
 			if respCacheControl.maxAgeSet {
 				expiration = secondsToDuration(respCacheControl.maxAge)
 				expirationSource = expirationSourceMaxAge
-			} else if expiresBytes := fieldname.First(&c.Response().Header, fiber.HeaderExpires, respCanonical); len(expiresBytes) > 0 {
+			} else if expiresLines := fieldname.Lines(&c.Response().Header, fiber.HeaderExpires, respCanonical); len(expiresLines) > 0 {
+				// The first line, also when it is empty: an invalid date reads as already expired (RFC 9111 Section 5.3).
 				// Same parser as the Date header (utils.go parseHTTPDate) so
 				// both share one acceptance set: IMF-fixdate plus the obsolete
 				// RFC 850 and asctime forms RFC 9110 §5.6.7 requires.
-				expiresAt, err := utils.ParseHTTPDate(expiresBytes)
+				expiresAt, err := utils.ParseHTTPDate(expiresLines[0])
 				if err != nil {
 					expiration = time.Nanosecond
 					expiresParseError = true
@@ -1673,6 +1700,10 @@ func New(config ...Config) fiber.Handler {
 					// Measured from the receipt timestamp, not a fresh read, so the
 					// lifetime stays anchored to the same instant as Date and e.exp
 					expiration = expiresAt.Sub(now)
+					// From a later Date, the origin's clock runs ahead, and its Expires with it (RFC 9111 Section 4.2.1).
+					if parsedDate > nowUnix {
+						expiration = expiresAt.Sub(secondsToTime(parsedDate))
+					}
 				}
 				expirationSource = expirationSourceExpires
 			}

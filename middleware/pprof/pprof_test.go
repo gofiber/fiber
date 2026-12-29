@@ -197,6 +197,36 @@ func Test_Pprof_Redirect_KeepsQuery(t *testing.T) {
 	}
 }
 
+// Test_Pprof_Redirect_EscapesPath keeps the Location a URI reference that names
+// the profile asked for: UnescapePath decodes the path, and "#" and "?" went out
+// as delimiters, while "{" and a stray "%" are in no path (RFC 9110 Section 10.2.2).
+func Test_Pprof_Redirect_EscapesPath(t *testing.T) {
+	t.Parallel()
+	escaped := (&url.URL{Path: escapedProfile.Name()}).String()
+	for _, tc := range []struct {
+		target, location string
+		unescape         bool
+	}{
+		{escaped + "/?debug=1", "fiber%20pprof%20test/escaped%23name?debug=1", true},
+		{"a%3Fb%2525/", "a%3Fb%2525", true},
+		{"a%3Fb%2Fc/", "a%3Fb%2Fc", false},
+		{"a{b}%zz/", "a%7Bb%7D%25zz", false},
+	} {
+		t.Run(fmt.Sprintf("%s/UnescapePath=%t", tc.target, tc.unescape), func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{UnescapePath: tc.unescape})
+			app.Use(New())
+
+			// Set apart from the target, which net/http would escape on its own.
+			req := httptest.NewRequest(fiber.MethodGet, "/", http.NoBody)
+			req.URL.Opaque = "/debug/pprof/" + tc.target
+			resp := apptest.Do(t, app, req)
+			require.Equal(t, fiber.StatusSeeOther, resp.StatusCode)
+			require.Equal(t, "/debug/pprof/"+tc.location, resp.Header.Get(fiber.HeaderLocation))
+		})
+	}
+}
+
 func Test_Pprof_Next(t *testing.T) {
 	t.Parallel()
 	for _, m := range pprofTestMounts {

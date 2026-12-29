@@ -207,7 +207,7 @@ func roundTripCancelable(watch *cancelContext, hc *fasthttp.HostClient, req *fas
 	}
 
 	br := hc.AcquireReader(conn)
-	err = sizedstream.ReadLimitBody(resp, br, hc.MaxResponseBodySize)
+	err = sizedstream.ReadLimitBody(req, resp, br, hc.MaxResponseBodySize)
 	surplus := hasSurplus(br)
 	hc.ReleaseReader(br)
 	if err != nil {

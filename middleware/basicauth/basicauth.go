@@ -88,10 +88,11 @@ func New(config ...Config) fiber.Handler {
 			return cfg.Unauthorized(c)
 		}
 		rest := auth[len(basicScheme):]
-		if len(rest) < 2 || rest[0] != ' ' || rest[1] == ' ' {
+		if rest == "" || rest[0] != ' ' {
 			return cfg.BadRequest(c)
 		}
-		rest = rest[1:]
+		// RFC 9110 Section 11.4 separates the scheme from the credentials with 1*SP.
+		rest = utils.TrimLeft(rest, ' ')
 		// containsInvalidHeaderChars left only HTAB and visible ASCII, so
 		// the only remaining bytes unicode.IsSpace can match are ' ' and '\t'.
 		if utils.IndexAny2(rest, ' ', '\t') != -1 {

@@ -340,8 +340,8 @@ func Test_BasicAuth_AuthorizationHeader(t *testing.T) {
 		// whitespace around and inside the header
 		{name: "valid", authorization: "Basic " + creds, status: fiber.StatusTeapot},
 		{name: "leading space", authorization: " Basic " + creds, status: fiber.StatusTeapot},
-		{name: "two spaces after the scheme", authorization: "Basic  " + creds, status: fiber.StatusBadRequest},
-		{name: "three spaces after the scheme", authorization: "Basic   " + creds, status: fiber.StatusBadRequest},
+		{name: "two spaces after the scheme", authorization: "Basic  " + creds, status: fiber.StatusTeapot},
+		{name: "three spaces after the scheme", authorization: "Basic   " + creds, status: fiber.StatusTeapot},
 		{name: "tab after the scheme", authorization: "Basic\t" + creds, status: fiber.StatusBadRequest},
 		{name: "space and tab after the scheme", authorization: "Basic \t" + creds, status: fiber.StatusBadRequest},
 		{name: "no-break space after the scheme", authorization: "Basic\u00A0" + creds, status: fiber.StatusBadRequest},

@@ -641,7 +641,7 @@ The context of `c.Context()` is the request's too, so it is canceled when that i
 
 ### IsSameOrigin
 
-IsSameOrigin reports whether the value of an `Origin` header names the origin a request was sent to: its scheme, its host and its port, where a port left out is the scheme's own. It is how the [CSRF](../middleware/csrf.md) middleware tells a request a page of the app itself sent from one a page of another site sent. No origin, `null` and a value that is no URL are not the same origin. It compares with the request's own host, so it does not stop DNS rebinding, where a page reaches the app under the attacker's host name and both headers name it: check the host as well, as the [hostauthorization](../middleware/hostauthorization.md) middleware does.
+IsSameOrigin reports whether the value of an `Origin` header names the origin a request was sent to: its scheme, its host and its port, where a port left out is the scheme's own. It is how the [CSRF](../middleware/csrf.md) middleware tells a request a page of the app itself sent from one a page of another site sent. No origin, `null`, a value that is no URL and one without a host are not the same origin. It compares with the request's own host, so it does not stop DNS rebinding, where a page reaches the app under the attacker's host name and both headers name it: check the host as well, as the [hostauthorization](../middleware/hostauthorization.md) middleware does.
 
 ```go title="Signature"
 func IsSameOrigin(c Ctx, origin string) bool

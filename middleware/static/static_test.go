@@ -60,6 +60,17 @@ func staticTestRoot(tb testing.TB, files map[string]string) string {
 	return root
 }
 
+// staticTestAge dates the files below root an hour back. One asked for within a second or so after it was written is
+// dated later than the Date of the response, which goes out as its Last-Modified: the next request gets it again.
+func staticTestAge(t *testing.T, root string, names ...string) {
+	t.Helper()
+
+	modified := time.Now().Add(-time.Hour)
+	for _, name := range names {
+		require.NoError(t, os.Chtimes(filepath.Join(root, filepath.FromSlash(name)), modified, modified))
+	}
+}
+
 // staticTestRead returns the content of the file at path.
 func staticTestRead(t *testing.T, path string) string {
 	t.Helper()
@@ -945,7 +956,9 @@ func Test_Static_Compress_Head(t *testing.T) {
 			t.Run(order[0]+" "+target, func(t *testing.T) {
 				t.Parallel()
 				app := fiber.New(fiber.Config{CompressedFileSuffixes: map[string]string{"gzip": ".gz"}})
-				app.Get("/*", New(staticTestRoot(t, files), Config{Compress: true, CacheDuration: -1}))
+				root := staticTestRoot(t, files)
+				staticTestAge(t, root, "page.html", "small.css", "app.js", "app.js.gz")
+				app.Get("/*", New(root, Config{Compress: true, CacheDuration: -1}))
 
 				sent := map[string]http.Header{}
 				for _, method := range order {
@@ -2242,16 +2255,17 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 		// Unchanged: the tag still names the file, and the 304 says so.
 		require.Equal(t, tag, get(t, app, fiber.StatusNotModified, validators...).Header.Get(fiber.HeaderETag))
 		// An If-Match that holds leaves the date to be judged after it (RFC 9110 §13.2.2), once the file is sent
-		// whole for the middleware to make the tag of.
-		ifMatch := apptest.WithHeader(fiber.HeaderIfMatch, tag)
-		require.Equal(t, tag, get(t, app, fiber.StatusNotModified, ifMatch, validators[1]).Header.Get(fiber.HeaderETag))
+		// whole for the middleware to make the tag of. That tag is weak, so an If-Match that names it does not hold.
+		anyTag := apptest.WithHeader(fiber.HeaderIfMatch, "*")
+		require.Equal(t, tag, get(t, app, fiber.StatusNotModified, anyTag, validators[1]).Header.Get(fiber.HeaderETag))
+		get(t, app, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, tag), validators[1])
 		get(t, app, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"other"`), validators[1])
 		// A HEAD is answered as the GET is, the file read for the middleware to make the tag of and not sent.
-		head := func(t *testing.T, status int, opts ...apptest.Option) *http.Response {
+		head := func(t *testing.T, status int, opts ...apptest.Option) {
 			t.Helper()
-			return apptest.ExpectBody(t, app, apptest.Req(fiber.MethodHead, "/a.css", opts...), status, "")
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodHead, "/a.css", opts...), status, "")
 		}
-		require.Equal(t, tag, head(t, fiber.StatusNotModified, ifMatch, validators[1]).Header.Get(fiber.HeaderETag))
+		head(t, fiber.StatusNotModified, anyTag, validators[1])
 		head(t, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"other"`), validators[1])
 
 		// Replaced with the date kept: the tag decides, not the date.
@@ -2424,19 +2438,16 @@ func Test_Static_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		require.NotEmpty(t, tag)
 		held := apptest.WithHeader(fiber.HeaderIfMatch, tag)
 
-		// The tag is made of the whole file, so that is what a request that names it is answered with.
-		require.Equal(t, tag, get(t, fiber.StatusOK, first, held).Header.Get(fiber.HeaderETag))
-		require.Equal(t, tag, get(t, fiber.StatusOK, first, held, resume).Header.Get(fiber.HeaderETag))
+		// The tag is weak, which no If-Match matches, and is made of the whole file, whatever the Range.
+		require.Equal(t, tag, get(t, fiber.StatusPreconditionFailed, "", held).Header.Get(fiber.HeaderETag))
+		require.Equal(t, tag, get(t, fiber.StatusPreconditionFailed, "", held, resume).Header.Get(fiber.HeaderETag))
 		get(t, fiber.StatusPreconditionFailed, "", apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`), resume)
-		// So is a HEAD, without the content: the file is read for the tag, whatever the Range, as for the GET.
+		// A HEAD is answered as the GET: the file is read for the tag.
 		head := func(t *testing.T, status int, opts ...apptest.Option) *http.Response {
 			t.Helper()
 			return apptest.ExpectBody(t, app, apptest.Req(fiber.MethodHead, "/video.bin", opts...), status, "")
 		}
-		whole := head(t, fiber.StatusOK, held, resume)
-		require.Equal(t, tag, whole.Header.Get(fiber.HeaderETag))
-		require.Equal(t, int64(len(first)), whole.ContentLength)
-		require.Empty(t, whole.Header.Get(fiber.HeaderContentRange))
+		require.Equal(t, tag, head(t, fiber.StatusPreconditionFailed, held, resume).Header.Get(fiber.HeaderETag))
 		head(t, fiber.StatusPreconditionFailed, apptest.WithHeader(fiber.HeaderIfMatch, `"elsewhere"`), resume)
 
 		// The middleware makes no tag of a file without content, so it refuses a tag the request names, as the file
@@ -2475,10 +2486,10 @@ func Test_Static_IfMatchOfAnUntaggedFileBehindETag(t *testing.T) {
 	gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
 	ifMatch := func(value string) apptest.Option { return apptest.WithHeader(fiber.HeaderIfMatch, value) }
 
-	// Sent as it is stored, the file is tagged, and judged by its tag.
+	// Sent as it is stored, the file is tagged, with a weak tag no If-Match matches.
 	tag := apptest.ExpectBody(t, app, "/a.txt", fiber.StatusOK, content).Header.Get(fiber.HeaderETag)
 	require.NotEmpty(t, tag)
-	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/a.txt", ifMatch(tag)), fiber.StatusOK, content)
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/a.txt", ifMatch(tag)), fiber.StatusPreconditionFailed, "")
 
 	// Compressed, it is a stream the middleware does not read, so it has no tag the request could name.
 	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/a.txt", gzipped, ifMatch("*")), fiber.StatusOK)
@@ -2509,6 +2520,8 @@ func Test_Static_FutureModificationTime(t *testing.T) {
 		require.NoError(t, os.Chtimes(path, time.Time{}, modified))
 	}
 	start := time.Now().Truncate(time.Second)
+	// the Date of a response, which bounds its Last-Modified, is behind the clock by a second or so
+	dated := start.Add(-2 * time.Second)
 	write("first", start.Add(48*time.Hour))
 	app := fiber.New()
 	app.Use(New(root, Config{CacheDuration: -1}))
@@ -2516,7 +2529,7 @@ func Test_Static_FutureModificationTime(t *testing.T) {
 	sent := apptest.ExpectBody(t, app, "/f.txt", fiber.StatusOK, "first").Header.Get(fiber.HeaderLastModified)
 	at, err := http.ParseTime(sent)
 	require.NoError(t, err)
-	require.False(t, at.Before(start), "%s is before the response", sent)
+	require.False(t, at.Before(dated), "%s is before the response", sent)
 	require.False(t, at.After(time.Now()), "%s is later than now", sent)
 
 	// A version written since, dated ahead as well, is not the one the client holds.
@@ -2570,6 +2583,57 @@ func Test_Static_CompressVaries(t *testing.T) {
 	}
 }
 
+// Test_Static_CompressWeakensETag pins that a strong ETag set ahead of a file goes out weak with the compressed file:
+// it names the file as stored, which a part is cut from, so a client that resumed the compressed one under it would join
+// bytes of both (RFC 9110 Sections 8.8.1 and 8.8.3).
+func Test_Static_CompressWeakensETag(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "app.js"), []byte(strings.Repeat("compressible ", 1000)), 0o600))
+	gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
+	ranged := apptest.WithHeader(fiber.HeaderRange, "bytes=0-9")
+	held := apptest.WithHeader(fiber.HeaderIfNoneMatch, `W/"v1"`)
+	dated := apptest.WithHeader(fiber.HeaderIfRange, "Thu, 02 Jan 2020 03:04:05 GMT")
+
+	for _, tc := range []struct {
+		name   string
+		ahead  string
+		want   string
+		method string
+		opts   []apptest.Option
+		status int
+	}{
+		{name: "compressed", ahead: `"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped}, status: 200},
+		{name: "compressed, HEAD", ahead: `"v1"`, want: `W/"v1"`, method: fiber.MethodHead, opts: []apptest.Option{gzipped}, status: 200},
+		{name: "compressed, weak ahead", ahead: `W/"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped}, status: 200},
+		{name: "compressed, none ahead", opts: []apptest.Option{gzipped}, status: 200},
+		{name: "304 for the compressed file", ahead: `"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped, held}, status: 304},
+		{name: "as stored", ahead: `"v1"`, want: `"v1"`, status: 200},
+		{name: "304 for the file as stored", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{held}, status: 304},
+		{name: "a part, as stored", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{gzipped, ranged}, status: 206},
+		{name: "304 for a part", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{gzipped, ranged, held}, status: 304},
+		{name: "304 for a part for a date", ahead: `"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped, ranged, dated, held}, status: 304},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				if tc.ahead != "" {
+					c.Set(fiber.HeaderETag, tc.ahead)
+				}
+				return c.Next()
+			}, New(root, Config{Compress: true, ByteRange: true}))
+
+			method := fiber.MethodGet
+			if tc.method != "" {
+				method = tc.method
+			}
+			resp := apptest.Expect(t, app, apptest.Req(method, "/app.js", tc.opts...), tc.status)
+			require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderETag))
+		})
+	}
+}
+
 func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"
@@ -2577,6 +2641,7 @@ func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
 	root := staticTestRoot(t, map[string]string{
 		"logo.txt": "LOGO", "page.html": page, "private/report.txt": "REPORT", "private/page.html": page,
 	})
+	staticTestAge(t, root, "logo.txt", "page.html", "private/report.txt", "private/page.html")
 
 	for _, tc := range []struct {
 		name, target, cacheControl string
@@ -2635,6 +2700,7 @@ func Test_Static_NotModifiedDropsEarlierBody(t *testing.T) {
 	root := staticTestRoot(t, map[string]string{
 		"after/report.txt": "twenty bytes of text", "banner.txt": strings.Repeat("banner ", 300),
 	})
+	staticTestAge(t, root, "after/report.txt")
 	banner := filepath.Join(root, "banner.txt")
 	newer := time.Now().Add(time.Hour) // than the date the client asks about, so the banner itself is sent whole
 	require.NoError(t, os.Chtimes(banner, newer, newer))
@@ -3014,6 +3080,50 @@ func Test_Static_ByteRange_StaleIfRangeIsCompressed(t *testing.T) {
 				require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding), ifRange)
 				require.Empty(t, resp.Header.Get(fiber.HeaderContentRange), ifRange)
 			}
+		})
+	}
+}
+
+// Test_Static_ByteRange_CompressIgnoresIfRangeDate pins that no range is served for a date in If-Range under Compress:
+// the compressed file and the one as stored share the date, so it is no strong validator, and a client that resumed the
+// one would be sent bytes of the other (RFC 9110 Sections 8.8.1 and 13.1.5). An ETag set ahead still resumes the latter.
+func Test_Static_ByteRange_CompressIgnoresIfRangeDate(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	path := filepath.Join(root, "app.js")
+	content := strings.Repeat("compressible ", 1000)
+	modified := time.Now().Add(-time.Hour)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	require.NoError(t, os.Chtimes(path, modified, modified))
+	date := modified.UTC().Format(http.TimeFormat)
+
+	for _, tc := range []struct {
+		name     string
+		ifRange  string
+		accept   string
+		encoding string
+		compress bool
+		status   int
+	}{
+		{name: "date, gzip accepted", compress: true, ifRange: date, accept: "gzip", status: 200, encoding: "gzip"},
+		{name: "date, no coding accepted", compress: true, ifRange: date, status: 200},
+		{name: "date, never compressed", ifRange: date, accept: "gzip", status: 206},
+		{name: "tag", compress: true, ifRange: `"v1"`, accept: "gzip", status: 206},
+		{name: "no condition", compress: true, accept: "gzip", status: 206},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderETag, `"v1"`)
+				return c.Next()
+			}, New(root, Config{Compress: tc.compress, ByteRange: true}))
+
+			resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/app.js",
+				apptest.WithHeader(fiber.HeaderRange, "bytes=30-"),
+				apptest.WithHeaderIf(fiber.HeaderIfRange, tc.ifRange),
+				apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, tc.accept)), tc.status)
+			require.Equal(t, tc.encoding, resp.Header.Get(fiber.HeaderContentEncoding))
 		})
 	}
 }

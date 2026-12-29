@@ -97,6 +97,11 @@ func MustRegisterTag(tag string, fn LogFunc) {
 
 // createTagMap function merged the default with the custom tags
 func createTagMap(cfg *Config) map[string]LogFunc {
+	writeValue := writeSanitizedString
+	if isJSONFormat(cfg.Format) {
+		writeValue = writeJSONString
+	}
+
 	// Set default tags. Those reading the request log nothing for a timed-out request:
 	// the timed-out handler may still use it, and even fasthttp's reads write shared state.
 	tagFunctions := map[string]LogFunc{
@@ -124,7 +129,7 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return output.WriteString(c.Port())
 		},
 		TagIP: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			return writeSanitizedString(output, clientIP(c, data))
+			return writeValue(output, clientIP(c, data))
 		},
 		TagIPs: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
 			if data.answer.TimedOut() {
@@ -166,9 +171,9 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 		},
 		TagURL: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
 			if data.answer.TimedOut() {
-				return writeSanitizedString(output, utils.UnsafeString(data.req.url))
+				return writeValue(output, utils.UnsafeString(data.req.url))
 			}
-			return writeSanitizedString(output, c.OriginalURL())
+			return writeValue(output, c.OriginalURL())
 		},
 		TagUA: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
 			if data.answer.TimedOut() {
