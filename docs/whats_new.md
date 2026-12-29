@@ -106,7 +106,8 @@ Changes to the Fiber app include:
 - **BodyLimit**: A client that is still sending a body over the limit now gets the `413 Request Entity Too Large`. The
   server used to close the connection right after the response, which resets it, and browsers and other clients reported
   a network error instead. It now drops the rest of the body for up to 30 seconds, or `ReadTimeout` if that is shorter.
-  Nothing changes with `StreamRequestBody`, where the handler reads the body.
+  With `StreamRequestBody`, it does the same after a handler that has not read all of the body, so the client also gets
+  a `401` that a handler sends while the upload still runs.
 - **Buffer sizes**: The default `ReadBufferSize` and `WriteBufferSize` are now `8192` bytes (they were `4096` in v2). The read buffer also limits the size of the request headers, so requests with larger headers or cookies are accepted by default. Set either field to keep a different size.
 - **CompressedFileSuffixes**: `New` now fills missing or empty `gzip`, `br` and `zstd` entries from Fiber's defaults and validates the configured ones instead of passing the map to fasthttp unchanged. A config that repeats a suffix case-insensitively (`.gz` and `.GZ` name the same file on Windows and macOS), sets an unknown key such as `brotli`, or uses a suffix that is only whitespace or contains a path separator or `..` now panics at startup. Filling the missing entries fixes a silent no-op: fasthttp used to discard a whole map that missed an entry, left one empty or repeated a suffix exactly, and fall back to its global `.fasthttp.*` suffixes. Rejecting the other configs is a breaking validation change: fasthttp passed them through unchanged, so they could previously stay active. The suffixes only name files that you compressed ahead: the server writes no file under them, and looks for none under the defaults.
 
