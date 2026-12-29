@@ -841,6 +841,7 @@ type Ctx interface {
 	// A field value holds no control character but the tab (RFC 9110 Section 5.5), so
 	// Set, Add and Append write a space in place of any other.
 	// Under Config.DisableHeaderNormalizing, Set replaces the field in whatever case it is stored.
+	// For Set-Cookie, Set always adds a line.
 	Set(key, val string)
 	setCanonical(key, val string)
 	// delOtherSpellings removes the lines that Set, which finds only key's own spelling, would leave beside its own under

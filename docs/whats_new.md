@@ -981,8 +981,8 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
 - **Set(), under `DisableHeaderNormalizing`**: `c.Set` replaces a response header in whatever case it is stored, since
   field names are case-insensitive ([RFC 9110, Section 5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)).
   `c.Set("X-Request-ID", "a")` followed by `c.Set("x-request-id", "b")` used to send both lines, and now sends the
-  second. `Location`, `Links` and the other helpers that set a header do the same. The default configuration is
-  unchanged.
+  second. `Location`, `Links` and the other helpers that set a header do the same, and
+  `Set-Cookie` still gets a line for each call. The default configuration is unchanged.
 - **Status(), with `205`**: A `205 Reset Content` response never carries content, which a server must not generate for
   it ([RFC 9110, Section 15.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.6)).
   `c.Status(fiber.StatusResetContent).SendString("done")` used to send the body. It is now dropped once the handlers

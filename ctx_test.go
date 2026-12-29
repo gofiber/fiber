@@ -9789,6 +9789,18 @@ func Test_Res_FieldValueControls(t *testing.T) {
 	}
 }
 
+// Test_Res_Append_DedupsControls pins that Append compares a value as it is sent, and leaves the caller's slice alone.
+func Test_Res_Append_DedupsControls(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	values := []string{"x", "a\x00b", "\x00", "c\x7f"}
+	c.Append("X-Test", values...)
+	c.Append("X-Test", values...)
+	c.Append("X-Test", "a b")
+	require.Equal(t, "x, a b, c", c.Res().Get("X-Test"))
+	require.Equal(t, []string{"x", "a\x00b", "\x00", "c\x7f"}, values)
+}
+
 // Test_Res_Set_ReplacesOtherSpellings pins that Set leaves one line of a field (RFC 9110 Sections 5.1 and 5.3) where
 // names are kept as written, Set-Cookie apart, to which Set adds a line.
 func Test_Res_Set_ReplacesOtherSpellings(t *testing.T) {

@@ -280,6 +280,9 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	// the dedup check sees members added on later lines via Header.Add.
 	existing, multiLine := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, field)
 	updated := headerlist.AppendUnique(utils.UnsafeString(existing), values)
+	if utils.IndexControlExceptTab(updated) >= 0 {
+		updated = headerlist.AppendUnique(utils.UnsafeString(existing), listMembers(values))
+	}
 	if updated == "" {
 		return
 	}
@@ -287,6 +290,16 @@ func (r *DefaultRes) Append(field string, values ...string) {
 		r.Del(field)
 	}
 	r.Set(field, updated)
+}
+
+// listMembers returns values as Set would write them, so that Append finds the ones already listed. A value left with
+// nothing but spaces becomes empty, which Append skips.
+func listMembers(values []string) []string {
+	members := make([]string, len(values))
+	for i, value := range values {
+		members[i] = utils.TrimSpace(fieldValue(value))
+	}
+	return members
 }
 
 // storedUnderOtherSpelling reports whether the field line Append or Vary read
@@ -1777,6 +1790,7 @@ func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 // A field value holds no control character but the tab (RFC 9110 Section 5.5), so
 // Set, Add and Append write a space in place of any other.
 // Under Config.DisableHeaderNormalizing, Set replaces the field in whatever case it is stored.
+// For Set-Cookie, Set always adds a line.
 func (r *DefaultRes) Set(key, val string) {
 	// Content-Type, which every error response and most handlers set, goes
 	// straight to its dedicated slot. SetCanonical ends up in the same setter,
