@@ -126,7 +126,9 @@ type Route struct { // betteralign:ignore - see below
 	// method's tree (see routeIndexInTree). It never changes once assigned.
 	id uint64
 	// copies is the number of method stacks the registration filed a copy in.
-	copies int
+	copies int32
+	// all says that it is one of All, which http.ServeMux ranks behind a route that names its method.
+	all bool
 
 	Handlers []Handler `json:"-"` // Ctx handlers
 
@@ -1678,6 +1680,8 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 	}
 
 	isMount := group != nil && group.app != app
+	served := app.config.RequestMethods
+	isAll := len(methods) == len(served) && &methods[0] == &served[0] // All hands on the list of the app itself
 	routeID := routeIDs.Add(1)
 	// Merge in every stack the registration files a copy in, or in none, so the copies
 	// keep one layout for routeIndexInTree and the automatic HEAD routes.
@@ -1705,7 +1709,8 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 			unescapePath:  app.config.UnescapePath,
 			strictRouting: app.config.StrictRouting,
 			id:            routeID,
-			copies:        len(stacks),
+			copies:        int32(len(stacks)), //nolint:gosec // G115 - one stack per method
+			all:           isAll,
 			hosts:         hosts,
 
 			path:        pathClean,
@@ -1825,7 +1830,7 @@ func (app *App) mergesInEveryStack(route *Route, stacks []int) bool {
 		}
 	}
 	// A copy under another method would miss the handlers and fall out of step.
-	return last != nil && last.copies == len(stacks)
+	return last != nil && int(last.copies) == len(stacks)
 }
 
 // insertRoute adds the route under the router lock and returns the snapshot the OnRoute hooks receive, if any.

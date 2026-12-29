@@ -464,7 +464,7 @@ func (c *DefaultCtx) RestartRouting() error {
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
 	if c.mux != nil {
-		c.mux.hasRun = false
+		c.mux.restart()
 	}
 	if c.route != nil && len(c.route.Params) > 0 {
 		return c.nextKeepingParams()

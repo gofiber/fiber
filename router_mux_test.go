@@ -338,9 +338,13 @@ func Test_ServeMux_Refuses(t *testing.T) {
 	both := New(Config{Router: RouterServeMux})
 	both.Add([]string{MethodGet, MethodHead}, "/x/{id}", h).Get("/x/new", h)
 	require.NotPanics(t, func() { both.Handler() }) // GET serves HEAD: "HEAD /x/{id}" would conflict with "GET /x/new"
-	both = New(Config{Router: RouterServeMux, RequestMethods: []string{MethodGet, MethodHead}})
-	both.Get("/x", h).All("/x", h)
-	require.NotPanics(t, func() { both.Handler() }) // one is more specific, although no other method is served
+
+	twice, sub := New(Config{Router: RouterServeMux}), New(Config{Router: RouterServeMux, RequestMethods: []string{MethodGet, MethodPost}})
+	sub.All("/x", h)
+	twice.Use("/sub", sub)
+	twice.Use("/sub", sub)
+	requirePanicContains(t, "GET /sub/x matches the same requests as GET /sub/x", func() { twice.Handler() })
+
 	requirePanicContains(t, "unknown Config.Router 9", func() { New(Config{Router: 9}) })
 }
 
@@ -349,6 +353,25 @@ func requirePanicContains(t *testing.T, want string, fn func()) {
 	t.Helper()
 	defer func() { require.Contains(t, fmt.Sprint(recover()), want) }()
 	fn()
+}
+
+// Test_ServeMux_All pins that a route that names its method answers before one of All on the same path, as ServeMux has
+// it, also if its app serves no other method, or fewer than the app it is mounted on.
+func Test_ServeMux_All(t *testing.T) {
+	t.Parallel()
+	for _, methods := range [][]string{{MethodGet, MethodHead}, {MethodPost}} {
+		app, around := New(Config{Router: RouterServeMux, RequestMethods: methods}), New(Config{Router: RouterServeMux})
+		around.Use("/app", app)
+		routers := map[string]Router{"": app, "/group": app.Group("/group"), "/host": app.Domain("example.com").Group("/host")}
+		for _, router := range routers {
+			router.All("/x", func(c Ctx) error { return c.SendString("all") })
+			router.Add([]string{methods[0]}, "/x", func(c Ctx) error { return c.SendString("named") })
+		}
+		for prefix := range routers {
+			apptest.ExpectBody(t, app, apptest.Req(methods[0], prefix+"/x"), StatusOK, "named")
+			apptest.ExpectBody(t, around, apptest.Req(methods[0], "/app"+prefix+"/x"), StatusOK, "named")
+		}
+	}
 }
 
 func Test_ServeMux_Mounts(t *testing.T) {
@@ -391,8 +414,12 @@ func Test_ServeMux_Mounts(t *testing.T) {
 		apptest.ExpectBody(t, app, tc.req, tc.status, tc.body)
 	}
 
+	handler, running := app.Handler(), &fasthttp.RequestCtx{}
 	app.Use("/late/{shop}", newShop())
 	app.RebuildTree()
+	running.Request.SetRequestURI("/late/acme/items/7")
+	handler(running)
+	require.Equal(t, StatusNotFound, running.Response.StatusCode()) // its routes are added when the app starts again
 	apptest.ExpectBody(t, app, apptest.Req(MethodGet, "/late/acme/items/7", key), StatusOK, "7 of acme")
 	apptest.Expect(t, app, "/late/acme/items/7", StatusUnauthorized)
 }
@@ -509,6 +536,21 @@ func Test_ServeMux_MethodOverrideKeepsGuards(t *testing.T) {
 	})
 	apptest.Expect(t, flip, apptest.Req(MethodPut, "/x"), StatusNotFound)
 	require.Equal(t, 2, flips)
+
+	guard := New(Config{Router: RouterServeMux, RequestMethods: []string{MethodPost}})
+	guard.Use("/private", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+	restart := New(Config{Router: RouterServeMux})
+	restart.Use(guard)
+	restart.Use(func(c Ctx) error {
+		c.Method(map[string]string{MethodPost: MethodPut, MethodPut: MethodPost}[c.Method()])
+		return c.Next()
+	})
+	restart.Put("/public", func(c Ctx) error {
+		c.Path("/private")
+		return c.RestartRouting() // nothing lies behind the request then, the guard it passed on the way here included
+	})
+	restart.Post("/private", func(c Ctx) error { return c.SendString("secret") })
+	apptest.Expect(t, restart, apptest.Req(MethodPost, "/public"), StatusUnauthorized)
 }
 
 // Test_ServeMux_RefusedRequest pins that only the Use routes run for a request the server refuses, as for one with a
