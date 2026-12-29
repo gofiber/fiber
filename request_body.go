@@ -1,12 +1,18 @@
 package fiber
 
 import (
+	"errors"
+	"io"
 	"mime/multipart"
+	"net"
+	"os"
+	"time"
 
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/memconn"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 )
 
@@ -18,10 +24,26 @@ const (
 
 	// expectContinue is the Expect value that has the server ask its ExpectHandler before it reads a body.
 	expectContinue = "100-continue"
+
+	// refusedBodyTime and refusedBodyIdle bound how long the server reads on after it has refused a body: in all, and
+	// while nothing arrives. nginx has the same defaults for it, lingering_time and lingering_timeout.
+	refusedBodyTime = 30 * time.Second
+	refusedBodyIdle = 5 * time.Second
 )
 
 // bodyLimitKey is the user value that carries the limit on from expectBody, whose callbacks would see the field.
 type bodyLimitKey struct{}
+
+// refusedBodyKey is the user value that holds the refusedBody of a request.
+type refusedBodyKey struct{}
+
+// refusedBody reads on after a body over the limit was refused, as the client usually still sends it. Closing the
+// connection at once would reset it, and most clients then report the reset and not the answer (RFC 9112 Section 9.6).
+type refusedBody struct {
+	conn  net.Conn
+	stop  <-chan struct{} // closed when the server shuts down, which waits for the connection
+	limit time.Duration
+}
 
 // hookRequestBody has the server hand over each request body as a stream, which readBody reads into memory before the
 // app gets the request. The server's own read reserves the length a client declares, up to BodyLimit, before any of it
@@ -172,5 +194,49 @@ func (app *App) refuseBody(fctx *fasthttp.RequestCtx, err error) {
 	}
 	if test, ok := conn.(*testConn); ok {
 		test.refuse(err)
+	} else if errors.Is(err, fasthttp.ErrBodyTooLarge) {
+		body := &refusedBody{conn: conn, stop: requesthold.ShutdownOf(fctx, app), limit: refusedBodyTime}
+		if timeout := app.server.ReadTimeout; timeout > 0 {
+			body.limit = min(body.limit, timeout)
+		}
+		fctx.SetUserValue(refusedBodyKey{}, body)
+	}
+}
+
+// Close closes the server's side of the connection, if it can, then drops what arrives until the client closes its own.
+// fasthttp calls it when it resets the request, after the answer was sent and before it closes the connection.
+func (b *refusedBody) Close() error {
+	var err error
+	if half, ok := b.conn.(interface{ CloseWrite() error }); ok {
+		err = half.CloseWrite()
+	} else if _, ok := b.conn.LocalAddr().(*net.TCPAddr); !ok {
+		return nil // likely in memory, where nothing is reset; TCP in a wrapper, as with MaxConnsPerIP, goes on
+	}
+	dropRest(underlyingConn(b.conn), b.limit, refusedBodyIdle, b.stop) // no need to decrypt what is dropped
+	return err
+}
+
+// dropRest reads conn to its end and drops what it reads, for limit at most and for idle without data. It reads in
+// steps, to end soon after stop is closed.
+func dropRest(conn net.Conn, limit, idle time.Duration, stop <-chan struct{}) {
+	last := time.Now()
+	for end := last.Add(limit); ; {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		now := time.Now()
+		wait := min(idle/10, end.Sub(now))
+		if wait <= 0 || now.Sub(last) >= idle || conn.SetReadDeadline(now.Add(wait)) != nil {
+			return
+		}
+		n, err := io.Copy(io.Discard, conn)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			return // the client has closed the connection
+		}
+		if n > 0 {
+			last = time.Now()
+		}
 	}
 }
