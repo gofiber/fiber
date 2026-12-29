@@ -9,9 +9,18 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/fiber/v3/internal/logtemplate"
+	"github.com/gofiber/fiber/v3/internal/nilerror"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 )
+
+// errorText is err.Error(), except that fmt renders a typed nil such as a nil *fiber.Error, whose Error would panic.
+func errorText(err error) string {
+	if nilerror.IsNil(err) {
+		return fmt.Sprint(err) //nolint:perfsprint // fmt survives the panic of a nil receiver, err.Error() does not
+	}
+	return err.Error()
+}
 
 func methodColor(method string, colors *fiber.Colors) string {
 	if colors == nil {
