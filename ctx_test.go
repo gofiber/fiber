@@ -2246,16 +2246,16 @@ func ctxTestMultipartField(t *testing.T, name, value string) (body []byte, conte
 
 // ctxTestMultipartFile returns a multipart body that uploads data as the form file field, named filename, and the
 // Content-Type that announces it.
-func ctxTestMultipartFile(t *testing.T, field, filename string, data []byte) (body []byte, contentType string) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
-	t.Helper()
+func ctxTestMultipartFile(tb testing.TB, field, filename string, data []byte) (body []byte, contentType string) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
+	tb.Helper()
 	buf := &bytes.Buffer{}
 	writer := multipart.NewWriter(buf)
 	part, err := writer.CreateFormFile(field, filename)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 	n, err := part.Write(data)
-	require.NoError(t, err)
-	require.Len(t, data, n)
-	require.NoError(t, writer.Close())
+	require.NoError(tb, err)
+	require.Len(tb, data, n)
+	require.NoError(tb, writer.Close())
 	return buf.Bytes(), writer.FormDataContentType()
 }
 
@@ -6147,18 +6147,18 @@ func Test_Ctx_SaveFile(t *testing.T) {
 
 // createMultipartFileHeader returns the header of data uploaded as the form file "file", named filename, parsed
 // from the multipart body ctxTestMultipartFile builds; the parsed form is removed when the test ends.
-func createMultipartFileHeader(t *testing.T, filename string, data []byte) *multipart.FileHeader {
-	t.Helper()
-	body, contentType := ctxTestMultipartFile(t, "file", filename, data)
+func createMultipartFileHeader(tb testing.TB, filename string, data []byte) *multipart.FileHeader {
+	tb.Helper()
+	body, contentType := ctxTestMultipartFile(tb, "file", filename, data)
 	_, params, err := mime.ParseMediaType(contentType)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 
 	form, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).ReadForm(int64(len(body)))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, form.RemoveAll()) })
+	require.NoError(tb, err)
+	tb.Cleanup(func() { require.NoError(tb, form.RemoveAll()) })
 
 	files := form.File["file"]
-	require.Len(t, files, 1)
+	require.Len(tb, files, 1)
 
 	return files[0]
 }
@@ -6360,6 +6360,22 @@ func Test_Ctx_SaveFileToStorage_BufferNotReused(t *testing.T) {
 	require.Equal(t, secondPayload, storage.data["second"])
 
 	require.Equal(t, firstPayload, firstStored, "stored data must not rely on pooled buffers")
+}
+
+func Benchmark_Ctx_SaveFileToStorage(b *testing.B) {
+	for _, size := range []int{1 << 10, 1 << 20} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			c := apptest.CtxAs[*DefaultCtx](b, New())
+			storage := memory.New()
+			fh := createMultipartFileHeader(b, "upload.bin", bytes.Repeat([]byte{'a'}, size))
+			var err error
+			b.ReportAllocs()
+			for b.Loop() {
+				err = c.SaveFileToStorage(fh, "key", storage)
+			}
+			require.NoError(b, err)
+		})
+	}
 }
 
 type mockContextAwareStorage struct {

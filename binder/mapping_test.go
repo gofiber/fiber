@@ -107,6 +107,19 @@ func Test_ParseParamSquareBrackets(t *testing.T) {
 	}
 }
 
+func Benchmark_ParseParamSquareBrackets(b *testing.B) {
+	for _, input := range []string{"foo[bar][baz]", "data[customers][0][address][street]"} {
+		b.Run(input, func(b *testing.B) {
+			var err error
+			b.ReportAllocs()
+			for b.Loop() {
+				_, err = parseParamSquareBrackets(input)
+			}
+			require.NoError(b, err)
+		})
+	}
+}
+
 func Test_parseToMap(t *testing.T) {
 	t.Parallel()
 	input := map[string][]string{"key1": {"value1", "value2"}, "key2": {"value3"}, "key3": {"value4"}}
