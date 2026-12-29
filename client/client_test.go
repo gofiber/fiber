@@ -32,7 +32,6 @@ import (
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
 )
@@ -378,21 +377,20 @@ func Test_Client_Add_Hook(t *testing.T) {
 
 	t.Run("request hooks run in the order they were added", func(t *testing.T) {
 		t.Parallel()
-		buf := bytebufferpool.Get()
-		defer bytebufferpool.Put(buf)
-		write := func(s string) RequestHook {
+		var calls []string
+		record := func(name string) RequestHook {
 			return func(_ *Client, _ *Request) error {
-				buf.WriteString(s)
+				calls = append(calls, name)
 				return nil
 			}
 		}
 
-		client := New().AddRequestHook(write("hook1")).AddRequestHook(write("hook2")).AddRequestHook(write("hook3"))
+		client := New().AddRequestHook(record("hook1")).AddRequestHook(record("hook2")).AddRequestHook(record("hook3"))
 		for _, hook := range client.RequestHook() {
 			require.NoError(t, hook(client, &Request{}))
 		}
 
-		require.Equal(t, "hook1hook2hook3", buf.String())
+		require.Equal(t, []string{"hook1", "hook2", "hook3"}, calls)
 	})
 }
 
@@ -2424,6 +2422,70 @@ func Test_Request_Resend_Files(t *testing.T) {
 			require.Equal(t, "a.txt:hello", resp.String())
 			resp.Close()
 		}
+	})
+
+	t.Run("explicit name preserves symlink traversal", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows resolves .. before following the directory symlink")
+		}
+		dir := t.TempDir()
+		target := filepath.Join(dir, "real", "sub")
+		require.NoError(t, os.MkdirAll(target, 0o700))
+		require.NoError(t, os.Symlink(target, filepath.Join(dir, "link")))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "real", "b.txt"), []byte("intended"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "b.txt"), []byte("other"), 0o600))
+
+		// Joining the full path would remove link/.. before the OS can follow the symlink.
+		path := dir + "/link/../b.txt"
+		file := AcquireFile(SetFileName("upload.txt"), SetFilePath(path), SetFileFieldName("file"))
+		req := clientTestBRequest(t).SetClient(client).AddFiles(file)
+		resp, err := req.Post("http://example.com/")
+		clientTestARequireOK(t, resp, err, "upload.txt:intended")
+		resp.Close()
+	})
+
+	t.Run("named file without a path or reader", func(t *testing.T) {
+		t.Parallel()
+		req := clientTestBRequest(t).SetClient(client).AddFiles(AcquireFile(SetFileName("upload.txt")))
+		_, err := req.Post("http://example.com/")
+		var pathErr *os.PathError
+		require.ErrorAs(t, err, &pathErr)
+		require.Empty(t, pathErr.Path)
+	})
+
+	t.Run("path changes between sends", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		first := dir + "/./a.txt"
+		// Keep the missing directory in the input so a resend must still clean the path.
+		second := dir + "/missing/../b.txt"
+		require.NoError(t, os.WriteFile(first, []byte("first"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "b.txt"), []byte("second"), 0o600))
+
+		req := clientTestBRequest(t).SetClient(client).AddFile(first)
+		file := req.Files()[0]
+		file.SetFieldName("file")
+		send := func(want string) {
+			t.Helper()
+			resp, err := req.Post("http://example.com/")
+			clientTestARequireOK(t, resp, err, want)
+			resp.Close()
+		}
+		send("a.txt:first")
+		require.Same(t, file, req.FileByPath(first))
+
+		file.SetPath(second)
+		send("b.txt:second")
+		require.Same(t, file, req.File("b.txt"))
+
+		file.SetName("upload.txt")
+		send("upload.txt:second")
+		require.Same(t, file, req.FileByPath(second))
+
+		file.SetPath(first)
+		require.False(t, file.cleanPath)
+		send("upload.txt:first")
 	})
 
 	t.Run("body is replaced", func(t *testing.T) {

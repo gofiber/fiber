@@ -8,12 +8,12 @@ import (
 	"bytes"
 	"encoding/hex"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/gofiber/utils/v2"
 	"github.com/gofiber/utils/v2/simd"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -33,7 +33,7 @@ var (
 	}
 	oldInputPool = sync.Pool{
 		New: func() any {
-			return make(map[string]string)
+			return make(map[string][]string)
 		},
 	}
 )
@@ -126,8 +126,10 @@ type FlashMessage struct {
 // Redirect is a struct that holds the redirect data.
 type Redirect struct {
 	c        *DefaultCtx     // Embed ctx
+	seen     string          // Copy of the request's flash cookie as last decoded
 	messages redirectionMsgs // Flash messages and old input data
 	status   int             // Status code of redirection. Default: 303 StatusSeeOther
+	parsed   bool            // Whether the request's flash cookie was decoded, seen can be empty then
 }
 
 // RedirectConfig A config to use with Redirect().Route()
@@ -169,19 +171,21 @@ func (r *Redirect) release() {
 	// array for as long as the pooled *Redirect lives.
 	clear(r.messages[:cap(r.messages)])
 	r.messages = r.messages[:0]
+	r.seen = ""
+	r.parsed = false
 	r.c = nil
 }
 
-func acquireOldInput() map[string]string {
-	oldInput, ok := oldInputPool.Get().(map[string]string)
+func acquireOldInput() map[string][]string {
+	oldInput, ok := oldInputPool.Get().(map[string][]string)
 	if !ok {
-		return make(map[string]string)
+		return make(map[string][]string)
 	}
 
 	return oldInput
 }
 
-func releaseOldInput(oldInput map[string]string) {
+func releaseOldInput(oldInput map[string][]string) {
 	if len(oldInput) > maxPoolableMapSize {
 		return
 	}
@@ -245,20 +249,25 @@ func (r *Redirect) WithInput() *Redirect {
 	oldInput := acquireOldInput()
 	defer releaseOldInput(oldInput)
 
+	bind := r.c.Bind()
 	switch ctype {
 	case MIMEApplicationForm, MIMEMultipartForm:
-		_ = r.c.Bind().Form(oldInput) //nolint:errcheck // not needed
+		bind.report(BindSourceBody, MIMEApplicationForm, oldInput)
+		_ = bind.form(oldInput, false) //nolint:errcheck // not needed
 	default:
-		_ = r.c.Bind().Query(oldInput) //nolint:errcheck // not needed
+		bind.report(BindSourceQuery, "", oldInput)
+		_ = bind.query(oldInput, false) //nolint:errcheck // not needed
 	}
 
 	// Add old input data
-	for k, v := range oldInput {
-		r.messages = append(r.messages, redirectionMsg{
-			key:        k,
-			value:      v,
-			isOldInput: true,
-		})
+	for k, values := range oldInput {
+		for _, v := range values {
+			r.messages = append(r.messages, redirectionMsg{
+				key:        k,
+				value:      v,
+				isOldInput: true,
+			})
+		}
 	}
 
 	return r
@@ -266,6 +275,7 @@ func (r *Redirect) WithInput() *Redirect {
 
 // Messages Get flash messages.
 func (r *Redirect) Messages() []FlashMessage {
+	r.reparseFlashMessages()
 	if len(r.c.flashMessages) == 0 {
 		return nil
 	}
@@ -298,6 +308,7 @@ func (r *Redirect) Messages() []FlashMessage {
 
 // Message Get flash message by key.
 func (r *Redirect) Message(key string) FlashMessage {
+	r.reparseFlashMessages()
 	if len(r.c.flashMessages) == 0 {
 		return FlashMessage{}
 	}
@@ -332,6 +343,8 @@ func (r *Redirect) Message(key string) FlashMessage {
 
 // OldInputs Get old input data.
 func (r *Redirect) OldInputs() []OldInputData {
+	r.reparseFlashMessages()
+
 	// Count old inputs first to avoid allocation if none exist
 	count := 0
 	for _, msg := range r.c.flashMessages {
@@ -359,9 +372,10 @@ func (r *Redirect) OldInputs() []OldInputData {
 
 // OldInput Get old input data by key.
 func (r *Redirect) OldInput(key string) OldInputData {
+	r.reparseFlashMessages()
 	msgs := r.c.flashMessages
 
-	for _, msg := range msgs {
+	for _, msg := range slices.Backward(msgs) {
 		if msg.key == key && msg.isOldInput {
 			return OldInputData{
 				Key:   msg.key,
@@ -374,10 +388,10 @@ func (r *Redirect) OldInput(key string) OldInputData {
 }
 
 // To redirect to the URL derived from the specified path, with specified status.
-// The Location is sent as Res.Location sends it: a control, a space, a non-ASCII
-// byte and "<> are percent-encoded, and the escapes location already has are kept.
+// The Location is sent as Res.Location sends it: what cannot stand in a URI
+// reference is percent-encoded, and the escapes location already has are kept.
 func (r *Redirect) To(location string) error {
-	r.c.setCanonical(HeaderLocation, escapeLocation(location))
+	r.c.Location(location)
 	r.c.Status(r.status)
 
 	r.processFlashMessages()
@@ -403,27 +417,25 @@ func (r *Redirect) Route(name string, config ...RedirectConfig) error {
 
 	// Check queries
 	if len(cfg.Queries) > 0 {
-		queryText := bytebufferpool.Get()
-		defer bytebufferpool.Put(queryText)
-
+		queryText := make([]byte, 0, 128) // stays on the stack unless the query is longer
 		first := true
 		for k, v := range cfg.Queries {
 			if !first {
-				queryText.WriteByte('&')
+				queryText = append(queryText, '&')
 			}
 			first = false
-			queryText.WriteString(k)
-			queryText.WriteByte('=')
+			queryText = append(queryText, k...)
+			queryText = append(queryText, '=')
 			// Escape the value so characters like &, =, # or + don't break the
 			// query string. Keys are left as-is to preserve the nested-key
 			// convention (e.g. `data[0][name]`) used elsewhere.
-			queryText.B = utils.AppendQueryEscape(queryText.B, v)
+			queryText = utils.AppendQueryEscape(queryText, v)
 		}
 
 		// Concatenated here rather than in a helper: the result goes straight to
 		// To, so escape analysis can build it on the stack. Returning it from a
 		// function cost an allocation per redirect.
-		query := r.c.app.toString(queryText.Bytes())
+		query := utils.UnsafeString(queryText)
 		separator, fragment := queryMergePoint(location)
 		if fragment < 0 {
 			return r.To(location + separator + query)
@@ -535,8 +547,8 @@ func (r *Redirect) sameOriginReferer(location string) (string, bool) {
 	return location, schemehost.Match(parsed.Scheme, parsed.Host, r.c.Scheme(), r.c.Host())
 }
 
-// parseAndClearFlashMessages is a method to get flash messages before they are getting removed
-func (r *Redirect) parseAndClearFlashMessages() {
+// parseFlashMessages decodes the flash cookie of the request; one that does not decode leaves no messages
+func (r *Redirect) parseFlashMessages() {
 	// UnmarshalMsg re-slices this capacity rather than allocating, and the
 	// generated decoder assigns only the fields the message carries — so an empty
 	// map keeps whatever the slot held, and the destination must arrive zeroed.
@@ -544,7 +556,8 @@ func (r *Redirect) parseAndClearFlashMessages() {
 	r.c.flashMessages = r.c.flashMessages[:0]
 
 	// parse flash messages
-	if cookieValue, err := hex.DecodeString(r.c.Cookies(FlashCookieName)); err == nil {
+	cookie := r.c.Cookies(FlashCookieName)
+	if cookieValue, err := hex.DecodeString(cookie); err == nil {
 		if _, err := r.c.flashMessages.UnmarshalMsg(cookieValue); err != nil {
 			// UnmarshalMsg re-slices to the length the payload declared before
 			// it decodes any element, so a failure partway leaves the slice
@@ -553,9 +566,25 @@ func (r *Redirect) parseAndClearFlashMessages() {
 		}
 	}
 
-	// Expire the cookie whatever the payload turned out to be, including the
-	// hex-decode failure above. A value this application cannot decode it never
-	// will, so leaving it means re-running hex and msgp on every later request.
+	r.seen = strings.Clone(cookie)
+	r.parsed = true
+}
+
+// reparseFlashMessages decodes the flash cookie again once middleware has rewritten or removed it, as encryptcookie
+// does: Fiber reads the cookie before any middleware runs, but not with Config.DisableFlashMessages.
+func (r *Redirect) reparseFlashMessages() {
+	if r.parsed && r.seen != r.c.Cookies(FlashCookieName) {
+		r.parseFlashMessages()
+	}
+}
+
+// parseAndClearFlashMessages is a method to get flash messages before they are getting removed
+func (r *Redirect) parseAndClearFlashMessages() {
+	r.parseFlashMessages()
+
+	// Expire the cookie whatever the payload turned out to be, including a
+	// hex-decode failure. It is for this request only, so leaving it means
+	// re-running hex and msgp on every later request.
 	r.expireFlashCookie()
 }
 

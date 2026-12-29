@@ -1151,6 +1151,94 @@ func Test_Listen_UnixSocketFileMode_Warning(t *testing.T) {
 	}
 }
 
+// Test_Listen_Unix_Banner checks that the startup message shows the address of a unix socket, not a URL.
+// conventions:ignore parallel: captureOutput redirects the process-wide stdout
+func Test_Listen_Unix_Banner(t *testing.T) {
+	dir := t.TempDir()
+	addrs := map[string]string{"file": filepath.Join(dir, "a.sock")}
+	if runtime.GOOS != "windows" {
+		addrs["file with a colon"] = filepath.Join(dir, "a:b.sock")
+		addrs["file with a trailing colon"] = filepath.Join(dir, "a:")
+	}
+	if runtime.GOOS == "linux" {
+		addrs["abstract"] = "@fiber-test-banner-" + strconv.Itoa(os.Getpid())
+	}
+
+	// Stop before serving: the message is printed by then
+	errStop := errors.New("stop")
+	cfg := ListenConfig{BeforeServeFunc: func(*App) error { return errStop }}
+	for name, addr := range addrs {
+		t.Run(name, func(t *testing.T) {
+			var err error
+			listenCfg := cfg
+			listenCfg.ListenerNetwork = NetworkUnix
+			out := captureOutput(func() { err = New().Listen(addr, listenCfg) })
+			require.ErrorIs(t, err, errStop)
+			require.Contains(t, out, "unix:"+addr+"\n")
+			require.NotContains(t, out, "http://")
+
+			// Listener is not told the network
+			ln, err := net.Listen(NetworkUnix, addr)
+			require.NoError(t, err)
+			defer func() { _ = ln.Close() }() //nolint:errcheck // Listener may have closed it
+			out = captureOutput(func() { err = New().Listener(ln, cfg) })
+			require.ErrorIs(t, err, errStop)
+			require.Contains(t, out, "unix:"+addr+"\n")
+			require.NotContains(t, out, "http://")
+		})
+	}
+
+	t.Run("TLS", func(t *testing.T) {
+		const certFile, keyFile = "./.github/testdata/ssl.pem", "./.github/testdata/ssl.key"
+		addr := filepath.Join(dir, "tls.sock")
+
+		var err error
+		listenCfg := cfg
+		listenCfg.ListenerNetwork = NetworkUnix
+		listenCfg.CertFile = certFile
+		listenCfg.CertKeyFile = keyFile
+		out := captureOutput(func() { err = New().Listen(addr, listenCfg) })
+		require.ErrorIs(t, err, errStop)
+		require.Contains(t, out, "unix:"+addr+" (TLS)\n")
+
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		require.NoError(t, err)
+		ln, err := net.Listen(NetworkUnix, addr)
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }() //nolint:errcheck // Listener may have closed it
+		tlsLn := tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+		out = captureOutput(func() { err = New().Listener(tlsLn, cfg) })
+		require.ErrorIs(t, err, errStop)
+		require.Contains(t, out, "unix:"+addr+" (TLS)\n")
+	})
+
+	t.Run("unixpacket", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("unixpacket sockets are not available on every other system")
+		}
+		addr := filepath.Join(dir, "packet.sock")
+		ln, err := net.Listen("unixpacket", addr)
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }() //nolint:errcheck // Listener may have closed it
+		out := captureOutput(func() { err = New().Listener(ln, cfg) })
+		require.ErrorIs(t, err, errStop)
+		require.Contains(t, out, "unix:"+addr+"\n")
+		require.NotContains(t, out, "http://")
+	})
+
+	t.Run("TCP listener with the unix network in the config", func(t *testing.T) {
+		ln, err := net.Listen(NetworkTCP4, "127.0.0.1:0")
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }() //nolint:errcheck // Listener may have closed it
+		listenCfg := cfg
+		listenCfg.ListenerNetwork = NetworkUnix
+		out := captureOutput(func() { err = New().Listener(ln, listenCfg) })
+		require.ErrorIs(t, err, errStop)
+		require.Contains(t, out, "http://"+ln.Addr().String())
+		require.NotContains(t, out, "unix:")
+	})
+}
+
 // Test_Listen_Master_Process_Show_Startup_Message renders the startup message of a master process for a host, an
 // app name and child PIDs, and checks the lines that depend on them.
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line

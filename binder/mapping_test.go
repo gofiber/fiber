@@ -91,6 +91,7 @@ func Test_ParseParamSquareBrackets(t *testing.T) {
 		{err: nil, input: "", expected: ""},
 		{err: nil, input: "[]", expected: ""},
 		{err: nil, input: "foo[]", expected: "foo"},
+		{err: nil, input: strings.Repeat("long[key]", 20), expected: strings.Repeat("long.key", 20)}, // outgrows the stack
 	}
 
 	for _, tt := range tests {
@@ -103,6 +104,19 @@ func Test_ParseParamSquareBrackets(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, tt.expected, result)
 			}
+		})
+	}
+}
+
+func Benchmark_ParseParamSquareBrackets(b *testing.B) {
+	for _, input := range []string{"foo[bar][baz]", "data[customers][0][address][street]"} {
+		b.Run(input, func(b *testing.B) {
+			var err error
+			b.ReportAllocs()
+			for b.Loop() {
+				_, err = parseParamSquareBrackets(input)
+			}
+			require.NoError(b, err)
 		})
 	}
 }

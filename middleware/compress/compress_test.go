@@ -656,18 +656,17 @@ func Test_Compress_Head_SkipsAsGet(t *testing.T) {
 }
 
 // With the etag middleware in the chain, in either order, a GET and a HEAD are answered with the same tag, and that
-// tag revalidates both. In front of this middleware etag makes a strong tag of the encoded content. Behind it, its
-// tag of the unencoded content is made weak, so it still matches under the weak comparison of If-None-Match
-// (RFC 9110 Section 13.1.2), on the 304 as on the 200, and never under the strong one of If-Match (Section 13.1.1).
+// tag revalidates both. In front of this middleware etag makes its tag of the encoded content, behind it of the
+// unencoded content. The tag is weak, so it matches under the weak comparison of If-None-Match (RFC 9110 Section
+// 13.1.2), on the 304 as on the 200, and never under the strong one of If-Match (Section 13.1.1).
 func Test_Compress_ETagMiddleware_Conditions(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name        string
-		wantIfMatch int
 		etagOutside bool
 	}{
-		{name: "etag before compress", etagOutside: true, wantIfMatch: fiber.StatusOK},
-		{name: "compress before etag", wantIfMatch: fiber.StatusPreconditionFailed},
+		{name: "etag before compress", etagOutside: true},
+		{name: "compress before etag"},
 	} {
 		for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
 			t.Run(tc.name+", "+method, func(t *testing.T) {
@@ -686,7 +685,7 @@ func Test_Compress_ETagMiddleware_Conditions(t *testing.T) {
 				getResp := compressTestGet(t, app, "gzip")
 				tag := getResp.Header.Get(fiber.HeaderETag)
 				if tc.etagOutside {
-					require.Equal(t, string(etag.Generate(apptest.BodyBytes(t, getResp))), tag)
+					require.Equal(t, string(etag.GenerateWeak(apptest.BodyBytes(t, getResp))), tag)
 				} else {
 					require.Equal(t, string(etag.GenerateWeak(filedata)), tag)
 				}
@@ -699,7 +698,7 @@ func Test_Compress_ETagMiddleware_Conditions(t *testing.T) {
 				notModified := do(apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))
 				require.Equal(t, fiber.StatusNotModified, notModified.StatusCode)
 				require.Equal(t, tag, notModified.Header.Get(fiber.HeaderETag))
-				require.Equal(t, tc.wantIfMatch, do(apptest.WithHeader(fiber.HeaderIfMatch, tag)).StatusCode)
+				require.Equal(t, fiber.StatusPreconditionFailed, do(apptest.WithHeader(fiber.HeaderIfMatch, tag)).StatusCode)
 			})
 		}
 	}
@@ -767,9 +766,12 @@ func Test_Compress_NotModified_KeepsStrongETag(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New()
-			app.Use(New(), etag.New())
-			app.Get("/", compressTestSendReadme)
-			tag := string(etag.Generate(filedata))
+			const tag = `"v1"`
+			app.Use(New())
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderETag, tag)
+				return c.SendStatus(fiber.StatusNotModified)
+			})
 			req := apptest.Req(fiber.MethodGet, "/", append(tc.opts, apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))...)
 			resp := apptest.Do(t, app, req, testConfig)
 			require.Equal(t, fiber.StatusNotModified, resp.StatusCode)

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/bytebufferpool"
 )
 
 // referenceIndexControlByte is the obvious scalar implementation the SWAR scan
@@ -144,8 +144,7 @@ func Test_ScrubControls_LeavesNoControlByte(t *testing.T) {
 
 func Test_WriteSanitized(t *testing.T) {
 	t.Parallel()
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	n, err := WriteSanitizedString(buf, "clean")
 	require.NoError(t, err)

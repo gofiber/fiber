@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -579,15 +580,16 @@ func Test_Redirect_Back_BrowserNormalizedReferer(t *testing.T) {
 
 		// The backslash fold belongs to the path; WHATWG treats "\\" as an
 		// ordinary character in the query and fragment, so rewriting it there
-		// would send the user back to a different query than they came from.
-		{referer: `/search?q=a\b`, expected: `/search?q=a\b`},
-		{referer: `/p?path=C:\Users\me`, expected: `/p?path=C:\Users\me`},
-		{referer: `/docs#a\b`, expected: `/docs#a\b`},
-		{referer: "/a\\b?next=\\c\t#part\\d", expected: `/a/b?next=\c#part\d`},
+		// would send the user back to a different query than they came from. It is
+		// sent as its escape, which stands for the same data.
+		{referer: `/search?q=a\b`, expected: `/search?q=a%5Cb`},
+		{referer: `/p?path=C:\Users\me`, expected: `/p?path=C:%5CUsers%5Cme`},
+		{referer: `/docs#a\b`, expected: `/docs#a%5Cb`},
+		{referer: "/a\\b?next=\\c\t#part\\d", expected: `/a/b?next=%5Cc#part%5Cd`},
 		{referer: `/%5C?q=%09#%0A`, expected: `/%5C?q=%09#%0A`},
 		// Invalid UTF-8 must survive as the byte it is, percent-encoded as any byte outside ASCII is in a
 		// Location, rather than becoming U+FFFD.
-		{referer: "/back?x=caf\xe9\\y", expected: `/back?x=caf%E9\y`},
+		{referer: "/back?x=caf\xe9\\y", expected: `/back?x=caf%E9%5Cy`},
 	}
 
 	for _, tc := range tests {
@@ -602,7 +604,7 @@ func Benchmark_Redirect_Back_Normalization(b *testing.B) {
 	for _, tc := range []struct{ name, referer, want string }{
 		{"path", "/dashboard/settings", "/dashboard/settings"},
 		{"absolute", "http://example.com/account?from=profile#details", "http://example.com/account?from=profile#details"},
-		{"mixed", "/a\\b?next=\\c\t#part\\d", `/a/b?next=\c#part\d`},
+		{"mixed", "/a\\b?next=\\c\t#part\\d", `/a/b?next=%5Cc#part%5Cd`},
 		{"cross-origin", `/\other.test/path`, "/fallback"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
@@ -636,6 +638,56 @@ func Test_Redirect_WithInput_ReusesClearedMap(t *testing.T) {
 	require.Len(t, c.redirect.messages, 1)
 	require.Contains(t, c.redirect.messages, redirectionMsg{key: "second", value: "2", isOldInput: true})
 	require.NotContains(t, c.redirect.messages, redirectionMsg{key: "first", value: "1", isOldInput: true})
+}
+
+func Test_Redirect_WithInput_RepeatedField(t *testing.T) {
+	t.Parallel()
+	const pairs = "name=Doe,%20John&color=red&color=green&color=blue"
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	require.NoError(t, writer.WriteField("name", "Doe, John"))
+	require.NoError(t, writer.WriteField("color", "red"))
+	require.NoError(t, writer.WriteField("color", "green"))
+	require.NoError(t, writer.WriteField("color", "blue"))
+	require.NoError(t, writer.Close())
+
+	name := OldInputData{Key: "name", Value: "Doe, John"}
+	colors := []OldInputData{{Key: "color", Value: "red"}, {Key: "color", Value: "green"}, {Key: "color", Value: "blue"}}
+
+	for _, tc := range []struct {
+		name  string
+		ctype string
+		query string
+		body  string
+		split bool
+	}{
+		{name: "query", query: pairs},
+		{name: "form", ctype: MIMEApplicationForm, body: pairs},
+		{name: "multipart form", ctype: writer.FormDataContentType(), body: body.String()},
+		{name: "query with splitting", query: pairs, split: true},
+		{name: "form with splitting", ctype: MIMEApplicationForm, body: pairs, split: true},
+		{name: "multipart form with splitting", ctype: writer.FormDataContentType(), body: body.String(), split: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{EnableSplittingOnParsers: tc.split})
+			c := apptest.CtxAs[*DefaultCtx](t, app)
+			c.Request().Header.SetMethod(MethodPost)
+			c.Request().Header.SetContentType(tc.ctype)
+			c.Request().URI().SetQueryString(tc.query)
+			c.Request().SetBodyString(tc.body)
+
+			require.NoError(t, c.Redirect().WithInput().To("/form"))
+
+			next := apptest.CtxAs[*DefaultCtx](t, app)
+			next.Request().Header.Set(HeaderCookie, c.GetRespHeader(HeaderSetCookie))
+			next.Redirect().parseAndClearFlashMessages()
+			oldInputs := next.Redirect().OldInputs()
+			require.Contains(t, oldInputs, name)
+			require.Equal(t, colors, slices.DeleteFunc(oldInputs, func(input OldInputData) bool { return input == name }))
+			require.Equal(t, "blue", next.Redirect().OldInput("color").Value)
+		})
+	}
 }
 
 func Test_Redirect_parseAndClearFlashMessages(t *testing.T) {
@@ -676,11 +728,14 @@ func Test_Redirect_release_ZeroesMessages(t *testing.T) {
 	r := AcquireRedirect()
 	r.With("password", "hunter2")
 	r.With("token", "s3cr3t")
+	r.seen, r.parsed = "sealed", true
 	require.Len(t, r.messages, 2)
 
 	full := r.messages[:cap(r.messages)]
 	r.release()
 
+	require.Empty(t, r.seen)
+	require.False(t, r.parsed)
 	for i := range full {
 		require.Equal(t, redirectionMsg{}, full[i], "index %d survived release", i)
 	}
@@ -1354,10 +1409,10 @@ func Test_Redirect_parseAndClearFlashMessages_UndecodablePayload(t *testing.T) {
 		name   string
 		cookie string
 	}{
-		// The cookie is expired even though hex decoding failed. A value this
-		// application cannot decode is one it will never decode, so leaving it in
-		// place would mean re-running hex and msgp over attacker-controlled bytes
-		// on every subsequent request for as long as the browser kept sending it.
+		// The cookie is expired even though hex decoding failed. It is for this
+		// request only, so leaving it in place would mean re-running hex and msgp
+		// over attacker-controlled bytes on every subsequent request for as long
+		// as the browser kept sending it.
 		{name: "not hex", cookie: "not-a-valid-hex-string"},
 		// An array header claiming four elements, and then nothing.
 		{name: "truncated after the count", cookie: hex.EncodeToString([]byte{0x94})},
@@ -1384,6 +1439,87 @@ func Test_Redirect_parseAndClearFlashMessages_UndecodablePayload(t *testing.T) {
 			require.Empty(t, r.messages)
 			require.Empty(t, c.flashMessages, "a payload that failed to decode leaves nothing behind")
 			assertFlashCookieCleared(t, c.GetRespHeader(HeaderSetCookie))
+		})
+	}
+}
+
+// Test_Redirect_FlashMessages_DecodedByMiddleware covers a flash cookie that decodes only once middleware has
+// rewritten it, as encryptcookie does: Fiber reads the cookie before the chain runs.
+func Test_Redirect_FlashMessages_DecodedByMiddleware(t *testing.T) {
+	t.Parallel()
+	plain := strings.TrimPrefix(redirFlashCookie(t), FlashCookieName+"=")
+	// As long as plain, so that SetCookie rewrites the value in place.
+	sealed := "zz" + plain[2:]
+	tests := []struct {
+		read      func(r *Redirect) any
+		name      string
+		rewritten string
+		want      string
+	}{
+		{
+			name: "Messages", rewritten: plain,
+			// Read twice: the first read removes them.
+			read: func(r *Redirect) any { return append(r.Messages(), r.Messages()...) },
+			want: `[{"Key":"success","Value":"1","Level":0},{"Key":"message","Value":"test","Level":0}]`,
+		},
+		{
+			name: "Message", rewritten: plain,
+			read: func(r *Redirect) any { return r.Message("message") },
+			want: `{"Key":"message","Value":"test","Level":0}`,
+		},
+		{
+			name: "OldInputs", rewritten: plain,
+			read: func(r *Redirect) any { return r.OldInputs() },
+			want: `[{"Key":"name","Value":"tom"},{"Key":"id","Value":"1"}]`,
+		},
+		{
+			name: "OldInput", rewritten: plain,
+			read: func(r *Redirect) any { return r.OldInput("name") },
+			want: `{"Key":"name","Value":"tom"}`,
+		},
+		{
+			name: "still undecodable", rewritten: "94",
+			read: func(r *Redirect) any { return r.Messages() },
+			want: `null`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Use(func(c Ctx) error {
+				require.Empty(t, c.Redirect().Messages(), "read too early")
+				c.Request().Header.SetCookie(FlashCookieName, tc.rewritten)
+				return c.Next()
+			})
+			app.Get("/", func(c Ctx) error { return c.JSON(tc.read(c.Redirect())) })
+
+			resp := apptest.Do(t, app, apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderCookie, FlashCookieName+"="+sealed)))
+			assertFlashCookieCleared(t, resp.Header.Get(HeaderSetCookie))
+			require.JSONEq(t, tc.want, apptest.Body(t, resp))
+		})
+	}
+}
+
+// Test_Redirect_FlashMessages_CookieComesBack covers a flash cookie that reads as empty before middleware sets it.
+func Test_Redirect_FlashMessages_CookieComesBack(t *testing.T) {
+	t.Parallel()
+	plain := strings.TrimPrefix(redirFlashCookie(t), FlashCookieName+"=")
+	for name, cookie := range map[string]string{"removed": plain, "empty": ""} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Use(func(c Ctx) error {
+				c.Request().Header.DelCookie(FlashCookieName)
+				require.Empty(t, c.Redirect().OldInput("name").Value, "read without the cookie")
+				c.Request().Header.SetCookie(FlashCookieName, plain)
+				return c.Next()
+			})
+			app.Get("/", func(c Ctx) error { return c.SendString(c.Redirect().OldInput("name").Value) })
+
+			req := apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderCookie, FlashCookieName+"="+cookie))
+			require.Equal(t, "tom", apptest.Body(t, apptest.Do(t, app, req)))
 		})
 	}
 }

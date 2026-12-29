@@ -4,7 +4,6 @@ package quotedstring
 import (
 	"github.com/gofiber/fiber/v3/internal/bytepolicy"
 	"github.com/gofiber/utils/v2/swar"
-	"github.com/valyala/bytebufferpool"
 )
 
 // indexEscape returns the index of the first byte Escape must encode, or -1
@@ -49,25 +48,23 @@ func Escape(raw string) string {
 	}
 
 	const hex = "0123456789ABCDEF"
-	bb := bytebufferpool.Get()
-	defer bytebufferpool.Put(bb)
-
-	bb.B = append(bb.B, raw[:end]...)
+	out := make([]byte, 0, 128) // stays on the stack unless the result is longer
+	out = append(out, raw[:end]...)
 	for i := end; i < len(raw); i++ {
 		c := raw[i]
 		switch {
 		case c == '\\' || c == '"':
-			bb.B = append(bb.B, '\\', c)
+			out = append(out, '\\', c)
 		case c == '\n':
-			bb.B = append(bb.B, '\\', 'n')
+			out = append(out, '\\', 'n')
 		case c == '\r':
-			bb.B = append(bb.B, '\\', 'r')
+			out = append(out, '\\', 'r')
 		case c < 0x20 || c == 0x7f:
-			bb.B = append(bb.B, '%', hex[c>>4], hex[c&0x0f])
+			out = append(out, '%', hex[c>>4], hex[c&0x0f])
 		default:
-			bb.B = append(bb.B, c)
+			out = append(out, c)
 		}
 	}
 
-	return string(bb.B)
+	return string(out)
 }

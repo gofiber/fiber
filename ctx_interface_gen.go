@@ -776,11 +776,11 @@ type Ctx interface {
 	Links(link ...string)
 	// Location sets the response Location HTTP header to the specified path parameter.
 	//
-	// The field value is a URI reference (RFC 9110 Section 10.2.2), which holds
-	// neither a control, a space, a non-ASCII byte nor any of "<> (RFC 3986
-	// Section 2). Those are percent-encoded, as a browser encodes them wherever
-	// they stand in a URL; the escapes path already has are kept, so an encoded URL
-	// is sent as it was given.
+	// The field value is a URI reference (RFC 9110 Section 10.2.2), so every byte
+	// that cannot stand in one (RFC 3986 Section 2) is percent-encoded: controls,
+	// spaces, non-ASCII bytes, "<>\^`{|}, a "%" that starts no escape and a bracket
+	// outside an IP literal. The escapes path already has are kept, so an encoded
+	// URL is sent as it was given.
 	Location(path string)
 	// getLocationFromRoute gets the URL location from a route using parameters.
 	// Nil receivers and missing routes return ErrNotFound to match Route.URL semantics.

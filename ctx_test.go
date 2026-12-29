@@ -15,6 +15,7 @@ import (
 	"crypto/tls"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -45,12 +46,12 @@ import (
 	"weak"
 
 	"github.com/fxamacker/cbor/v2"
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/shamaton/msgpack/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -368,25 +369,18 @@ func Test_Ctx_HasHeaderValue(t *testing.T) {
 	require.False(t, c.HasHeaderValue(HeaderCacheControl, "public"))
 }
 
-func Test_Ctx_FullURL_DoesNotAliasPooledBuffer(t *testing.T) {
+func Test_Ctx_FullURL_DoesNotAliasRequest(t *testing.T) {
 	t.Parallel()
-	const bufferPoolReuseAttempts = 128
-
 	c := apptest.Ctx(t, New())
-
 	c.Request().Header.SetHost("example.com")
 	c.Request().SetRequestURI("/search?q=fiber")
 
 	fullURL := c.FullURL()
 	require.Equal(t, "http://example.com/search?q=fiber", fullURL)
 
-	for range bufferPoolReuseAttempts {
-		buf := bytebufferpool.Get()
-		buf.Reset()
-		buf.WriteString("https://mutated.example/rewritten")
-		bytebufferpool.Put(buf)
-	}
-
+	// The next request on the connection is written over this one.
+	c.Request().Header.SetHost("mutated.org")
+	c.Request().SetRequestURI("/mutate?q=other")
 	require.Equal(t, "http://example.com/search?q=fiber", fullURL)
 }
 
@@ -2290,16 +2284,16 @@ func ctxTestMultipartField(t *testing.T, name, value string) (body []byte, conte
 
 // ctxTestMultipartFile returns a multipart body that uploads data as the form file field, named filename, and the
 // Content-Type that announces it.
-func ctxTestMultipartFile(t *testing.T, field, filename string, data []byte) (body []byte, contentType string) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
-	t.Helper()
+func ctxTestMultipartFile(tb testing.TB, field, filename string, data []byte) (body []byte, contentType string) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
+	tb.Helper()
 	buf := &bytes.Buffer{}
 	writer := multipart.NewWriter(buf)
 	part, err := writer.CreateFormFile(field, filename)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 	n, err := part.Write(data)
-	require.NoError(t, err)
-	require.Len(t, data, n)
-	require.NoError(t, writer.Close())
+	require.NoError(tb, err)
+	require.Len(tb, data, n)
+	require.NoError(tb, writer.Close())
 	return buf.Bytes(), writer.FormDataContentType()
 }
 
@@ -6240,18 +6234,18 @@ func Test_Ctx_SaveFile(t *testing.T) {
 
 // createMultipartFileHeader returns the header of data uploaded as the form file "file", named filename, parsed
 // from the multipart body ctxTestMultipartFile builds; the parsed form is removed when the test ends.
-func createMultipartFileHeader(t *testing.T, filename string, data []byte) *multipart.FileHeader {
-	t.Helper()
-	body, contentType := ctxTestMultipartFile(t, "file", filename, data)
+func createMultipartFileHeader(tb testing.TB, filename string, data []byte) *multipart.FileHeader {
+	tb.Helper()
+	body, contentType := ctxTestMultipartFile(tb, "file", filename, data)
 	_, params, err := mime.ParseMediaType(contentType)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 
 	form, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).ReadForm(int64(len(body)))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, form.RemoveAll()) })
+	require.NoError(tb, err)
+	tb.Cleanup(func() { require.NoError(tb, form.RemoveAll()) })
 
 	files := form.File["file"]
-	require.Len(t, files, 1)
+	require.Len(tb, files, 1)
 
 	return files[0]
 }
@@ -6302,6 +6296,26 @@ func Test_Ctx_SaveFileToStorage_Stores(t *testing.T) {
 			stored, err := storage.Get("key")
 			require.NoError(t, err)
 			require.Equal(t, tc.payload, stored)
+		})
+	}
+}
+
+// The size in a file header is only a claim about the file, and an exported field.
+func Test_Ctx_SaveFileToStorage_WrongSize(t *testing.T) {
+	t.Parallel()
+	payload := bytes.Repeat([]byte("0123456789"), 500)
+	for _, size := range []int64{-1, 0, 1, 4999, 5000, 5001, 100_000} {
+		t.Run(strconv.FormatInt(size, 10), func(t *testing.T) {
+			t.Parallel()
+			storage := memory.New()
+			fh := createMultipartFileHeader(t, "file.bin", payload)
+			fh.Size = size
+
+			require.NoError(t, apptest.Ctx(t, New()).SaveFileToStorage(fh, "key", storage))
+
+			stored, err := storage.Get("key")
+			require.NoError(t, err)
+			require.Equal(t, payload, stored)
 		})
 	}
 }
@@ -6453,6 +6467,22 @@ func Test_Ctx_SaveFileToStorage_BufferNotReused(t *testing.T) {
 	require.Equal(t, secondPayload, storage.data["second"])
 
 	require.Equal(t, firstPayload, firstStored, "stored data must not rely on pooled buffers")
+}
+
+func Benchmark_Ctx_SaveFileToStorage(b *testing.B) {
+	for _, size := range []int{1 << 10, 1 << 20} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			c := apptest.CtxAs[*DefaultCtx](b, New())
+			storage := memory.New()
+			fh := createMultipartFileHeader(b, "upload.bin", bytes.Repeat([]byte{'a'}, size))
+			var err error
+			b.ReportAllocs()
+			for b.Loop() {
+				err = c.SaveFileToStorage(fh, "key", storage)
+			}
+			require.NoError(b, err)
+		})
+	}
 }
 
 type mockContextAwareStorage struct {
@@ -6986,6 +7016,42 @@ func Test_Ctx_SendFile(t *testing.T) {
 			require.Equal(t, StatusOK, c.Response().StatusCode())
 		})
 	}
+
+	t.Run("download keeps the filename of an earlier attachment", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct{ name, earlier, added, want string }{
+			{name: "attachment", earlier: `attachment; filename="invoice-7.pdf"`, want: `attachment; filename="invoice-7.pdf"`},
+			{name: "upper case", earlier: `ATTACHMENT; filename="invoice-7.pdf"`, want: `ATTACHMENT; filename="invoice-7.pdf"`},
+			{name: "space before the parameters", earlier: `attachment ; filename="invoice-7.pdf"`, want: `attachment ; filename="invoice-7.pdf"`},
+			{name: "inline", earlier: `inline; filename="invoice-7.pdf"`, want: "attachment"},
+			{name: "longer type", earlier: `attachment-foo; filename="invoice-7.pdf"`, want: "attachment"},
+			{name: "attachment before inline", earlier: `attachment; filename="invoice-7.pdf"`, added: "inline", want: `attachment; filename="invoice-7.pdf"`},
+			{name: "inline before attachment", earlier: "inline", added: `attachment; filename="invoice-7.pdf"`, want: `attachment; filename="invoice-7.pdf"`},
+		} {
+			for _, header := range []string{HeaderContentDisposition, "content-disposition"} {
+				t.Run(tc.name+" in "+header, func(t *testing.T) {
+					t.Parallel()
+					c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: header != HeaderContentDisposition}))
+					if header != HeaderContentDisposition {
+						c.Response().Header.DisableNormalizing()
+					}
+					c.Set(header, tc.earlier)
+					if tc.added != "" {
+						c.Res().Add(header, tc.added)
+					}
+
+					require.NoError(t, c.SendFile("ctx.go", SendFile{Download: true}))
+					var got []string
+					for k, v := range c.Response().Header.All() {
+						if strings.EqualFold(string(k), HeaderContentDisposition) {
+							got = append(got, string(v))
+						}
+					}
+					require.Equal(t, []string{tc.want}, got)
+				})
+			}
+		}
+	})
 
 	t.Run("max age keeps an earlier Cache-Control", func(t *testing.T) {
 		t.Parallel()
@@ -7836,6 +7902,32 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 	}
 }
 
+// If-None-Match is judged before Range (RFC 9110 Section 13.2.2): a client that holds the whole file and asks for
+// what comes after it was answered 416, though its tag names the file.
+func Test_SendFile_IfNoneMatchBeforeRange(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	app := New()
+	app.Get("/file", func(c Ctx) error {
+		c.Set(HeaderETag, `"v2"`)
+		c.Set(HeaderCacheControl, "private, no-store")
+		return c.SendFile(fixture, SendFile{ByteRange: true})
+	})
+	pastEnd := apptest.WithHeader(HeaderRange, fmt.Sprintf("bytes=%d-", len(byteRangeContent)))
+
+	for _, method := range []string{MethodGet, MethodHead} {
+		resp := apptest.ExpectBody(t, app, apptest.Req(method, "/file", pastEnd, apptest.WithHeader(HeaderIfNoneMatch, `"v2"`)),
+			StatusNotModified, "")
+		require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag), method)
+		require.Equal(t, "private, no-store", resp.Header.Get(HeaderCacheControl), method)
+		require.Empty(t, resp.Header.Get(HeaderContentRange), method)
+	}
+
+	// Another tag leaves the range to be judged.
+	apptest.Expect(t, app, apptest.Req(MethodGet, "/file", pastEnd, apptest.WithHeader(HeaderIfNoneMatch, `"v1"`)),
+		StatusRequestedRangeNotSatisfiable)
+}
+
 // SendFile wires If-Match and If-Unmodified-Since (RFC 9110 Sections 13.1.1, 13.1.4) into the file server;
 // internal/precondition tests them in full.
 func Test_SendFile_IfMatchAndIfUnmodifiedSince(t *testing.T) {
@@ -8634,6 +8726,20 @@ func Test_Ctx_JSONP_SanitizesCallback(t *testing.T) {
 	}
 }
 
+// A custom encoder may return memory it was given, which can be the body that the response already has.
+func Test_Ctx_JSONP_EncoderReturnsBody(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New(Config{JSONEncoder: func(v any) ([]byte, error) {
+		raw, ok := v.(json.RawMessage)
+		require.True(t, ok)
+		return raw, nil
+	}}))
+	c.Response().SetBodyString("123")
+
+	require.NoError(t, c.JSONP(json.RawMessage(c.Response().Body()), "cb"))
+	require.Equal(t, "cb(123);", string(c.Response().Body()))
+}
+
 func Benchmark_Ctx_JSONP(b *testing.B) {
 	c := apptest.CtxAs[*DefaultCtx](b, New())
 
@@ -8768,6 +8874,8 @@ func Test_Ctx_Links_EscapesTarget(t *testing.T) {
 	for _, tc := range []struct{ name, target, want string }{
 		{"a URL is kept", "https://example.com/a/b?page=2&sort=a,b#c", `<https://example.com/a/b?page=2&sort=a,b#c>; rel="next"`},
 		{"escapes are kept", "/a%20b", `</a%20b>; rel="next"`},
+		{"an IP literal is kept", "//[::1]/x", `<//[::1]/x>; rel="next"`},
+		{"other bytes no URI holds", "/a|b[0]%", `</a%7Cb%5B0%5D%25>; rel="next"`},
 		{"closing angle bracket", `/x>; rel="stylesheet"; y="`, `</x%3E;%20rel=%22stylesheet%22;%20y=%22>; rel="next"`},
 		{"opening angle bracket", "/a<b", `</a%3Cb>; rel="next"`},
 		{"space and non-ASCII", "/caf\u00e9 au lait", `</caf%C3%A9%20au%20lait>; rel="next"`},
@@ -8852,18 +8960,37 @@ func Test_Ctx_Location(t *testing.T) {
 	require.Equal(t, "http://example.com", string(c.Response().Header.Peek(HeaderLocation)))
 }
 
-// A Location is a URI reference (RFC 9110 Section 10.2.2), which holds no control, space, non-ASCII byte or "<>
-// (RFC 3986 Section 2): they are percent-encoded, as a browser encodes them in every part of a URL. What a browser
-// reads differently from one part to the next stays as it was given.
+// A Location is a URI reference (RFC 9110 Section 10.2.2), so a byte that cannot stand in one (RFC 3986 Section 2),
+// a "%" that starts no escape and a bracket outside an IP literal included, is percent-encoded.
 func Test_Ctx_Location_Escaped(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, location, want string }{
 		{"a URL is kept", "https://example.com:8443/a/b?c=d&e=f#g", "https://example.com:8443/a/b?c=d&e=f#g"},
-		{"reserved and unreserved characters are kept", "/-._~:/?#[]@!$&'()*+,;=", "/-._~:/?#[]@!$&'()*+,;="},
-		{"an IP literal is kept", "http://[::1]:8080/p?a[0]=1", "http://[::1]:8080/p?a[0]=1"},
+		{"reserved and unreserved characters are kept", "/-._~:/?#@!$&'()*+,;=", "/-._~:/?#@!$&'()*+,;="},
+		{"an IP literal is kept", "http://[::1]:8080/x", "http://[::1]:8080/x"},
+		{"an IP literal without a scheme is kept", "//[::1]/x", "//[::1]/x"},
+		{"an IP literal alone is kept", "http://[2001:db8::1]", "http://[2001:db8::1]"},
+		{"an IP literal behind userinfo is kept", "ftp://u:p@[::1]/x", "ftp://u:p@[::1]/x"},
+		{"a zone is kept", "http://[fe80::1%25eth0]/", "http://[fe80::1%25eth0]/"},
+		{"brackets behind an IP literal", "http://[::1]:8080/a[b]?c[0]=1#[d]", "http://[::1]:8080/a%5Bb%5D?c%5B0%5D=1#%5Bd%5D"},
+		{"brackets in a path, a query and a fragment", "/a[b]?c[0]=1#[d]", "/a%5Bb%5D?c%5B0%5D=1#%5Bd%5D"},
+		{"an IP literal in a query is no host", "/x?to=http://[::1]/", "/x?to=http://%5B::1%5D/"},
+		{"brackets that are no host", "http://a[b]/", "http://a%5Bb%5D/"},
+		{"a bracket that never closes", "http://[::1/x]", "http://%5B::1/x%5D"},
+		{"text behind an IP literal", "http://[::1]x/", "http://%5B::1%5Dx/"},
+		{"a future IP version is kept", "http://[v1f.a:b]/", "http://[v1f.a:b]/"},
+		{"brackets around no IP literal", "http://[not-an-ip]/", "http://%5Bnot-an-ip%5D/"},
+		{"brackets around an IPv4 address", "http://[127.0.0.1]/", "http://%5B127.0.0.1%5D/"},
+		{"brackets around nothing", "http://[]/", "http://%5B%5D/"},
+		{"brackets around an empty zone", "http://[fe80::1%25]/", "http://%5Bfe80::1%25%5D/"},
+		{"brackets around no future IP version", "http://[v1f]/", "http://%5Bv1f%5D/"},
+		{"brackets around a future IP version with a space", "http://[v1f.a b]/", "http://%5Bv1f.a%20b%5D/"},
+		{"brackets around a zone with a colon", "http://[fe80::1%25eth:0]/", "http://%5Bfe80::1%25eth:0%5D/"},
+		{"a zone with an escape is kept", "http://[fe80::1%25e%2Fth_0]/", "http://[fe80::1%25e%2Fth_0]/"},
 		{"escapes are kept", "/a%20b%2Fc%C3%A9", "/a%20b%2Fc%C3%A9"},
-		{"a percent that starts no escape is kept", "/100%?a=%zz", "/100%?a=%zz"},
-		{"a backslash and the like are kept", "/a\\b^c`d{e|f}?g=\\h#\\i", "/a\\b^c`d{e|f}?g=\\h#\\i"},
+		{"a percent that starts no escape", "/100%?a=%zz&b=%4", "/100%25?a=%25zz&b=%254"},
+		{"a percent ahead of an escape", "/%%41%2%c3", "/%25%41%252%c3"},
+		{"a backslash and the like", "/a\\b^c`d{e|f}?g=\\h#\\i", "/a%5Cb%5Ec%60d%7Be%7Cf%7D?g=%5Ch#%5Ci"},
 		{"empty", "", ""},
 		{"space", "/target?a=b c", "/target?a=b%20c"},
 		{"surrounding spaces", " /x ", "%20/x%20"},
@@ -8899,21 +9026,21 @@ func Test_Ctx_Location_Escaped_EveryByte(t *testing.T) {
 		for at := range length {
 			for b := range 256 {
 				c := byte(b)
-				location := []byte(strings.Repeat("a", length))
+				location := []byte(strings.Repeat("g", length)) // no hex digit, which would make a "%" an escape
 				location[at] = c
 				want := string(location)
-				if c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>' {
+				if c <= ' ' || c >= 0x7f || strings.IndexByte("\"%<>[\\]^`{|}", c) >= 0 {
 					want = string(location[:at]) + "%" + string([]byte{digits[c>>4], digits[c&0x0f]}) + string(location[at+1:])
 				}
-				if got := escapeLocation(string(location)); got != want {
-					t.Fatalf("escapeLocation(%q) = %q, want %q", location, got, want)
+				if got := string(appendLocation(nil, string(location))); got != want {
+					t.Fatalf("appendLocation(%q) = %q, want %q", location, got, want)
 				}
 			}
 		}
 	}
 	// Two escapes in a row, and three apart.
-	require.Equal(t, "a%20%20b", escapeLocation("a  b"))
-	require.Equal(t, "%20aaaaaaa%20aaaaaaa%20", escapeLocation(" aaaaaaa aaaaaaa "))
+	require.Equal(t, "a%20%20b", string(appendLocation(nil, "a  b")))
+	require.Equal(t, "%20aaaaaaa%20aaaaaaa%20", string(appendLocation(nil, " aaaaaaa aaaaaaa ")))
 }
 
 // What is sent parses as the URL a browser makes of the Location that was given.
@@ -9048,13 +9175,48 @@ func Test_Ctx_Render_Variants(t *testing.T) {
 			require.NoError(t, c.Render(tc.template, tc.bind))
 
 			// The body must not alias the pooled buffer the template was rendered into.
-			buf := bytebufferpool.Get()
+			buf := bufpool.Pages.Get()
 			buf.WriteString("overwrite")
-			defer bytebufferpool.Put(buf)
+			defer bufpool.Pages.Put(buf)
 
 			require.Equal(t, tc.want, string(c.Response().Body()))
 		})
 	}
+}
+
+// pageViews renders a page of the given size in small pieces, as template engines do.
+type pageViews int
+
+func (pageViews) Load() error { return nil }
+
+func (size pageViews) Render(w io.Writer, _ string, _ any, _ ...string) error {
+	piece := bytes.Repeat([]byte("x"), 128)
+	for range int(size) / len(piece) {
+		if _, err := w.Write(piece); err != nil {
+			return fmt.Errorf("write page: %w", err)
+		}
+	}
+	return nil
+}
+
+// A page outgrows the buffers for log lines, so it needs the pool that keeps larger ones. Growing a new buffer for
+// every page takes several times its size.
+// conventions:ignore parallel: reads runtime.MemStats, which parallel tests would disturb
+func Test_Ctx_Render_ReusesPageBuffer(t *testing.T) {
+	const size = 200 << 10
+	c := apptest.Ctx(t, New(Config{Views: pageViews(size)}))
+
+	// The fewest of 30: under -race, sync.Pool drops a quarter of what it is handed.
+	fewest := uint64(math.MaxUint64)
+	var before, after runtime.MemStats
+	for range 30 {
+		runtime.ReadMemStats(&before)
+		require.NoError(t, c.Render("page", nil))
+		runtime.ReadMemStats(&after)
+		fewest = min(fewest, after.TotalAlloc-before.TotalAlloc)
+	}
+	require.Len(t, c.Response().Body(), size)
+	require.Less(t, fewest, uint64(size/2))
 }
 
 func Test_Ctx_Matched_AfterNext(t *testing.T) {

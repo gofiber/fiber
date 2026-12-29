@@ -48,12 +48,12 @@ type local struct {
 // fasthttpadaptor's knows no c.Context(), and answers with the user values of the RequestCtx as they are when asked,
 // those that are an io.Closer also once the handler flushed. That lets the goroutine that ran the adaptor go on, which
 // changes them: a race. It also ends with the handler of a middleware, before the Fiber handlers behind that ran (see
-// Share), and is over from the start once a shutdown of the server gave up waiting (see shutdownOf).
+// Share), and is over from the start once a shutdown of the server gave up waiting (see ShutdownOf).
 type Context struct {
 	inlineL     [4]local                 // backs locals
 	user        context.Context          //nolint:containedctx // c.Context() as Offer found it, without its cancellation; nil when nothing was offered
 	local       net.Addr                 // the address the request arrived at, for http.LocalAddrContextKey
-	shutdown    <-chan struct{}          // closed when the server shuts down, nil when none is to be told of (see shutdownOf)
+	shutdown    <-chan struct{}          // closed when the server shuts down, nil when none is to be told of (see ShutdownOf)
 	own         atomic.Pointer[canceler] // what Done and Err answer with, nil until something asks for it (see cancelable)
 	panicked    *panicError              // the handler's panic, recorded on its goroutine before fasthttpadaptor panics again
 	inlineV     [2]string                // backs values
@@ -218,15 +218,15 @@ func (c *Context) Value(key any) any {
 // looking the offer up through it tells, and the handler's request context then answers with none of its values.
 func Offer(c Ctx, app App, pattern string, names []string, unescape bool) *Context {
 	hc := offerValues(c, pattern, names, unescape)
-	hc.shutdown = shutdownOf(c.RequestCtx(), app)
+	hc.shutdown = ShutdownOf(c.RequestCtx(), app)
 	return hc
 }
 
-// shutdownOf returns the channel that is closed when the server of ctx shuts down, or nil when there is none to wait
+// ShutdownOf returns the channel that is closed when the server of ctx shuts down, or nil when there is none to wait
 // for. A Context keeps the channel, and does not ask ctx when it is asked: ctx answers with the one the server has at
 // that time, which it drops once the shutdown is done, and with it the error of ctx. The context package panics over a
 // parent that is done and has no error, on a goroutine of its own, where nothing can recover it.
-func shutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
+func ShutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
 	// A server numbers the requests of a connection from one. Without a server a ctx never ends, or panics when asked.
 	if ctx.ConnRequestNum() == 0 {
 		return nil

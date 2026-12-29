@@ -2,8 +2,12 @@ package precondition
 
 import (
 	"bytes"
+	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -91,17 +95,20 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		name    string
 		ahead   string   // the ETag set ahead of the file server
 		method  string   // GET when empty
+		span    string   // the Range, none when empty
 		lines   []string // the If-None-Match lines, sent alone and with an If-Modified-Since that holds
 		status  int      // the status set ahead, 200 when zero
 		want    int
-		ranged  bool
 		missing bool
 	}{
 		{name: "tag set ahead", ahead: `"a"`, lines: []string{`"a"`}, want: fasthttp.StatusNotModified},
 		{name: "weak, in a list", ahead: `"a"`, lines: []string{`"b", W/"a"`}, want: fasthttp.StatusNotModified},
 		{name: "on a later line", ahead: `"a"`, lines: []string{`"b"`, `"a"`}, want: fasthttp.StatusNotModified},
 		{name: "wildcard", ahead: `"a"`, lines: []string{"*"}, want: fasthttp.StatusNotModified},
-		{name: "range", ahead: `"a"`, lines: []string{`"a"`}, ranged: true, want: fasthttp.StatusNotModified},
+		{name: "range", ahead: `"a"`, lines: []string{`"a"`}, span: "bytes=0-3", want: fasthttp.StatusNotModified},
+		// The tag comes before the Range (§13.2.2).
+		{name: "range past the end", ahead: `"a"`, lines: []string{`"a"`}, span: "bytes=5-", want: fasthttp.StatusNotModified},
+		{name: "another tag, range past the end", ahead: `"a"`, lines: []string{`"b"`}, span: "bytes=5-", want: fasthttp.StatusRequestedRangeNotSatisfiable},
 		{name: "another tag", ahead: `"a"`, lines: []string{`"b"`}, want: fasthttp.StatusOK},
 		{name: "no tag set ahead", lines: []string{`"a"`}, want: fasthttp.StatusOK},
 		{name: "missing file", ahead: `"a"`, lines: []string{`"a"`}, missing: true, want: fasthttp.StatusNotFound},
@@ -116,8 +123,8 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		for _, line := range tc.lines {
 			lines = append(lines, fasthttp.HeaderIfNoneMatch, line)
 		}
-		if tc.ranged {
-			lines = append(lines, fasthttp.HeaderRange, "bytes=0-3")
+		if tc.span != "" {
+			lines = append(lines, fasthttp.HeaderRange, tc.span)
 		}
 		for name, lines := range map[string][]string{
 			"alone": lines, "and date": append(slices.Clone(lines), fasthttp.HeaderIfModifiedSince, modified),
@@ -165,8 +172,8 @@ const (
 )
 
 // fileServer stands for fasthttp's, as far as the conditions go: it misses a file that is not there, answers 412 to
-// an If-Match that names a tag and to an If-Unmodified-Since, 304 to an If-Modified-Since that is not before modified
-// and 206 to a Range, and sends the whole file otherwise.
+// an If-Match that names a tag and to an If-Unmodified-Since, 304 to an If-Modified-Since that is not before modified,
+// 206 to a Range and 416 to one past the end of the file, and sends the whole file otherwise.
 type fileServer struct {
 	seen     [][]string // the fields of partial each call was run with
 	missing  bool
@@ -204,7 +211,12 @@ func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
 			// As fasthttp's file server does, it streams the file, of the length it declares.
 			ctx.Response.SetBodyStream(bytes.NewReader(nil), 0)
 		}
-		if field(ctx, fasthttp.HeaderRange) != "" {
+		switch field(ctx, fasthttp.HeaderRange) {
+		case "":
+		case "bytes=5-":
+			ctx.Response.SetStatusCode(fasthttp.StatusRequestedRangeNotSatisfiable)
+			ctx.Response.ResetBody()
+		default:
 			ctx.Response.SetStatusCode(fasthttp.StatusPartialContent)
 			ctx.Response.SetBodyString("part")
 		}
@@ -266,11 +278,15 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		},
 		{
 			name: "date of the file and a range, then the tag", tag: `"a"`,
-			lines: []string{since, modified, byRng, "bytes=0-3", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 2,
+			lines: []string{since, modified, byRng, "bytes=0-3", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 1,
 		},
 		{
-			name: "date of the file and a range, then the tag, the file replaced in between", tag: `"a"`, replaced: true,
-			lines: []string{since, modified, byRng, "bytes=0-3", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 412, calls: 2,
+			name: "date of the file and a range past the end, then the tag", tag: `"a"`,
+			lines: []string{since, modified, byRng, "bytes=5-", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 1,
+		},
+		{
+			name: "date of the file and a range, then the tag, the file replaced after", tag: `"a"`, replaced: true,
+			lines: []string{since, modified, byRng, "bytes=0-3", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 1,
 		},
 		{name: "earlier date comes before the tag", tag: `"a"`, lines: []string{since, earlier, fasthttp.HeaderIfNoneMatch, `"a"`}, status: 412, calls: 1},
 		{name: "earlier date comes before not modified since", lines: []string{since, earlier, fasthttp.HeaderIfModifiedSince, modified}, status: 412, calls: 1},
@@ -596,5 +612,133 @@ func Test_sendsCondition_DoesNotAllocate(t *testing.T) {
 		}
 		require.Equal(t, tc.want, sendsCondition(&h, tc.canonical), "%+v", tc)
 		require.Zero(t, testing.AllocsPerRun(100, func() { sendsCondition(&h, tc.canonical) }), "%+v", tc)
+	}
+}
+
+// Test_TagWith pins what a file server asked for the tag of its files sends in place of a 304 and a 206.
+func Test_TagWith(t *testing.T) {
+	t.Parallel()
+	tooLarge := int64(math.MaxUint32) + 1
+	const date, later = "Mon, 02 Jan 2006 15:04:05 GMT", "Tue, 03 Jan 2006 15:04:05 GMT"
+	const ims, rng = fasthttp.HeaderIfModifiedSince, fasthttp.HeaderRange
+	notModified := (*fasthttp.RequestCtx).NotModified
+	for _, tc := range []struct {
+		first, second                 func(ctx *fasthttp.RequestCtx)
+		name, field, ahead, body, tag string
+		noneMatch, unmodifiedSince    string
+		status                        int
+		unmodified                    bool
+	}{
+		{
+			name: "a 304", field: ims,
+			first: notModified, second: tagTestWhole(date), status: 200, body: "0123456789", unmodified: true,
+		},
+		{name: "a 304 with a tag set ahead", field: ims, ahead: `"set"`, first: notModified, status: 304, tag: `"set"`},
+		{
+			name: "a 304 for a file too large to tag", field: ims, first: notModified, status: 304,
+			second: func(ctx *fasthttp.RequestCtx) {
+				ctx.Response.SetBodyStream(strings.NewReader(""), int(tooLarge))
+			},
+		},
+		{
+			name: "a 206", field: rng, noneMatch: `"other"`,
+			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 206, body: "234", tag: `"10"`,
+		},
+		{
+			name: "a 206 whose tag the client holds", field: rng, noneMatch: `"10"`,
+			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 200, body: "0123456789",
+		},
+		{
+			name: "a 206 of a file that fails to be read", field: rng, noneMatch: `"other"`,
+			first: tagTestPart("bytes 2-4/10"), status: 206, body: "234",
+			second: func(ctx *fasthttp.RequestCtx) {
+				tagTestWhole(date)(ctx)
+				ctx.Response.SetBodyStream(strings.NewReader("01234"), 10)
+			},
+		},
+		{
+			name: "a 206 of a file replaced once it was read", field: rng, noneMatch: `"other"`,
+			first: tagTestPart("bytes 2-4/10", "bytes 2-4/11"), second: tagTestWhole(date),
+			status: 200, body: "0123456789",
+		},
+		{
+			name: "a 206 of a file replaced past the date of the request", field: rng, noneMatch: `"other"`, unmodifiedSince: date,
+			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date, later), status: 412,
+		},
+		{
+			name: "a 206 with a tag set ahead", field: rng, noneMatch: `"other"`, ahead: `"set"`,
+			first: tagTestPart("bytes 2-4/10"), status: 206, body: "234", tag: `"set"`,
+		},
+		{
+			name: "a 206 of a file too large to tag", field: rng, noneMatch: `"other"`,
+			first: tagTestPart("bytes 2-4/4294967296"), status: 206, body: "234",
+		},
+		{
+			name: "a 206 without a range to read", field: rng, noneMatch: `"other"`,
+			first: tagTestPart("bytes"), status: 206, body: "234",
+		},
+		{ // there is no second, so asking for the file again would panic
+			name: "a 206 without If-None-Match", field: rng, first: tagTestPart("bytes 2-4/10"), status: 206, body: "234",
+		},
+		{
+			name: "a 206 of a file replaced since", field: rng, noneMatch: `"other"`,
+			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(later), status: 200, body: "0123456789",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.Set(tc.field, date)
+			if tc.noneMatch != "" {
+				ctx.Request.Header.Set(fasthttp.HeaderIfNoneMatch, tc.noneMatch)
+			}
+			if tc.unmodifiedSince != "" {
+				ctx.Request.Header.Set(fasthttp.HeaderIfUnmodifiedSince, tc.unmodifiedSince)
+			}
+			if tc.ahead != "" {
+				ctx.Response.Header.Set(fasthttp.HeaderETag, tc.ahead)
+			}
+			TagWith(&ctx, func(file io.Reader, size int) []byte {
+				if n, err := io.Copy(io.Discard, file); err != nil || n != int64(size) {
+					return nil
+				}
+				return fmt.Appendf(nil, "%q", strconv.Itoa(size))
+			})
+			Wrap(func(ctx *fasthttp.RequestCtx) {
+				if len(ctx.Request.Header.Peek(tc.field)) > 0 {
+					tc.first(ctx)
+					return
+				}
+				tc.second(ctx)
+			}, true)(&ctx)
+			TagPart(&ctx)
+			require.Equal(t, tc.status, ctx.Response.StatusCode())
+			require.Equal(t, tc.body, string(ctx.Response.Body()))
+			require.Equal(t, tc.unmodified, Unmodified(&ctx))
+			require.Equal(t, tc.tag, string(ctx.Response.Header.Peek(fasthttp.HeaderETag)))
+		})
+	}
+}
+
+// tagTestWhole returns a file server that sends a whole file of ten bytes, last modified at each of dates in turn.
+func tagTestWhole(dates ...string) fasthttp.RequestHandler {
+	calls := 0
+	return func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set(fasthttp.HeaderLastModified, dates[min(calls, len(dates)-1)])
+		calls++
+		ctx.Response.SetBodyStream(strings.NewReader("0123456789"), 10)
+	}
+}
+
+// tagTestPart returns a file server that sends a part of that file, under each of contentRanges in turn.
+func tagTestPart(contentRanges ...string) fasthttp.RequestHandler {
+	calls := 0
+	return func(ctx *fasthttp.RequestCtx) {
+		contentRange := contentRanges[min(calls, len(contentRanges)-1)]
+		calls++
+		ctx.SetStatusCode(fasthttp.StatusPartialContent)
+		ctx.Response.Header.Set(fasthttp.HeaderLastModified, "Mon, 02 Jan 2006 15:04:05 GMT")
+		ctx.Response.Header.Set(fasthttp.HeaderContentRange, contentRange)
+		ctx.Response.SetBodyStream(strings.NewReader("234"), 3)
 	}
 }
