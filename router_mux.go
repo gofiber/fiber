@@ -12,6 +12,7 @@ import (
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 
 	"github.com/gofiber/fiber/v3/internal/muxpattern"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
 // RouterEngine is a router an App can find its routes with (see Config.Router).
@@ -100,7 +101,7 @@ func (s *muxState) resolve(app *App, c CustomCtx) {
 			s.status = StatusBadRequest
 			return
 		}
-		s.url.Path, s.url.RawPath = plain, path
+		s.url.Path, s.url.RawPath = plain, wiretarget.EscapePath(path) // net/url does not read a RawPath that holds "é"
 	}
 	s.req.Method, s.req.URL = app.method(method), &s.url
 	if app.mux.hasHosts { // as a Domain router reads the hostname
@@ -117,26 +118,21 @@ func (s *muxState) resolve(app *App, c CustomCtx) {
 	s.route = route
 }
 
-// follow resolves the request and returns the method whose Use routes run for it. That is GET for a HEAD request a GET
-// route answers, as that route has no copy among the HEAD routes.
+// follow resolves the request and returns its method, whose Use routes run for it.
 func (s *muxState) follow(app *App, c CustomCtx) int {
 	s.resolve(app, c)
-	method := s.method
-	if s.route != nil && s.route.copies[method] == nil {
-		method = app.methodInt(MethodGet)
-	}
-	if at := c.getIndexRoute(); at >= 0 && method != s.chain {
+	if at := c.getIndexRoute(); at >= 0 && s.method != s.chain {
 		left := app.mux.chains[s.chain].routes
-		c.setIndexRoute(s.resume(left[:min(at+1, len(left))], app.mux.chains[method].routes))
+		c.setIndexRoute(s.resume(left[:min(at+1, len(left))], app.mux.chains[s.method].routes))
 	}
-	s.chain = method
-	return method
+	s.chain = s.method
+	return s.method
 }
 
 // resume returns the index the request goes on behind in the Use routes of another method, once a handler changed the
-// method or the path. That is in front of the first one that does not lie behind the request yet, so that no guard is
-// skipped that only the new method has. A route that ran can run again for it, but not without end: each change leaves
-// more routes behind.
+// method. That is in front of the first one that does not lie behind the request yet, so that no guard is skipped that
+// only the new method has. A route that ran can run again for it, but not without end: each change leaves more routes
+// behind.
 func (s *muxState) resume(left, routes []*Route) int {
 	counts := make(map[muxRouteKey]int, len(left))
 	for _, route := range left {
@@ -255,13 +251,16 @@ var muxCallSites = regexp.MustCompile(` \(registered at [^)]*\)`)
 // buildMux gives the routes of the app to a new ServeMux. Like ServeMux, it panics for two routes that match a request
 // alike, and the app then keeps the router it had. The caller holds app.mutex.
 func (app *App) buildMux() {
-	methods := app.config.RequestMethods
+	methods, get, head := app.config.RequestMethods, app.methodInt(MethodGet), app.methodInt(MethodHead)
 	router := &muxRouter{mux: http.NewServeMux(), routes: make(map[string]*muxRoute), chains: make([]muxChain, len(methods))}
 	registrations := make(map[muxRouteKey]*muxRoute)
 	var order []muxRouteKey
 	for m := range methods {
-		chain := &router.chains[m]
-		for _, route := range app.stack[m] {
+		chain, routes := &router.chains[m], app.stack[m]
+		if m == head && get >= 0 {
+			routes = app.muxRoutesOfHead(routes, app.stack[get])
+		}
+		for _, route := range routes {
 			if route.mount {
 				continue
 			}
@@ -287,13 +286,13 @@ func (app *App) buildMux() {
 			continue
 		}
 		router.hasHosts = router.hasHosts || host != ""
-		if !slices.Contains(r.copies, nil) { // All, which net/http says with no method
+		isGet := get >= 0 && head >= 0 && r.copies[head] == r.copies[get] // which answers HEAD too
+		if !isGet && !slices.Contains(r.copies, nil) {                    // All, which net/http says with no method
 			router.add(host+k.path, r)
 			continue
 		}
-		get := app.methodInt(MethodGet)
 		for m, route := range r.copies {
-			if route == nil || methods[m] == MethodHead && get >= 0 && r.copies[get] != nil { // GET answers HEAD too
+			if route == nil || m == head && get >= 0 && r.copies[get] != nil { // GET answers HEAD too
 				continue
 			}
 			router.add(methods[m]+" "+host+k.path, r)
@@ -301,6 +300,28 @@ func (app *App) buildMux() {
 	}
 	app.skip = skipRouteIndex{hasUse: slices.ContainsFunc(router.chains, func(chain muxChain) bool { return len(chain.routes) > 0 })}
 	app.mux = router
+}
+
+// muxRoutesOfHead returns the routes of HEAD and GET in the order they were registered in, the copy for HEAD of one that
+// has both: a GET route answers HEAD, and a HEAD request runs the guards of either method. An app that serves only one of
+// them brings no copy for the other along when it is mounted.
+func (app *App) muxRoutesOfHead(head, get []*Route) []*Route {
+	// The ids of the mounts that lead to a route tell its place, and only then its own: a mounted app can be older than
+	// the routes in front of its mount, and get routes after those behind it.
+	compare := func(a, b *Route) int { return slices.Compare(app.placeOf(a), app.placeOf(b)) }
+	routes := slices.Concat(head, get)
+	slices.SortStableFunc(routes, compare)
+	return slices.CompactFunc(routes, func(a, b *Route) bool { return compare(a, b) == 0 })
+}
+
+// placeOf returns the ids of the mounts that lead to route, the outermost first, and that of route.
+func (app *App) placeOf(route *Route) []uint64 {
+	ids := []uint64{route.id}
+	for owner := app.mountFields.routeOwners[route]; owner != nil; owner = owner.outer {
+		ids = append(ids, owner.id)
+	}
+	slices.Reverse(ids)
+	return ids
 }
 
 // add registers route with the mux.

@@ -1276,6 +1276,14 @@ func lineIsTarget(req *fasthttp.Request, path, line string) bool {
 	return len(query) != 0 && rest[0] == '?' && rest[1:] == string(query)
 }
 
+// EscapePath returns path with its escapes kept and every byte a path may not carry raw escaped.
+func EscapePath(path string) string {
+	if !needsEscape(path) {
+		return path
+	}
+	return utils.UnsafeString(appendPathEscaped(make([]byte, 0, len(path)+9), path))
+}
+
 // needsEscape reports whether appendPathEscaped would change path.
 func needsEscape(path string) bool {
 	for i := 0; i < len(path); i++ {

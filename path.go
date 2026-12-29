@@ -17,6 +17,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/muxpattern"
 	"github.com/gofiber/fiber/v3/internal/paramdelim"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
@@ -195,7 +196,8 @@ var (
 //
 // With UnescapePath set in the Config, path is taken as already decoded, as
 // c.Path() returns it, so pass the Config of the app it comes from. With
-// RouterServeMux in it, pattern is the path of a net/http pattern.
+// RouterServeMux in it, pattern is the path of a net/http pattern, and a path
+// that is redirected or refused, such as "/a//b" or "/100%", matches none.
 func RoutePatternMatch(path, pattern string, cfg ...Config) bool {
 	// See logic in (*Route).match and (*App).register
 	var ctxParams [maxParams]string
@@ -230,6 +232,10 @@ func RoutePatternMatch(path, pattern string, cfg ...Config) bool {
 		}
 	}
 	if config.Router == RouterServeMux {
+		// No route runs for a path with an empty segment, which is redirected, or a "%" that starts no escape, a 400.
+		if strings.Contains(path, "//") || !config.UnescapePath && wiretarget.HasStrayPercent(path) {
+			return false
+		}
 		end, ok := muxpattern.Parse(pattern).Match(path, config.UnescapePath, nil)
 		return ok && end == len(path)
 	}
