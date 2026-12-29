@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/utils/v2"
 	"github.com/gofiber/utils/v2/simd"
 )
@@ -16,8 +17,10 @@ import (
 var (
 	errInvalidField = errors.New("field must not contain CR or LF")
 	// errInvalidID marks an id that would not come back in Last-Event-ID as it was written: a
-	// client ignores an id field that holds NUL and decodes the stream as UTF-8.
-	errInvalidID = errors.New("field must be UTF-8 without NUL")
+	// client ignores an id field that holds NUL and decodes the stream as UTF-8, and a server
+	// refuses a header value with any other ASCII control character but a tab (RFC 9110,
+	// Section 5.5).
+	errInvalidID = errors.New("field must be UTF-8 without ASCII control characters")
 )
 
 // Event defines a single Server-Sent Event frame.
@@ -50,7 +53,8 @@ func writeEvent(w *bufio.Writer, event Event, jsonMarshal ...utils.JSONMarshal) 
 		if err != nil {
 			return fmt.Errorf("sse: invalid id: %w", err)
 		}
-		if strings.IndexByte(id, 0) >= 0 || !utf8.ValidString(id) {
+		id = headerlist.TrimOWS(id) // a server drops the tabs around a header value too
+		if utils.IndexControlExceptTab(id) >= 0 || !utf8.ValidString(id) {
 			return fmt.Errorf("sse: invalid id: %w", errInvalidID)
 		}
 	}
