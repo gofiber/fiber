@@ -836,13 +836,22 @@ func Test_OpenAPI_ServeMux(t *testing.T) {
 	for _, path := range []string{"/files/{path...}", "/{$}", "/images/", "/v1/name:verb"} {
 		app.Get(path, listUsers)
 	}
-	app.Use(New())
+	app.Group("/orgs/{org}").Get("/teams", listUsers)
+	app.Use(New(Config{Defaults: []Defaults{{PathPrefix: "/orgs/{name}/repos", Tags: []string{"repos"}}}}))
 	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/orgs/acme/repos/fiber", apptest.WithHeader("X-Tenant", "a")), fiber.StatusOK)
 
 	spec := mountedSpec(t, app)
 	paths := slices.Sorted(maps.Keys(requireMap(t, spec["paths"])))
-	require.Equal(t, []string{"/", "/files/{path}", "/images/", "/orgs/{name}/repos/{repo}", "/v1/name:verb"}, paths)
+	require.Equal(t, []string{"/", "/files/{path}", "/images/", "/orgs/{name}/repos/{repo}", "/orgs/{org}/teams", "/v1/name:verb"}, paths)
 	repo := modelOperation(t, spec, "/orgs/{name}/repos/{repo}", "get")
 	require.Equal(t, []string{"header:X-Region", "header:X-Tenant", "path:name", "path:repo"}, paramKeys(t, repo))
+	require.Equal(t, []any{"repos"}, repo["tags"], "by the prefix of Defaults")
+	require.Equal(t, []any{"orgs"}, modelOperation(t, spec, "/orgs/{org}/teams", "get")["tags"], "by its group")
 	require.Equal(t, []string{"path:path"}, paramKeys(t, modelOperation(t, spec, "/files/{path}", "get")))
+
+	mounted := fiber.New(fiber.Config{Router: fiber.RouterServeMux})
+	mounted.Use([]string{"/{org}/docs", "/v1%3Abeta", "/café"}, New())
+	for _, prefix := range []string{"/acme/docs", "/v1:beta", "/v1%3Abeta", "/caf%C3%A9"} {
+		apptest.Expect(t, mounted, prefix+"/openapi.json", fiber.StatusOK)
+	}
 }

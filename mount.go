@@ -170,7 +170,8 @@ func (app *App) newDomainMount(mounted *App, path string, matchers []domainMatch
 // the mount path carries parameters; as for a route, constraints see path.
 func (m *domainMountedApp) covers(app *App, detectionPath, path string) bool {
 	if app.config.Router == RouterServeMux {
-		return app.mountCoversPath(m.pattern, detectionPath)
+		_, ok := muxpattern.ParsePrefix(m.pattern).Match(detectionPath, app.config.UnescapePath, nil)
+		return ok
 	}
 	if m.parser != nil {
 		var params [maxParams]string
@@ -703,12 +704,13 @@ func (app *App) domainMountsSnapshot() []domainMountedApp {
 // parametric mount path covers nothing here: the app list keeps no parsed form
 // of its keys.
 func (app *App) mountCoversPath(mountPath, detectionPath string) bool {
-	if app.config.Router == RouterServeMux {
-		_, ok := muxpattern.ParsePrefix(mountPath).Match(detectionPath, app.config.UnescapePath, nil)
-		return ok && mountPath != ""
-	}
-	if mountPath == "" || findNextParamPosition(mountPath) != -1 {
+	isMux := app.config.Router == RouterServeMux
+	if mountPath == "" || findNextParamPosition(mountPath) != -1 || (isMux && strings.IndexByte(mountPath, '{') >= 0) {
 		return false
+	}
+	if isMux {
+		_, ok := muxpattern.ParsePrefix(mountPath).Match(detectionPath, app.config.UnescapePath, nil)
+		return ok
 	}
 
 	return strings.HasPrefix(

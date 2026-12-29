@@ -153,7 +153,7 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 	if end >= 0 && len(p) > end && p[end] != '/' {
 		return dst, false
 	}
-	if (s.wildcard != "" || s.usesMux()) && end > 0 && !s.plainPrefix(p[:end]) {
+	if (s.wildcard != "" || (s.usesMux() && !s.unrouted)) && end > 0 && !s.plainPrefix(p[:end]) {
 		return dst, false
 	}
 	mountPoint := false

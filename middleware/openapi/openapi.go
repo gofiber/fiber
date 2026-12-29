@@ -10,6 +10,7 @@ import (
 	htemplate "html/template"
 	"maps"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"weak"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/etag"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/muxpattern"
@@ -312,6 +314,11 @@ func resolveTargets(c fiber.Ctx, specPath, uiPath string, equal segmentEqual) sp
 	if resolved, ok := resolveDynamicMountPrefix(route.Path, utils.TrimRight(c.Path(), '/'), specPath, uiPath, equal); ok {
 		prefix = resolved
 	}
+	if config := appconfig.Of(c.App()); config.ServeMux {
+		if end, ok := muxpattern.ParsePrefix(route.Path).Match(c.Path(), config.UnescapePath, nil); ok {
+			prefix = c.Path()[:end]
+		}
+	}
 	switch {
 	case specPath != "" && hasSuffix(prefix, specPath, equal):
 		base := prefix[:len(prefix)-len(specPath)]
@@ -426,6 +433,10 @@ func buildDocument(app *fiber.App, cfg *Config, learned map[learnedKey]learnedDo
 	routes := app.GetRoutes(false)
 	if appCfg.Router == fiber.RouterServeMux {
 		learned = respell(routes, learned)
+		cfg.Defaults = slices.Clone(cfg.Defaults)
+		for i := range cfg.Defaults {
+			cfg.Defaults[i].PathPrefix = fiberPath("/" + strings.TrimPrefix(cfg.Defaults[i].PathPrefix, "/"))
+		}
 	}
 	env := specEnv{
 		now: time.Now(), validator: appCfg.StructValidator, equal: segmentEqualFor(&appCfg), strict: appCfg.StrictRouting, learned: learned,
@@ -440,18 +451,21 @@ func buildDocument(app *fiber.App, cfg *Config, learned map[learnedKey]learnedDo
 	return data, spec.changesAt, err
 }
 
-// respell writes the net/http patterns of routes as those of Fiber's own router, which the document is built from, and
-// returns what was learned under the new paths.
-func respell(routes []fiber.Route, learned map[learnedKey]learnedDocs) map[learnedKey]learnedDocs {
-	fiberPath := func(path string) string {
-		pattern := muxpattern.Parse(path)
-		spelled := pattern.Fiber()
-		if prefix, isRest := strings.CutSuffix(spelled, "/*"); isRest { // no parameter of a document spans segments
-			names := pattern.Names()
-			return prefix + "/:" + names[len(names)-1]
-		}
-		return spelled
+// fiberPath spells a net/http pattern as one of Fiber's own router, which this package reads. No parameter of a
+// document spans segments, so "{path...}" becomes one like the others.
+func fiberPath(path string) string {
+	pattern := muxpattern.Parse(path)
+	spelled := pattern.Fiber()
+	if prefix, isRest := strings.CutSuffix(spelled, "/*"); isRest {
+		names := pattern.Names()
+		return prefix + "/:" + names[len(names)-1]
 	}
+	return spelled
+}
+
+// respell gives the routes of an app that routes with http.ServeMux, and what was learned for them, the paths of
+// fiberPath.
+func respell(routes []fiber.Route, learned map[learnedKey]learnedDocs) map[learnedKey]learnedDocs {
 	for i := range routes {
 		routes[i].Path = fiberPath(routes[i].Path)
 	}

@@ -30,15 +30,29 @@ type segment struct {
 // Pattern is the path of a ServeMux pattern.
 type Pattern []segment
 
-// Check returns why path cannot be the path of a route, or nil. It is no net/http pattern, or holds text that means
-// something to Fiber's own router: ServeMux takes that literally, so the route would never match and a guard on it
-// never run.
+// Check returns why path cannot be the path of a route, or nil. It is no net/http pattern, or one with a segment that
+// Fiber's own router reads as a parameter, which ServeMux takes for text and so never matches.
 func Check(path string) error {
+	return checkSegments(path, func(seg string) bool {
+		return seg == "+" || strings.HasPrefix(seg, ":") || strings.ContainsAny(seg, `*\`)
+	})
+}
+
+// CheckPrefix is Check for the path of a Use route. It refuses a ":" and a "+" in the middle of a segment too, which
+// the path of a route may hold: a route left on "/v:version" answers nothing, but nobody notices a guard left on it.
+func CheckPrefix(path string) error {
+	if strings.HasSuffix(path, "...}") || strings.HasSuffix(path, "/{$}") {
+		return errors.New("a Use route covers every path below its own, which takes no {name...} or {$}")
+	}
+	return checkSegments(path, func(seg string) bool { return strings.ContainsAny(seg, `:+*\`) })
+}
+
+func checkSegments(path string, isFiber func(seg string) bool) error {
 	if path == "" || path[0] != '/' {
 		return errors.New("the path does not start with a slash")
 	}
 	for seg := range strings.SplitSeq(path, "/") {
-		if seg == "+" || strings.HasPrefix(seg, ":") || strings.ContainsAny(seg, `*\`) {
+		if isFiber(seg) {
 			return fmt.Errorf("%q is a pattern of Fiber's own router: write {name} or {name...}, or %%3A, %%2A, %%2B or %%5C for the character itself", seg)
 		}
 	}
@@ -54,14 +68,6 @@ func refusal(path string) (err error) { //nolint:nonamedreturns // set once Serv
 	}()
 	http.NewServeMux().Handle(http.MethodGet+" "+path, http.NotFoundHandler())
 	return nil
-}
-
-// CheckPrefix is Check for the path of a Use route.
-func CheckPrefix(path string) error {
-	if strings.HasSuffix(path, "...}") || strings.HasSuffix(path, "/{$}") {
-		return errors.New("a Use route covers every path below its own, which takes no {name...} or {$}")
-	}
-	return Check(path)
 }
 
 // Parse reads a path that passed Check.

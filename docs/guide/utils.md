@@ -120,8 +120,10 @@ app.Get("/search", func(c fiber.Ctx) error {
 Checks whether a given path matches a Fiber route pattern. Useful for testing
 patterns without registering them. Patterns may contain parameters, wildcards
 and optional segments. An optional `Config` allows control over case sensitivity
-and strict routing; only `CaseSensitive`, `StrictRouting`, `UnescapePath` and
-`RegexHandler` are read from it. It knows no app, so a pattern that names a
+and strict routing; only `CaseSensitive`, `StrictRouting`, `UnescapePath`,
+`RegexHandler` and `Router` are read from it. With `Router: fiber.RouterServeMux`
+the pattern is one of the [ServeMux router](./routing.md#servemux-router), such
+as `/users/{id}`. It knows no app, so a pattern that names a
 custom constraint is matched without that constraint.
 
 The path is read the way the router reads the `c.Path()` it matched, so the

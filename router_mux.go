@@ -62,9 +62,10 @@ func (a *muxAnswer) WriteHeader(status int)    { a.status = status }
 // muxState is what the mux said about a request, and what ran of it since.
 type muxState struct {
 	req        http.Request
-	route      *muxRoute // the route that answers, or that a redirect leads to
-	location   string    // of a redirect
-	allow      string    // of a 405
+	route      *muxRoute           // the route that answers, or that a redirect leads to
+	passed     map[muxRouteKey]int // how many Use routes of each registration lie behind a request that changed chains
+	location   string              // of a redirect
+	allow      string              // of a 405
 	url        url.URL
 	status     int // of the mux's own answer
 	method     int // the method the mux was asked about
@@ -77,6 +78,7 @@ type muxState struct {
 // reset prepares s for the next request.
 func (s *muxState) reset() {
 	s.isResolved, s.hasStarted, s.hasRun = false, false, false
+	clear(s.passed)
 }
 
 // resolve asks the mux about the request, unless it has since the method or the path last changed.
@@ -116,26 +118,51 @@ func (s *muxState) resolve(app *App, c CustomCtx) {
 }
 
 // follow resolves the request and returns the method whose Use routes run for it. That is GET for a HEAD request a GET
-// route answers, as that route has no copy among the HEAD routes. Where another chain takes over because a handler
-// changed the method or the path, the request goes on in it behind the routes that ran.
+// route answers, as that route has no copy among the HEAD routes.
 func (s *muxState) follow(app *App, c CustomCtx) int {
 	s.resolve(app, c)
 	method := s.method
 	if s.route != nil && s.route.copies[method] == nil {
 		method = app.methodInt(MethodGet)
 	}
-	if ran := c.getIndexRoute() + 1; ran > 0 && method != s.chain {
-		before := app.mux.chains[s.chain].routes
-		c.setIndexRoute(lastCopyIndex(app.mux.chains[method].routes, before[:min(ran, len(before))]))
+	if at := c.getIndexRoute(); at >= 0 && method != s.chain {
+		left := app.mux.chains[s.chain].routes
+		c.setIndexRoute(s.resume(left[:min(at+1, len(left))], app.mux.chains[method].routes))
 	}
 	s.chain = method
 	return method
 }
 
+// resume returns the index the request goes on behind in the Use routes of another method, once a handler changed the
+// method or the path. That is in front of the first one that does not lie behind the request yet, so that no guard is
+// skipped that only the new method has. A route that ran can run again for it, but not without end: each change leaves
+// more routes behind.
+func (s *muxState) resume(left, routes []*Route) int {
+	counts := make(map[muxRouteKey]int, len(left))
+	for _, route := range left {
+		counts[keyOfMuxRoute(route)]++
+	}
+	if s.passed == nil {
+		s.passed = make(map[muxRouteKey]int, len(left))
+	}
+	for key, n := range counts {
+		s.passed[key] = max(s.passed[key], n)
+	}
+	clear(counts)
+	for i, route := range routes {
+		key := keyOfMuxRoute(route)
+		counts[key]++
+		if counts[key] > s.passed[key] {
+			return i - 1
+		}
+	}
+	return len(routes) - 1
+}
+
 // endpoint returns the route that will still answer the request, or nil.
 func (s *muxState) endpoint(app *App, c CustomCtx) *Route {
 	method := s.follow(app, c)
-	if s.route == nil || s.location != "" || c.getIndexRoute() >= s.route.behind[method] {
+	if s.route == nil || s.location != "" || s.hasRun || c.getIndexRoute() >= s.route.behind[method] {
 		return nil
 	}
 	return s.route.copies[method]
@@ -143,27 +170,27 @@ func (s *muxState) endpoint(app *App, c CustomCtx) *Route {
 
 // answer gives the answer of the mux to a request that no route is run for, which is a 404 where the one it picked ran
 // already or lies behind the request.
-func (s *muxState) answer(app *App, c CustomCtx) (bool, error) {
+func (s *muxState) answer(app *App, c CustomCtx) error {
 	switch {
 	case s.location != "":
-		return true, c.Redirect().Status(s.status).To(s.location)
+		return c.Redirect().Status(s.status).To(s.location)
 	case s.status == StatusBadRequest:
-		return false, ErrBadRequest
+		return ErrBadRequest
 	case s.status == StatusMethodNotAllowed:
 		for method := range strings.SplitSeq(s.allow, ", ") {
 			if app.methodInt(method) >= 0 { // the mux adds HEAD to GET
 				c.Append(HeaderAllow, method)
 			}
 		}
-		return false, ErrMethodNotAllowed
+		return ErrMethodNotAllowed
 	default:
-		return false, ErrNotFound
+		return ErrNotFound
 	}
 }
 
-// nextMux stands in for App.next and App.nextCustom in an app that routes with http.ServeMux. It runs the next Use route that covers the path, or
-// the route the mux picked once the Use routes registered before that one had their turn. No other route runs: the mux
-// knows of one route for a request, so Next goes on to the Use routes behind it.
+// nextMux stands in for App.next and App.nextCustom in an app that routes with http.ServeMux. It runs the next Use
+// route that covers the path, or the route the mux picked once the Use routes registered before that one had their turn.
+// No other route runs: the mux knows of one route for a request, so Next goes on to the Use routes behind it.
 func (app *App) nextMux(c CustomCtx) (bool, error) {
 	s := c.getMuxState()
 	method := s.follow(app, c)
@@ -172,7 +199,7 @@ func (app *App) nextMux(c CustomCtx) (bool, error) {
 	if !s.hasStarted {
 		s.hasStarted = true
 		if app.config.SkipUnmatchedRoutes && route == nil && !skipRoute && !c.IsPreflight() {
-			return s.answer(app, c)
+			return false, s.answer(app, c)
 		}
 	}
 
@@ -181,7 +208,7 @@ func (app *App) nextMux(c CustomCtx) (bool, error) {
 		if route != nil && route.behind[method] == i && !s.hasRun && !skipRoute {
 			s.hasRun = true
 			if s.location != "" { // in the place of the route it leads to
-				return s.answer(app, c)
+				return false, s.answer(app, c)
 			}
 			if _, ok := route.pattern.Match(path, app.config.UnescapePath, values); ok {
 				c.setMatched(true)
@@ -198,7 +225,7 @@ func (app *App) nextMux(c CustomCtx) (bool, error) {
 	if skipRoute {
 		return false, nil
 	}
-	return s.answer(app, c)
+	return false, s.answer(app, c)
 }
 
 // runMuxRoute runs route and leaves the context at index, its place in the chain or the one before it.
@@ -212,20 +239,26 @@ func runMuxRoute(c CustomCtx, route *Route, index int) (bool, error) {
 	return true, route.Handlers[0](c)
 }
 
+// muxRouteKey tells the registration of a route, which its copies for several methods share, from others.
+type muxRouteKey struct {
+	path, hosts string
+	id          uint64
+}
+
+func keyOfMuxRoute(route *Route) muxRouteKey {
+	return muxRouteKey{id: route.id, path: route.Path, hosts: matchersKey(route.hosts)}
+}
+
 // muxCallSites matches where a pattern was registered in the text of a conflict: here, for every pattern.
 var muxCallSites = regexp.MustCompile(` \(registered at [^)]*\)`)
 
 // buildMux gives the routes of the app to a new ServeMux. Like ServeMux, it panics for two routes that match a request
 // alike, and the app then keeps the router it had. The caller holds app.mutex.
 func (app *App) buildMux() {
-	type key struct {
-		path, hosts string
-		id          uint64
-	}
 	methods := app.config.RequestMethods
 	router := &muxRouter{mux: http.NewServeMux(), routes: make(map[string]*muxRoute), chains: make([]muxChain, len(methods))}
-	registrations := make(map[key]*muxRoute)
-	var order []key
+	registrations := make(map[muxRouteKey]*muxRoute)
+	var order []muxRouteKey
 	for m := range methods {
 		chain := &router.chains[m]
 		for _, route := range app.stack[m] {
@@ -237,7 +270,7 @@ func (app *App) buildMux() {
 				chain.prefixes = append(chain.prefixes, muxpattern.ParsePrefix(route.Path))
 				continue
 			}
-			k := key{id: route.id, path: route.Path, hosts: matchersKey(route.hosts)}
+			k := keyOfMuxRoute(route)
 			r := registrations[k]
 			if r == nil {
 				r = &muxRoute{copies: make([]*Route, len(methods)), behind: make([]int, len(methods)), pattern: muxpattern.Parse(route.Path)}

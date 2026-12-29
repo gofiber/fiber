@@ -3634,3 +3634,17 @@ func Test_Static_ServeMux(t *testing.T) {
 		require.Contains(t, listing, "/list/"+user+"/sub/c.txt")
 	}
 }
+
+// Test_Static_ServeMux_ErrorHandler pins that static serves its root where no route runs, whatever the path, as with
+// Fiber's own router.
+func Test_Static_ServeMux_ErrorHandler(t *testing.T) {
+	t.Parallel()
+	files := New(staticTestRoot(t, map[string]string{"a.txt": "a"}), Config{Browse: true})
+	for _, router := range []fiber.RouterEngine{fiber.RouterFiber, fiber.RouterServeMux} {
+		app := fiber.New(fiber.Config{Router: router, ErrorHandler: func(c fiber.Ctx, _ error) error { return files(c) }})
+		app.Get("/x", func(c fiber.Ctx) error { return c.SendString("x") })
+		for _, target := range []string{"/nope/", "/no%20pe/"} {
+			require.Contains(t, apptest.Body(t, apptest.Expect(t, app, target, fiber.StatusOK)), "a.txt")
+		}
+	}
+}

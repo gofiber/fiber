@@ -689,7 +689,7 @@ app.Get("/files/{path...}", static.New("./files")) // the rest of the path
 
 ServeMux is the router then, with its own rules:
 
-- **Patterns**: Only its [patterns](https://pkg.go.dev/net/http#hdr-Patterns-ServeMux) work. A path that holds one of Fiber's router, such as `/users/:id` or `/files/*`, panics when it is registered; write `%3A` or `%2A` to match such a character itself. The method comes from `Get`, `Post` and the like, and `All` stands for a pattern without one. A host comes from [`Domain`](../api/app.md#domain), where a route takes no `:parameter`.
+- **Patterns**: Only its [patterns](https://pkg.go.dev/net/http#hdr-Patterns-ServeMux) work. A path that holds one of Fiber's router, such as `/users/:id` or `/files/*`, panics when it is registered; write `%3A` or `%2A` to match such a character itself. Inside a segment a route takes `:` and `+` as text, as in `/v1/jobs:run`, but `Use` does not, so that no guard on a path like `/v:version` is left without effect. The method comes from `Get`, `Post` and the like, and `All` stands for a pattern without one. A host comes from [`Domain`](../api/app.md#domain), where a route takes no `:parameter`.
 - **Precedence**: The most specific route answers a request, not the one registered first. If two routes match the same request and neither is more specific, or if a route is registered twice, the app panics when it starts.
 - **Paths**: `/Users` is not `/users`, and `/users/` is not `/users`. A pattern that ends in a slash matches every path below it, and a request without that slash is redirected to it. A path is still [normalized](#path-normalization) first.
 - **HEAD**: A `GET` route answers `HEAD` too, middleware included.
@@ -700,9 +700,11 @@ Middleware registered with `Use` runs as with Fiber's router: in the order of re
 
 :::caution
 Register a guard with `Use`. A guard registered as a route, such as `app.All("/admin/{path...}", auth)`, does not run for `/admin/users` when that path has a route of its own: ServeMux picks the more specific one alone.
+
+Do not compare `c.Path()` as text instead. ServeMux and `Use` take `/R&D` and `/R%26D` for one path, but `c.Path()` returns it as the client spelled it.
 :::
 
-ServeMux takes longer to find a route than Fiber's router does, and allocates memory for it.
+ServeMux takes longer to find a route than Fiber's router does, and allocates memory for a route with parameters.
 
 ## Handler types
 

@@ -14,7 +14,6 @@ func Test_Check(t *testing.T) {
 	for path, want := range map[string]string{ // text of the error, "" for none
 		"/":                  "",
 		"/users/{id}":        "",
-		"/v1/name:verb/a+b":  "",
 		"/%3Aid/%2A/%2B/%5C": "",
 		"/users/:id":         `":id" is a pattern of Fiber's own router`,
 		"/users/:id<int>?":   `":id<int>?" is a pattern of Fiber's own router`,
@@ -37,9 +36,14 @@ func Test_Check(t *testing.T) {
 			}
 		}
 	}
-	for _, path := range []string{"/users/{$}", "/files/{path...}"} {
+	for path, want := range map[string]string{ // what only a Use route refuses
+		"/users/{$}":       "covers every path below its own",
+		"/files/{path...}": "covers every path below its own",
+		"/api/v:version":   `"v:version" is a pattern of Fiber's own router`,
+		"/files+":          `"files+" is a pattern of Fiber's own router`,
+	} {
 		require.NoError(t, Check(path))
-		require.ErrorContains(t, CheckPrefix(path), "covers every path below its own")
+		require.ErrorContains(t, CheckPrefix(path), want)
 	}
 }
 

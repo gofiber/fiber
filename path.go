@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gofiber/fiber/v3/internal/muxpattern"
 	"github.com/gofiber/fiber/v3/internal/paramdelim"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -193,7 +194,8 @@ var (
 // routed as "/*", whereas RoutePatternMatch("*", "/*") is false.
 //
 // With UnescapePath set in the Config, path is taken as already decoded, as
-// c.Path() returns it, so pass the Config of the app it comes from.
+// c.Path() returns it, so pass the Config of the app it comes from. With
+// RouterServeMux in it, pattern is the path of a net/http pattern.
 func RoutePatternMatch(path, pattern string, cfg ...Config) bool {
 	// See logic in (*Route).match and (*App).register
 	var ctxParams [maxParams]string
@@ -226,6 +228,10 @@ func RoutePatternMatch(path, pattern string, cfg ...Config) bool {
 		} else {
 			path = utils.UnsafeString(normalizeRequestPath([]byte(path), false))
 		}
+	}
+	if config.Router == RouterServeMux {
+		end, ok := muxpattern.Parse(pattern).Match(path, config.UnescapePath, nil)
+		return ok && end == len(path)
 	}
 
 	detectionPath := path

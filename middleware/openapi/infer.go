@@ -74,7 +74,7 @@ func inferredTag(route *fiber.Route, policy *routePolicy) string {
 
 func isParamSegment(segment string) bool {
 	switch segment[0] {
-	case ':', '*', '+':
+	case ':', '*', '+', '{': // a "{" with http.ServeMux
 		return true
 	default:
 		return false
