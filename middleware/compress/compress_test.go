@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -469,6 +470,7 @@ func Test_Compress_NoContent_ContentLength(t *testing.T) {
 			app := compressTestApp(func(c fiber.Ctx) error {
 				c.Set(fiber.HeaderContentType, tc.contentType)
 				c.Set(fiber.HeaderContentLength, tc.length)
+				c.Set("Repr-Digest", "sha-256=:AAAA=:")
 				c.Set(fiber.HeaderETag, `"abc"`)
 				c.Status(tc.status)
 				return nil
@@ -476,6 +478,7 @@ func Test_Compress_NoContent_ContentLength(t *testing.T) {
 			resp := apptest.Do(t, app, apptest.Req(tc.method, "/", apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, tc.encoding)), testConfig)
 			require.Equal(t, tc.status, resp.StatusCode)
 			require.Equal(t, tc.wantLength, resp.Header.Get(fiber.HeaderContentLength))
+			require.Equal(t, tc.wantLength != "", resp.Header.Get("Repr-Digest") != "", "the digest stays with the length")
 			require.Equal(t, tc.wantETag, resp.Header.Get(fiber.HeaderETag))
 		})
 	}
@@ -524,6 +527,59 @@ func Test_Compress_Digest_Trailer(t *testing.T) {
 			require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
 			require.NotEmpty(t, apptest.Body(t, resp))
 			require.Empty(t, resp.Trailer.Get("Repr-Digest"))
+		})
+	}
+}
+
+// A date in If-Range names the compressed file as well as the stored one, so it is no strong validator and the Range is
+// ignored (RFC 9110 Sections 8.8.1 and 13.1.5). An entity tag tells them apart, as the compressed file has a weak one.
+func Test_Compress_IfRange(t *testing.T) {
+	t.Parallel()
+	modified := time.Now().Add(-time.Hour)
+	date := modified.UTC().Format(http.TimeFormat)
+	files := fstest.MapFS{"f.txt": {Data: filedata, ModTime: modified}}
+	for _, tc := range []struct {
+		name, ifRange, encoding, wantEncoding string
+		cfg                                   Config
+		wantStatus                            int
+		disableNormalizing                    bool
+	}{
+		{name: "date", ifRange: date, encoding: "gzip", wantEncoding: "gzip", wantStatus: fiber.StatusOK},
+		{name: "date, names not normalized", ifRange: date, encoding: "gzip", wantEncoding: "gzip", wantStatus: fiber.StatusOK, disableNormalizing: true},
+		{name: "date, no coding accepted", ifRange: date, wantStatus: fiber.StatusOK},
+		{name: "date, disabled", ifRange: date, encoding: "gzip", cfg: Config{Level: LevelDisabled}, wantStatus: fiber.StatusPartialContent},
+		{name: "date, skipped by Next", ifRange: date, encoding: "gzip", cfg: Config{Next: func(fiber.Ctx) bool { return true }}, wantStatus: fiber.StatusPartialContent},
+		{name: "entity tag", ifRange: `"v1"`, encoding: "gzip", wantStatus: fiber.StatusPartialContent},
+		{name: "no If-Range", encoding: "gzip", wantStatus: fiber.StatusPartialContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			names := [2]string{fiber.HeaderRange, fiber.HeaderIfRange}
+			if tc.disableNormalizing {
+				names = [2]string{"range", "if-range"}
+			}
+			var before, after string
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: tc.disableNormalizing})
+			app.Use(func(c fiber.Ctx) error {
+				before = c.Get(names[0])
+				err := c.Next()
+				after = c.Get(names[0])
+				return err
+			}, New(tc.cfg), func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderETag, `"v1"`)
+				c.Request().Header.Add("X-Behind", "bytes=9-9") // may not end up in the value read in front
+				return c.Next()
+			}, static.New("", static.Config{FS: files, ByteRange: true}))
+
+			req := apptest.Req(fiber.MethodGet, "/f.txt", apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, tc.encoding))
+			req.Header[names[0]] = []string{"bytes=5-"}
+			if tc.ifRange != "" {
+				req.Header[names[1]] = []string{tc.ifRange}
+			}
+			resp := apptest.Do(t, app, req, testConfig)
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			require.Equal(t, tc.wantEncoding, resp.Header.Get(fiber.HeaderContentEncoding))
+			require.Equal(t, [2]string{"bytes=5-", "bytes=5-"}, [2]string{before, after})
 		})
 	}
 }

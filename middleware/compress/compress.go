@@ -1,6 +1,7 @@
 package compress
 
 import (
+	"bytes"
 	"math"
 	"math/bits"
 	"slices"
@@ -120,13 +121,7 @@ func New(config ...Config) fiber.Handler {
 		}
 	}
 
-	// Return new handler
-	return func(c fiber.Ctx) error {
-		// Don't execute middleware if Next returns true
-		if cfg.Next != nil && cfg.Next(c) {
-			return c.Next()
-		}
-
+	handler := func(c fiber.Ctx) error {
 		// The file server reads no file for a HEAD, which would leave nothing here to give the coding of the GET,
 		// so it is asked for the file it sends that GET. Only where the request allows the coding: the file is
 		// opened for it, and read by middleware behind this one that reads the stream of a GET.
@@ -187,6 +182,53 @@ func New(config ...Config) fiber.Handler {
 
 		return nil
 	}
+
+	// Return new handler
+	return func(c fiber.Ctx) error {
+		// Don't execute middleware if Next returns true
+		if cfg.Next != nil && cfg.Next(c) {
+			return c.Next()
+		}
+		if hasDatedRange(c) {
+			return withoutRange(c, handler)
+		}
+		return handler(c)
+	}
+}
+
+// hasDatedRange reports whether the request asks for a range on the condition of a date.
+func hasDatedRange(c fiber.Ctx) bool {
+	header, canonical := &c.Request().Header, headerlookup.Canonical(c)
+	if len(fieldname.First(header, fiber.HeaderRange, canonical)) == 0 {
+		return false
+	}
+	ifRange := fieldname.First(header, fiber.HeaderIfRange, canonical)
+	// An entity tag has a quote in its first three characters (RFC 9110 Section 13.1.5).
+	return len(ifRange) > 0 && bytes.IndexByte(ifRange[:min(len(ifRange), 3)], '"') < 0
+}
+
+// withoutRange runs handler with the Range field kept from it and what is behind it, and puts the field back. A file has
+// one date for its encoded and its unencoded form, which makes that date a weak validator (RFC 9110 Section 8.8.1): a
+// client that holds a part of the encoded file would be sent the rest of the unencoded one. Its If-Range is false then,
+// and the Range is ignored (Section 13.1.5).
+func withoutRange(c fiber.Ctx, handler fiber.Handler) error {
+	header := &c.Request().Header
+	saved := appendLines(nil, header, fiber.HeaderRange)
+	// Or a line that is added behind would be written into the value that a handler in front has read.
+	fieldname.Detach(header)
+	fieldname.Del(header, fiber.HeaderRange, headerlookup.Canonical(c))
+	before := answer.Before(c.RequestCtx())
+	defer func() {
+		// A handler that was given up on may still read the request.
+		if before.After(c.IsAbandoned()).MaybeUnfinished() {
+			return
+		}
+		fieldname.Del(header, fiber.HeaderRange, headerlookup.Canonical(c))
+		for _, line := range saved {
+			header.AddBytesV(line.name, line.value)
+		}
+	}()
+	return handler(c)
 }
 
 // wouldEncode reports whether a 304 stands for a 200 the middleware encodes, as far as the request and the fields
@@ -324,16 +366,16 @@ type headerLine struct {
 	value []byte
 }
 
-// appendAcceptEncoding appends copies of the Accept-Encoding lines of h, in every spelling the compressor reads.
-func appendAcceptEncoding(dst []headerLine, h *fasthttp.RequestHeader) []headerLine {
+// appendLines appends copies of the lines of h under name, which is canonical, in every spelling h holds.
+func appendLines(dst []headerLine, h *fasthttp.RequestHeader, name string) []headerLine {
 	if !h.NormalizingDisabled() {
-		for _, line := range h.PeekAll(fiber.HeaderAcceptEncoding) {
-			dst = append(dst, headerLine{name: fiber.HeaderAcceptEncoding, value: utils.CopyBytes(line)})
+		for _, line := range h.PeekAll(name) {
+			dst = append(dst, headerLine{name: name, value: utils.CopyBytes(line)})
 		}
 		return dst
 	}
 	for k, v := range h.All() {
-		if utils.EqualFold(utils.UnsafeString(k), fiber.HeaderAcceptEncoding) {
+		if utils.EqualFold(utils.UnsafeString(k), name) {
 			dst = append(dst, headerLine{name: string(k), value: utils.CopyBytes(v)})
 		}
 	}
@@ -353,7 +395,7 @@ func compressWith(c fiber.Ctx, before answer.Pending, compressor fasthttp.Reques
 	// the method and the URL to log its panic.
 	header := &c.Request().Header
 	var buf [4]headerLine
-	saved := appendAcceptEncoding(buf[:0], header)
+	saved := appendLines(buf[:0], header, fiber.HeaderAcceptEncoding)
 	for _, line := range saved {
 		header.Set(line.name, encoding)
 	}
