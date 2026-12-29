@@ -92,6 +92,9 @@ func DefaultErrorHandler(c fiber.Ctx, err error) error {
     // Set Content-Type: text/plain; charset=utf-8
     c.Set(fiber.HeaderContentType, fiber.MIMETextPlainCharsetUTF8)
 
+    // The message is not encoded, whatever the failed handler set
+    c.Response().Header.Del(fiber.HeaderContentEncoding)
+
     // Return status code with error message
     return c.Status(code).SendString(message)
 }

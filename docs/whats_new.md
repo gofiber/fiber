@@ -267,6 +267,10 @@ Requests that the server refuses before routing, because of how they are framed 
 - **Responses during a shutdown**: a response written once `Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext` or a `GracefulContext` has begun a shutdown carries `Connection: close`, as a sender that is about to close a connection should send ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)). Before, a server that had begun to stop closed the connection after such a response without saying so, and a client that already had its next request on the way lost it. Until the server begins to stop, connection upgrades and responses to uploads that may not have been read to the end [leave the field out](./api/fiber.md#server-shutdown). A handler registered with `c.Hijack` is not called for such a response once the server has begun to stop.
 - **`ShutdownSignal`**: `app.ShutdownSignal()` returns a channel that is closed while a shutdown of the app runs, from the end of its `OnPreShutdown` hooks and any `ShutdownDelay` until the server has shut down, so a handler that blocks can return in time for the shutdown, which waits for every connection.
 
+### Default error handler
+
+`DefaultErrorHandler` removes the `Content-Encoding` a handler set before it failed. The error message is sent as plain text without a content coding, so a client told that it was `gzip` could not read it ([RFC 9110, Section 8.4](https://www.rfc-editor.org/rfc/rfc9110#section-8.4)).
+
 ## 🎣 Hooks
 
 Changes to the Fiber hooks include:

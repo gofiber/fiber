@@ -642,6 +642,20 @@ func Test_DefaultErrorHandler(t *testing.T) {
 	}
 }
 
+// The body DefaultErrorHandler writes is not encoded, so a Content-Encoding the failed handler set must not describe it
+// (RFC 9110 Section 8.4).
+func Test_DefaultErrorHandler_DropsContentEncoding(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.Set(HeaderContentEncoding, "gzip")
+		return errors.New("boom")
+	})
+
+	resp := apptest.ExpectBody(t, app, "/", StatusInternalServerError, "boom")
+	require.Empty(t, resp.Header.Values(HeaderContentEncoding))
+}
+
 func Test_App_serverErrorHandler(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
