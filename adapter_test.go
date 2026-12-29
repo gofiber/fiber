@@ -911,15 +911,18 @@ func Test_Adapter_RestoresAnOriginFormTargetAsAPath(t *testing.T) {
 func Test_Adapter_FastHTTP_KeepsTargetsThatAreNoPath(t *testing.T) {
 	t.Parallel()
 	app := New()
-	app.Use(fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString(string(ctx.RequestURI())) }))
+	app.Use(fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(StatusTeapot) // a 2xx to CONNECT has no content
+		ctx.SetBodyString(string(ctx.RequestURI()))
+	}))
 
 	for _, tc := range []struct {
 		name, raw, body string
 		status          int
 	}{
-		{"asterisk-form", "OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n", "*", StatusOK},
-		{"authority-form", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", "example.com:443", StatusOK},
-		{"authority-form with an IPv6 literal", "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n", "[::1]:443", StatusOK},
+		{"asterisk-form", "OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n", "*", StatusTeapot},
+		{"authority-form", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", "example.com:443", StatusTeapot},
+		{"authority-form with an IPv6 literal", "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n", "[::1]:443", StatusTeapot},
 		{"no authority, a byte of UTF-8", "CONNECT \u00fcber HTTP/1.1\r\nHost: example.com\r\n\r\n", "", StatusNotFound},
 		{"no authority, brackets", "CONNECT a[1] HTTP/1.1\r\nHost: example.com\r\n\r\n", "", StatusNotFound},
 		{"authority-form with an empty segment", "CONNECT //admin/data.txt HTTP/1.1\r\nHost: example.com\r\n\r\n", "", StatusNotFound},
@@ -929,7 +932,7 @@ func Test_Adapter_FastHTTP_KeepsTargetsThatAreNoPath(t *testing.T) {
 			t.Parallel()
 			status, body := serveRaw(t, app, tc.raw)
 			require.Equal(t, tc.status, status)
-			if tc.status == StatusOK {
+			if tc.status == StatusTeapot {
 				require.Equal(t, tc.body, body)
 			}
 		})
@@ -944,6 +947,7 @@ func Test_HTTPHandler_Direct_TargetsThatAreNoPath(t *testing.T) {
 	t.Parallel()
 	app := New()
 	app.Use(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(StatusTeapot) // a 2xx to CONNECT has no content
 		_, err := io.WriteString(w, r.RequestURI+"|"+r.Host)
 		assert.NoError(t, err)
 	})
@@ -952,9 +956,9 @@ func Test_HTTPHandler_Direct_TargetsThatAreNoPath(t *testing.T) {
 		name, raw, body string
 		status          int
 	}{
-		{"asterisk-form", "OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n", "/*|example.com", StatusOK},
-		{"authority-form", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", "/example.com:443|example.com:443", StatusOK},
-		{"authority-form with an IPv6 literal", "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n", "/%5B::1%5D:443|[::1]:443", StatusOK},
+		{"asterisk-form", "OPTIONS * HTTP/1.1\r\nHost: example.com\r\n\r\n", "/*|example.com", StatusTeapot},
+		{"authority-form", "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", "/example.com:443|example.com:443", StatusTeapot},
+		{"authority-form with an IPv6 literal", "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n", "/%5B::1%5D:443|[::1]:443", StatusTeapot},
 		{"no authority, a byte of UTF-8", "CONNECT \u00fcber HTTP/1.1\r\nHost: example.com\r\n\r\n", "", StatusNotFound},
 		{"no authority, brackets", "CONNECT a[1] HTTP/1.1\r\nHost: example.com\r\n\r\n", "", StatusNotFound},
 		{"authority-form with a path", "CONNECT [::1]:443/x HTTP/1.1\r\nHost: [::1]:443\r\n\r\n", "", StatusNotFound},
@@ -964,7 +968,7 @@ func Test_HTTPHandler_Direct_TargetsThatAreNoPath(t *testing.T) {
 			t.Parallel()
 			status, body := serveRaw(t, app, tc.raw)
 			require.Equal(t, tc.status, status)
-			if tc.status == StatusOK {
+			if tc.status == StatusTeapot {
 				require.Equal(t, tc.body, body)
 			}
 		})

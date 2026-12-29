@@ -1316,7 +1316,7 @@ func Test_Proxy_UpstreamTunnelAnswerRefused(t *testing.T) {
 	addr := upstream.Listener.Addr().String()
 	const authority, refused = "example.com:443", fiber.StatusBadGateway
 	// the method, the target and the status the upstream is to answer with
-	const request = "%s %s HTTP/1.1\r\nHost: example.com\r\nX-Status: %d\r\nContent-Length: 0\r\n\r\n"
+	const request = "%s %s HTTP/1.1\r\nHost: example.com:443\r\nX-Status: %d\r\nContent-Length: 0\r\n\r\n"
 
 	// A 303 sends the next hop as a GET, whose 200 would still answer the CONNECT that arrived.
 	t.Run("redirected", func(t *testing.T) {

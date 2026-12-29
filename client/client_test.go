@@ -1552,6 +1552,8 @@ func Test_Client_SetProxyURL(t *testing.T) {
 		proxy.Use("*", func(c fiber.Ctx) error {
 			// The tunnel ends here; a 2xx answer to CONNECT has no content, whatever follows it is tunnel data.
 			if c.Method() == fiber.MethodConnect {
+				tunneled := &fasthttp.Server{Handler: proxy.Handler()}
+				c.RequestCtx().Hijack(func(conn net.Conn) { _ = tunneled.ServeConn(conn) }) //nolint:errcheck // the client's to report
 				return nil
 			}
 
