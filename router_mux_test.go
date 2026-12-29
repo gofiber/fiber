@@ -68,6 +68,7 @@ func Test_ServeMux_AnswersAsNetHTTP(t *testing.T) {
 		"//users/7", "/users//7?q=1", "/files", "/files/", "/files/a/b%2Fc", "/images", "/images?q=1", "/images/a/b",
 		"/any/1", "/any/special", "/orgs/acme/repos/7", "/caf%C3%A9/7", "/caf%c3%a9/7", "/a%2Fb", "/a%2fb", "/a/b",
 		"/v1/name:verb", "/v1/name%3Averb", "/only/delete", "/nope", "//nope", "/x/a/b", "/x/a/c", "/x/c/b", "/x/c/c", "/tree", "/tree/", "/tree/a",
+		"/%2F", "/users/%2F", "/users/%2f", "/images/%2F", "/orgs/%2F/repos/7", // ServeMux reads "/users/%2F" as "/users/"
 	} {
 		for _, method := range []string{MethodGet, MethodHead, MethodPost, MethodPut, MethodDelete, MethodOptions, MethodConnect} {
 			want := httptest.NewRecorder()
@@ -174,8 +175,16 @@ func Test_ServeMux_GuardsEverySpelling(t *testing.T) {
 		}
 	}
 
-	// Next to a sign that a path cannot hold as it is, net/url reads an escaped slash as a separator, which Use does not.
+	// ServeMux takes a segment that is just an escaped slash for no {x}, but picks the route behind the guard all the same.
 	app := New(Config{Router: RouterServeMux})
+	app.Use("/a/{x}", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+	app.Get("/a/{rest...}", func(c Ctx) error { return c.SendString("secret") })
+	for _, target := range []string{"/a/b/secret", "/a/%2F/secret", "/a/%2f"} {
+		apptest.Expect(t, app, target, StatusUnauthorized)
+	}
+
+	// Next to a sign that a path cannot hold as it is, net/url reads an escaped slash as a separator, which Use does not.
+	app = New(Config{Router: RouterServeMux})
 	app.Use("/a/b", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
 	app.Get("/a/b/{id}", func(c Ctx) error { return c.SendString("secret") })
 	app.Get("/a%2Fb/{id}", func(c Ctx) error { return c.SendString(c.Params("id")) })

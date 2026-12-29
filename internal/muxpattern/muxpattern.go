@@ -23,9 +23,10 @@ const (
 
 // segment is one segment of a pattern.
 type segment struct {
-	text string // the literal text, decoded as ServeMux decodes it
-	name string // of a wildcard
-	kind kind
+	text   string // the literal text, decoded as ServeMux decodes it, and a slash for {$}, which it does not tell from %2F
+	name   string // of a wildcard
+	kind   kind
+	isWide bool // a {name} that takes an escaped slash
 }
 
 // Pattern is the path of a ServeMux pattern.
@@ -89,7 +90,7 @@ func Parse(path string) Pattern {
 			}
 			p = append(p, segment{text: text})
 		case name == "$":
-			p = append(p, segment{kind: end})
+			p = append(p, segment{text: "/", kind: end})
 		case isRest:
 			p = append(p, segment{name: stem, kind: rest})
 		default:
@@ -99,9 +100,15 @@ func Parse(path string) Pattern {
 	return p
 }
 
-// ParsePrefix reads the path of a Use route, which passed CheckPrefix. A slash at its end changes nothing.
+// ParsePrefix reads the path of a Use route, which passed CheckPrefix. A slash at its end changes nothing. A {name} in it
+// takes an escaped slash as well. ServeMux takes "/a/%2F/b" for no "/a/{x}/", but can pick "/a/{rest...}" for it, and a
+// guard on "/a/{x}" must not miss that.
 func ParsePrefix(path string) Pattern {
-	return Parse(strings.TrimRight(path, "/"))
+	p := Parse(strings.TrimRight(path, "/"))
+	for i := range p {
+		p[i].isWide = p[i].kind == param
+	}
+	return p
 }
 
 // Prefix returns p without what stands for the rest of a path at its end: a {name...}, a {$} or a slash.
@@ -139,13 +146,10 @@ func (p Pattern) Match(path string, unescaped bool, values []string) (int, bool)
 			return 0, false
 		}
 		text := path[at+1:]
-		if seg.kind == end {
-			return len(path), text == ""
-		}
 		if i := strings.IndexByte(text, '/'); i >= 0 && seg.kind != rest {
 			text = text[:i]
 		}
-		if seg.kind == param && text == "" || seg.kind == literal && !seg.is(text, unescaped) {
+		if seg.kind != rest && !seg.is(text, unescaped) {
 			return 0, false
 		}
 		if seg.name != "" && values != nil {
@@ -157,8 +161,17 @@ func (p Pattern) Match(path string, unescaped bool, values []string) (int, bool)
 	return at, true
 }
 
-// is reports whether text, a segment of a path, is the literal text of seg.
-func (seg segment) is(text string, unescaped bool) bool { return decoded(text, unescaped) == seg.text }
+// is reports whether text, a segment of a path, is one that seg, a literal, a {name} or a {$}, stands for. ServeMux reads
+// one that is just an escaped slash as the slash at the end of a path, behind which text is empty.
+func (seg segment) is(text string, unescaped bool) bool {
+	if text == "" {
+		return seg.text == "/"
+	}
+	if seg.kind == param {
+		return seg.isWide || decoded(text, unescaped) != "/"
+	}
+	return decoded(text, unescaped) == seg.text
+}
 
 // decoded returns text, a segment of a path, as ServeMux compares it.
 func decoded(text string, unescaped bool) string { //nolint:revive // flag-parameter: mirrors UnescapePath
@@ -172,10 +185,9 @@ func decoded(text string, unescaped bool) string { //nolint:revive // flag-param
 
 // Tree finds the patterns that match a path among many, also among those that a ServeMux would not take side by side.
 type Tree struct {
-	texts map[string]*Tree // what follows a literal segment
+	texts map[string]*Tree // what follows a literal segment, or a {$}
 	param *Tree            // what follows a {name}
 	here  []string         // the methods of the patterns that end here
-	slash []string         // of those that go on with {$}
 	below []string         // of those that go on with {name...} or a slash
 }
 
@@ -186,9 +198,6 @@ func (t *Tree) Add(p Pattern, method string) {
 		switch seg.kind {
 		case rest:
 			t.below = append(t.below, method)
-			return
-		case end:
-			t.slash = append(t.slash, method)
 			return
 		case param:
 			if t.param == nil {
@@ -216,17 +225,24 @@ func (t *Tree) Find(found []string, path string, unescaped bool) []string { //no
 		return found
 	}
 	found = append(found, t.below...)
-	switch path {
-	case "":
-		return append(append(found, t.here...), t.slash...)
-	case "/":
-		return append(found, t.slash...)
+	if path == "" {
+		found = append(found, t.here...)
+	}
+	if path == "" || path == "/" {
+		if end := t.texts["/"]; end != nil {
+			found = append(found, end.here...)
+		}
+		return found
 	}
 	text, path := path[1:], ""
 	if i := strings.IndexByte(text, '/'); i >= 0 {
 		text, path = text[:i], text[i:]
 	}
-	found = t.texts[decoded(text, unescaped)].Find(found, path, unescaped)
+	text = decoded(text, unescaped)
+	found = t.texts[text].Find(found, path, unescaped)
+	if text == "/" { // no {name}, see segment.is
+		return found
+	}
 	return t.param.Find(found, path, unescaped)
 }
 

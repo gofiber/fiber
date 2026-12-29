@@ -68,6 +68,9 @@ func Test_ParsePrefix_CoversAsServeMux(t *testing.T) {
 			require.Equal(t, found != "", ok, "prefix %s, path %s", prefix, path)
 		}
 	}
+	// It covers more in one case: ServeMux takes an escaped slash for no {org}, but may still pick a "/orgs/{rest...}".
+	_, ok := ParsePrefix("/orgs/{org}").Match("/orgs/%2F/x", false, nil)
+	require.True(t, ok)
 }
 
 // Test_Tree_FindsAsServeMux puts patterns into one Tree that a ServeMux takes only for different methods, and expects it to
@@ -76,6 +79,7 @@ func Test_Tree_FindsAsServeMux(t *testing.T) {
 	t.Parallel()
 	patterns := []string{
 		"/{$}", "/a", "/a/", "/a/{$}", "/a/{x}", "/{x}/b", "/a/b", "/{x}/{y}/c", "/{x}/b/{rest...}", "/{x}", "/caf%C3%A9/{x}", "/a%2Fb",
+		"/a/%2F", "/a/%2F/b", "/a/%2F/",
 	}
 	var tree Tree
 	for _, pattern := range patterns {
@@ -84,6 +88,7 @@ func Test_Tree_FindsAsServeMux(t *testing.T) {
 	for _, path := range []string{
 		"/", "/a", "/a/", "/a/b", "/a/b/", "/a/b/c", "/a/z/", "/z", "/z/", "/z/b", "/z/b/c", "/z/b/c/d", "/z/y/c", "/z/y/c/",
 		"/caf%c3%a9/1", "/caf%C3%A9", "/a%2Fb", "/a%2fb/", "/z/y/x",
+		"/%2F", "/a/%2F", "/a/%2f/", "/a/%2F/b", "/a/%2F/z", "/z/%2F", "/z/%2F/c", // an escaped slash alone is one at the end
 	} {
 		var want []string
 		for _, pattern := range patterns {
@@ -119,6 +124,11 @@ func Test_Pattern_Match(t *testing.T) {
 		{pattern: "/images/", path: "/images/a/b", end: 11, ok: true},
 		{pattern: "/images/{$}", path: "/images/", end: 8, ok: true},
 		{pattern: "/images/{$}", path: "/images/a"},
+		{pattern: "/images/{$}", path: "/images/%2F", end: 11, ok: true},
+		{pattern: "/images/%2F", path: "/images/", end: 8, ok: true},
+		{pattern: "/images/%2F", path: "/images/%2f", end: 11, ok: true},
+		{pattern: "/users/{id}", path: "/users/%2F", values: []string{""}},
+		{pattern: "/users/{id}", path: "/users/%2F", values: []string{"%2F"}, end: 10, ok: true, unescaped: true},
 		{pattern: "/caf%C3%A9", path: "/café", end: 6, ok: true, unescaped: true},
 		{pattern: "/a%2541", path: "/a%41", end: 5, ok: true, unescaped: true},
 	} {
