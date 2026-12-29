@@ -795,7 +795,7 @@ Improvements:
 
 The `TypeConstraint` type, `Constraint.ID`, and `Constraint.RegexCompiler` fields are retained but deprecated.
 
-A custom constraint named `regex` gets its pattern as written, like the built-in one. Before, the pattern was split at unescaped commas and lost its backslashes. Write `{1,3}` instead of `{1\,3}`, use an unnamed group instead of `(?P<name\>...)`, and put flags into the pattern, as in `(?i)`, instead of passing them after a comma.
+A custom constraint named `regex` gets its pattern as written, like the built-in one. Before, the pattern was split at unescaped commas and lost its backslashes. Write `{1,3}` instead of `{1\,3}`, use an unnamed group instead of `(?P<name\>...)`, and put flags into the pattern, as in `(?i)`, instead of passing them after a comma: `Execute` no longer gets them as a second argument. As with the built-in constraint, a `;` in the pattern has to be written as `\;`, because an unescaped one separates constraints.
 
 ## 🧠 Context
 
