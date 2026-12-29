@@ -1,4 +1,4 @@
-// Package bufpool pools the buffers that log lines and rendered pages are built in.
+// Package bufpool pools the buffers that log lines and response bodies are built in.
 package bufpool
 
 import (
@@ -11,7 +11,7 @@ import (
 var (
 	// Logs holds the buffers for log lines.
 	Logs = Pool{maxCap: 64 << 10}
-	// Pages holds the buffers for rendered pages.
+	// Pages holds the buffers for rendered pages and other response bodies.
 	Pages = Pool{maxCap: 1 << 20}
 )
 

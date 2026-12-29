@@ -1010,14 +1010,19 @@ func (r *DefaultRes) JSONP(data any, callback ...string) error {
 		}
 	}
 
-	r.setCanonical(HeaderXContentTypeOptions, "nosniff")
-	response := &r.c.fasthttp.Response
-	response.Header.SetContentType(MIMETextJavaScriptCharsetUTF8)
 	// Build JSONP response: callback(data);
-	response.SetBodyString(cb)
-	response.AppendBodyString("(")
-	response.AppendBody(raw)
-	response.AppendBodyString(");")
+	// Not in place: raw may be the current body, if a custom encoder returned what it was given
+	buf := bufpool.Pages.Get()
+	buf.WriteString(cb)
+	buf.WriteByte('(')
+	buf.Write(raw)
+	buf.WriteString(");")
+
+	r.setCanonical(HeaderXContentTypeOptions, "nosniff")
+	r.c.fasthttp.Response.Header.SetContentType(MIMETextJavaScriptCharsetUTF8)
+	// Use SetBody (not SetBodyRaw) to copy the bytes before returning buffer to pool
+	r.c.fasthttp.Response.SetBody(buf.Bytes())
+	bufpool.Pages.Put(buf)
 	return nil
 }
 

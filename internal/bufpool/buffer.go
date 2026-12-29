@@ -2,7 +2,6 @@ package bufpool
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"slices"
 )
@@ -56,7 +55,7 @@ func (b *Buffer) ReadFrom(r io.Reader) (int64, error) {
 		n, err := r.Read(b.B[len(b.B):cap(b.B)])
 		b.B = b.B[:len(b.B)+n]
 		if err != nil {
-			if errors.Is(err, io.EOF) {
+			if err == io.EOF { // an error that only wraps io.EOF is not the end of the input
 				err = nil
 			}
 			return int64(len(b.B) - start), err

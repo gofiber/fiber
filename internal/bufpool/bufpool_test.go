@@ -3,6 +3,7 @@ package bufpool
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -93,6 +94,7 @@ func Test_Buffer(t *testing.T) {
 func Test_Buffer_ReadFrom(t *testing.T) {
 	t.Parallel()
 	errBroken := errors.New("broken")
+	errTruncated := fmt.Errorf("truncated: %w", io.EOF)
 	long := strings.Repeat("0123456789", 1000)
 	for _, tc := range []struct {
 		reader io.Reader
@@ -105,6 +107,7 @@ func Test_Buffer_ReadFrom(t *testing.T) {
 		{name: "one byte at a time", reader: iotest.OneByteReader(strings.NewReader(long)), want: long},
 		{name: "last bytes come with EOF", reader: iotest.DataErrReader(strings.NewReader(long)), want: long},
 		{name: "error after data", reader: io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(errBroken)), want: "abc", err: errBroken},
+		{name: "error that wraps EOF", reader: io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(errTruncated)), want: "abc", err: errTruncated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

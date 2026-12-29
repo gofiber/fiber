@@ -14,6 +14,7 @@ import (
 	"crypto/tls"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -8563,6 +8564,20 @@ func Test_Ctx_JSONP_SanitizesCallback(t *testing.T) {
 			require.Equal(t, "nosniff", string(c.Response().Header.Peek(HeaderXContentTypeOptions)))
 		})
 	}
+}
+
+// A custom encoder may return memory it was given, which can be the body that the response already has.
+func Test_Ctx_JSONP_EncoderReturnsBody(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New(Config{JSONEncoder: func(v any) ([]byte, error) {
+		raw, ok := v.(json.RawMessage)
+		require.True(t, ok)
+		return raw, nil
+	}}))
+	c.Response().SetBodyString("123")
+
+	require.NoError(t, c.JSONP(json.RawMessage(c.Response().Body()), "cb"))
+	require.Equal(t, "cb(123);", string(c.Response().Body()))
 }
 
 func Benchmark_Ctx_JSONP(b *testing.B) {
