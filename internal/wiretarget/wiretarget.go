@@ -508,7 +508,8 @@ func routedFor[App any](c Ctx[App], path, line string) string {
 // a routed path that is not in the one spelling SingleSpelling accepts is not
 // handed on either: the router keeps "/R&D" and "/R%26D", "/user@corp" and
 // "/user%40corp", "/caf%C3%A9" and a raw "/café" apart, but the handler decodes
-// each pair into one name. A target that holds no path (NoPath) has no spelling
+// each pair into one name. With http.ServeMux as the router each pair is one
+// path to the router and to a Use prefix as well. A target that holds no path (NoPath) has no spelling
 // to refuse: "CONNECT [::1]:443" is routed as "/[::1]:443", whose raw brackets
 // a path may not carry. A routed path holding a "%" that begins no escape
 // (HasStrayPercent) is refused as net/http's own server refuses it, with a 400
@@ -545,7 +546,8 @@ func serveWith[App any](c Ctx[App], handler fasthttp.RequestHandler, putBack fun
 	// line, since it is compared below and copied where it has to outlive the request line.
 	req := c.Request()
 	path, line := c.Path(), utils.UnsafeString(req.Header.RequestURI())
-	unescape := appconfig.Of(c.App()).UnescapePath
+	config := appconfig.Of(c.App())
+	unescape := config.UnescapePath
 	if !unescape && lineIsTarget(req, path, line) {
 		// As most are, the line is the routed target and passes the checks below, which it is told without them.
 		handler(c.RequestCtx())
@@ -557,7 +559,7 @@ func serveWith[App any](c Ctx[App], handler fasthttp.RequestHandler, putBack fun
 		return BadRequest
 	}
 	target := routedFor(c, path, line)
-	if !SegmentsAsRouted(target, AllowParameters) || (!unescape && !SingleSpelling(path) && !NoPath(line, req.Header.IsConnect())) {
+	if !SegmentsAsRouted(target, AllowParameters) || (!unescape && !config.ServeMux && !SingleSpelling(path) && !NoPath(line, req.Header.IsConnect())) {
 		return NotFound
 	}
 	// Under UnescapePath the target spells a ";" as "%3B", a name to SegmentsAsRouted, which the handler decodes again.

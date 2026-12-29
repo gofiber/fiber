@@ -145,6 +145,8 @@ type App struct {
 	// method, rebuilt with the tree (see routeTree in router.go). Held by
 	// pointer so a rebuild publishes each method's tree in one store.
 	treeIndex []*routeTree
+	// mux routes in place of the tree with RouterServeMux, nil otherwise; rebuilt when the tree would be
+	mux *muxRouter
 	// routeNames is the first route of each name in the stack the tree was built
 	// from, which is the one GetRoute answers with, or nil since the stack or a
 	// name changed: GetRoute then reads the stack. See indexRouteNames.
@@ -698,6 +700,11 @@ type Config struct { // betteralign:ignore - see above
 	//
 	// Optional. Default: regexp.MustCompile
 	RegexHandler any `json:"-"`
+
+	// Router selects the router.
+	//
+	// Default: RouterFiber
+	Router RouterEngine `json:"router"`
 }
 
 // Default TrustProxyConfig
@@ -968,6 +975,14 @@ func New(config ...Config) *App {
 		app.config.XMLDecoder = xml.Unmarshal
 	}
 	app.config.RegexHandler = validateRegexHandler(app.config.RegexHandler)
+	switch app.config.Router {
+	case RouterFiber:
+	case RouterServeMux:
+		// ServeMux compares a path as it is and answers HEAD with the GET route, whatever these say.
+		app.config.CaseSensitive, app.config.StrictRouting, app.config.DisableHeadAutoRegister = true, true, true
+	default:
+		panic(fmt.Sprintf("fiber: unknown Config.Router %d", app.config.Router))
+	}
 
 	app.sharedState = newSharedState(&app.config)
 	if len(app.config.RequestMethods) == 0 {

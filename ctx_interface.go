@@ -46,6 +46,7 @@ type CustomCtx interface {
 	getMatched() bool
 	getSkipNonUseRoutes() bool
 	getFirstMatchIndex() int
+	getMuxState() *muxState
 	setIndexHandler(handler int)
 	setIndexRoute(route int)
 	setMatched(matched bool)

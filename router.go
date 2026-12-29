@@ -804,6 +804,9 @@ func (r *Route) matchParams(detectionPath, path string, params *[maxParams]strin
 }
 
 func (app *App) next(c *DefaultCtx) (bool, error) {
+	if app.mux != nil {
+		return app.nextMux(c)
+	}
 	methodInt := c.methodInt
 	treeHash := int(c.treePathHash)
 	detectionPath := utils.UnsafeString(c.detectionPath)
@@ -918,6 +921,9 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 }
 
 func (app *App) nextCustom(c CustomCtx) (bool, error) {
+	if app.mux != nil {
+		return app.nextMux(c)
+	}
 	methodInt := c.getMethodInt()
 	treeHash := c.getTreePathHash()
 	// Get the route bucket for this method and tree path
@@ -1343,6 +1349,12 @@ func (t *trailerDropReader) Read(p []byte) (int, error) {
 // addPrefixToRoute moves route under prefix; prefixConstraints are those of the prefix's parameters, as its app parsed them.
 func (app *App) addPrefixToRoute(prefix string, route *Route, regexHandler any, prefixConstraints [][]*Constraint, customConstraints ...CustomConstraint) {
 	prefixedPath, prettyPath, cleanPath := normalizeRoutePattern(getGroupPath(prefix, route.Path), &app.config, route.use)
+	if app.config.Router == RouterServeMux {
+		checkMuxPath(prefixedPath, route.use)
+		route.Path, route.path, route.routeParser = prefixedPath, cleanPath, parseMuxPath(prefixedPath)
+		route.Params = route.routeParser.params
+		return
+	}
 	resolved := slices.Concat(prefixConstraints, route.routeParser.paramConstraints())
 
 	route.Path = prefixedPath
@@ -1639,15 +1651,24 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 
 	// Precompute path normalization ONCE
 	use := slices.Contains(methods, methodUse)
+	isMux := app.config.Router == RouterServeMux
+	if isMux && pathRaw != "" {
+		checkMuxPath(pathRaw, use)
+	}
 	pathRaw, pathPretty, pathClean := normalizeRoutePattern(pathRaw, &app.config, use)
 
 	app.mutex.Lock()
 	constraints := app.customConstraints
 	app.mutex.Unlock()
 
-	parsedRaw := parseRoute(pathRaw, app.config.RegexHandler, constraints...)
+	var parsedRaw routeParser
+	if isMux {
+		parsedRaw = parseMuxPath(pathRaw)
+	} else {
+		parsedRaw = parseRoute(pathRaw, app.config.RegexHandler, constraints...)
+	}
 	parsedPretty := parsedRaw
-	if pathPretty != pathRaw {
+	if pathPretty != pathRaw && !isMux {
 		parsedPretty = parseRouteLayout(pathPretty)
 		// The pretty pattern is matched against, but its constraints must come
 		// from the raw one (see routeParser.adoptConstraints).
@@ -1665,7 +1686,8 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 	// Merge in every stack the registration files a copy in, or in none, so the copies
 	// keep one layout for routeIndexInTree and the automatic HEAD routes.
 	stacks := app.registrationStacks(methods)
-	merge := app.mergesInEveryStack(&Route{Path: pathRaw, use: use, mount: isMount, hosts: hosts}, stacks)
+	// ServeMux refuses a route that is registered twice, so none is merged away for it.
+	merge := (use || !isMux) && app.mergesInEveryStack(&Route{Path: pathRaw, use: use, mount: isMount, hosts: hosts}, stacks)
 
 	for _, method := range methods {
 		method = app.routeMethod(method)
@@ -2073,7 +2095,7 @@ func (app *App) rebuildTreeLocked() []*Route {
 // routeIndexInTree returns the index in the bucket of methodInt and treeHash
 // that Next resumes behind: the last route there registered no later than route.
 func (app *App) routeIndexInTree(methodInt, treeHash int, route *Route, current int) int {
-	if route == nil || methodInt < 0 || methodInt >= len(app.treeIndex) {
+	if app.mux != nil || route == nil || methodInt < 0 || methodInt >= len(app.treeIndex) {
 		return current
 	}
 	tree := app.treeIndex[methodInt]
@@ -2168,6 +2190,13 @@ func (app *App) buildTree() *App { //nolint:unparam // main's signature, kept so
 		if app.routeNames.Load() == nil {
 			app.indexRouteNames()
 		}
+		return app
+	}
+
+	if app.config.Router == RouterServeMux {
+		app.buildMux()
+		app.indexRouteNames()
+		app.hasRoutesRefreshed = false
 		return app
 	}
 

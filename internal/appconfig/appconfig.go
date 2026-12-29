@@ -16,6 +16,7 @@ type Hot struct {
 	Immutable                bool
 	DisableHeaderNormalizing bool
 	UnescapePath             bool
+	ServeMux                 bool // Config.Router is RouterServeMux
 }
 
 var (

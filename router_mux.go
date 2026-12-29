@@ -1,0 +1,302 @@
+package fiber
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/gofiber/utils/v2"
+
+	"github.com/gofiber/fiber/v3/internal/muxpattern"
+)
+
+// RouterEngine is a router an App can find its routes with (see Config.Router).
+type RouterEngine uint8
+
+const (
+	// RouterFiber is Fiber's own router.
+	RouterFiber RouterEngine = iota
+	// RouterServeMux is net/http's ServeMux.
+	RouterServeMux
+)
+
+// muxRouter stands in for the route tree of an app that routes with http.ServeMux. The mux picks the one route that
+// answers a request, and the Use routes run around it.
+type muxRouter struct {
+	mux    *http.ServeMux
+	routes map[string]*muxRoute // by the pattern the mux knows them by
+	chains []muxChain           // the Use routes of each method
+}
+
+// muxChain holds the Use routes of a method in the order they were registered in.
+type muxChain struct {
+	routes   []*Route
+	prefixes []muxpattern.Pattern
+}
+
+// muxRoute is what the mux picks: a registration, with its copy for each method that has one.
+type muxRoute struct {
+	copies  []*Route
+	behind  []int // how many Use routes of the method were registered before it
+	pattern muxpattern.Pattern
+}
+
+// ServeHTTP lets the mux hold a muxRoute, which it only has to find.
+func (*muxRoute) ServeHTTP(http.ResponseWriter, *http.Request) {}
+
+// muxAnswer takes the answer the mux gives itself: a 404, a 405 or a redirect.
+type muxAnswer struct {
+	header http.Header
+	status int
+}
+
+func (a *muxAnswer) Header() http.Header       { return a.header }
+func (*muxAnswer) Write(b []byte) (int, error) { return len(b), nil }
+func (a *muxAnswer) WriteHeader(status int)    { a.status = status }
+
+// muxState is what the mux said about a request, and what ran of it since.
+type muxState struct {
+	req        http.Request
+	route      *muxRoute // the route that answers, or that a redirect leads to
+	location   string    // of a redirect
+	allow      string    // of a 405
+	url        url.URL
+	status     int // of the mux's own answer
+	method     int // the method the mux was asked about
+	chain      int // the method whose Use routes the route index of the context counts
+	isResolved bool
+	hasStarted bool
+	hasRun     bool // the route, or the redirect in its place
+}
+
+// reset prepares s for the next request.
+func (s *muxState) reset() {
+	s.isResolved, s.hasStarted, s.hasRun = false, false, false
+}
+
+// resolve asks the mux about the request, unless it has since the method or the path last changed.
+func (s *muxState) resolve(app *App, c CustomCtx) {
+	method := c.getMethodInt()
+	if s.isResolved && s.method == method {
+		return
+	}
+	s.isResolved, s.method = true, method
+	s.route, s.location, s.allow, s.status = nil, "", "", 0
+
+	// The path the Use routes are matched against, so that they and the mux agree about it. UnescapePath leaves nothing
+	// to decode; otherwise the mux gets the path with its escapes, which it reads segment by segment.
+	path := c.getPath()
+	s.url = url.URL{Path: path, RawQuery: utils.UnsafeString(c.RequestCtx().URI().QueryString())}
+	if !app.config.UnescapePath && strings.IndexByte(path, '%') >= 0 {
+		plain, err := url.PathUnescape(path)
+		if err != nil { // net/http's server answers it before the mux is asked
+			s.status = StatusBadRequest
+			return
+		}
+		s.url.Path, s.url.RawPath = plain, path
+	}
+	s.req.Method, s.req.URL = app.method(method), &s.url
+	handler, pattern := app.mux.mux.Handler(&s.req)
+	route, ok := handler.(*muxRoute)
+	if !ok {
+		answer := muxAnswer{header: http.Header{}}
+		handler.ServeHTTP(&answer, &s.req)
+		s.status, s.allow, s.location = answer.status, answer.header.Get(HeaderAllow), answer.header.Get(HeaderLocation)
+		route = app.mux.routes[pattern]
+	}
+	s.route = route
+}
+
+// follow resolves the request and returns the method whose Use routes run for it. That is GET for a HEAD request a GET
+// route answers, as that route has no copy among the HEAD routes. Where another chain takes over because a handler
+// changed the method or the path, the request goes on in it behind the routes that ran.
+func (s *muxState) follow(app *App, c CustomCtx) int {
+	s.resolve(app, c)
+	method := s.method
+	if s.route != nil && s.route.copies[method] == nil {
+		method = app.methodInt(MethodGet)
+	}
+	if ran := c.getIndexRoute() + 1; ran > 0 && method != s.chain {
+		before := app.mux.chains[s.chain].routes
+		c.setIndexRoute(lastCopyIndex(app.mux.chains[method].routes, before[:min(ran, len(before))]))
+	}
+	s.chain = method
+	return method
+}
+
+// endpoint returns the route that will still answer the request, or nil.
+func (s *muxState) endpoint(app *App, c CustomCtx) *Route {
+	method := s.follow(app, c)
+	if s.route == nil || s.location != "" || s.hasRun || c.getIndexRoute() >= s.route.behind[method] {
+		return nil
+	}
+	return s.route.copies[method]
+}
+
+// answer gives the answer of the mux to a request that no route is run for.
+func (s *muxState) answer(app *App, c CustomCtx) (bool, error) {
+	switch {
+	case s.location != "":
+		return true, c.Redirect().Status(s.status).To(s.location)
+	case s.status == StatusBadRequest:
+		return false, ErrBadRequest
+	case s.status == StatusMethodNotAllowed:
+		for method := range strings.SplitSeq(s.allow, ", ") {
+			if app.methodInt(method) >= 0 { // the mux adds HEAD to GET
+				c.Append(HeaderAllow, method)
+			}
+		}
+		return false, ErrMethodNotAllowed
+	default:
+		return false, ErrNotFound
+	}
+}
+
+// nextMux is App.next for an app that routes with http.ServeMux. It runs the next Use route that covers the path, or
+// the route the mux picked once the Use routes registered before that one had their turn. No other route runs: the mux
+// knows of one route for a request, so Next goes on to the Use routes behind it.
+func (app *App) nextMux(c CustomCtx) (bool, error) {
+	s := c.getMuxState()
+	method := s.follow(app, c)
+	chain, route := &app.mux.chains[method], s.route
+	skipRoute := c.getSkipNonUseRoutes()
+	if !s.hasStarted {
+		s.hasStarted = true
+		if app.config.SkipUnmatchedRoutes && route == nil && s.location == "" && !skipRoute && !c.IsPreflight() {
+			return s.answer(app, c)
+		}
+	}
+
+	path, values := c.getPath(), c.getValues()[:]
+	for i := max(c.getIndexRoute()+1, 0); i <= len(chain.routes); i++ {
+		if route != nil && route.behind[method] == i && !s.hasRun && !skipRoute {
+			s.hasRun = true
+			if s.location != "" { // in the place of the route it leads to
+				return s.answer(app, c)
+			}
+			if _, ok := route.pattern.Match(path, app.config.UnescapePath, values); ok {
+				c.setMatched(true)
+				return runMuxRoute(c, route.copies[method], i-1)
+			}
+		}
+		if i < len(chain.routes) {
+			if _, ok := chain.prefixes[i].Match(path, app.config.UnescapePath, values); ok {
+				return runMuxRoute(c, chain.routes[i], i)
+			}
+		}
+	}
+
+	switch {
+	case skipRoute:
+		return false, nil
+	case route != nil: // it ran, or a handler behind it changed the path to its own
+		return false, ErrNotFound
+	default:
+		return s.answer(app, c)
+	}
+}
+
+// runMuxRoute runs route and leaves the context at index, its place in the chain or the one before it.
+func runMuxRoute(c CustomCtx, route *Route, index int) (bool, error) {
+	c.setRoute(route)
+	c.setIndexRoute(index)
+	if len(route.Handlers) == 0 {
+		return true, nil
+	}
+	c.setIndexHandler(0)
+	return true, route.Handlers[0](c)
+}
+
+// muxCallSites matches where a pattern was registered in the text of a conflict: here, for every pattern.
+var muxCallSites = regexp.MustCompile(` \(registered at [^)]*\)`)
+
+// buildMux gives the routes of the app to a new ServeMux. Like ServeMux, it panics for two routes that match a request
+// alike, and the app then keeps the router it had. The caller holds app.mutex.
+func (app *App) buildMux() {
+	type key struct {
+		path, hosts string
+		id          uint64
+	}
+	methods := app.config.RequestMethods
+	router := &muxRouter{mux: http.NewServeMux(), routes: make(map[string]*muxRoute), chains: make([]muxChain, len(methods))}
+	registrations := make(map[key]*muxRoute)
+	var order []key
+	for m := range methods {
+		chain := &router.chains[m]
+		for _, route := range app.stack[m] {
+			if route.mount {
+				continue
+			}
+			if route.use {
+				chain.routes = append(chain.routes, route)
+				chain.prefixes = append(chain.prefixes, muxpattern.ParsePrefix(route.Path))
+				continue
+			}
+			k := key{id: route.id, path: route.Path, hosts: matchersKey(route.hosts)}
+			r := registrations[k]
+			if r == nil {
+				r = &muxRoute{copies: make([]*Route, len(methods)), behind: make([]int, len(methods)), pattern: muxpattern.Parse(route.Path)}
+				registrations[k], order = r, append(order, k)
+			}
+			r.copies[m], r.behind[m] = route, len(chain.routes)
+		}
+	}
+
+	for _, k := range order {
+		r := registrations[k]
+		if !slices.Contains(r.copies, nil) { // All, which net/http says with no method
+			router.add(k.path, r)
+			continue
+		}
+		get := app.methodInt(MethodGet)
+		for m, route := range r.copies {
+			if route == nil || methods[m] == MethodHead && get >= 0 && r.copies[get] != nil { // GET answers HEAD too
+				continue
+			}
+			router.add(methods[m]+" "+k.path, r)
+		}
+	}
+	app.skip = skipRouteIndex{hasUse: slices.ContainsFunc(router.chains, func(chain muxChain) bool { return len(chain.routes) > 0 })}
+	app.mux = router
+}
+
+// add registers route with the mux.
+func (r *muxRouter) add(pattern string, route *muxRoute) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			panic("fiber: http.ServeMux refuses a route: " + muxCallSites.ReplaceAllString(fmt.Sprint(rec), ""))
+		}
+	}()
+	r.mux.Handle(pattern, route)
+	r.routes[pattern] = route
+}
+
+// checkMuxPath panics unless http.ServeMux takes path, that of a Use route if use is set.
+func checkMuxPath(path string, use bool) { //nolint:revive // flag-parameter: mirrors Route.use
+	check := muxpattern.Check
+	if use {
+		check = muxpattern.CheckPrefix
+	}
+	if err := check(path); err != nil {
+		panic(fmt.Sprintf("fiber: route %q for http.ServeMux: %v", path, err))
+	}
+}
+
+// parseMuxPath returns the parser of a route of http.ServeMux, which names its parameters and builds its URL.
+func parseMuxPath(path string) routeParser {
+	pattern := muxpattern.Parse(path)
+	parser := parseRouteLayout(pattern.Fiber())
+	parser.params = pattern.Names()
+	parser.constEscapes = false // its literal text is escaped as in a URL
+	n := 0
+	for _, seg := range parser.segs {
+		if seg.IsParam {
+			seg.ParamName = parser.params[n]
+			n++
+		}
+	}
+	return parser
+}

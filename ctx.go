@@ -63,6 +63,7 @@ type DefaultCtx struct {
 	reclaim                atomic.Pointer[reclaimLatch] // Coordinates safe pool reclamation of an abandoned ctx; nil on the hot path
 	timeouts               *wiretarget.TimeoutWatch     // Tells of a timeout behind a handler; nil in a process without any
 	watched                *watchState                  // What the request keeps for the watcher of its app; nil without one
+	mux                    *muxState                    // What http.ServeMux said about the request; nil until an app with RouterServeMux asks it
 	viewBindMap            Map                          // Default view map to bind template engine
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
@@ -459,6 +460,9 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
+	if c.mux != nil {
+		c.mux.hasRun = false
+	}
 	if c.route != nil && len(c.route.Params) > 0 {
 		return c.nextKeepingParams()
 	}
@@ -592,6 +596,9 @@ func (c *DefaultCtx) Endpoint() *Route {
 	// endpoint run, so naming one here would promise a handler that cannot run.
 	if c.shouldSkipNonUseRoutes {
 		return nil
+	}
+	if c.app.mux != nil {
+		return c.getMuxState().endpoint(c.app, c)
 	}
 
 	tree, filter := c.app.treeIndex[c.methodInt].lookup(int(c.treePathHash))
@@ -1015,6 +1022,9 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 		c.isIPAsked.Store(false)
 	}
 	c.firstMatchIndex = -1
+	if c.mux != nil {
+		c.mux.reset()
+	}
 	c.route = nil
 	if watching.Load() {
 		c.watch()
@@ -1425,6 +1435,13 @@ func (c *DefaultCtx) failedRoute() *Route {
 
 func (c *DefaultCtx) getSkipNonUseRoutes() bool {
 	return c.shouldSkipNonUseRoutes
+}
+
+func (c *DefaultCtx) getMuxState() *muxState {
+	if c.mux == nil {
+		c.mux = &muxState{}
+	}
+	return c.mux
 }
 
 func (c *DefaultCtx) getFirstMatchIndex() int {

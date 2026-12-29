@@ -314,6 +314,7 @@ type Ctx interface {
 	// handler of that route.
 	failedRoute() *Route
 	getSkipNonUseRoutes() bool
+	getMuxState() *muxState
 	getFirstMatchIndex() int
 	setIndexHandler(handler int)
 	setIndexRoute(route int)

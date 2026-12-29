@@ -21,6 +21,7 @@ func init() {
 			Immutable:                app.config.Immutable,
 			DisableHeaderNormalizing: app.config.DisableHeaderNormalizing,
 			UnescapePath:             app.config.UnescapePath,
+			ServeMux:                 app.config.Router == RouterServeMux,
 		}
 	})
 }
