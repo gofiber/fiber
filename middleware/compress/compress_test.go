@@ -458,13 +458,34 @@ func Test_Compress_NoContent_ContentLength(t *testing.T) {
 		wantLength, wantETag                        string
 		status                                      int
 	}{
-		{name: "HEAD", method: fiber.MethodHead, contentType: "text/plain", length: "2400", encoding: "gzip", wantETag: `W/"abc"`, status: fiber.StatusOK},
-		{name: "304", method: fiber.MethodGet, contentType: "text/plain", length: "2400", encoding: "gzip", wantETag: `W/"abc"`, status: fiber.StatusNotModified},
-		{name: "304, type not encoded", method: fiber.MethodGet, contentType: "image/png", length: "2400", encoding: "gzip", wantLength: "2400", wantETag: `W/"abc"`, status: fiber.StatusNotModified},
-		{name: "304, too short to encode", method: fiber.MethodGet, contentType: "text/plain", length: "199", encoding: "gzip", wantLength: "199", wantETag: `W/"abc"`, status: fiber.StatusNotModified},
-		{name: "HEAD, no coding accepted", method: fiber.MethodHead, contentType: "text/plain", length: "2400", wantLength: "2400", wantETag: `"abc"`, status: fiber.StatusOK},
-		{name: "HEAD, type not encoded", method: fiber.MethodHead, contentType: "image/png", length: "2400", encoding: "gzip", wantLength: "2400", wantETag: `"abc"`, status: fiber.StatusOK},
-		{name: "HEAD, too short to encode", method: fiber.MethodHead, contentType: "text/plain", length: "199", encoding: "gzip", wantLength: "199", wantETag: `"abc"`, status: fiber.StatusOK},
+		{
+			name: "HEAD", method: fiber.MethodHead, contentType: "text/plain", length: "2400", encoding: "gzip",
+			wantETag: `W/"abc"`, status: fiber.StatusOK,
+		},
+		{
+			name: "304", method: fiber.MethodGet, contentType: "text/plain", length: "2400", encoding: "gzip",
+			wantETag: `W/"abc"`, status: fiber.StatusNotModified,
+		},
+		{
+			name: "304, type not encoded", method: fiber.MethodGet, contentType: "image/png", length: "2400",
+			encoding: "gzip", wantLength: "2400", wantETag: `W/"abc"`, status: fiber.StatusNotModified,
+		},
+		{
+			name: "304, too short to encode", method: fiber.MethodGet, contentType: "text/plain", length: "199",
+			encoding: "gzip", wantLength: "199", wantETag: `W/"abc"`, status: fiber.StatusNotModified,
+		},
+		{
+			name: "HEAD, no coding accepted", method: fiber.MethodHead, contentType: "text/plain", length: "2400",
+			wantLength: "2400", wantETag: `"abc"`, status: fiber.StatusOK,
+		},
+		{
+			name: "HEAD, type not encoded", method: fiber.MethodHead, contentType: "image/png", length: "2400",
+			encoding: "gzip", wantLength: "2400", wantETag: `"abc"`, status: fiber.StatusOK,
+		},
+		{
+			name: "HEAD, too short to encode", method: fiber.MethodHead, contentType: "text/plain", length: "199",
+			encoding: "gzip", wantLength: "199", wantETag: `"abc"`, status: fiber.StatusOK,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -546,13 +567,31 @@ func Test_Compress_IfRange(t *testing.T) {
 		disableNormalizing                           bool
 	}{
 		{name: "date", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusOK},
-		{name: "date, names not normalized", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusOK, disableNormalizing: true},
+		{
+			name: "date, names not normalized", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusOK,
+			disableNormalizing: true,
+		},
 		{name: "date, no coding accepted", ifRange: date, wantStatus: fiber.StatusOK},
-		{name: "date, a type that is not encoded", target: "/f.mp4", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusPartialContent},
-		{name: "date, an event stream", contentType: "text/event-stream", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusPartialContent},
-		{name: "another date", target: "/f.mp4", ifRange: "Mon, 02 Jan 2006 15:04:05 GMT", encoding: "gzip", wantStatus: fiber.StatusOK},
-		{name: "date, disabled", ifRange: date, encoding: "gzip", cfg: Config{Level: LevelDisabled}, wantStatus: fiber.StatusPartialContent},
-		{name: "date, skipped by Next", ifRange: date, encoding: "gzip", cfg: Config{Next: func(fiber.Ctx) bool { return true }}, wantStatus: fiber.StatusPartialContent},
+		{
+			name: "date, a type that is not encoded", target: "/f.mp4", ifRange: date, encoding: "gzip",
+			wantStatus: fiber.StatusPartialContent,
+		},
+		{
+			name: "date, an event stream", contentType: "text/event-stream", ifRange: date, encoding: "gzip",
+			wantStatus: fiber.StatusPartialContent,
+		},
+		{
+			name: "another date", target: "/f.mp4", ifRange: "Mon, 02 Jan 2006 15:04:05 GMT", encoding: "gzip",
+			wantStatus: fiber.StatusOK,
+		},
+		{
+			name: "date, disabled", ifRange: date, encoding: "gzip", cfg: Config{Level: LevelDisabled},
+			wantStatus: fiber.StatusPartialContent,
+		},
+		{
+			name: "date, skipped by Next", ifRange: date, encoding: "gzip",
+			cfg: Config{Next: func(fiber.Ctx) bool { return true }}, wantStatus: fiber.StatusPartialContent,
+		},
 		{name: "entity tag", ifRange: `"v1"`, encoding: "gzip", wantStatus: fiber.StatusPartialContent},
 		{name: "no If-Range", encoding: "gzip", wantStatus: fiber.StatusPartialContent},
 	} {

@@ -481,6 +481,9 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 	cfg := listenConfigDefault(config...)
 	warnIgnoredTLSFieldsOnListener(&cfg, ln)
 
+	// The startup message depends on the network, and only the listener tells which one it uses
+	cfg.ListenerNetwork = ln.Addr().Network()
+
 	// Graceful shutdown
 	run := app.startRun(&cfg)
 	defer run.stopAndWait()
@@ -599,6 +602,12 @@ func isAbstractSocket(addr string) bool {
 		addr != "" && (addr[0] == '@' || addr[0] == 0)
 }
 
+// isUnixNetwork reports whether the network of a listener is a unix socket. Listen only creates "unix"
+// ones, but a listener passed to Listener can also be "unixpacket".
+func isUnixNetwork(network string) bool {
+	return network == NetworkUnix || network == "unixpacket"
+}
+
 func (app *App) printMessages(cfg *ListenConfig, listenData *ListenData) {
 	app.startupMessage(listenData, cfg)
 
@@ -609,7 +618,12 @@ func (app *App) printMessages(cfg *ListenConfig, listenData *ListenData) {
 
 // prepareListenData creates a ListenData instance populated with the application metadata.
 func (app *App) prepareListenData(addr string, isTLS bool, cfg *ListenConfig, childPIDs []int) *ListenData { //revive:disable-line:flag-parameter // Accepting a bool param named isTLS is fine here
-	host, port := hostname.SplitPort(utils.TrimSpace(addr))
+	var host, port string
+	if isUnixNetwork(cfg.ListenerNetwork) {
+		host = addr // a socket has no port, and its name may contain a colon
+	} else {
+		host, port = hostname.SplitPort(utils.TrimSpace(addr))
+	}
 	if host == "" {
 		if cfg.ListenerNetwork == NetworkTCP6 {
 			host = "[::1]"
@@ -659,10 +673,18 @@ func (app *App) startupMessage(listenData *ListenData, cfg *ListenConfig) {
 		scheme = schemeHTTPS
 	}
 
-	if listenData.Host == globalIpv4Addr {
+	switch {
+	case isUnixNetwork(cfg.ListenerNetwork):
+		// The address has no scheme that tells whether the socket serves TLS
+		suffix := ""
+		if listenData.TLS {
+			suffix = " (TLS)"
+		}
+		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%sunix:%s%s%s", colors.Blue, listenData.Host, colors.Reset, suffix), 10)
+	case listenData.Host == globalIpv4Addr:
 		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%s%s://127.0.0.1:%s%s (bound on host 0.0.0.0 and port %s)",
 			colors.Blue, scheme, listenData.Port, colors.Reset, listenData.Port), 10)
-	} else {
+	default:
 		preData.AddInfo("server_address", "Server started on", fmt.Sprintf("%s%s://%s:%s%s",
 			colors.Blue, scheme, listenData.Host, listenData.Port, colors.Reset), 10)
 	}

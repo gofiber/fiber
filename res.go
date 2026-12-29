@@ -439,6 +439,11 @@ func (r *DefaultRes) Attachment(filename ...string) {
 	r.setCanonical(HeaderContentDisposition, "attachment")
 }
 
+func isAttachment(disposition []byte) bool {
+	dispositionType, _, _ := bytes.Cut(disposition, []byte(";"))
+	return bytes.EqualFold(bytes.TrimSpace(dispositionType), []byte("attachment"))
+}
+
 // ClearCookie expires a specific cookie by key on the client side.
 // If no key is provided it expires all cookies that came with the request.
 //
@@ -1753,7 +1758,14 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 
 	// Only a served file is an attachment; the header must not leak onto an error such as 416.
 	if cfg.Download && finalStatus >= StatusOK && finalStatus < StatusMultipleChoices {
-		r.Attachment()
+		disposition := "attachment"
+		for k, v := range response.Header.All() {
+			if utils.EqualFold(utils.UnsafeString(k), HeaderContentDisposition) && isAttachment(v) {
+				disposition = string(v)
+			}
+		}
+		fieldname.DelOthers(&response.Header, HeaderContentDisposition)
+		r.setCanonical(HeaderContentDisposition, disposition)
 	}
 
 	// A 412 or a 416 the file server answered refuses the If-Match, the If-Unmodified-Since or the Range of this

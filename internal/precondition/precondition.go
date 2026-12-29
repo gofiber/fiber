@@ -491,6 +491,11 @@ func serveIfUnmodifiedSince(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHa
 		refuse(&ctx.Response, &ahead.Header)
 		return
 	}
+	// The tag comes after the date and before the Range (§13.2.2), so it is judged with the file the date is of.
+	if namesTag(ctx, canonical) {
+		ctx.NotModified()
+		return
+	}
 	if !whole {
 		// Dropping the body closes the file it streams.
 		ctx.Response.ResetBody()
@@ -500,11 +505,8 @@ func serveIfUnmodifiedSince(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHa
 		if status := ctx.Response.StatusCode(); (status == fasthttp.StatusOK || status == fasthttp.StatusPartialContent) &&
 			modifiedAfter(&ctx.Response, date) {
 			refuse(&ctx.Response, &ahead.Header)
-			return
 		}
 	}
-	// The tag comes after the date (§13.2.2).
-	judgeIfNoneMatch(ctx, canonical)
 }
 
 // modifiedAfter reports whether the Last-Modified the file server wrote to resp is later than date.
@@ -529,8 +531,18 @@ func ifModifiedSince(h *fasthttp.RequestHeader, canonical bool) []byte { //nolin
 
 // serveIfNoneMatch runs handler and answers 304 when the If-None-Match of the request names the tag set ahead.
 func serveIfNoneMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool) { //nolint:revive // flag-parameter: see Wrap
+	matched := namesTag(ctx, canonical) // read first: the file server drops the tag from a 416
 	serveForIfNoneMatch(ctx, handler, canonical)
-	judgeIfNoneMatch(ctx, canonical)
+	if !matched {
+		return
+	}
+	switch ctx.Response.StatusCode() {
+	// The tag comes before the Range (§13.2.2), so a 416 is answered 304 as well.
+	case fasthttp.StatusOK, fasthttp.StatusPartialContent, fasthttp.StatusRequestedRangeNotSatisfiable:
+		// The 304 the file server gives, which SendFile and static complete with the fields set ahead.
+		ctx.NotModified()
+	default:
+	}
 }
 
 // repeated reports whether h holds several lines of the field name.
@@ -551,23 +563,19 @@ func serveForIfNoneMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandl
 	handler(ctx)
 }
 
-// judgeIfNoneMatch answers 304 for a file whose tag set ahead the If-None-Match names. The tag is judged, and not the
-// date: it is the only one there is (§13.1.2). Only a GET or a HEAD is answered so: another method has acted by the time
-// its file is sent, so the file goes out.
-func judgeIfNoneMatch(ctx *fasthttp.RequestCtx, canonical bool) { //nolint:revive // flag-parameter: see Wrap
-	status := ctx.Response.StatusCode()
-	if (!ctx.IsGet() && !ctx.IsHead()) || (status != fasthttp.StatusOK && status != fasthttp.StatusPartialContent) {
-		return
+// namesTag reports whether the If-None-Match of the request names the tag set ahead, so that the file is answered 304.
+// The tag is judged, and not the date: it is the only one there is (§13.1.2). Only a GET or a HEAD is answered so:
+// another method has acted by the time its file is sent, so the file goes out.
+func namesTag(ctx *fasthttp.RequestCtx, canonical bool) bool { //nolint:revive // flag-parameter: see Wrap
+	if !ctx.IsGet() && !ctx.IsHead() {
+		return false
 	}
 	noneMatch := headerlist.Join(fieldname.Lines(&ctx.Request.Header, fasthttp.HeaderIfNoneMatch, canonical))
 	if len(noneMatch) == 0 {
-		return
+		return false
 	}
 	tag := fieldname.First(&ctx.Response.Header, fasthttp.HeaderETag, false)
-	if len(tag) > 0 && etag.AnyMatch(utils.UnsafeString(noneMatch), utils.UnsafeString(tag)) {
-		// The 304 the file server gives, which SendFile and static complete with the fields set ahead.
-		ctx.NotModified()
-	}
+	return len(tag) > 0 && etag.AnyMatch(utils.UnsafeString(noneMatch), utils.UnsafeString(tag))
 }
 
 // serveWhole runs handler for the whole file, without the fields of partial. It reports whether the request carried

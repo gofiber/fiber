@@ -7084,6 +7084,42 @@ func Test_Ctx_SendFile(t *testing.T) {
 		})
 	}
 
+	t.Run("download keeps the filename of an earlier attachment", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct{ name, earlier, added, want string }{
+			{name: "attachment", earlier: `attachment; filename="invoice-7.pdf"`, want: `attachment; filename="invoice-7.pdf"`},
+			{name: "upper case", earlier: `ATTACHMENT; filename="invoice-7.pdf"`, want: `ATTACHMENT; filename="invoice-7.pdf"`},
+			{name: "space before the parameters", earlier: `attachment ; filename="invoice-7.pdf"`, want: `attachment ; filename="invoice-7.pdf"`},
+			{name: "inline", earlier: `inline; filename="invoice-7.pdf"`, want: "attachment"},
+			{name: "longer type", earlier: `attachment-foo; filename="invoice-7.pdf"`, want: "attachment"},
+			{name: "attachment before inline", earlier: `attachment; filename="invoice-7.pdf"`, added: "inline", want: `attachment; filename="invoice-7.pdf"`},
+			{name: "inline before attachment", earlier: "inline", added: `attachment; filename="invoice-7.pdf"`, want: `attachment; filename="invoice-7.pdf"`},
+		} {
+			for _, header := range []string{HeaderContentDisposition, "content-disposition"} {
+				t.Run(tc.name+" in "+header, func(t *testing.T) {
+					t.Parallel()
+					c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: header != HeaderContentDisposition}))
+					if header != HeaderContentDisposition {
+						c.Response().Header.DisableNormalizing()
+					}
+					c.Set(header, tc.earlier)
+					if tc.added != "" {
+						c.Res().Add(header, tc.added)
+					}
+
+					require.NoError(t, c.SendFile("ctx.go", SendFile{Download: true}))
+					var got []string
+					for k, v := range c.Response().Header.All() {
+						if strings.EqualFold(string(k), HeaderContentDisposition) {
+							got = append(got, string(v))
+						}
+					}
+					require.Equal(t, []string{tc.want}, got)
+				})
+			}
+		}
+	})
+
 	t.Run("max age keeps an earlier Cache-Control", func(t *testing.T) {
 		t.Parallel()
 		// the padding puts an empty line in a spare slot append left zeroed, where it peeks as nil
@@ -7931,6 +7967,32 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			apptest.ExpectBody(t, app, req, StatusOK, byteRangeContent)
 		})
 	}
+}
+
+// If-None-Match is judged before Range (RFC 9110 Section 13.2.2): a client that holds the whole file and asks for
+// what comes after it was answered 416, though its tag names the file.
+func Test_SendFile_IfNoneMatchBeforeRange(t *testing.T) {
+	t.Parallel()
+	fixture := byteRangeFixture(t)
+	app := New()
+	app.Get("/file", func(c Ctx) error {
+		c.Set(HeaderETag, `"v2"`)
+		c.Set(HeaderCacheControl, "private, no-store")
+		return c.SendFile(fixture, SendFile{ByteRange: true})
+	})
+	pastEnd := apptest.WithHeader(HeaderRange, fmt.Sprintf("bytes=%d-", len(byteRangeContent)))
+
+	for _, method := range []string{MethodGet, MethodHead} {
+		resp := apptest.ExpectBody(t, app, apptest.Req(method, "/file", pastEnd, apptest.WithHeader(HeaderIfNoneMatch, `"v2"`)),
+			StatusNotModified, "")
+		require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag), method)
+		require.Equal(t, "private, no-store", resp.Header.Get(HeaderCacheControl), method)
+		require.Empty(t, resp.Header.Get(HeaderContentRange), method)
+	}
+
+	// Another tag leaves the range to be judged.
+	apptest.Expect(t, app, apptest.Req(MethodGet, "/file", pastEnd, apptest.WithHeader(HeaderIfNoneMatch, `"v1"`)),
+		StatusRequestedRangeNotSatisfiable)
 }
 
 // SendFile wires If-Match and If-Unmodified-Since (RFC 9110 Sections 13.1.1, 13.1.4) into the file server;
