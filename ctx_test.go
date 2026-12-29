@@ -6214,6 +6214,26 @@ func Test_Ctx_SaveFileToStorage_Stores(t *testing.T) {
 	}
 }
 
+// The size in a file header is only a claim about the file, and an exported field.
+func Test_Ctx_SaveFileToStorage_WrongSize(t *testing.T) {
+	t.Parallel()
+	payload := bytes.Repeat([]byte("0123456789"), 500)
+	for _, size := range []int64{-1, 0, 1, 4999, 5000, 5001, 100_000} {
+		t.Run(strconv.FormatInt(size, 10), func(t *testing.T) {
+			t.Parallel()
+			storage := memory.New()
+			fh := createMultipartFileHeader(t, "file.bin", payload)
+			fh.Size = size
+
+			require.NoError(t, apptest.Ctx(t, New()).SaveFileToStorage(fh, "key", storage))
+
+			stored, err := storage.Get("key")
+			require.NoError(t, err)
+			require.Equal(t, payload, stored)
+		})
+	}
+}
+
 func Test_Ctx_SaveFileToStorage_LimitExceeded(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

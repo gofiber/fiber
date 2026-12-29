@@ -755,8 +755,10 @@ func (c *DefaultCtx) SaveFileToStorage(fileheader *multipart.FileHeader, path st
 		return fmt.Errorf("%w: %q: %w", ErrFileRead, fileheader.Filename, fasthttp.ErrBodyTooLarge)
 	}
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	// The storage may keep the bytes, so they get memory of their own. It fits the announced size with room for the
+	// read that finds the end, or grows if that size is wrong.
+	size := min(max(fileheader.Size, 0), int64(maxUploadSize))
+	buf := bytes.NewBuffer(make([]byte, 0, size+bytes.MinRead))
 
 	limitedReader := io.LimitReader(file, int64(maxUploadSize)+1)
 	if _, err = buf.ReadFrom(limitedReader); err != nil {
@@ -767,9 +769,7 @@ func (c *DefaultCtx) SaveFileToStorage(fileheader *multipart.FileHeader, path st
 		return fmt.Errorf("%w: %q: %w", ErrFileRead, fileheader.Filename, fasthttp.ErrBodyTooLarge)
 	}
 
-	data := append([]byte(nil), buf.Bytes()...)
-
-	if err := storage.SetWithContext(c.Context(), path, data, 0); err != nil {
+	if err := storage.SetWithContext(c.Context(), path, buf.Bytes(), 0); err != nil {
 		return fmt.Errorf("%w: %q to %q: %w", ErrFileStore, fileheader.Filename, path, err)
 	}
 
