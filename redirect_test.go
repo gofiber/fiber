@@ -1232,6 +1232,11 @@ func Test_Redirect_FlashCookie_Limit_KeepsMessages(t *testing.T) {
 		{name: "more entries than allowed", query: strings.Join(query, "&"), want: ids[:28]},
 		{name: "a value too large", query: large + "&id=1", want: redirectionMsgs{{key: "id", value: "1", isOldInput: true}}},
 		{name: "no input fits", query: large},
+		{
+			name:  "a value that fills the cookie",
+			query: "id=" + strings.Repeat("a", 1959) + "&" + large,
+			want:  redirectionMsgs{{key: "id", value: strings.Repeat("a", 1959), isOldInput: true}},
+		},
 	} {
 		for order, redirect := range map[string]func(r *Redirect) *Redirect{
 			"With first":      func(r *Redirect) *Redirect { return r.With("status", "invalid", 2).WithInput() },

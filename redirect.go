@@ -601,7 +601,11 @@ func (r *Redirect) expireFlashCookie() {
 }
 
 func trimOldInput(msgs redirectionMsgs) redirectionMsgs {
-	const maxPayload = (maxFlashCookie - len(FlashCookieName)) / 2
+	const (
+		maxPayload     = (maxFlashCookie - len(FlashCookieName)) / 2
+		maxShortArray  = 15
+		longArrayExtra = 2
+	)
 
 	var kept redirectionMsgs
 	for _, msg := range msgs {
@@ -614,14 +618,20 @@ func trimOldInput(msgs redirectionMsgs) redirectionMsgs {
 		return nil
 	}
 
-	const maxArrayHeaderGrowth = 2
-	size := len(buf) + maxArrayHeaderGrowth
+	size := len(buf)
 	for i := range msgs {
 		if !msgs[i].isOldInput || size+len(msgs[i].key)+len(msgs[i].value) > maxPayload {
 			continue
 		}
-		if buf, err = msgs[i].MarshalMsg(buf[:0]); err == nil && size+len(buf) <= maxPayload {
-			size += len(buf)
+		if buf, err = msgs[i].MarshalMsg(buf[:0]); err != nil {
+			continue
+		}
+		needed := len(buf)
+		if len(kept) == maxShortArray {
+			needed += longArrayExtra
+		}
+		if size+needed <= maxPayload {
+			size += needed
 			kept = append(kept, msgs[i])
 		}
 	}

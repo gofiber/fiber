@@ -344,6 +344,8 @@ about 2 KB of messages and input. When a redirect needs more than that, Fiber ke
 the messages and as many input values as fit with them, so a large form does not
 make the round trip in full. Which values are left out is not defined. Fiber sets no
 flash cookie at all when the messages alone need more than that, or are more than 256.
+The limit applies before `encryptcookie` makes the cookie larger, so a browser can
+still drop an encrypted cookie that is close to it.
 
 :::
 
