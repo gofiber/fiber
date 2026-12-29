@@ -676,7 +676,11 @@ func (m *Middleware) ResetWithContext(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	return m.Session.ResetWithContext(ctx)
+	err := m.Session.ResetWithContext(ctx)
+	if err == nil {
+		m.unmark(lifeDestroyed)
+	}
+	return err
 }
 
 // Regenerate generates a new session ID while preserving session data.
@@ -713,7 +717,11 @@ func (m *Middleware) RegenerateWithContext(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	return m.Session.RegenerateWithContext(ctx)
+	rotated, err := m.Session.rotateWithContext(ctx)
+	if rotated {
+		m.unmark(lifeDestroyed)
+	}
+	return err
 }
 
 // Store returns the session store.

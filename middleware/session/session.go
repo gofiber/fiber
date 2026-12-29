@@ -291,6 +291,11 @@ func (s *Session) Regenerate() error {
 //
 //	err := s.RegenerateWithContext(ctx)
 func (s *Session) RegenerateWithContext(ctx context.Context) error {
+	_, err := s.rotateWithContext(ctx)
+	return err
+}
+
+func (s *Session) rotateWithContext(ctx context.Context) (bool, error) {
 	ctx = backgroundIfNil(ctx)
 
 	s.mu.Lock()
@@ -313,7 +318,7 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 		err = s.config.deleteKey(ctx, s.storageKey())
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	// Another request ended or rotated it: still rotate, as another instance may write
 	// the old ID back, but store and send nothing.
@@ -335,7 +340,7 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 	if loaded && !s.dropped {
 		_ = s.storeRotated(ctx) //nolint:errcheck // the rotation stands; the save stores the session again
 	}
-	return err
+	return true, err
 }
 
 // storeRotated stores the session Regenerate rotated under its new ID and marks it loaded there, so its save

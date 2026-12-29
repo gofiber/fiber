@@ -3653,3 +3653,89 @@ func Test_Store_Get_CopyCtx(t *testing.T) {
 	defer again.Release()
 	require.Equal(t, "carol", again.Get("user"), "the copy finds the session it saved")
 }
+
+func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		recoverOp         func(*Middleware) error
+		name              string
+		setUser           string
+		wantUser          string
+		failDestroy       bool
+		failRecover       bool
+		skipEmptySessions bool
+		wantSaved         bool
+	}{
+		{name: "destroy_then_reset_saves_new_session", recoverOp: (*Middleware).Reset, setUser: "bob", wantUser: "bob", wantSaved: true},
+		{name: "destroy_then_regenerate_saves_new_session", recoverOp: (*Middleware).Regenerate, setUser: "bob", wantUser: "bob", wantSaved: true},
+		{name: "failed_destroy_then_regenerate_saves_new_session", recoverOp: (*Middleware).Regenerate, failDestroy: true, setUser: "bob", wantUser: "bob", wantSaved: true},
+		{name: "destroy_then_failed_reset_keeps_destroyed", recoverOp: (*Middleware).Reset, failRecover: true, setUser: "bob", wantUser: "<nil>", wantSaved: false},
+		{name: "destroy_then_failed_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failRecover: true, setUser: "bob", wantUser: "<nil>", wantSaved: false},
+		{name: "failed_destroy_then_failed_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failDestroy: true, failRecover: true, setUser: "bob", wantUser: "alice", wantSaved: false},
+		{name: "destroy_then_reset_respects_skip_empty_sessions", recoverOp: (*Middleware).Reset, skipEmptySessions: true, wantUser: "<nil>", wantSaved: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			errBoom := errors.New("boom")
+			mem := storagetest.New()
+			sessHandler, store := NewWithStore(Config{Storage: mem, SkipEmptySessions: tc.skipEmptySessions})
+			app := fiber.New()
+			app.Use(sessHandler)
+			app.Post("/switch", func(c fiber.Ctx) error {
+				sess := FromContext(c)
+				if tc.failDestroy {
+					mem.SetErr(storagetest.OpDelete, "*", errBoom)
+				}
+				destroyErr := sess.Destroy()
+				if tc.failDestroy {
+					require.ErrorIs(t, destroyErr, errBoom)
+					mem.ClearErrs()
+				} else {
+					require.NoError(t, destroyErr)
+				}
+				if tc.failRecover {
+					mem.SetErr(storagetest.OpDelete, "*", errBoom)
+				}
+				recoverErr := tc.recoverOp(sess)
+				if tc.failRecover {
+					require.ErrorIs(t, recoverErr, errBoom)
+					mem.ClearErrs()
+				} else {
+					require.NoError(t, recoverErr)
+				}
+				if tc.setUser != "" {
+					sess.Set("user", tc.setUser)
+				}
+				return c.SendString(sess.ID())
+			})
+			app.Get("/who", func(c fiber.Ctx) error { return c.SendString(fmt.Sprint(FromContext(c).Get("user"))) })
+
+			aliceID := seedSession(t, app, store, func(sess *Session) { sess.Set("user", "alice") })
+			resp := apptest.Do(t, app, apptest.Req(fiber.MethodPost, "/switch", apptest.WithHeader(fiber.HeaderCookie, "session_id="+aliceID)))
+			require.Equal(t, fiber.StatusOK, resp.StatusCode)
+			newID := apptest.Body(t, resp)
+
+			if tc.wantSaved {
+				require.NotEqual(t, aliceID, newID)
+				var activeCookie *http.Cookie
+				for _, ck := range resp.Cookies() {
+					if ck.Name == "session_id" && ck.Value == newID {
+						activeCookie = ck
+					}
+				}
+				require.NotNil(t, activeCookie, "expected Set-Cookie for regenerated/reset session")
+				require.GreaterOrEqual(t, activeCookie.MaxAge, 0)
+				who := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)))
+				require.Equal(t, tc.wantUser, apptest.Body(t, who))
+			} else {
+				for _, ck := range resp.Cookies() {
+					if ck.Name == "session_id" {
+						require.NotEqual(t, newID, ck.Value)
+					}
+				}
+				who := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)))
+				require.Equal(t, tc.wantUser, apptest.Body(t, who))
+			}
+		})
+	}
+}
