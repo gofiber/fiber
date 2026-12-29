@@ -396,13 +396,13 @@ func contentDispositionAttachment(fname string) string {
 // Config.DisableDefaultDate, and the current one in its place otherwise. Set-Cookie is
 // slotted too but does append, though Cookie builds that field value for you. Trailer
 // accumulates, extending the announced set.
-// A key that is not a token is logged and not added; see Set.
+// A key that is not a token is logged and not added, and a control character in val becomes a space; see Set.
 func (r *DefaultRes) Add(key, val string) {
 	if !fieldname.IsToken(utils.UnsafeBytes(key)) {
 		invalidFieldName(key)
 		return
 	}
-	r.c.fasthttp.Response.Header.Add(key, val)
+	r.c.fasthttp.Response.Header.Add(key, fieldValue(val))
 }
 
 // Attachment sets the HTTP response Content-Disposition header field to attachment.
@@ -1774,6 +1774,8 @@ func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 // as an empty key or one that holds a space, a colon or a non-ASCII byte, names
 // no field: the line fasthttp would write under it is malformed. Such a key is
 // logged and not set, as Add and Append leave it.
+// A field value holds no control character but the tab (RFC 9110 Section 5.5), so
+// Set, Add and Append write a space in place of any other.
 func (r *DefaultRes) Set(key, val string) {
 	// Content-Type, which every error response and most handlers set, goes
 	// straight to its dedicated slot. SetCanonical ends up in the same setter,
@@ -1783,7 +1785,7 @@ func (r *DefaultRes) Set(key, val string) {
 	// never be routed to the trailer section instead, and the slot ends up
 	// holding the same bytes either way; Test_Res_Set_MatchesHeaderSet checks it.
 	if key == HeaderContentType {
-		r.c.fasthttp.Response.Header.SetContentType(val)
+		r.c.fasthttp.Response.Header.SetContentType(fieldValue(val))
 		return
 	}
 	// A key already in canonical form skips the normalization fasthttp's Set
@@ -1799,11 +1801,26 @@ func (r *DefaultRes) Set(key, val string) {
 		invalidFieldName(key)
 		return
 	}
-	r.c.fasthttp.Response.Header.Set(key, val)
+	r.c.fasthttp.Response.Header.Set(key, fieldValue(val))
 }
 
 func (r *DefaultRes) setCanonical(key, val string) {
-	r.c.fasthttp.Response.Header.SetCanonical(utils.UnsafeBytes(key), utils.UnsafeBytes(val))
+	r.c.fasthttp.Response.Header.SetCanonical(utils.UnsafeBytes(key), utils.UnsafeBytes(fieldValue(val)))
+}
+
+// fieldValue returns val with a space in place of each control character but the tab. fasthttp replaces only CR and LF.
+func fieldValue(val string) string {
+	i := utils.IndexControlExceptTab(val)
+	if i < 0 {
+		return val
+	}
+	b := []byte(val)
+	for ; i < len(b); i++ {
+		if c := b[i]; (c < ' ' && c != '\t') || c == 0x7f {
+			b[i] = ' '
+		}
+	}
+	return utils.UnsafeString(b)
 }
 
 // Status sets the HTTP status for the response.

@@ -9763,6 +9763,32 @@ func Test_Ctx_Set_Splitter(t *testing.T) {
 	require.NotContains(t, string(c.Response().Header.Peek("Location")), "\n")
 }
 
+// Test_Res_FieldValueControls covers the control characters a field value cannot hold (RFC 9110 Section 5.5).
+func Test_Res_FieldValueControls(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, value, want string }{
+		{name: "NUL", value: "p\x00q", want: "p q"},
+		{name: "every control character", value: "a\x01\x08\n\v\r\x1f\x7fb", want: "a       b"},
+		{name: "behind a long clean part", value: strings.Repeat("v", 80) + "\x00\x7f.", want: strings.Repeat("v", 80) + "  ."},
+		{name: "tab, quote and obs-text are kept", value: "a\tb \"\x80\xff\u00e9\"", want: "a\tb \"\x80\xff\u00e9\""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+			c.Set("X-Set", tc.value)
+			c.Set("x-set-lower", tc.value)
+			c.Set(HeaderContentType, tc.value)
+			c.Res().Add("X-Add", tc.value)
+			c.Append("X-Append", tc.value)
+
+			raw := c.Response().Header.String()
+			for _, name := range []string{"X-Set", "X-Set-Lower", HeaderContentType, "X-Add", "X-Append"} {
+				require.Contains(t, raw, "\r\n"+name+": "+tc.want+"\r\n")
+			}
+		})
+	}
+}
+
 func Benchmark_Ctx_Set(b *testing.B) {
 	c := apptest.Ctx(b, New())
 
