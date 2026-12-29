@@ -23,6 +23,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
+	"github.com/gofiber/fiber/v3/internal/muxpattern"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -61,6 +62,8 @@ type fileServer struct {
 	wildcard      string // a trailing wildcard after another parameter, whose value is the rest of the path
 	prefix        string // the route prefix stripped from the path, prefixLen bytes long
 	prefixPattern string // the route pattern before the wildcard
+	// muxPrefix is the route pattern before the name of the file with RouterServeMux
+	muxPrefix     muxpattern.Pattern
 	fsRootPrefix  []byte // the fs.FS subdirectory served, put before every path
 	prefixLen     int    // length of the route prefix stripped from the path, without its trailing slash; -1 when a parameter hides it
 	decodeEscapes bool   // off under UnescapePath, which already decoded everything
@@ -95,6 +98,13 @@ func (s *fileServer) prefixEnd(c fiber.Ctx, p string) int {
 		}
 		return end
 	}
+	if s.usesMux() {
+		end, ok := s.muxPrefix.Match(p, !s.decodeEscapes, nil)
+		if !ok { // moved by a handler before this one
+			return movedPrefix
+		}
+		return end
+	}
 	if s.wildcard == "" {
 		// a handler before this one on the route, a rewrite say, may have moved p off the prefix
 		if s.prefixLen > 0 && s.prefixLen <= len(p) && !s.isPrefix(p[:s.prefixLen]) {
@@ -122,6 +132,9 @@ func (s *fileServer) prefixEnd(c fiber.Ctx, p string) int {
 	return end
 }
 
+// usesMux reports whether http.ServeMux picks the route, which then matches whole segments of the path, decoded.
+func (s *fileServer) usesMux() bool { return s.config.Router == fiber.RouterServeMux }
+
 // isPrefix reports whether head is the route prefix, as the router compares it.
 func (s *fileServer) isPrefix(head string) bool {
 	return head == s.prefix || (!s.caseSensitive && utils.EqualFold(head, s.prefix))
@@ -140,7 +153,7 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 	if end >= 0 && len(p) > end && p[end] != '/' {
 		return dst, false
 	}
-	if s.wildcard != "" && end > 0 && !s.plainPrefix(p[:end]) {
+	if (s.wildcard != "" || s.usesMux()) && end > 0 && !s.plainPrefix(p[:end]) {
 		return dst, false
 	}
 	mountPoint := false
@@ -304,7 +317,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 
 		// a listing links below the prefix, which the cache key leaves out; fasthttp
 		// can only skip its whole cache, so files on such a route are not cached either
-		skipCache := config.CacheDuration < 0 || (config.Browse && (wildcard != "" || unrouted))
+		skipCache := config.CacheDuration < 0 || (config.Browse && (wildcard != "" || unrouted || cfg.Router == fiber.RouterServeMux))
 
 		files := &fasthttp.FS{
 			Root: fsRoot,
@@ -358,6 +371,9 @@ func New(root string, cfg ...Config) fiber.Handler {
 			browse:        config.Browse,
 			invalid:       rootCheckErr != nil && config.FS != nil,
 			unrouted:      unrouted,
+		}
+		if server.usesMux() && !unrouted {
+			server.muxPrefix = muxpattern.Parse(route.Path).Prefix()
 		}
 		if prefixLen > 0 {
 			server.prefix = prefix[:prefixLen]

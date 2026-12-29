@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -822,4 +823,26 @@ func Benchmark_OpenAPI_LearnResponses(b *testing.B) {
 			}
 		})
 	}
+}
+
+// Test_OpenAPI_ServeMux pins that the document reads the net/http patterns of an app that routes with http.ServeMux,
+// for its paths and their parameters, the Use routes that cover them and what Learn learned for either.
+func Test_OpenAPI_ServeMux(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{Router: fiber.RouterServeMux})
+	Learn(app)
+	app.Use("/orgs/{org}", func(c fiber.Ctx) error { var h tenantOnly; _ = c.Bind().Header(&h); return c.Next() }) //nolint:errcheck // learned, not checked
+	app.Get("/orgs/{name}/repos/{repo}", func(c fiber.Ctx) error { var h orderHeaders; return c.Bind().WithAutoHandling().Header(&h) })
+	for _, path := range []string{"/files/{path...}", "/{$}", "/images/", "/v1/name:verb"} {
+		app.Get(path, listUsers)
+	}
+	app.Use(New())
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/orgs/acme/repos/fiber", apptest.WithHeader("X-Tenant", "a")), fiber.StatusOK)
+
+	spec := mountedSpec(t, app)
+	paths := slices.Sorted(maps.Keys(requireMap(t, spec["paths"])))
+	require.Equal(t, []string{"/", "/files/{path}", "/images/", "/orgs/{name}/repos/{repo}", "/v1/name:verb"}, paths)
+	repo := modelOperation(t, spec, "/orgs/{name}/repos/{repo}", "get")
+	require.Equal(t, []string{"header:X-Region", "header:X-Tenant", "path:name", "path:repo"}, paramKeys(t, repo))
+	require.Equal(t, []string{"path:path"}, paramKeys(t, modelOperation(t, spec, "/files/{path}", "get")))
 }

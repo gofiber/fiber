@@ -19,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/etag"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
+	"github.com/gofiber/fiber/v3/internal/muxpattern"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/utils/v2"
 )
@@ -422,10 +423,14 @@ func routePrefix(pattern, requestPath string) string {
 func buildDocument(app *fiber.App, cfg *Config, learned map[learnedKey]learnedDocs) (data []byte, ends time.Time, err error) { //nolint:nonamedreturns // three results read better named
 	appCfg := app.Config()
 	cfg = cfg.forApp(app)
+	routes := app.GetRoutes(false)
+	if appCfg.Router == fiber.RouterServeMux {
+		learned = respell(routes, learned)
+	}
 	env := specEnv{
 		now: time.Now(), validator: appCfg.StructValidator, equal: segmentEqualFor(&appCfg), strict: appCfg.StrictRouting, learned: learned,
 	}
-	spec := generateSpec(app.GetRoutes(false), cfg, env)
+	spec := generateSpec(routes, cfg, env)
 	if data, err = appCfg.JSONEncoder(spec); err != nil {
 		return nil, spec.changesAt, fmt.Errorf("openapi: marshal spec: %w", err)
 	}
@@ -433,6 +438,29 @@ func buildDocument(app *fiber.App, cfg *Config, learned map[learnedKey]learnedDo
 		data, err = transformed(data, cfg.Transform, appCfg.JSONEncoder)
 	}
 	return data, spec.changesAt, err
+}
+
+// respell writes the net/http patterns of routes as those of Fiber's own router, which the document is built from, and
+// returns what was learned under the new paths.
+func respell(routes []fiber.Route, learned map[learnedKey]learnedDocs) map[learnedKey]learnedDocs {
+	fiberPath := func(path string) string {
+		pattern := muxpattern.Parse(path)
+		spelled := pattern.Fiber()
+		if prefix, isRest := strings.CutSuffix(spelled, "/*"); isRest { // no parameter of a document spans segments
+			names := pattern.Names()
+			return prefix + "/:" + names[len(names)-1]
+		}
+		return spelled
+	}
+	for i := range routes {
+		routes[i].Path = fiberPath(routes[i].Path)
+	}
+	respelled := make(map[learnedKey]learnedDocs, len(learned))
+	for key, docs := range learned {
+		key.path = fiberPath(key.path)
+		respelled[key] = docs
+	}
+	return respelled
 }
 
 // transformed runs Config.Transform on a decoded copy of a document and encodes the result.

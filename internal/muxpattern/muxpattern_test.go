@@ -98,6 +98,15 @@ func Test_Pattern_Match(t *testing.T) {
 	}
 }
 
+func Test_Pattern_Prefix(t *testing.T) {
+	t.Parallel()
+	for pattern, want := range map[string]string{
+		"/": "/", "/{$}": "/", "/files/{path...}": "/files", "/u/{user}/": "/u/:user", "/users/{id}": "/users/:id",
+	} {
+		require.Equal(t, want, Parse(pattern).Prefix().Fiber(), pattern)
+	}
+}
+
 func Test_Pattern_Fiber(t *testing.T) {
 	t.Parallel()
 	for pattern, want := range map[string]string{

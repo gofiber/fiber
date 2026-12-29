@@ -3604,3 +3604,33 @@ func Test_Static_EmptyRoot(t *testing.T) {
 	app.Get("/*", New("", Config{FS: os.DirFS(testCSSDir)}))
 	staticTestExpect(t, app, "/style.css", fiber.StatusOK, fiber.MIMETextCSSCharsetUTF8)
 }
+
+// Test_Static_ServeMux pins that the file is what is left of the path behind the segments of a net/http pattern.
+func Test_Static_ServeMux(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"index.html": "index", "a.txt": "a", "sub/c.txt": "c"})
+	app := fiber.New(fiber.Config{Router: fiber.RouterServeMux})
+	app.Use("/use", New(root))
+	app.Get("/dl/{file...}", New(root))
+	app.Get("/café/{user}/{file...}", New(root))
+	app.Get("/files/", New(root))
+	app.Get("/one", New(root+"/sub/c.txt"))
+	app.Get("/moved/{file...}", func(c fiber.Ctx) error {
+		c.Path("/elsewhere/c.txt")
+		return c.Next()
+	}, New(root+"/sub"))
+	app.Get("/list/{user}/{file...}", New(root, Config{Browse: true}))
+	for target, want := range map[string]string{
+		"/use/a.txt": "a", "/dl/a.txt": "a", "/dl/sub/c.txt": "c", "/dl/": "index", "/files/sub/c.txt": "c", "/one": "c",
+		"/caf%C3%A9/me/sub/c.txt": "c", "/caf%c3%a9/a%2Fb/a.txt": "a", "/list/me/sub/c.txt": "c",
+	} {
+		apptest.ExpectBody(t, app, target, fiber.StatusOK, want)
+	}
+	for _, target := range []string{"/dl/nope.txt", "/dl/sub%2Fc.txt", "/dl/sub/..%2Fa.txt", "/moved/c.txt", "/list/%2570/sub/"} {
+		apptest.Expect(t, app, target, fiber.StatusNotFound)
+	}
+	for _, user := range []string{"me", "you"} { // a listing is not cached for another prefix
+		listing := apptest.Body(t, apptest.Expect(t, app, "/list/"+user+"/sub/", fiber.StatusOK))
+		require.Contains(t, listing, "/list/"+user+"/sub/c.txt")
+	}
+}

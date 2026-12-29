@@ -97,6 +97,14 @@ func ParsePrefix(path string) Pattern {
 	return Parse(strings.TrimRight(path, "/"))
 }
 
+// Prefix returns p without what stands for the rest of a path at its end: a {name...}, a {$} or a slash.
+func (p Pattern) Prefix() Pattern {
+	if n := len(p); n > 0 && (p[n-1].kind == rest || p[n-1].kind == end) {
+		return p[:n-1]
+	}
+	return p
+}
+
 // Names returns the names of the wildcards, in the order Match gives their values.
 func (p Pattern) Names() []string {
 	var names []string
