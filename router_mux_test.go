@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 )
@@ -199,6 +200,11 @@ func Test_ServeMux_Rerouting(t *testing.T) {
 		c.Path("/new/again")
 		return c.RestartRouting()
 	})
+	app.Use("/late", func(c Ctx) error {
+		c.Path("/new/7") // whose route the request is past
+		require.Nil(t, c.Endpoint())
+		return c.Next()
+	})
 	for _, tc := range []struct {
 		method, target, override, endpoint, body string
 		status                                   int
@@ -208,6 +214,7 @@ func Test_ServeMux_Rerouting(t *testing.T) {
 		{method: MethodGet, target: "/old/guarded", status: StatusUnauthorized, endpoint: "GET /new/{id}", body: "Unauthorized"},
 		{method: MethodPost, target: "/new/7", override: MethodDelete, status: StatusOK, endpoint: "DELETE /new/{id}", body: "deleted 7"},
 		{method: MethodGet, target: "/again", status: StatusOK, endpoint: "GET /new/{id}", body: "new again"},
+		{method: MethodGet, target: "/late", status: StatusNotFound, body: "Not Found"},
 		{method: MethodGet, target: "/nope", status: StatusNotFound, body: "Not Found"},
 	} {
 		resp := apptest.ExpectBody(t, app, apptest.Req(tc.method, tc.target, apptest.WithHeaderIf("X-Method", tc.override)), tc.status, tc.body)
@@ -217,7 +224,7 @@ func Test_ServeMux_Rerouting(t *testing.T) {
 
 func Test_ServeMux_SkipUnmatchedRoutes(t *testing.T) {
 	t.Parallel()
-	app := New(Config{Router: RouterServeMux, SkipUnmatchedRoutes: true})
+	app := New(Config{Router: RouterServeMux, SkipUnmatchedRoutes: true, RequestMethods: []string{MethodGet, MethodPost, MethodOptions}})
 	app.Use(func(c Ctx) error {
 		c.Set("X-Ran", "yes")
 		return c.Next()
@@ -230,12 +237,17 @@ func Test_ServeMux_SkipUnmatchedRoutes(t *testing.T) {
 		status int
 	}{
 		{req: apptest.Req(MethodGet, "/nope"), status: StatusNotFound},
+		{req: apptest.Req(MethodGet, "//nope"), status: StatusTemporaryRedirect},
 		{req: apptest.Req(MethodPost, "/images/"), status: StatusMethodNotAllowed},
 		{req: apptest.Req(MethodOptions, "/images/", preflight...), status: StatusMethodNotAllowed, ran: "yes"},
 		{req: apptest.Req(MethodGet, "/images"), status: StatusTemporaryRedirect, ran: "yes"},
 		{req: apptest.Req(MethodGet, "/images/a"), status: StatusOK, ran: "yes"},
 	} {
-		require.Equal(t, tc.ran, apptest.Expect(t, app, tc.req, tc.status).Header.Get("X-Ran"), "%s %s", tc.req.Method, tc.req.URL)
+		resp := apptest.Expect(t, app, tc.req, tc.status)
+		require.Equal(t, tc.ran, resp.Header.Get("X-Ran"), "%s %s", tc.req.Method, tc.req.URL)
+		if tc.status == StatusMethodNotAllowed {
+			require.Equal(t, MethodGet, resp.Header.Get(HeaderAllow)) // the app does not serve the HEAD that ServeMux adds
+		}
 	}
 }
 
@@ -289,6 +301,10 @@ func Test_ServeMux_Refuses(t *testing.T) {
 			requirePanicContains(t, want, func() { app.Handler() })
 		}
 	}
+
+	both := New(Config{Router: RouterServeMux})
+	both.Add([]string{MethodGet, MethodHead}, "/x/{id}", h).Get("/x/new", h)
+	require.NotPanics(t, func() { both.Handler() }) // GET serves HEAD: "HEAD /x/{id}" would conflict with "GET /x/new"
 	requirePanicContains(t, "unknown Config.Router 9", func() { New(Config{Router: 9}) })
 }
 
@@ -297,4 +313,133 @@ func requirePanicContains(t *testing.T, want string, fn func()) {
 	t.Helper()
 	defer func() { require.Contains(t, fmt.Sprint(recover()), want) }()
 	fn()
+}
+
+func Test_ServeMux_Mounts(t *testing.T) {
+	t.Parallel()
+	newShop := func() *App {
+		shop := New(Config{Router: RouterServeMux, RequestMethods: []string{MethodGet, MethodPost}, ErrorHandler: func(c Ctx, _ error) error {
+			return c.Status(StatusTeapot).SendString("shop " + c.Path())
+		}})
+		shop.Use(func(c Ctx) error {
+			if c.Get("X-Key") == "" {
+				return c.SendStatus(StatusUnauthorized)
+			}
+			return c.Next()
+		})
+		shop.Get("/items/{id}", func(c Ctx) error { return c.SendString(c.Params("id") + " of " + c.Params("shop")) })
+		shop.Get("/fail", func(Ctx) error { return errors.New("failed") })
+		return shop
+	}
+	app := New(Config{Router: RouterServeMux})
+	app.Use("/shops/{shop}", newShop())
+	shop := newShop()
+	app.Domain("shop.example.com").Use("/café/{shop}", shop)
+	app.Domain("store.example.com").Use("/café/{shop}", shop)
+	app.Group("/café/{shop}").Get("/items/{id}", func(c Ctx) error { return c.SendString("group " + c.Params("shop")) })
+	app.Get("/shops/new", func(c Ctx) error { return c.SendString("new") })
+
+	key, host := apptest.WithHeader("X-Key", "1"), apptest.WithHost("shop.example.com")
+	for _, tc := range []struct {
+		req    *http.Request
+		body   string
+		status int
+	}{
+		{req: apptest.Req(MethodGet, "/shops/acme/items/7", key), status: StatusOK, body: "7 of acme"},
+		{req: apptest.Req(MethodGet, "/shops/acme/items/7"), status: StatusUnauthorized, body: "Unauthorized"},
+		{req: apptest.Req(MethodHead, "/shops/acme/items/7"), status: StatusUnauthorized}, // the guard is on GET and POST alone
+		{req: apptest.Req(MethodGet, "/shops/acme/fail", key), status: StatusTeapot, body: "shop /shops/acme/fail"},
+		{req: apptest.Req(MethodGet, "/shops/new", key), status: StatusOK, body: "new"},
+		{req: apptest.Req(MethodGet, "/shops/new"), status: StatusUnauthorized, body: "Unauthorized"}, // covered by /shops/{shop}
+		{req: apptest.Req(MethodGet, "/caf%C3%A9/acme/items/7", key, host), status: StatusOK, body: "7 of acme"},
+		{req: apptest.Req(MethodGet, "/caf%C3%A9/acme/items/7", key, apptest.WithHost("store.example.com")), status: StatusOK, body: "7 of acme"},
+		{req: apptest.Req(MethodHead, "/caf%C3%A9/acme/items/7", host), status: StatusUnauthorized},
+		{req: apptest.Req(MethodGet, "/caf%C3%A9/acme/fail", key, host), status: StatusTeapot, body: "shop /caf%C3%A9/acme/fail"},
+		{req: apptest.Req(MethodGet, "/caf%C3%A9/acme/items/7"), status: StatusOK, body: "group acme"},
+	} {
+		apptest.ExpectBody(t, app, tc.req, tc.status, tc.body)
+	}
+}
+
+// Test_ServeMux_MethodOverrideKeepsGuards pins that a request goes on behind the Use routes that ran when a handler
+// changes its method and the Use routes of the new method are others.
+func Test_ServeMux_MethodOverrideKeepsGuards(t *testing.T) {
+	t.Parallel()
+	posts := New(Config{Router: RouterServeMux, RequestMethods: []string{MethodPost}})
+	posts.Use(func(c Ctx) error { return c.Next() })
+	app := New(Config{Router: RouterServeMux})
+	app.Use(posts)
+	app.Use(func(c Ctx) error {
+		c.Set("X-Override", MethodDelete)
+		c.Method(MethodDelete)
+		return c.Next()
+	})
+	app.Use("/x", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) }) // on "/", it would merge into the one before
+	app.Delete("/x", func(c Ctx) error { return c.SendString("deleted") })
+	resp := apptest.Expect(t, app, apptest.Req(MethodPost, "/x"), StatusUnauthorized)
+	require.Equal(t, MethodDelete, resp.Header.Get("X-Override"))
+}
+
+// Test_ServeMux_RefusedRequest pins that only the Use routes run for a request the server refuses, as for one with a
+// body past the limit, and that the mux adds nothing to its answer.
+func Test_ServeMux_RefusedRequest(t *testing.T) {
+	t.Parallel()
+	app := New(Config{Router: RouterServeMux})
+	app.Use(func(c Ctx) error {
+		c.Set("X-Use", "ran")
+		return c.Next()
+	})
+	app.Post("/images/", func(c Ctx) error {
+		c.Set("X-Route", "ran")
+		return nil
+	})
+	app.Handler()
+	for _, target := range []string{"/images/", "/images", "/nope"} {
+		for _, method := range []string{MethodPost, MethodPut} {
+			fctx := routerBenchCtx(method, target)
+			app.serverErrorHandler(fctx, fasthttp.ErrBodyTooLarge)
+			require.Equal(t, StatusRequestEntityTooLarge, fctx.Response.StatusCode())
+			require.Equal(t, "ran", string(fctx.Response.Header.Peek("X-Use")))
+			for _, name := range []string{"X-Route", HeaderAllow, HeaderLocation} {
+				require.Empty(t, fctx.Response.Header.Peek(name), "%s of %s %s", name, method, target)
+			}
+		}
+	}
+}
+
+func Test_ServeMux_Domain(t *testing.T) {
+	t.Parallel()
+	app := New(Config{Router: RouterServeMux})
+	app.Domain(":tenant.example.com").Use(func(c Ctx) error {
+		c.Set("X-Tenant", DomainParam(c, "tenant"))
+		return c.Next()
+	})
+	app.Get("/users/{id}", func(c Ctx) error { return c.SendString("any " + c.Params("id")) })
+	app.Domain("api.example.com").Get("/users/{id}", func(c Ctx) error { return c.SendString("api " + c.Params("id")) })
+	sub := New(Config{Router: RouterServeMux})
+	sub.Domain("api.example.com").Get("/users/{id}", func(Ctx) error { return nil })
+	app.Domain("www.example.com").Use(sub) // no host is both, so ServeMux is not given a second route for the first
+	for host, want := range map[string]string{"api.example.com": "api 7", "API.Example.com:8080": "api 7", "www.example.com": "any 7"} {
+		resp := apptest.ExpectBody(t, app, apptest.Req(MethodGet, "/users/7", apptest.WithHost(host)), StatusOK, want)
+		require.NotEmpty(t, resp.Header.Get("X-Tenant"))
+	}
+
+	wildcard := New(Config{Router: RouterServeMux})
+	wildcard.Domain(":tenant.example.com").Get("/x", func(c Ctx) error { return c.SendString("x") })
+	requirePanicContains(t, `route "/x" of the domain ":tenant.example.com": http.ServeMux has no wildcard hosts`, func() { wildcard.Handler() })
+}
+
+func Test_ServeMux_MountsShareTheRouter(t *testing.T) {
+	t.Parallel()
+	mux, own := Config{Router: RouterServeMux}, Config{}
+	for name, mount := range map[string]func(app, sub *App){
+		"app":    func(app, sub *App) { app.Use("/sub", sub) },
+		"group":  func(app, sub *App) { app.Group("/api").Use(sub) },
+		"domain": func(app, sub *App) { app.Domain("example.com").Use(sub) },
+	} {
+		require.NotPanics(t, func() { mount(New(mux), New(mux)) }, name)
+		for _, cfgs := range [][2]Config{{mux, own}, {own, mux}} {
+			requirePanicContains(t, "use different routers", func() { mount(New(cfgs[0]), New(cfgs[1])) })
+		}
+	}
 }

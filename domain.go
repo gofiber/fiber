@@ -454,6 +454,8 @@ func (d *domainRouter) Use(args ...any) Router {
 // multiple domains without double-wrapping. Routes added to the sub-app after
 // mounting will not inherit domain filtering.
 func (d *domainRouter) mount(prefix string, subApp *App) Router {
+	d.app.checkSameRouter(subApp)
+
 	// Determine the full mount path by combining the domain router's path with the prefix
 	var mountPath string
 	if d.group != nil {
@@ -479,6 +481,7 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 		RegexHandler:            subApp.config.RegexHandler,
 		RequestMethods:          d.app.config.RequestMethods,
 		DisableHeadAutoRegister: subApp.config.DisableHeadAutoRegister,
+		Router:                  subApp.config.Router,
 	})
 	// Every route the wrapper carries is filtered by the pattern of the mount
 	// it came from, which is what the automatic HEAD routes have to respect:

@@ -1350,7 +1350,6 @@ func (t *trailerDropReader) Read(p []byte) (int, error) {
 func (app *App) addPrefixToRoute(prefix string, route *Route, regexHandler any, prefixConstraints [][]*Constraint, customConstraints ...CustomConstraint) {
 	prefixedPath, prettyPath, cleanPath := normalizeRoutePattern(getGroupPath(prefix, route.Path), &app.config, route.use)
 	if app.config.Router == RouterServeMux {
-		checkMuxPath(prefixedPath, route.use)
 		route.Path, route.path, route.routeParser = prefixedPath, cleanPath, parseMuxPath(prefixedPath)
 		route.Params = route.routeParser.params
 		return

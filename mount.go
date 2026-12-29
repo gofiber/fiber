@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 
 	"github.com/gofiber/utils/v2"
+
+	"github.com/gofiber/fiber/v3/internal/muxpattern"
 )
 
 // Put fields related to mounting.
@@ -166,7 +168,10 @@ func (app *App) newDomainMount(mounted *App, path string, matchers []domainMatch
 
 // covers reports whether this mount covers a request, matched as a pattern when
 // the mount path carries parameters; as for a route, constraints see path.
-func (m *domainMountedApp) covers(detectionPath, path string) bool {
+func (m *domainMountedApp) covers(app *App, detectionPath, path string) bool {
+	if app.config.Router == RouterServeMux {
+		return app.mountCoversPath(m.pattern, detectionPath)
+	}
 	if m.parser != nil {
 		var params [maxParams]string
 
@@ -244,6 +249,7 @@ func (app *App) mount(prefix string, subApp *App) Router {
 	if subApp == app {
 		panic("fiber: an app cannot be mounted onto itself")
 	}
+	app.checkSameRouter(subApp)
 
 	prefix = mountPrefix(prefix)
 
@@ -268,6 +274,7 @@ func (grp *Group) mount(prefix string, subApp *App) Router {
 	if subApp == grp.app {
 		panic("fiber: an app cannot be mounted onto itself")
 	}
+	grp.app.checkSameRouter(subApp)
 	groupPath := mountPrefix(getGroupPath(grp.Prefix, prefix))
 
 	grp.app.listMounts(groupPath, subApp)
@@ -479,7 +486,7 @@ func (app *App) domainMountOwner(c Ctx) domainOwner {
 
 	for i := range app.mountFields.domainAppList {
 		mount := &app.mountFields.domainAppList[i]
-		if !mount.covers(detectionPath, path) || !mount.matchesHost(c.Hostname()) {
+		if !mount.covers(app, detectionPath, path) || !mount.matchesHost(c.Hostname()) {
 			continue
 		}
 
@@ -696,6 +703,10 @@ func (app *App) domainMountsSnapshot() []domainMountedApp {
 // parametric mount path covers nothing here: the app list keeps no parsed form
 // of its keys.
 func (app *App) mountCoversPath(mountPath, detectionPath string) bool {
+	if app.config.Router == RouterServeMux {
+		_, ok := muxpattern.ParsePrefix(mountPath).Match(detectionPath, app.config.UnescapePath, nil)
+		return ok && mountPath != ""
+	}
 	if mountPath == "" || findNextParamPosition(mountPath) != -1 {
 		return false
 	}

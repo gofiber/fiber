@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 
 	"github.com/gofiber/fiber/v3/internal/muxpattern"
 )
@@ -26,9 +27,10 @@ const (
 // muxRouter stands in for the route tree of an app that routes with http.ServeMux. The mux picks the one route that
 // answers a request, and the Use routes run around it.
 type muxRouter struct {
-	mux    *http.ServeMux
-	routes map[string]*muxRoute // by the pattern the mux knows them by
-	chains []muxChain           // the Use routes of each method
+	mux      *http.ServeMux
+	routes   map[string]*muxRoute // by the pattern the mux knows them by
+	chains   []muxChain           // the Use routes of each method
+	hasHosts bool                 // a route is registered through Domain
 }
 
 // muxChain holds the Use routes of a method in the order they were registered in.
@@ -99,6 +101,9 @@ func (s *muxState) resolve(app *App, c CustomCtx) {
 		s.url.Path, s.url.RawPath = plain, path
 	}
 	s.req.Method, s.req.URL = app.method(method), &s.url
+	if app.mux.hasHosts { // as a Domain router reads the hostname
+		s.req.Host = utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.'))
+	}
 	handler, pattern := app.mux.mux.Handler(&s.req)
 	route, ok := handler.(*muxRoute)
 	if !ok {
@@ -130,13 +135,14 @@ func (s *muxState) follow(app *App, c CustomCtx) int {
 // endpoint returns the route that will still answer the request, or nil.
 func (s *muxState) endpoint(app *App, c CustomCtx) *Route {
 	method := s.follow(app, c)
-	if s.route == nil || s.location != "" || s.hasRun || c.getIndexRoute() >= s.route.behind[method] {
+	if s.route == nil || s.location != "" || c.getIndexRoute() >= s.route.behind[method] {
 		return nil
 	}
 	return s.route.copies[method]
 }
 
-// answer gives the answer of the mux to a request that no route is run for.
+// answer gives the answer of the mux to a request that no route is run for, which is a 404 where the one it picked ran
+// already or lies behind the request.
 func (s *muxState) answer(app *App, c CustomCtx) (bool, error) {
 	switch {
 	case s.location != "":
@@ -165,7 +171,7 @@ func (app *App) nextMux(c CustomCtx) (bool, error) {
 	skipRoute := c.getSkipNonUseRoutes()
 	if !s.hasStarted {
 		s.hasStarted = true
-		if app.config.SkipUnmatchedRoutes && route == nil && s.location == "" && !skipRoute && !c.IsPreflight() {
+		if app.config.SkipUnmatchedRoutes && route == nil && !skipRoute && !c.IsPreflight() {
 			return s.answer(app, c)
 		}
 	}
@@ -189,14 +195,10 @@ func (app *App) nextMux(c CustomCtx) (bool, error) {
 		}
 	}
 
-	switch {
-	case skipRoute:
+	if skipRoute {
 		return false, nil
-	case route != nil: // it ran, or a handler behind it changed the path to its own
-		return false, ErrNotFound
-	default:
-		return s.answer(app, c)
 	}
+	return s.answer(app, c)
 }
 
 // runMuxRoute runs route and leaves the context at index, its place in the chain or the one before it.
@@ -247,8 +249,13 @@ func (app *App) buildMux() {
 
 	for _, k := range order {
 		r := registrations[k]
+		host, isReachable := muxHost(r.copies[slices.IndexFunc(r.copies, func(route *Route) bool { return route != nil })])
+		if !isReachable {
+			continue
+		}
+		router.hasHosts = router.hasHosts || host != ""
 		if !slices.Contains(r.copies, nil) { // All, which net/http says with no method
-			router.add(k.path, r)
+			router.add(host+k.path, r)
 			continue
 		}
 		get := app.methodInt(MethodGet)
@@ -256,7 +263,7 @@ func (app *App) buildMux() {
 			if route == nil || methods[m] == MethodHead && get >= 0 && r.copies[get] != nil { // GET answers HEAD too
 				continue
 			}
-			router.add(methods[m]+" "+k.path, r)
+			router.add(methods[m]+" "+host+k.path, r)
 		}
 	}
 	app.skip = skipRouteIndex{hasUse: slices.ContainsFunc(router.chains, func(chain muxChain) bool { return len(chain.routes) > 0 })}
@@ -272,6 +279,30 @@ func (r *muxRouter) add(pattern string, route *muxRoute) {
 	}()
 	r.mux.Handle(pattern, route)
 	r.routes[pattern] = route
+}
+
+// muxHost returns the host of a route registered through Domain, "" for a route of every host. No request reaches a
+// route behind nested Domain routers for different hosts.
+func muxHost(route *Route) (string, bool) {
+	host := ""
+	for i := range route.hosts {
+		domain := &route.hosts[i]
+		if len(domain.paramNames) > 0 {
+			panic(fmt.Sprintf("fiber: route %q of the domain %q: http.ServeMux has no wildcard hosts", route.Path, domain.pattern))
+		}
+		if i > 0 && domain.pattern != host {
+			return "", false
+		}
+		host = domain.pattern
+	}
+	return host, true
+}
+
+// checkSameRouter panics if app and subApp, which is mounted on it, do not read a pattern alike.
+func (app *App) checkSameRouter(subApp *App) {
+	if app.config.Router != subApp.config.Router {
+		panic("fiber: apps that use different routers cannot be mounted on each other, set the same Config.Router on both")
+	}
 }
 
 // checkMuxPath panics unless http.ServeMux takes path, that of a Use route if use is set.
