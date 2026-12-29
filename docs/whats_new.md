@@ -1317,7 +1317,7 @@ Fiber v3 introduces a new shared `extractors` package that consolidates value ex
 
 ### Available Extractors
 
-- `FromAuthHeader(authScheme string)`: Extract from Authorization header with scheme support
+- `FromAuthHeader(authScheme string)`: Extract from Authorization header with scheme support. One or more spaces may separate the scheme from the token, as RFC 9110 Section 11.4 allows
 - `FromCookie(key string)`: Extract from HTTP cookies
 - `FromParam(param string)`: Extract from URL path parameters
 - `FromForm(param string)`: Extract from form data
@@ -3827,7 +3827,7 @@ options to further control authentication behavior.
 
 The keyauth middleware was updated to introduce a configurable `Realm` field for the `WWW-Authenticate` header.
 The old string-based `KeyLookup` configuration has been replaced with an `Extractor` field, and the `AuthScheme` field has been removed. The auth scheme is now inferred from the extractor used (e.g., `extractors.FromAuthHeader`). Use the helpers of the shared [`extractors`](#-extractors-package) package, such as `extractors.FromHeader`, `extractors.FromAuthHeader`, or `extractors.FromCookie`, to define where the key should be retrieved from. Multiple sources can be combined with `extractors.Chain`.
-New `Challenge`, `Error`, `ErrorDescription`, `ErrorURI`, and `Scope` options let you customize challenge responses, include Bearer error parameters, and specify required scopes. `ErrorURI` values are validated as absolute, credentials containing whitespace are rejected, and when multiple authorization extractors are chained, all schemes are advertised in the `WWW-Authenticate` header. The middleware defers emitting `WWW-Authenticate` until a 401 status is final, and `extractors.FromAuthHeader` requires exactly one space after the scheme and validates the credential as `token68`.
+New `Challenge`, `Error`, `ErrorDescription`, `ErrorURI`, and `Scope` options let you customize challenge responses, include Bearer error parameters, and specify required scopes. `ErrorURI` values are validated as absolute, credentials containing whitespace are rejected, and when multiple authorization extractors are chained, all schemes are advertised in the `WWW-Authenticate` header. The middleware defers emitting `WWW-Authenticate` until a 401 status is final, and `extractors.FromAuthHeader` requires one or more spaces after the scheme and validates the credential as `token68`.
 
 ```go
 // Before

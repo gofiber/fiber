@@ -390,7 +390,7 @@ func Test_HeaderScheme(t *testing.T) {
 		{name: "Basic scheme without a key", extractor: extractors.FromAuthHeader("Basic"), validator: validateCorrectKey, status: http.StatusUnauthorized, body: ErrMissingOrMalformedAPIKey.Error()},
 		{name: "Basic scheme with the key", extractor: extractors.FromAuthHeader("Basic"), validator: validateCorrectKey, authorization: "Basic " + CorrectKey, status: http.StatusOK, body: "OK"},
 		{name: "scheme is case insensitive", validator: validateCorrectKey, authorization: "bearer " + CorrectKey, status: http.StatusOK, body: "OK"},
-		{name: "multiple spaces", validator: validateCorrectKey, authorization: "Bearer    " + CorrectKey, status: http.StatusUnauthorized, body: ErrMissingOrMalformedAPIKey.Error()},
+		{name: "multiple spaces", validator: validateCorrectKey, authorization: "Bearer    " + CorrectKey, status: http.StatusOK, body: "OK"},
 		{name: "missing space", validator: rejectAllKeys, authorization: "Bearer" + CorrectKey, status: http.StatusUnauthorized, body: ErrMissingOrMalformedAPIKey.Error()},
 		{name: "no token", validator: rejectAllKeys, authorization: "Bearer ", status: http.StatusUnauthorized, body: ErrMissingOrMalformedAPIKey.Error()},
 		// No space between "Bearer" and token
