@@ -4,6 +4,7 @@ id: retry
 
 # Retry Addon
 
+<!-- go:doc-package ../../addon/retry -->
 <!-- go:doc-all -->
 
 The Retry addon for [Fiber](https://github.com/gofiber/fiber) retries failed network operations using exponential

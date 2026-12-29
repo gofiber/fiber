@@ -1,7 +1,7 @@
 name: PR Commands
 
-# Comment "/generate" on a pull request to re-run the code generators (msgp,
-# ifacemaker and genapidocs, see `make generate`) and push the regenerated files onto the branch,
+# Comment "/generate" on a pull request to re-run the generators (msgp, ifacemaker
+# and the API docs, see `make generate`) and push the regenerated files onto the branch,
 # so a change to Ctx, Req or Res does not need a local toolchain. Maintainers only.
 
 on:

@@ -69,6 +69,9 @@ generate:
 	go install github.com/tinylib/msgp@latest
 	go install github.com/vburenin/ifacemaker@f30b6f9bdbed4b5c4804ec9ba4a04a999525c202
 	go generate ./...
+	tmp=$$(mktemp -d) && \
+		git clone -q --depth 1 https://github.com/gofiber/.github "$$tmp" && \
+		"$$tmp/.github/actions/api-docs/run.sh"
 
 # actionspin: 🤖 Bulk replace GitHub actions references from version tags to commit hashes
 .PHONY: actionspin

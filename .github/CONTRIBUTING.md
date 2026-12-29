@@ -34,28 +34,11 @@ If you want to say **thank you** and/or support the active development of `Fiber
 
 ## Generated API documentation
 
-Some Markdown sections are generated from Go declarations and executable examples.
-The Go source is canonical: edit it and run `make generate` to update the page.
+Some documentation pages take signatures, doc comments and examples from the Go source, for example
+[`docs/addon/retry.md`](../docs/addon/retry.md). Everything between a `<!-- go:doc ... -->` and a `<!-- /go:doc -->`
+line is generated: change the Go code instead, run `make generate` and commit the updated page. The text around the
+blocks is handwritten, so do not repeat generated facts such as default values there.
 
-- A page is generated only when its package declares
-  `//go:generate go run ../../internal/genapidocs -out <page>` (see `addon/retry/doc.go`).
-- Each block is a `<!-- go:doc Config -->` line and a `<!-- /go:doc -->` line, both on
-  lines of their own; the body between them may be empty. Names are exported
-  declarations (`Type`, `Func`, `Type.Method`, `Type.Field`, a const or var name) or example
-  functions, for example `Example`, `ExampleType`, or `ExampleType_Method`.
-  An optional `_suffix` is supported, as in `ExampleNewExponentialBackoff_defaults`;
-  examples must be standalone programs.
-- Prose outside the blocks is preserved, so do not restate generated facts there.
-- The `Generated API docs` workflow fails when a page drifts from its source. It runs on the
-  Go version in `go.mod` with `GOOS=linux`, `GOARCH=amd64` and `CGO_ENABLED=0`; if `make generate`
-  is clean locally and the workflow still fails, regenerate with that toolchain and build context.
-
-Markers inside fenced or indented code blocks and inline examples are ignored.
-Generated text must not contain marker strings; the page's LF or CRLF line ending is preserved.
-A page with `<!-- go:doc-all -->` must reference every exported declaration and method;
-fields and interface methods are included by their containing type, and const/var groups count once.
-Put that marker below the page's first heading: Docusaurus takes the page title from the H1
-only when nothing but front matter comes before it.
-The retry page enables this check, so new exported API requires a documentation update.
-Its README and the release notes link to `docs/addon/retry.md` rather than maintaining copies.
-Declarations retain source expressions, including references to private constants; only examples are standalone programs.
+A page with `<!-- go:doc-all -->` has to list every exported name of its package, so new API there needs a
+documentation update. The [`api-docs` section](https://github.com/gofiber/.github#api-docs) of `gofiber/.github`
+describes all markers and how to add them to another page.
