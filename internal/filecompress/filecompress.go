@@ -169,9 +169,9 @@ func accepted(ctx *fasthttp.RequestCtx) int {
 type codedKey struct{}
 
 // WeakenETag marks a strong ETag that was set ahead of the file server as weak if the file went out compressed or, for a
-// 304 to a date, if it may have: whether a file is worth compressing is not known without reading it. The tag names the
-// file as stored, from which a Range is served, so it is no strong validator of the compressed one (RFC 9110 Sections
-// 8.8.1 and 8.8.3): a client that resumed that one under it would join bytes of both.
+// 304, if the 200 to the same request does. The tag names the file as stored, from which a Range is served, so it is no
+// strong validator of the compressed one (RFC 9110 Sections 8.8.1 and 8.8.3): a client that resumed that one under it
+// would join bytes of both.
 func WeakenETag(ctx *fasthttp.RequestCtx) {
 	header := &ctx.Response.Header
 	if ctx.UserValue(codedKey{}) == nil || !fieldname.Has(header, fasthttp.HeaderETag) {
@@ -194,12 +194,20 @@ func (s *server) serve(ctx *fasthttp.RequestCtx) {
 	if !tagged {
 		return
 	}
-	status := ctx.Response.StatusCode()
-	if (status == fasthttp.StatusOK && len(ctx.Response.Header.ContentEncoding()) > 0) ||
-		(status == fasthttp.StatusNotModified && accepted(ctx) >= 0) {
+	header := &ctx.Request.Header
+	unchanged := ctx.Response.StatusCode() == fasthttp.StatusNotModified && accepted(ctx) >= 0
+	if unchanged {
+		// The 304 carries the tag of the 200 (Section 15.4.5), and only that tells whether the file is worth compressing.
+		ctx.Response.SetStatusCode(fasthttp.StatusOK)
+		fieldname.Without(header, !header.NormalizingDisabled(), func() { s.answer(ctx) }, fasthttp.HeaderIfModifiedSince)
+	}
+	if ctx.Response.StatusCode() == fasthttp.StatusOK && len(ctx.Response.Header.ContentEncoding()) > 0 {
 		ctx.SetUserValue(codedKey{}, struct{}{})
 	} else {
 		ctx.RemoveUserValue(codedKey{})
+	}
+	if unchanged {
+		ctx.NotModified()
 	}
 }
 

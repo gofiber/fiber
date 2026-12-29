@@ -5446,6 +5446,9 @@ func Test_Ctx_Range(t *testing.T) {
 		{name: "end past int64", header: "bytes=500-9223372036854775808", ranges: []RangeSet{{Start: 500, End: 999}}},
 		{name: "end past uint64", header: "bytes=500-99999999999999999999", ranges: []RangeSet{{Start: 500, End: 999}}},
 		{name: "suffix past uint64", header: "bytes=-99999999999999999999", ranges: []RangeSet{{Start: 0, End: 999}}},
+		{name: "start and end past uint64 beside a range", header: "bytes=99999999999999999998-099999999999999999999,0-1", ranges: []RangeSet{{Start: 0, End: 1}}},
+		{name: "start past uint64 after an end past it", header: "bytes=99999999999999999999-99999999999999999998,0-1"},
+		{name: "start past int64 after the largest int64", header: "bytes=9223372036854775808-9223372036854775807,0-1"},
 		{name: "start past uint64 beside a range", header: "bytes=99999999999999999999-,0-1", ranges: []RangeSet{{Start: 0, End: 1}}},
 		{name: "end clamped to the size", header: "bytes=500-1000", ranges: []RangeSet{{Start: 500, End: 999}}},
 		{name: "start and end", header: "bytes=500-700", ranges: []RangeSet{{Start: 500, End: 700}}},
@@ -11554,6 +11557,7 @@ func Test_Ctx_SendFile_CompressedValidators(t *testing.T) {
 		accept   string
 		ifRange  string
 		held     string
+		since    string
 		tag      string
 		ranged   bool
 		compress bool
@@ -11563,6 +11567,9 @@ func Test_Ctx_SendFile_CompressedValidators(t *testing.T) {
 		{name: "304 for the compressed file", compress: true, accept: "gzip", held: `W/"v1"`, status: 304, tag: `W/"v1"`},
 		{name: "not worth compressing", file: "photo.jpg", compress: true, accept: "gzip", status: 200, tag: `"v1"`},
 		{name: "304 for a file not worth compressing", file: "photo.jpg", compress: true, accept: "gzip", held: `"v1"`, status: 304, tag: `"v1"`},
+		{name: "304 by date", compress: true, accept: "gzip", since: date, status: 304, tag: `W/"v1"`},
+		{name: "304 by date for a file not worth compressing", file: "photo.jpg", compress: true, accept: "gzip", since: date, status: 304, tag: `"v1"`},
+		{name: "304 by date for the file as stored", compress: true, since: date, status: 304, tag: `"v1"`},
 		{name: "as stored", compress: true, status: 200, tag: `"v1"`},
 		{name: "304 for the file as stored", compress: true, held: `"v1"`, status: 304, tag: `"v1"`},
 		{name: "a part", compress: true, accept: "gzip", ranged: true, status: 206, tag: `"v1"`},
@@ -11590,6 +11597,7 @@ func Test_Ctx_SendFile_CompressedValidators(t *testing.T) {
 				apptest.WithHeaderIf(HeaderAcceptEncoding, tc.accept),
 				apptest.WithHeaderIf(HeaderRange, part),
 				apptest.WithHeaderIf(HeaderIfRange, tc.ifRange),
+				apptest.WithHeaderIf(HeaderIfModifiedSince, tc.since),
 				apptest.WithHeaderIf(HeaderIfNoneMatch, tc.held)), tc.status)
 			require.Equal(t, tc.tag, resp.Header.Get(HeaderETag))
 			if file != "app.js" || tc.status == StatusNotModified {

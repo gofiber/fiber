@@ -1754,7 +1754,8 @@ func (r *DefaultReq) Range(size int64) (Range, error) {
 		default: // nnn-mmm
 			// An int-range with a last-byte-pos less than its first-byte-pos
 			// invalidates the whole ranges-specifier (RFC 9110 Section 14.1.1).
-			if end < start {
+			// Bounds too large for an int64 are the same number by now.
+			if end < start || (start == math.MaxInt64 && lessDecimal(endStr, startStr)) {
 				return Range{}, ErrRangeMalformed
 			}
 			if end > size-1 { // limit last-byte-pos to current length
@@ -1784,6 +1785,12 @@ func (r *DefaultReq) Range(size int64) (Range, error) {
 	}
 
 	return rangeData, nil
+}
+
+// lessDecimal reports whether a is less than b, both decimal numbers of any length.
+func lessDecimal(a, b string) bool {
+	a, b = utils.TrimLeft(a, '0'), utils.TrimLeft(b, '0')
+	return len(a) < len(b) || (len(a) == len(b) && a < b)
 }
 
 // Endpoint returns the route that will handle this request. See Ctx.Endpoint.
