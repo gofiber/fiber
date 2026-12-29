@@ -28,6 +28,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
@@ -1231,7 +1232,7 @@ func (r *DefaultRes) Links(link ...string) {
 	for i := range link {
 		if i%2 == 0 {
 			bb = append(bb, '<')
-			bb = append(bb, escapeLocation(link[i])...)
+			bb = appendLocation(bb, link[i])
 			bb = append(bb, '>')
 		} else {
 			bb = append(bb, `; rel="`...)
@@ -1247,50 +1248,117 @@ func (r *DefaultRes) Links(link ...string) {
 
 // Location sets the response Location HTTP header to the specified path parameter.
 //
-// The field value is a URI reference (RFC 9110 Section 10.2.2), which holds
-// neither a control, a space, a non-ASCII byte nor any of "<> (RFC 3986
-// Section 2). Those are percent-encoded, as a browser encodes them wherever
-// they stand in a URL; the escapes path already has are kept, so an encoded URL
-// is sent as it was given.
+// The field value is a URI reference (RFC 9110 Section 10.2.2), so every byte
+// that cannot stand in one (RFC 3986 Section 2) is percent-encoded: controls,
+// spaces, non-ASCII bytes, "<>\^`{|}, a "%" that starts no escape and a bracket
+// outside an IP literal. The escapes path already has are kept, so an encoded
+// URL is sent as it was given.
 func (r *DefaultRes) Location(path string) {
-	r.setCanonical(HeaderLocation, escapeLocation(path))
+	if locationSuspectIndex(path, 0) < 0 {
+		r.setCanonical(HeaderLocation, path)
+		return
+	}
+	// The header copies the value.
+	r.setCanonical(HeaderLocation, utils.UnsafeString(appendLocation(make([]byte, 0, 256), path)))
 }
 
-// escapeLocation percent-encodes the bytes of location that no part of a URI
-// reference holds and that a browser encodes in every part of a URL: the C0
-// controls, the space, '"', '<', '>', DEL and the bytes outside ASCII. It
-// returns location itself when it has none.
-//
-// The other bytes RFC 3986 leaves out, a "%" that starts no escape and
-// \^`{|}, stay as they are. A browser reads them differently from one part of a
-// URL to the next, a backslash in the path of an http URL as a slash, so encoding
-// them would send it somewhere else than the same Location did before.
-func escapeLocation(location string) string {
-	i := utils.IndexIn(location, locationEscapes)
-	if i < 0 {
-		return location
-	}
-
+// appendLocation appends location to dst and percent-encodes the bytes that
+// cannot stand in a URI reference (RFC 3986 Section 2): the C0 controls, the
+// space, DEL, the bytes outside ASCII, "<>\^`{|}, a "%" that starts no escape,
+// and "[" and "]" but for the pair around an IP literal (Section 3.2.2).
+func appendLocation(dst []byte, location string) []byte {
 	const upperHex = "0123456789ABCDEF"
-	// Room for a few escapes; a location that needs more grows once.
-	escaped := make([]byte, 0, len(location)+16)
-	for i >= 0 {
-		escaped = append(escaped, location[:i]...)
-		// These bytes often come in a row, as in a non-ASCII word, which a scan for each would make slow.
-		for ; i < len(location) && locationEscapes.Contains(location[i]); i++ {
-			escaped = append(escaped, '%', upperHex[location[i]>>4], upperHex[location[i]&0x0F])
+	start := 0
+	open, closing := -1, -1
+	bracketsRead := false
+	for i := locationSuspectIndex(location, 0); i >= 0; {
+		c := location[i]
+		next := i + 1
+		keep := false
+		switch c {
+		case '%':
+			if i+2 < len(location) && unhex(location[i+1]) >= 0 && unhex(location[i+2]) >= 0 {
+				keep, next = true, i+3
+			}
+		case '[', ']':
+			if !bracketsRead {
+				open, closing = ipLiteralBrackets(location)
+				bracketsRead = true
+			}
+			keep = i == open || i == closing
+		default:
+			// Every other byte the scan stops at stands nowhere in a URI.
 		}
-		location = location[i:]
-		i = utils.IndexIn(location, locationEscapes)
+		if !keep {
+			dst = append(dst, location[start:i]...)
+			dst = append(dst, '%', upperHex[c>>4], upperHex[c&0x0F])
+			start = next
+		}
+		i = locationSuspectIndex(location, next)
 	}
-	escaped = append(escaped, location...)
-	return utils.UnsafeString(escaped)
+	return append(dst, location[start:]...)
 }
 
-// locationEscapes holds the bytes escapeLocation encodes. Every redirect and every link target is scanned for them,
-// and nearly all hold none.
-var locationEscapes = simd.NewByteSet(func(c byte) bool {
-	return c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>'
+// ipLiteralBrackets returns the indexes of the brackets around the IP literal
+// that is the host of location, as in "http://[::1]:8080/x" and "//[::1]/x", or
+// -1, -1 when its host is none.
+func ipLiteralBrackets(location string) (open, closing int) { //nolint:nonamedreturns // the pair is two indexes; names say which is which
+	start := 0
+	if i := strings.IndexAny(location, ":/?#"); i > 0 && location[i] == ':' {
+		start = i + 1 // behind the scheme
+	}
+	if !strings.HasPrefix(location[start:], "//") {
+		return -1, -1
+	}
+	start += 2
+	end := len(location)
+	if i := strings.IndexAny(location[start:], "/?#"); i >= 0 {
+		end = start + i
+	}
+	// Behind the userinfo, if any.
+	open = start + strings.LastIndexByte(location[start:end], '@') + 1
+	closing = open + strings.IndexByte(location[open:end], ']')
+	if closing < open || location[open] != '[' || (closing+1 < end && location[closing+1] != ':') ||
+		!isIPLiteral(location[open+1:closing]) {
+		return -1, -1
+	}
+	return open, closing
+}
+
+// isIPLiteral reports whether s is what the brackets of an IP literal hold: an
+// IPv6 address, with a zone behind "%25" if it has one (RFC 6874 Section 2), or
+// the address of a future version, "v", hex digits, "." and the rest (RFC 3986
+// Section 3.2.2).
+func isIPLiteral(s string) bool {
+	const unreserved = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+	if s != "" && s[0]|0x20 == 'v' {
+		i := 1
+		for i < len(s) && unhex(s[i]) >= 0 {
+			i++
+		}
+		return i > 1 && i+1 < len(s) && s[i] == '.' && strings.Trim(s[i+1:], unreserved+"!$&'()*+,;=:") == ""
+	}
+	address, zone, hasZone := strings.Cut(s, "%25")
+	_, ok := ipv6host.Parse(address)
+	// A "%" of the zone starts an escape once appendLocation is done with it.
+	return ok && (!hasZone || (zone != "" && strings.Trim(zone, unreserved+"%") == ""))
+}
+
+// locationSuspectIndex returns the index of the first byte of s, from i on, that
+// appendLocation has to look at, or -1: one no URI holds, a "%" or a bracket.
+func locationSuspectIndex(s string, i int) int {
+	if i < len(s) && locationSuspects.Contains(s[i]) { // these often come in a row
+		return i
+	}
+	if n := utils.IndexIn(s[i:], locationSuspects); n >= 0 {
+		return i + n
+	}
+	return -1
+}
+
+// locationSuspects is scanned for in every redirect and every link target, and nearly all hold none.
+var locationSuspects = simd.NewByteSet(func(c byte) bool {
+	return c <= ' ' || c >= 0x7f || strings.IndexByte("\"%<>[\\]^`{|}", c) >= 0
 })
 
 // OriginalURL contains the original request URL.

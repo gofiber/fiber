@@ -8812,6 +8812,8 @@ func Test_Ctx_Links_EscapesTarget(t *testing.T) {
 	for _, tc := range []struct{ name, target, want string }{
 		{"a URL is kept", "https://example.com/a/b?page=2&sort=a,b#c", `<https://example.com/a/b?page=2&sort=a,b#c>; rel="next"`},
 		{"escapes are kept", "/a%20b", `</a%20b>; rel="next"`},
+		{"an IP literal is kept", "//[::1]/x", `<//[::1]/x>; rel="next"`},
+		{"other bytes no URI holds", "/a|b[0]%", `</a%7Cb%5B0%5D%25>; rel="next"`},
 		{"closing angle bracket", `/x>; rel="stylesheet"; y="`, `</x%3E;%20rel=%22stylesheet%22;%20y=%22>; rel="next"`},
 		{"opening angle bracket", "/a<b", `</a%3Cb>; rel="next"`},
 		{"space and non-ASCII", "/caf\u00e9 au lait", `</caf%C3%A9%20au%20lait>; rel="next"`},
@@ -8896,18 +8898,37 @@ func Test_Ctx_Location(t *testing.T) {
 	require.Equal(t, "http://example.com", string(c.Response().Header.Peek(HeaderLocation)))
 }
 
-// A Location is a URI reference (RFC 9110 Section 10.2.2), which holds no control, space, non-ASCII byte or "<>
-// (RFC 3986 Section 2): they are percent-encoded, as a browser encodes them in every part of a URL. What a browser
-// reads differently from one part to the next stays as it was given.
+// A Location is a URI reference (RFC 9110 Section 10.2.2), so a byte that cannot stand in one (RFC 3986 Section 2),
+// a "%" that starts no escape and a bracket outside an IP literal included, is percent-encoded.
 func Test_Ctx_Location_Escaped(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ name, location, want string }{
 		{"a URL is kept", "https://example.com:8443/a/b?c=d&e=f#g", "https://example.com:8443/a/b?c=d&e=f#g"},
-		{"reserved and unreserved characters are kept", "/-._~:/?#[]@!$&'()*+,;=", "/-._~:/?#[]@!$&'()*+,;="},
-		{"an IP literal is kept", "http://[::1]:8080/p?a[0]=1", "http://[::1]:8080/p?a[0]=1"},
+		{"reserved and unreserved characters are kept", "/-._~:/?#@!$&'()*+,;=", "/-._~:/?#@!$&'()*+,;="},
+		{"an IP literal is kept", "http://[::1]:8080/x", "http://[::1]:8080/x"},
+		{"an IP literal without a scheme is kept", "//[::1]/x", "//[::1]/x"},
+		{"an IP literal alone is kept", "http://[2001:db8::1]", "http://[2001:db8::1]"},
+		{"an IP literal behind userinfo is kept", "ftp://u:p@[::1]/x", "ftp://u:p@[::1]/x"},
+		{"a zone is kept", "http://[fe80::1%25eth0]/", "http://[fe80::1%25eth0]/"},
+		{"brackets behind an IP literal", "http://[::1]:8080/a[b]?c[0]=1#[d]", "http://[::1]:8080/a%5Bb%5D?c%5B0%5D=1#%5Bd%5D"},
+		{"brackets in a path, a query and a fragment", "/a[b]?c[0]=1#[d]", "/a%5Bb%5D?c%5B0%5D=1#%5Bd%5D"},
+		{"an IP literal in a query is no host", "/x?to=http://[::1]/", "/x?to=http://%5B::1%5D/"},
+		{"brackets that are no host", "http://a[b]/", "http://a%5Bb%5D/"},
+		{"a bracket that never closes", "http://[::1/x]", "http://%5B::1/x%5D"},
+		{"text behind an IP literal", "http://[::1]x/", "http://%5B::1%5Dx/"},
+		{"a future IP version is kept", "http://[v1f.a:b]/", "http://[v1f.a:b]/"},
+		{"brackets around no IP literal", "http://[not-an-ip]/", "http://%5Bnot-an-ip%5D/"},
+		{"brackets around an IPv4 address", "http://[127.0.0.1]/", "http://%5B127.0.0.1%5D/"},
+		{"brackets around nothing", "http://[]/", "http://%5B%5D/"},
+		{"brackets around an empty zone", "http://[fe80::1%25]/", "http://%5Bfe80::1%25%5D/"},
+		{"brackets around no future IP version", "http://[v1f]/", "http://%5Bv1f%5D/"},
+		{"brackets around a future IP version with a space", "http://[v1f.a b]/", "http://%5Bv1f.a%20b%5D/"},
+		{"brackets around a zone with a colon", "http://[fe80::1%25eth:0]/", "http://%5Bfe80::1%25eth:0%5D/"},
+		{"a zone with an escape is kept", "http://[fe80::1%25e%2Fth_0]/", "http://[fe80::1%25e%2Fth_0]/"},
 		{"escapes are kept", "/a%20b%2Fc%C3%A9", "/a%20b%2Fc%C3%A9"},
-		{"a percent that starts no escape is kept", "/100%?a=%zz", "/100%?a=%zz"},
-		{"a backslash and the like are kept", "/a\\b^c`d{e|f}?g=\\h#\\i", "/a\\b^c`d{e|f}?g=\\h#\\i"},
+		{"a percent that starts no escape", "/100%?a=%zz&b=%4", "/100%25?a=%25zz&b=%254"},
+		{"a percent ahead of an escape", "/%%41%2%c3", "/%25%41%252%c3"},
+		{"a backslash and the like", "/a\\b^c`d{e|f}?g=\\h#\\i", "/a%5Cb%5Ec%60d%7Be%7Cf%7D?g=%5Ch#%5Ci"},
 		{"empty", "", ""},
 		{"space", "/target?a=b c", "/target?a=b%20c"},
 		{"surrounding spaces", " /x ", "%20/x%20"},
@@ -8943,21 +8964,21 @@ func Test_Ctx_Location_Escaped_EveryByte(t *testing.T) {
 		for at := range length {
 			for b := range 256 {
 				c := byte(b)
-				location := []byte(strings.Repeat("a", length))
+				location := []byte(strings.Repeat("g", length)) // no hex digit, which would make a "%" an escape
 				location[at] = c
 				want := string(location)
-				if c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>' {
+				if c <= ' ' || c >= 0x7f || strings.IndexByte("\"%<>[\\]^`{|}", c) >= 0 {
 					want = string(location[:at]) + "%" + string([]byte{digits[c>>4], digits[c&0x0f]}) + string(location[at+1:])
 				}
-				if got := escapeLocation(string(location)); got != want {
-					t.Fatalf("escapeLocation(%q) = %q, want %q", location, got, want)
+				if got := string(appendLocation(nil, string(location))); got != want {
+					t.Fatalf("appendLocation(%q) = %q, want %q", location, got, want)
 				}
 			}
 		}
 	}
 	// Two escapes in a row, and three apart.
-	require.Equal(t, "a%20%20b", escapeLocation("a  b"))
-	require.Equal(t, "%20aaaaaaa%20aaaaaaa%20", escapeLocation(" aaaaaaa aaaaaaa "))
+	require.Equal(t, "a%20%20b", string(appendLocation(nil, "a  b")))
+	require.Equal(t, "%20aaaaaaa%20aaaaaaa%20", string(appendLocation(nil, " aaaaaaa aaaaaaa ")))
 }
 
 // What is sent parses as the URL a browser makes of the Location that was given.

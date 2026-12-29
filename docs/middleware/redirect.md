@@ -114,6 +114,9 @@ The values a rule captures come from the request path, so a `$N` may stand in
 the path, the query or the fragment of a target, but never in its authority. A
 value keeps the percent-escapes of the request path:
 `{From: "/old/*", To: "/new/$1"}` redirects `/old/a%3Fb` to `/new/a%3Fb`.
+A byte the client should have escaped is percent-encoded, so that the `Location`
+stays a URI reference ([RFC 9110 §10.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.2)):
+`/old/100%` is redirected to `/new/100%25` and `/old/a|b` to `/new/a%7Cb`.
 In the query of a target a capture's `&`, `=`, `+` and `;` are escaped, so it stays
 one value there: `{From: "/old/*", To: "/find?q=$1"}` redirects `/old/c++` to
 `/find?q=c%2B%2B` and `/old/a&b=c` to `/find?q=a%26b%3Dc`.
@@ -123,7 +126,9 @@ always redirects within this application. The composed location is read the way
 a browser reads it, then held to this origin: a leading run of slashes collapses
 to one, and a capture that turned the location into an absolute URL is rooted as
 a path. Without that, `/api//evil.com` would send `Location: //evil.com`, which
-the browser follows to evil.com.
+the browser follows to evil.com. A relative location whose first segment holds a
+colon gets a `./` in front, as [RFC 3986 §4.2](https://www.rfc-editor.org/rfc/rfc3986#section-4.2)
+requires: `{From: "/r/*", To: "$1"}` redirects `/r/10:30` to `./10:30`.
 
 **A target naming its own authority**, `{From: "/ext/*", To: "https://cdn.example.com/$1"}`,
 redirects wherever it says. A `$N` after the authority may hold anything,

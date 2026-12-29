@@ -579,15 +579,16 @@ func Test_Redirect_Back_BrowserNormalizedReferer(t *testing.T) {
 
 		// The backslash fold belongs to the path; WHATWG treats "\\" as an
 		// ordinary character in the query and fragment, so rewriting it there
-		// would send the user back to a different query than they came from.
-		{referer: `/search?q=a\b`, expected: `/search?q=a\b`},
-		{referer: `/p?path=C:\Users\me`, expected: `/p?path=C:\Users\me`},
-		{referer: `/docs#a\b`, expected: `/docs#a\b`},
-		{referer: "/a\\b?next=\\c\t#part\\d", expected: `/a/b?next=\c#part\d`},
+		// would send the user back to a different query than they came from. It is
+		// sent as its escape, which stands for the same data.
+		{referer: `/search?q=a\b`, expected: `/search?q=a%5Cb`},
+		{referer: `/p?path=C:\Users\me`, expected: `/p?path=C:%5CUsers%5Cme`},
+		{referer: `/docs#a\b`, expected: `/docs#a%5Cb`},
+		{referer: "/a\\b?next=\\c\t#part\\d", expected: `/a/b?next=%5Cc#part%5Cd`},
 		{referer: `/%5C?q=%09#%0A`, expected: `/%5C?q=%09#%0A`},
 		// Invalid UTF-8 must survive as the byte it is, percent-encoded as any byte outside ASCII is in a
 		// Location, rather than becoming U+FFFD.
-		{referer: "/back?x=caf\xe9\\y", expected: `/back?x=caf%E9\y`},
+		{referer: "/back?x=caf\xe9\\y", expected: `/back?x=caf%E9%5Cy`},
 	}
 
 	for _, tc := range tests {
@@ -602,7 +603,7 @@ func Benchmark_Redirect_Back_Normalization(b *testing.B) {
 	for _, tc := range []struct{ name, referer, want string }{
 		{"path", "/dashboard/settings", "/dashboard/settings"},
 		{"absolute", "http://example.com/account?from=profile#details", "http://example.com/account?from=profile#details"},
-		{"mixed", "/a\\b?next=\\c\t#part\\d", `/a/b?next=\c#part\d`},
+		{"mixed", "/a\\b?next=\\c\t#part\\d", `/a/b?next=%5Cc#part%5Cd`},
 		{"cross-origin", `/\other.test/path`, "/fallback"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
