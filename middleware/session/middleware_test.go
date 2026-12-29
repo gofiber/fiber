@@ -4018,8 +4018,8 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 // sessionIntKeyContext answers a *int key lookup with a context, as the context
 // package does for its own canceler key.
 type sessionIntKeyContext struct {
-	context.Context
-	ctx context.Context
+	context.Context                 //nolint:containedctx // what it answers all other keys from
+	ctx             context.Context //nolint:containedctx // what it answers a *int key with
 }
 
 func (s sessionIntKeyContext) Value(key any) any {
@@ -4043,7 +4043,7 @@ func Test_Session_RequestContextValueCancelerAndBackgroundContext(t *testing.T) 
 		wrapped := requestContext{Context: sessionIntKeyContext{Context: context.Background(), ctx: sentinel}, c: c}
 		gotCanceler = wrapped.Value(new(int))
 		gotLocal = wrapped.Value(localKey{"local"})
-		c.SetContext(context.Background())
+		c.SetContext(context.Background()) //nolint:contextcheck // a context that cannot be canceled
 		_, wrappedRead = storeGetReadContext(c).(requestContext)
 		return c.SendStatus(fiber.StatusOK)
 	})

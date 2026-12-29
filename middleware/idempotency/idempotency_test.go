@@ -2623,8 +2623,8 @@ func Test_Idempotency_BehindTimeoutStoresTheResponse(t *testing.T) {
 // idemIntKeyContext answers a *int key lookup with a context, as the context
 // package does for its own canceler key.
 type idemIntKeyContext struct {
-	context.Context
-	ctx context.Context
+	context.Context                 //nolint:containedctx // what it answers all other keys from
+	ctx             context.Context //nolint:containedctx // what it answers a *int key with
 }
 
 func (s idemIntKeyContext) Value(key any) any {
