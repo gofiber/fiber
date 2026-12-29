@@ -157,6 +157,24 @@ func requireWarnings(t *testing.T, build func(Config), cases []warningCase) {
 }
 
 // conventions:ignore parallel: the log output is process-global, so this test captures it
+func Test_Config_InvalidCookieWarnings(t *testing.T) {
+	requireWarnings(t, func(cfg Config) { NewStore(cfg) }, []warningCase{
+		{name: "port in the domain", cfg: Config{CookieDomain: "localhost:3000"}, want: []string{`"session_id"`, "invalid Cookie.Domain"}},
+		{name: "semicolon in the path", cfg: Config{CookiePath: "/a;b"}, want: []string{"';' in Cookie.Path"}},
+		{
+			name: "colon in a name inside a chain",
+			cfg:  Config{Extractor: extractors.Chain(extractors.FromHeader("X-Session"), extractors.FromCookie("app:session"))},
+			want: []string{`"app:session"`, "invalid Cookie.Name"},
+		},
+		{
+			name: "valid name, domain and path",
+			cfg:  Config{Extractor: extractors.FromCookie("app.sid"), CookieDomain: "localhost", CookiePath: "/app"},
+		},
+		{name: "no cookie is sent", cfg: Config{Extractor: extractors.FromHeader("X-Session"), CookieDomain: "localhost:3000"}},
+	})
+}
+
+// conventions:ignore parallel: the log output is process-global, so this test captures it
 func Test_Config_CookiePrefixWarnings(t *testing.T) {
 	requireWarnings(t, func(cfg Config) { NewStore(cfg) }, []warningCase{
 		{

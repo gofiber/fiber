@@ -58,6 +58,8 @@ type Config struct {
 	CookiePath string
 
 	// CookieSameSite is the SameSite attribute of the CSRF cookie.
+	// Accepted values are "Disabled", "Lax", "Strict", and "None", case-insensitively.
+	// Any other value panics at startup.
 	//
 	// Optional. Default: "Lax"
 	CookieSameSite string

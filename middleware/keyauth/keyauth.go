@@ -2,12 +2,14 @@ package keyauth
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/redact"
 	"github.com/gofiber/fiber/v3/middleware/logger"
@@ -35,6 +37,11 @@ func New(config ...Config) fiber.Handler {
 	// Init config
 	cfg := configDefault(config...)
 
+	refusal := "" // unknown if the application writes the refusal itself
+	if reflect.ValueOf(cfg.ErrorHandler).Pointer() == reflect.ValueOf(defaultErrorHandler).Pointer() {
+		refusal = fiber.MIMETextPlainCharsetUTF8
+	}
+
 	// Determine the auth schemes from the extractor chain.
 	authSchemes := getAuthSchemes(cfg.Extractor)
 
@@ -44,7 +51,7 @@ func New(config ...Config) fiber.Handler {
 	errorStatus := bearerErrorStatus(&cfg, authSchemes)
 
 	// Return middleware handler
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Filter request to skip middleware
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -97,7 +104,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		return handlerErr
-	}
+	}, &handlerinfo.Info{Sources: handlerinfo.SourcesOf(cfg.Extractor), MediaType: refusal})
 }
 
 // omitsBearerErrors reports whether a refused request made no Bearer attempt: it sent

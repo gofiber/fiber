@@ -218,7 +218,8 @@ func Test_SchemaOf_Embedding(t *testing.T) {
 		ID   string `json:"id"`
 		Note string `json:"note"`
 	}
-	type ShadowOuter struct { //nolint:govet // fieldalignment: the embedded struct must follow the parent field to exercise shadowing; betteralign:ignore
+	//nolint:govet // fieldalignment: the embedded struct must follow the parent field to exercise shadowing
+	type ShadowOuter struct { // betteralign:ignore - see above
 		ID int `json:"id"`
 		ShadowInner
 	}
@@ -245,11 +246,13 @@ func Test_SchemaOf_Embedding(t *testing.T) {
 	type E3 struct {
 		V bool `json:"v"`
 	}
-	type P2 struct { //nolint:govet // fieldalignment: embed order mirrors the documented scenario; betteralign:ignore
+	//nolint:govet // fieldalignment: embed order mirrors the documented scenario
+	type P2 struct { // betteralign:ignore - see above
 		E1
 		E2
 	}
-	type User struct { //nolint:govet // fieldalignment: embed order mirrors the documented scenario; betteralign:ignore
+	//nolint:govet // fieldalignment: embed order mirrors the documented scenario
+	type User struct { // betteralign:ignore - see above
 		unexportedBase
 		Name string `json:"name"`
 	}
@@ -730,7 +733,7 @@ func Test_parseJSONTag_EmptyNameSkipsTheProbe(t *testing.T) {
 
 	info := parseJSONTag(&field, tagJSON)
 	require.Empty(t, info.name)
-	require.True(t, info.omit)
+	require.True(t, info.omitEmpty)
 	require.InDelta(t, 0, testing.AllocsPerRun(50, func() { _ = parseJSONTag(&field, tagJSON) }), 0, "the encoding/json probe allocates")
 }
 
@@ -1002,6 +1005,152 @@ func Test_OpenAPI_TagDirectivesBeyondTheBasics(t *testing.T) {
 		"qty":     rfM{"type": "integer", "multipleOf": 5.0},
 		"price":   rfM{"type": "number", "default": 9.5},
 	}, requireProps(t, schema))
+}
+
+type jsonValuePoint struct {
+	X int `json:"x"`
+}
+
+type jsonValueModel struct {
+	Nums    *[]int         `json:"nums" openapi:"example:[1,2]"`
+	Counts  map[string]int `json:"counts" openapi:"example:{\"a\":1}"`
+	Mixed   map[string]int `json:"mixed" openapi:"example:[1]"`
+	Text    string         `json:"text" openapi:"example:[1]"`
+	Tags    []string       `json:"tags" openapi:"example:[\"a\",\"b\"],default:[]"`
+	Words   []string       `json:"words" openapi:"example:a|b"`
+	Null    []string       `json:"null" openapi:"example:null"`
+	Point   jsonValuePoint `json:"point" openapi:"example:{\"x\":3},default:{\"x\":0}"`
+	Decimal decimal        `json:"decimal" openapi:"example:7.25"`
+	Self    customLocation `json:"self" openapi:"example:{},default:{}"`
+}
+
+func Test_OpenAPI_ExampleAndDefaultOfListsAndObjects(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/a", listUsers)).Accepts(jsonValueModel{}).Returns(fiber.StatusOK, jsonValueModel{})
+	component := requireMap(t, modelSchemas(t, modelSpec(t, app))["jsonValueModel"])
+	for name, schema := range map[string]map[string]any{"SchemaOf": SchemaOf(jsonValueModel{}), "component": component} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			props := requireMap(t, schema["properties"])
+			requireValue := func(want, field, keyword string) {
+				got, err := json.Marshal(requireProp(t, props, field)[keyword])
+				require.NoError(t, err)
+				require.JSONEq(t, want, string(got), "%s of %s", keyword, field)
+			}
+			for field, want := range map[string]string{
+				"tags": `["a","b"]`, "nums": `[1,2]`, "counts": `{"a":1}`, "point": `{"x":3}`,
+				"words": `"a|b"`, "null": `"null"`, "mixed": `"[1]"`, "text": `"[1]"`, "decimal": `"7.25"`, "self": `"{}"`,
+			} {
+				requireValue(want, field, "example")
+			}
+			requireValue(`[]`, "tags", "default")
+			requireValue(`{"x":0}`, "point", "default")
+			requireValue(`"{}"`, "self", "default")
+		})
+	}
+}
+
+func Test_OpenAPI_ExampleKeepsTheDigitsOfANumber(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		ByName map[string]int64 `json:"by_name" openapi:"example:{\"a\":9007199254740993}"`
+		IDs    []int64          `json:"ids" openapi:"example:[9007199254740993]"`
+	}
+	app := fiber.New()
+	Doc(app.Post("/a", listUsers)).Accepts(model{})
+	spec, err := Generate(app)
+	require.NoError(t, err)
+	require.Contains(t, string(spec), `"example":{"a":9007199254740993}`)
+	require.Contains(t, string(spec), `"example":[9007199254740993]`)
+}
+
+type jsonValueCents struct{ amount *int }
+
+// OpenAPISchema fails for the zero value, so it must not be called for a type Config.TypeSchemas gives a schema.
+func (c jsonValueCents) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "integer", "minimum": *c.amount}
+}
+
+type jsonValueNode struct {
+	Next *jsonValueNode `json:"next" openapi:"example:{\"next\":null}"`
+}
+
+func Test_OpenAPI_ExampleAndDefaultFollowTheReference(t *testing.T) {
+	t.Parallel()
+	type price struct {
+		Price jsonValueCents `json:"price" openapi:"example:12,default:{\"x\":0}"`
+	}
+	object := map[string]any{"x": float64(0)}
+	ref := map[string]any{"$ref": "#/components/schemas/Price"}
+	for _, tc := range []struct {
+		schema      any
+		example     any
+		defaultWant any
+		components  map[string]any
+		name        string
+	}{
+		{name: "type with a schema of its own", schema: customLocation{}, example: "12", defaultWant: `{"x":0}`},
+		{name: "struct", schema: jsonValuePoint{}, example: "12", defaultWant: object},
+		{name: "inline", schema: map[string]any{"type": "string"}, example: "12", defaultWant: `{"x":0}`},
+		{name: "string component", schema: ref, components: map[string]any{"Price": map[string]any{"type": "string"}}, example: "12", defaultWant: `{"x":0}`},
+		{name: "integer component", schema: ref, components: map[string]any{"Price": map[string]string{"type": "integer"}}, example: float64(12), defaultWant: `{"x":0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := Config{
+				TypeSchemas: map[reflect.Type]any{reflect.TypeFor[jsonValueCents](): tc.schema},
+				Components:  map[string]any{"schemas": tc.components},
+			}
+			app := fiber.New()
+			Doc(app.Post("/a", listUsers)).Accepts(price{})
+			prop := requireProp(t, requireProps(t, requireMap(t, modelSchemas(t, modelSpec(t, app, cfg))["price"])), "price")
+			require.Equal(t, tc.example, prop["example"])
+			require.Equal(t, tc.defaultWant, prop["default"])
+		})
+	}
+}
+
+type jsonValueTypedRef int64
+
+func (jsonValueTypedRef) OpenAPISchema() map[string]any {
+	return map[string]any{"$ref": "common.yaml#/Money", "type": "integer"}
+}
+
+func Test_OpenAPI_ExampleFollowsATypeNextToTheReference(t *testing.T) {
+	t.Parallel()
+	type order struct {
+		Price jsonValueCents    `json:"price" openapi:"example:12,default:0"`
+		Total jsonValueTypedRef `json:"total" openapi:"example:12,default:0"`
+	}
+	for name, ref := range map[string]string{
+		"another document":         "common.yaml#/Money",
+		"component with two types": "#/components/schemas/Money",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := Config{
+				TypeSchemas: map[reflect.Type]any{reflect.TypeFor[jsonValueCents](): map[string]any{"$ref": ref, "type": "integer"}},
+				Components:  map[string]any{"schemas": map[string]any{"Money": map[string]any{"type": []string{"integer", "null"}}}},
+			}
+			app := fiber.New()
+			Doc(app.Post("/a", listUsers)).Accepts(order{})
+			props := requireProps(t, requireMap(t, modelSchemas(t, modelSpec(t, app, cfg))["order"]))
+			for _, field := range []string{"price", "total"} {
+				prop := requireProp(t, props, field)
+				require.InDelta(t, 12, prop["example"], 0, field)
+				require.InDelta(t, 0, prop["default"], 0, field)
+			}
+		})
+	}
+}
+
+func Test_OpenAPI_ExampleOfARecursiveStruct(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Doc(app.Post("/a", listUsers)).Accepts(jsonValueNode{})
+	props := requireProps(t, requireMap(t, modelSchemas(t, modelSpec(t, app))["jsonValueNode"]))
+	require.Equal(t, map[string]any{"next": nil}, requireProp(t, props, "next")["example"])
 }
 
 func Test_OpenAPI_NullableTagIsSpelledPerVersion(t *testing.T) {

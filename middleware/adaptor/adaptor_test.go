@@ -27,10 +27,11 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/loggertest"
-	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/proxy"
 	"github.com/gofiber/fiber/v3/middleware/sse"
@@ -1447,6 +1448,24 @@ func Benchmark_HTTPHandler(b *testing.B) {
 	require.NoError(b, err)
 }
 
+// Benchmark_HTTPHandler_HeaderInFront runs a handler behind Fiber handlers that set three response headers.
+func Benchmark_HTTPHandler_HeaderInFront(b *testing.B) {
+	var err error
+	ctx := apptest.Ctx(b, fiber.New())
+	fiberHandler := HTTPHandler(http.HandlerFunc(adaptorBenchOK))
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx.Request().Reset()
+		ctx.Response().Reset()
+		ctx.Request().SetRequestURI("/test")
+		ctx.Set(fiber.HeaderAccessControlAllowOrigin, "*")
+		ctx.Set(fiber.HeaderXFrameOptions, "DENY")
+		ctx.Set(fiber.HeaderVary, "Origin")
+		err = fiberHandler(ctx)
+	}
+	require.NoError(b, err)
+}
+
 func Benchmark_HTTPHandlerWithContext(b *testing.B) {
 	var err error
 	ctx := apptest.Ctx(b, fiber.New())
@@ -2321,6 +2340,7 @@ func Test_pooledCtx_reset(t *testing.T) {
 			noop.reset(remote, local)
 			require.Equal(t, local, conn.LocalAddr())
 			p.fctx.Init2(conn, disabledLogger, true)
+			p.fctx.Request.KeepBodyBuffer, p.fctx.Response.KeepBodyBuffer = true, true // as a Fiber context sets them
 			value := &resetValue{fctx: &p.fctx}
 			p.fctx.SetUserValue("value", value)
 			p.fctx.Request.SetBodyString("request")
@@ -2334,9 +2354,9 @@ func Test_pooledCtx_reset(t *testing.T) {
 			require.True(t, value.sawResponse, "the response was reset before the values of its request were closed")
 			require.Equal(t, overTLS, value.sawState)
 			require.Nil(t, p.fctx.UserValue("value"))
-			require.Empty(t, p.fctx.Request.Body())
+			require.Nil(t, p.fctx.Request.Body(), "it keeps the buffer")
 			require.Zero(t, p.fctx.Request.Header.Len())
-			require.Empty(t, p.fctx.Response.Body())
+			require.Nil(t, p.fctx.Response.Body(), "it keeps the buffer")
 			require.Empty(t, p.fctx.Response.Header.Peek("X-Response"))
 			require.Nil(t, noop.remoteAddr)
 			require.Nil(t, noop.localAddr)
@@ -2875,7 +2895,7 @@ func Test_FiberApp_HijackIsUnsent(t *testing.T) {
 	var seen bool
 	app.Use(func(c fiber.Ctx) error {
 		err := c.Next()
-		seen = unsent.NoFinal(c.RequestCtx(), c.Res().StatusCode())
+		seen = answer.Of(c.IsAbandoned(), c.RequestCtx()).NoFinal(c.Res().StatusCode())
 		return err
 	})
 	app.Get("/", func(c fiber.Ctx) error {
@@ -3961,7 +3981,7 @@ func Test_HTTP_RepeatedHeaderLinesKeepReceivedOrder(t *testing.T) {
 	read := func(r *http.Request) string {
 		return strings.Join(r.Header.Values(fiber.HeaderXForwardedFor), ",") + "|" + strings.Join(r.Header.Values(fiber.HeaderVia), ",")
 	}
-	answer := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	reply := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, err := w.Write([]byte(read(r)))
 		assert.NoError(t, err)
 	})
@@ -3971,10 +3991,10 @@ func Test_HTTP_RepeatedHeaderLinesKeepReceivedOrder(t *testing.T) {
 		c.Request().Header.Del(fiber.HeaderXRequestID)
 		return c.Next()
 	})
-	app.Post("/handler", HTTPHandler(answer))
-	app.Post("/context", HTTPHandlerWithContext(answer))
-	app.Post("/native", answer)
-	app.Post("/middleware", HTTPMiddleware(func(http.Handler) http.Handler { return answer }))
+	app.Post("/handler", HTTPHandler(reply))
+	app.Post("/context", HTTPHandlerWithContext(reply))
+	app.Post("/native", reply)
+	app.Post("/middleware", HTTPMiddleware(func(http.Handler) http.Handler { return reply }))
 	app.Post("/convert", func(c fiber.Ctx) error {
 		r, err := ConvertRequest(c, true)
 		if err != nil {
@@ -4194,4 +4214,14 @@ func Test_HTTPMiddleware_ManyHeadersRewritten(t *testing.T) {
 			require.True(t, ran)
 		})
 	}
+}
+
+func Test_HTTPMiddleware_ConnectionCloseTimedOutResponse(t *testing.T) {
+	t.Parallel()
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler {
+		return HTTPMiddleware(adaptorTestRewriteRequest(func(r *http.Request) {
+			r.Close = true
+			r.Header.Set(fiber.HeaderConnection, "close")
+		}))
+	}})
 }

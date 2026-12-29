@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 )
 
 // Pre-allocated for the charset parameter comparison to avoid allocations
@@ -144,6 +146,7 @@ func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
 	if err := bodystream.Buffer(request, r.c.app.config.BodyLimit); err != nil {
 		return nil, err
 	}
+	keepBody(r.c)
 	last := len(encodings) - 1
 	body, err := r.decodeContentCoding(request, encodings[last])
 	if err != nil {
@@ -153,8 +156,7 @@ func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
 		return body, nil
 	}
 
-	// Replacing the request body would pool its buffer while Body and BodyRaw
-	// results still alias it (ReduceMemoryUsage, adaptor).
+	// On a request of its own, so that the handler's keeps the body it came with.
 	scratch := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(scratch)
 	for _, encoding := range slices.Backward(encodings[:last]) {
@@ -488,6 +490,9 @@ func (r *DefaultReq) AcceptsEventStream() bool {
 // The returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting to use the value outside the Handler.
 func (r *DefaultReq) Cookies(key string, defaultValue ...string) string {
+	if watching.Load() {
+		watchRead(r.c, BindSourceCookie, key, reflect.TypeFor[string]())
+	}
 	return defaultString(r.c.app.toString(r.c.fasthttp.Request.Header.Cookie(key)), defaultValue)
 }
 
@@ -531,6 +536,9 @@ func (r *DefaultReq) Request() *fasthttp.Request {
 // The multipart form is parsed using the application's BodyLimit to prevent
 // unbounded memory usage.
 func (r *DefaultReq) FormFile(key string) (*multipart.FileHeader, error) {
+	if watching.Load() {
+		watchRead(r.c, requestwatch.SourceFile, key, reflect.TypeFor[*multipart.FileHeader]())
+	}
 	if _, err := r.MultipartForm(); err != nil {
 		return nil, err
 	}
@@ -551,6 +559,9 @@ func (r *DefaultReq) FormFile(key string) (*multipart.FileHeader, error) {
 // which aliases those bytes unless Immutable is set — can change during the
 // call. Copy it first if you need it to outlive one.
 func (r *DefaultReq) FormValue(key string, defaultValue ...string) string {
+	if watching.Load() {
+		watchRead(r.c, requestwatch.SourceForm, key, reflect.TypeFor[string]())
+	}
 	// fasthttp locates the urlencoded body and multipart boundary
 	// case-sensitively, so a legal "Multipart/Form-Data" yielded nothing here.
 	// Guarded, because the fold rewrites the request's own bytes.
@@ -739,6 +750,9 @@ func (r *DefaultReq) IfModifiedSince() (time.Time, error) {
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting instead.
 func (r *DefaultReq) Get(key string, defaultValue ...string) string {
+	if watching.Load() {
+		watchRead(r.c, BindSourceHeader, key, reflect.TypeFor[string]())
+	}
 	return defaultString(r.c.app.toString(r.headerField(key)), defaultValue)
 }
 
@@ -747,6 +761,9 @@ func (r *DefaultReq) Get(key string, defaultValue ...string) string {
 // If the generic type cannot be matched to a supported type, the function
 // returns the default value (if provided) or the zero value of type V.
 func GetReqHeader[V GenericType](c Ctx, key string, defaultValue ...V) V {
+	if watching.Load() {
+		watchRead(c, BindSourceHeader, key, reflect.TypeFor[V]())
+	}
 	v, err := genericParseType[V](c.App().toString(c.Req().headerField(key)))
 	if err != nil && len(defaultValue) > 0 {
 		return defaultValue[0]
@@ -809,14 +826,41 @@ func (r *DefaultReq) Bearer() string {
 	return r.c.app.toString(credentials)
 }
 
+func (app *App) headerSlots(n int) []string {
+	if app.config.Immutable { // retaining one field must not keep the other values alive
+		return nil
+	}
+	return make([]string, n)
+}
+
+func (app *App) headerString(b []byte) string {
+	if app.config.Immutable {
+		return toStringImmutable(b)
+	}
+	return utils.UnsafeString(b)
+}
+
+// Each shared slot has capacity one, so a second value moves the first into its own slice.
+func appendSharedHeader(headers map[string][]string, slots []string, key, val string) {
+	if i := len(headers); i < len(slots) {
+		if _, ok := headers[key]; !ok {
+			slots[i] = val
+			headers[key] = slots[i : i+1 : i+1]
+			return
+		}
+	}
+	headers[key] = append(headers[key], val)
+}
+
 // GetHeaders (a.k.a GetReqHeaders) returns the HTTP request headers.
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting instead.
 func (r *DefaultReq) GetHeaders() map[string][]string {
 	app := r.c.app
 	reqHeader := &r.c.fasthttp.Request.Header
+	n := reqHeader.Len()
 	// Pre-allocate map with known header count to avoid reallocations
-	headers := make(map[string][]string, reqHeader.Len())
+	headers, slots := make(map[string][]string, n), app.headerSlots(n)
 	// Lines under a trailer name are left out, as c.Get leaves them; one set, not InTrailer per line, keeps it linear.
 	var (
 		trailers map[string]struct{}
@@ -836,8 +880,7 @@ func (r *DefaultReq) GetHeaders() map[string][]string {
 				continue
 			}
 		}
-		key := app.toString(k)
-		headers[key] = append(headers[key], app.toString(fieldname.Retain(k, v)))
+		appendSharedHeader(headers, slots, app.headerString(k), app.headerString(fieldname.Retain(k, v)))
 	}
 	return headers
 }
@@ -1007,15 +1050,23 @@ func (r *DefaultReq) IPs() []string {
 	return r.extractIPsFromHeader(HeaderXForwardedFor)
 }
 
-// Is returns the matching content type,
-// if the incoming request's Content-Type HTTP header field matches the MIME type specified by the type parameter
+// Is reports whether the request's Content-Type is the given media type ("application/json") or the media type of the
+// given file extension ("json", ".json"). Parameters and case are ignored.
 func (r *DefaultReq) Is(extension string) bool {
+	ct := mediatype.StripParams(r.c.fasthttp.Request.Header.ContentType())
+
+	// A media type is compared as it is: GetMIME reads it as an unknown file extension, which is
+	// application/octet-stream.
+	if strings.IndexByte(extension, '/') >= 0 {
+		want := mediatype.StripParams(utils.UnsafeBytes(extension))
+		return len(ct) > 0 && utils.EqualFold(utils.UnsafeString(ct), utils.UnsafeString(want))
+	}
+
 	extensionHeader := utils.GetMIME(extension)
 	if extensionHeader == "" {
 		return false
 	}
 
-	ct := mediatype.StripParams(r.c.fasthttp.Request.Header.ContentType())
 	return utils.EqualFold(utils.UnsafeString(ct), extensionHeader)
 }
 
@@ -1244,7 +1295,7 @@ func (r *DefaultReq) Method(override ...string) string {
 	}
 	// The old index is a position in another tree, so place this route in the
 	// new one or Next would skip routes registered after it.
-	r.c.indexRoute = app.routeIndexInTree(methodInt, r.c.treePathHash, r.c.route, r.c.indexRoute)
+	r.c.indexRoute = app.routeIndexInTree(methodInt, int(r.c.treePathHash), r.c.route, r.c.indexRoute)
 	r.c.methodInt = methodInt
 	// Method changed; invalidate the lookahead index
 	r.c.firstMatchIndex = -1
@@ -1357,7 +1408,7 @@ func (r *DefaultReq) Path(override ...string) string {
 		r.c.firstMatchIndex = -1
 		// The new path may live in another bucket, so place this route there for
 		// Next to resume after it.
-		r.c.indexRoute = r.c.app.routeIndexInTree(r.c.methodInt, r.c.treePathHash, r.c.route, r.c.indexRoute)
+		r.c.indexRoute = r.c.app.routeIndexInTree(r.c.methodInt, int(r.c.treePathHash), r.c.route, r.c.indexRoute)
 	}
 	return r.c.app.toString(r.c.path)
 }
@@ -1407,6 +1458,9 @@ func (r *DefaultReq) Params(key string, defaultValue ...string) string {
 // http://example.com/id/:number -> http://example.com/id/john
 // Params[int](c, "number", 0) -> returns 0 because can't parse 'john' as integer.
 func Params[V GenericType](c Ctx, key string, defaultValue ...V) V {
+	if watching.Load() {
+		watchRead(c, BindSourceURI, key, reflect.TypeFor[V]())
+	}
 	v, err := genericParseType[V](c.Params(key))
 	if err != nil && len(defaultValue) > 0 {
 		return defaultValue[0]
@@ -1509,6 +1563,9 @@ func (r *DefaultReq) Protocol() string {
 // Returned value is only valid within the handler. Do not store any references.
 // Make copies or use the Immutable setting to use the value outside the Handler.
 func (r *DefaultReq) Query(key string, defaultValue ...string) string {
+	if watching.Load() {
+		watchRead(r.c, BindSourceQuery, key, reflect.TypeFor[string]())
+	}
 	return defaultString(r.c.app.toString(r.c.fasthttp.QueryArgs().Peek(key)), defaultValue)
 }
 
@@ -1566,6 +1623,9 @@ func (r *DefaultReq) Queries() map[string]string {
 //	age := Query[int](c, "age") // Returns 8
 //	unknown := Query[string](c, "unknown", "default") // Returns "default" since the query parameter "unknown" is not found
 func Query[V GenericType](c Ctx, key string, defaultValue ...V) V {
+	if watching.Load() {
+		watchRead(c, BindSourceQuery, key, reflect.TypeFor[V]())
+	}
 	q := c.App().toString(c.RequestCtx().QueryArgs().Peek(key))
 	v, err := genericParseType[V](q)
 	if err != nil && len(defaultValue) > 0 {
@@ -1858,26 +1918,53 @@ func (r *DefaultReq) IsFromUnixSocket() bool {
 // rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
 // failed, where getBody returns its text. It answers nothing.
 func (r *DefaultReq) rawBody() ([]byte, error) {
-	if r.c.fasthttp.Request.IsBodyStream() {
-		if err := bodystream.Buffer(&r.c.fasthttp.Request, r.c.app.config.BodyLimit); err != nil {
-			return nil, err
-		}
+	if r.c.hadBodyStream || r.c.fasthttp.Request.IsBodyStream() {
+		return r.streamedBody((*DefaultReq).bufferBody)
 	}
 	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
 }
 
 func (r *DefaultReq) getBody() []byte {
-	if r.c.fasthttp.Request.IsBodyStream() {
-		if err := r.bufferBodyStream(); err != nil {
+	if r.c.hadBodyStream || r.c.fasthttp.Request.IsBodyStream() {
+		body, err := r.streamedBody((*DefaultReq).bufferBodyStream)
+		if err != nil {
 			return []byte(err.Error())
 		}
+		return body
 	}
 	return r.c.app.GetBytes(r.c.fasthttp.Request.Body())
 }
 
+// streamedBody returns a body that came as a stream, which buffer reads first if nobody has. Goroutines of a handler may
+// ask for it at once. Any other body is spared the lock, as every app would pay for it.
+func (r *DefaultReq) streamedBody(buffer func(*DefaultReq) error) ([]byte, error) {
+	r.c.bodyMutex.Lock()
+	defer r.c.bodyMutex.Unlock()
+	if r.c.fasthttp.Request.IsBodyStream() {
+		if err := buffer(r); err != nil {
+			return nil, err
+		}
+	}
+	keepBody(r.c)
+	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
+}
+
+// bufferBody reads a streamed body into memory, up to BodyLimit.
+func (r *DefaultReq) bufferBody() error {
+	return bodystream.Buffer(&r.c.fasthttp.Request, r.c.app.config.BodyLimit)
+}
+
+// keepBody has the buffer of the request's body, which is no stream, or none anymore, stay with the request from now on,
+// see DefaultCtx.Reset. Goroutines of a handler may ask for the body at once, so only one of them sets the flag.
+func keepBody(c *DefaultCtx) {
+	if c.isBodyStreamed.Load() && c.isBodyStreamed.CompareAndSwap(true, false) {
+		c.fasthttp.Request.KeepBodyBuffer = true
+	}
+}
+
 // bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.
 func (r *DefaultReq) bufferBodyStream() error {
-	err := bodystream.Buffer(&r.c.fasthttp.Request, r.c.app.config.BodyLimit)
+	err := r.bufferBody()
 	if errors.Is(err, fasthttp.ErrBodyTooLarge) && !r.c.Written() {
 		_ = r.c.DefaultRes.SendStatus(StatusRequestEntityTooLarge) //nolint:errcheck,staticcheck // It is fine to ignore the error and the static check
 	}

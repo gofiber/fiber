@@ -202,7 +202,7 @@ app.Get("/api/users/:id", handler).Name("user.show")
 
 Mounted sub-apps report the flattened, prefixed route. The result is the route the router *would* reach, not a promise that it runs: an earlier middleware can still end the request first. A route registered through [`Domain`](./app.md#domain) is only reported for a hostname its pattern matches.
 
-It scans the remaining routes in the request's tree bucket, so calling it from global middleware costs a second router scan per request. That is cheap for routes spread over many prefixes and noticeable when a hundred or more share one, as with everything under `/api/v1`.
+It scans the remaining routes in the request's tree bucket, so calling it from global middleware costs a second router scan per request. That is cheap also where hundreds of routes share a prefix such as `/api/v1`, and noticeable when a hundred or more have a parameter in an early segment, as with everything under `/repos/:owner/:repo`.
 :::
 
 ### Error
@@ -916,7 +916,7 @@ app.Get("/admin", func(c fiber.Ctx) error {
 
 ### StartTime
 
-Returns the time the server began handling this request. It is the reference point [`Elapsed`](#elapsed) measures from.
+Returns the time the server began handling this request, before it has read the request's body, unless that is a multipart form, which it parses first if neither [`DisablePreParseMultipartForm`](./fiber.md#disablepreparsemultipartform) nor [`StreamRequestBody`](./fiber.md#streamrequestbody) is set. It is the reference point [`Elapsed`](#elapsed) measures from.
 
 ```go title="Signature"
 func (c fiber.Ctx) StartTime() time.Time
@@ -1339,7 +1339,7 @@ Make copies or use the [**`Immutable`**](./fiber.md#immutable) setting instead. 
 
 ### BodyRaw
 
-Returns the raw request body. Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body larger than the app [BodyLimit](./fiber.md#bodylimit) sets `413 Request Entity Too Large` while no response body was written, and the returned slice holds the error message instead of request data. A streamed body whose read fails, also one with a declared length, returns the read error's message the same way, without the `413`, and the [body binders](./bind.md) fail with that error. A connection the client closes early ends the stream without an error, so the body is then shorter than declared.
+Returns the raw request body. Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body larger than the app [BodyLimit](./fiber.md#bodylimit) sets `413 Request Entity Too Large` while no response body was written, and the returned slice holds the error message instead of request data. A streamed body whose read fails, also one with a declared length, returns the read error's message the same way, without the `413`, and the [body binders](./bind.md) fail with that error. That includes a body the client breaks off before its declared length, which fails with `io.ErrUnexpectedEOF`, as a chunked one does.
 
 ```go title="Signature"
 func (c fiber.Ctx) BodyRaw() []byte
@@ -1395,19 +1395,14 @@ app.Post("/upload", func(c fiber.Ctx) error {
   defer tmp.Close()
 
   // BodyLimit does not apply to the stream, so cap it here. Reading one byte
-  // past the cap tells a body at the cap from a longer one.
+  // past the cap tells a body at the cap from a longer one. The copy fails with
+  // io.ErrUnexpectedEOF when the client breaks the upload off.
   written, err := io.Copy(tmp, io.LimitReader(stream, maxUpload+1))
   if err != nil {
     return err
   }
   if written > maxUpload {
     return c.Error(fiber.StatusRequestEntityTooLarge)
-  }
-  // A client that hangs up early ends the stream without an error when the
-  // body has a declared length, so check that all of it arrived (a chunked
-  // body declares none, and breaking one off fails the copy above)
-  if n := c.ContentLength(); n >= 0 && written != int64(n) {
-    return fiber.ErrBadRequest
   }
   if err := tmp.Close(); err != nil {
     return err
@@ -1579,7 +1574,7 @@ app.Post("/", func(c fiber.Ctx) error {
 
 Form values can be retrieved by name, the **first** value for the given key is returned. The query string is searched first, then the urlencoded body, then the multipart form, so a query parameter hides a form field of the same name. A multipart form is parsed within the app [BodyLimit](./fiber.md#bodylimit) and yields no values past it. So is a streamed urlencoded body, under [`StreamRequestBody`](./fiber.md#streamrequestbody), which also sets `413 Request Entity Too Large` while no response body was written.
 
-A form is read only where the form parser reads the bytes [`Body`](#body) returns: a urlencoded form without a `Content-Encoding` (`identity` aside), and a multipart form without one or with a single `gzip`, either under a list of at most five members, `identity` included, as `Body` takes. Under any other coding `FormValue` finds query parameters only, and [`FormFile`](#formfile) and [`MultipartForm`](#multipartform) return `fiber.ErrUnsupportedMediaType`, so a handler never checks one body and reads the fields of another. Decode such a form from `Body` yourself.
+A form is read only where the form parser reads the bytes [`Body`](#body) returns: a urlencoded form without a `Content-Encoding` or with only `identity`, and a multipart form without one or with `gzip` (or `x-gzip`) alone on the first `Content-Encoding` line and only `identity` on further ones. As for `Body`, the list has at most five members, `identity` included. Under any other `Content-Encoding`, `FormValue` finds query parameters only, and [`FormFile`](#formfile) and [`MultipartForm`](#multipartform) return `fiber.ErrUnsupportedMediaType`, so a handler never checks one body and reads the fields of another. Decode such a form from `Body` yourself.
 
 :::caution
 
@@ -1966,7 +1961,7 @@ Improper use of the X-Forwarded-For header can be a security risk. For details, 
 
 ### Is
 
-Returns the matching content type, if the incoming request's [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header field matches the [MIME type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types) specified by the type parameter.
+Returns `true` if the incoming request's [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header field matches the [MIME type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types) specified by the type parameter: a file extension, with or without its dot, or the MIME type itself.
 
 :::info
 Only the media type of the `Content-Type` header is compared, ignoring its parameters and its case, whether or not the request has a body. A request without a `Content-Type` returns **false**.
@@ -1984,6 +1979,9 @@ app.Get("/", func(c fiber.Ctx) error {
   c.Is("html")  // true
   c.Is(".html") // true
   c.Is("json")  // false
+
+  c.Is("text/html")        // true
+  c.Is("application/json") // false
 
   // ...
 })
@@ -2236,7 +2234,7 @@ app.Post("/override", func(c fiber.Ctx) error {
 
 ### MultipartForm
 
-To access multipart form entries, you can parse the binary with `MultipartForm()`. This returns a `*multipart.Form`, which holds the form values and files. Parsing is bounded by the app [BodyLimit](./fiber.md#bodylimit). A form under a `Content-Encoding` other than a single `gzip` is refused with `fiber.ErrUnsupportedMediaType`, see [FormValue](#formvalue). Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body that failed to parse, because it is malformed or larger than the limit, is not read again: `MultipartForm`, [`FormFile`](#formfile) and [`Bind().Form`](./bind.md#form) return the same error on every later call, [`FormValue`](#formvalue) finds no value in it, and [`Body`](#body) holds the error message.
+To access multipart form entries, you can parse the binary with `MultipartForm()`. This returns a `*multipart.Form`, which holds the form values and files. Parsing is bounded by the app [BodyLimit](./fiber.md#bodylimit). A form under a `Content-Encoding` other than a single `gzip` (or `x-gzip`) is refused with `fiber.ErrUnsupportedMediaType`, see [FormValue](#formvalue). Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body that failed to parse, because it is malformed or larger than the limit, is not read again: `MultipartForm`, [`FormFile`](#formfile) and [`Bind().Form`](./bind.md#form) return the same error on every later call, [`FormValue`](#formvalue) finds no value in it, and [`Body`](#body) holds the error message.
 
 :::caution
 
@@ -2945,7 +2943,7 @@ Appends the given value to the response header field as a **new field line**, le
 This differs from [`Append`](#append), which folds values into a single comma-separated line: headers whose values may themselves contain commas, such as `WWW-Authenticate` and `Link`, have to be sent as separate lines to stay unambiguous (RFC 9110, Section 5.3).
 
 :::caution
-`Add` does not append for most of the headers fasthttp stores in a slot of their own: `Content-Type`, `Content-Encoding`, `Content-Length`, `Connection` and `Server` are **replaced**, and `Transfer-Encoding` and `Date` are **ignored** because fasthttp writes them itself. Use [`Set`](#set) for those. `Set-Cookie` is slotted too but does repeat, so `Add` appends a line; prefer [`Cookie`](#cookie), which builds the field value for you. `Trailer` accumulates as well: each `Add` extends the set of announced trailer fields.
+`Add` does not append for most of the headers fasthttp stores in a slot of their own: `Content-Type`, `Content-Encoding`, `Content-Length`, `Connection`, `Server` and `Date` are **replaced**, and `Transfer-Encoding` is **ignored** because fasthttp writes it itself. Use [`Set`](#set) for those. A `Date` you set can be read back, but Fiber's server sends its own in its place unless [`DisableDefaultDate`](./fiber.md#disabledefaultdate) is set. `Set-Cookie` is slotted too but does repeat, so `Add` appends a line; prefer [`Cookie`](#cookie), which builds the field value for you. `Trailer` accumulates as well: each `Add` extends the set of announced trailer fields.
 :::
 
 ```go title="Signature"
@@ -3913,7 +3911,10 @@ See [Enabling HTTP/2](../guide/reverse-proxy#enabling-http2) for instructions on
 
 For requests that are not HTTP/1.1 (e.g. HTTP/1.0), no interim `103` response is
 sent (RFC 9110 forbids sending 1xx responses to HTTP/1.0 clients), but the
-`Link` headers are still included in the final response.
+`Link` headers are still included in the final response. For an HTTP/1.1 request
+that the [timeout middleware](../middleware/timeout.md) has answered for the
+handler, hints are not sent either, and a call with a hint to send returns
+`fasthttp.ErrTimeout`. A blank string does not count as a hint.
 
 :::caution
 Interim responses need Fiber's own server. When the app is mounted into
@@ -4041,7 +4042,7 @@ With `ByteRange` on, the file server answers one range of a `GET` request: `Rang
 Headers set before `SendFile` stay on an error it answers with, such as `403 Forbidden` for a directory named with a trailing slash that holds no `index.html` or `416 Range Not Satisfiable`; only the fields that would describe the file are removed. A `412 Precondition Failed` and a `416` answer the `If-Match`, `If-Unmodified-Since` or `Range` of one request, which no cache keys on, so they also go out without the freshness set for the file, before the call or once it returned: an `Expires` that lies in the future is removed, as is an `X-Accel-Expires` other than zero, and a `Cache-Control`, a `Cache-Control` for one class of caches such as `CDN-Cache-Control`, or a `Surrogate-Control` unless it holds `no-store`, `no-cache` or `private`, or gives shared caches no freshness (`s-maxage=0`, or `max-age=0` without `s-maxage`). Under a `public, max-age` a shared cache would store the refusal and hand it to every client that asks for the file. What keeps a cache from storing or reusing the refusal stays, as nginx stores a response of any status under `proxy_cache_valid any` unless a field says not to. A response that no longer refuses the request when it goes out, such as one a handler turns into a fallback page, keeps all of them. A `412` or `416` set with `Status` before the call, which `SendFile` answers with the file as its body, is the handler's own answer and keeps its header fields.
 
 :::info Status
-A status set with `Status` before `SendFile` is the status of the whole file. From `300` up, the file is sent whole without looking at `Range`, `If-Range`, `If-Modified-Since`, `If-Match` or `If-Unmodified-Since`, which apply only to a `2xx` ([RFC 9110 §13.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.1)). Below `300` it replaces only a `200`: a `206`, `304` or `416` keeps its own. `Download` applies only to a `2xx` and `MaxAge` only below `400`. `MaxAge` sends `max-age=<MaxAge>` without `public`, which would let a shared cache, the [cache](../middleware/cache.md) middleware included, store a file sent with a cookie, and it keeps a `Cache-Control` set before the call, such as a guard's `private, no-store`. A `304` carries the header fields set before the call as the `200` does, that `Cache-Control`, a `Vary` and cookies included ([RFC 9110 §15.4.5](https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5)), so a cache that revalidates the file keeps the guard's policy for it. The `304` answers an `If-Modified-Since` that is not older than the file. A request that also carries `If-None-Match` is not judged by that date ([RFC 9110 §13.1.3](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3)): `SendFile` sends no `ETag` of its own, so an `ETag` set before the call is judged in its place and a match is answered `304`; otherwise the file is sent and the tag is left to whoever set it, the [etag](../middleware/etag.md) middleware or your own check with [`Fresh`](#fresh). Only a `GET` or `HEAD` is answered `304`: any other method has acted by the time the file is sent, and gets the file. A `GET` or `HEAD` whose `If-Match` or `If-Unmodified-Since` does not hold is answered `412 Precondition Failed` in place of the file, ahead of every other condition and of `Range` ([RFC 9110 §13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)), so a download resumed with a `Range` is not continued with bytes of another file. The `412` has no content and carries the header fields set before the call, without the freshness of the file, as described above. `If-Unmodified-Since` fails for a date earlier than the file's modification time and is ignored beside an `If-Match`. `If-Match` is compared, strongly, with an `ETag` set before the call: a tag holds only for that `ETag`, a weak tag for none, and `*` for any file that is there. Without such an `ETag`, a tag that the [etag](../middleware/etag.md) middleware made is judged by that middleware, which is sent the whole file to make its tag of, read for a `HEAD` as for a `GET`. It judges the response that the handlers between them leave it, and refuses one it makes no tag of with `412`, as `SendFile` does without it, such as a file without content or one that a compression middleware turns into a stream. Unless `DisableHeaderNormalizing` is set, `If-Match` is looked for on its first field line only: a request whose first `If-Match` line is empty is answered as one without the field, whatever the lines after it name, unless it also carries `If-Unmodified-Since`. A file whose modification time lies in the future is sent with the time of the response as its `Last-Modified`, which is not to be later than `Date` ([RFC 9110 §8.8.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-8.8.2.1)); until the clock passes the file's own time, a request with `If-Modified-Since` is answered with the file, and one with `If-Unmodified-Since` is refused for every date before that time, the `Last-Modified` it was sent included. An `If-Modified-Since` later than the current time, which a client can hold from a response sent before, is taken for no condition, so the file is sent. For a file every client may share, write `Cache-Control: public, max-age=<seconds>` yourself, before the call or after `SendFile` returns. A `412` and a `416`, for which `SendFile` returns no error, go out without it either way. Set before the call, it also stays on a `403` or `404`.
+A status set with `Status` before `SendFile` is the status of the whole file. From `300` up, the file is sent whole without looking at `Range`, `If-Range`, `If-Modified-Since`, `If-None-Match`, `If-Match` or `If-Unmodified-Since`, which apply only to a `2xx` ([RFC 9110 §13.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.1)). Below `300` it replaces only a `200`: a `206`, `304` or `416` keeps its own. `Download` applies only to a `2xx` and `MaxAge` only below `400`. `MaxAge` sends `max-age=<MaxAge>` without `public`, which would let a shared cache, the [cache](../middleware/cache.md) middleware included, store a file sent with a cookie, and it keeps a `Cache-Control` set before the call, such as a guard's `private, no-store`. A `304` carries the header fields set before the call as the `200` does, that `Cache-Control`, a `Vary` and cookies included ([RFC 9110 §15.4.5](https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5)), so a cache that revalidates the file keeps the guard's policy for it. The `304` answers an `If-Modified-Since` that is not older than the file. A request that also carries `If-None-Match` is not judged by that date ([RFC 9110 §13.1.3](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.3)): `SendFile` sends no `ETag` of its own, so an `ETag` set before the call is judged instead, with an `If-Modified-Since` beside it or without, and a match is answered `304`; otherwise the file is sent and the tag is left to whoever set it, the [etag](../middleware/etag.md) middleware or your own check with [`Fresh`](#fresh). Only a `GET` or `HEAD` is answered `304`: any other method has acted by the time the file is sent, and gets the file. A `GET` or `HEAD` whose `If-Match` or `If-Unmodified-Since` does not hold is answered `412 Precondition Failed` in place of the file, ahead of every other condition and of `Range` ([RFC 9110 §13.2.2](https://www.rfc-editor.org/rfc/rfc9110#section-13.2.2)), so a download resumed with a `Range` is not continued with bytes of another file. The `412` has no content and carries the header fields set before the call, without the freshness of the file, as described above. `If-Unmodified-Since` fails for a date earlier than the file's modification time and is ignored beside an `If-Match`. `If-Match` is compared, strongly, with an `ETag` set before the call: a tag holds only for that `ETag`, a weak tag for none, and `*` for any file that is there. Without such an `ETag`, a tag that the [etag](../middleware/etag.md) middleware made is judged by that middleware, which is sent the whole file to make its tag of, read for a `HEAD` as for a `GET`. It judges the response that the handlers between them leave it, and refuses one it makes no tag of with `412`, as `SendFile` does without it, such as a file without content or one that a compression middleware turns into a stream. A file whose modification time lies in the future is sent with the time of the response as its `Last-Modified`, which is not to be later than `Date` ([RFC 9110 §8.8.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-8.8.2.1)); until the clock passes the file's own time, a request with `If-Modified-Since` is answered with the file, and one with `If-Unmodified-Since` is refused for every date before that time, the `Last-Modified` it was sent included. An `If-Modified-Since` later than the current time, which a client can hold from a response sent before, is taken for no condition, so the file is sent. For a file every client may share, write `Cache-Control: public, max-age=<seconds>` yourself, before the call or after `SendFile` returns. A `412` and a `416`, for which `SendFile` returns no error, go out without it either way. Set before the call, it also stays on a `403` or `404`.
 :::
 
 :::info
@@ -4342,11 +4343,13 @@ app.Use(func(c fiber.Ctx) error {
 
 ### Type
 
-Sets the [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header to the MIME type listed [in the Nginx MIME types configuration](https://github.com/nginx/nginx/blob/master/conf/mime.types) specified by the file extension.
+Sets the [Content-Type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Type) HTTP header to the MIME type listed [in the Nginx MIME types configuration](https://github.com/nginx/nginx/blob/master/conf/mime.types) specified by the file extension, or to the media type given: an argument with a `/`, such as `application/json`, is taken as a media type.
 
 A text type gets `; charset=utf-8` unless you pass another `charset`: every `text/*` type, `application/json`, `application/javascript`, `application/xml` and any `+json` or `+xml` type. Other types, such as `image/png`, get none.
 
 An extension missing from that list is looked up in the standard library's MIME tables, and the parameters of its answer are dropped: `csv` gives `text/csv`, which takes `charset=utf-8` by the rule above. The header never holds two charsets. Pass `charset` to send another one.
+
+A media type keeps its parameters. A `charset` among them is sent instead of the default, and the `charset` argument replaces it.
 
 :::info
 This method is **chainable**.
@@ -4365,6 +4368,9 @@ app.Get("/", func(c fiber.Ctx) error {
 
   c.Type("json", "utf-8")      // => "application/json; charset=utf-8"
   c.Type("html", "iso-8859-1") // => "text/html; charset=iso-8859-1"
+
+  c.Type("application/json")              // => "application/json; charset=utf-8"
+  c.Type("text/html; charset=iso-8859-1") // => "text/html; charset=iso-8859-1"
 
   // ...
 })

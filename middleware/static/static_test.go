@@ -2266,14 +2266,65 @@ func Test_Static_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 		root := t.TempDir()
 		write(t, filepath.Join(root, "a.css"), "body{color:red}")
 		app := fiber.New()
-		app.Use(func(c fiber.Ctx) error { c.Set(fiber.HeaderETag, `"v1"`); return c.Next() })
+		app.Use(func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderETag, `"v1"`)
+			c.Set(fiber.HeaderCacheControl, "private, no-store")
+			return c.Next()
+		})
 		app.Use(New(root, Config{CacheDuration: -1}))
 		since := apptest.WithHeader(fiber.HeaderIfModifiedSince, modified.Format(http.TimeFormat))
 
 		resp := get(t, app, fiber.StatusNotModified, since, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`))
 		require.Equal(t, `"v1"`, resp.Header.Get(fiber.HeaderETag))
+		// Without a date the tag is judged as well.
+		resp = get(t, app, fiber.StatusNotModified, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`))
+		require.Equal(t, `"v1"`, resp.Header.Get(fiber.HeaderETag))
+		require.Equal(t, "private, no-store", resp.Header.Get(fiber.HeaderCacheControl))
 		resp = get(t, app, fiber.StatusOK, since, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v0"`))
 		require.Equal(t, "body{color:red}", apptest.Body(t, resp))
+	})
+
+	t.Run("with an error status and a tag set ahead", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		write(t, filepath.Join(root, "a.css"), "body{color:red}")
+		require.NoError(t, os.Mkdir(filepath.Join(root, "docs"), 0o750))
+		write(t, filepath.Join(root, "docs", "index.html"), "body{color:red}")
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error {
+			c.Status(fiber.StatusNotFound).Set(fiber.HeaderETag, `"v1"`)
+			return c.Next()
+		})
+		app.Use(New(root))
+
+		// The file goes out as 200, so the request is judged whatever the status was. A directory named without
+		// its slash is served by a second call.
+		for _, target := range []string{"/a.css", "/docs/", "/docs"} {
+			req := apptest.Req(fiber.MethodGet, target)
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "body{color:red}")
+			req = apptest.Req(fiber.MethodGet, target, apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`))
+			apptest.Expect(t, app, req, fiber.StatusNotModified)
+			req = apptest.Req(fiber.MethodGet, target, apptest.WithHeader(fiber.HeaderIfMatch, `"v0"`))
+			apptest.Expect(t, app, req, fiber.StatusPreconditionFailed)
+		}
+	})
+
+	t.Run("in a NotFoundHandler", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		write(t, filepath.Join(root, "index.html"), "app")
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderETag, `"v1"`)
+			return c.Next()
+		})
+		app.Use(New(root, Config{NotFoundHandler: New(filepath.Join(root, "index.html"))}))
+
+		resp := apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/users/1"), fiber.StatusOK, "app")
+		since := apptest.WithHeader(fiber.HeaderIfModifiedSince, resp.Header.Get(fiber.HeaderLastModified))
+		tag := apptest.WithHeader(fiber.HeaderIfNoneMatch, `"v1"`)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/users/1", tag, since), fiber.StatusNotModified)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/users/1", tag), fiber.StatusNotModified)
 	})
 
 	t.Run("without an entity tag", func(t *testing.T) {
@@ -2925,6 +2976,43 @@ func Test_Static_ByteRange_RFC9110(t *testing.T) {
 			if tc.wantWhole {
 				require.Equal(t, "20", resp.Header.Get(fiber.HeaderContentLength))
 				require.Equal(t, lastModified, resp.Header.Get(fiber.HeaderLastModified))
+			}
+		})
+	}
+
+	// The file server reads a name in any spelling, so the rules apply to one that the app keeps as sent.
+	asSent := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	asSent.Get("/*", New(dir, Config{ByteRange: true}))
+	req := apptest.Req(fiber.MethodGet, "/file.txt")
+	req.Header["range"] = []string{"bytes= 0-4"}
+	apptest.ExpectBody(t, asSent, req, fiber.StatusPartialContent, "01234")
+}
+
+// The whole file sent for an If-Range that does not match is compressed like one asked for without a Range.
+func Test_Static_ByteRange_StaleIfRangeIsCompressed(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"file.txt": strings.Repeat("0123456789", 300)})
+	for name, config := range map[string]Config{
+		"disk": {ByteRange: true, Compress: true},
+		"fs":   {ByteRange: true, Compress: true, FS: os.DirFS(root)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := root
+			if config.FS != nil {
+				dir = ""
+			}
+			app := fiber.New()
+			app.Get("/*", New(dir, config))
+
+			for _, ifRange := range []string{`"stale"`, "Wed, 01 Jan 2020 03:04:05 GMT"} {
+				req := apptest.Req(fiber.MethodGet, "/file.txt")
+				req.Header.Set(fiber.HeaderAcceptEncoding, "gzip")
+				req.Header.Set(fiber.HeaderRange, "bytes=0-9")
+				req.Header.Set(fiber.HeaderIfRange, ifRange)
+				resp := apptest.Expect(t, app, req, fiber.StatusOK)
+				require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding), ifRange)
+				require.Empty(t, resp.Header.Get(fiber.HeaderContentRange), ifRange)
 			}
 		})
 	}

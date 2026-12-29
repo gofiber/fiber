@@ -86,15 +86,23 @@ func (c *content) unchanged(info fs.FileInfo, now time.Time) bool {
 // ago is dropped first.
 type copies struct {
 	entries map[key]*entry
-	order   *list.List // of the entries, the last one asked for in front
+	order   *list.List    // of the entries, the last one asked for in front
+	reading *atomic.Int64 // the length of the files that are in memory to be compressed
 	size    int
-	limit   int          // of size, and of reading as well
-	reading atomic.Int64 // the length of the files that are in memory to be compressed
+	limit   int // of size, and of reading as well
 	mu      sync.Mutex
 }
 
 func newCopies(limit int) *copies {
-	return &copies{entries: make(map[key]*entry), order: list.New(), limit: limit}
+	return &copies{entries: make(map[key]*entry), order: list.New(), limit: limit, reading: new(atomic.Int64)}
+}
+
+// own returns copies for a file server whose copies no other request finds: they take no room among those of c, and
+// only the files that are being compressed count together.
+func (c *copies) own() *copies {
+	own := newCopies(c.limit)
+	own.reading = c.reading
+	return own
 }
 
 // entry returns the entry of k, a new one if there is none. The path of k is copied if it is kept.

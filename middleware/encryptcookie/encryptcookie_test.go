@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
@@ -579,6 +581,52 @@ func Test_Middleware_Mixed_Valid_Invalid_Cookies(t *testing.T) {
 	require.NotEmpty(t, ctx.Request.Header.Cookie("valid2"))
 }
 
+// Test_Middleware_Drops_Unread_Cookies pins that a cookie fasthttp does not read, one whose value holds a quote or a
+// backslash, is removed like any other that does not decrypt. The line it came on would show it to a handler that reads
+// the Cookie header, and to an upstream.
+func Test_Middleware_Drops_Unread_Cookies(t *testing.T) {
+	t.Parallel()
+	app := newApp(Config{Key: GenerateKey(32), Except: []string{"theme"}}, func(c fiber.Ctx) error {
+		return c.SendString(c.Get(fiber.HeaderCookie))
+	})
+	for sent, want := range map[string]string{
+		`session="a\"b"`:               "",
+		`session=a\b`:                  "",
+		`theme=dark; session="a\"b"`:   "theme=dark",
+		`session=plain; session="a\"b`: "",
+	} {
+		req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, sent))
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, want)
+	}
+}
+
+// Test_Middleware_Drops_Unread_Cookies_AsSent is the same for a Cookie line whose name the app keeps as sent.
+func Test_Middleware_Drops_Unread_Cookies_AsSent(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	app.Use(New(Config{Key: GenerateKey(32), Except: []string{"theme"}}))
+	app.Get("/", func(c fiber.Ctx) error {
+		var lines []string
+		for name, value := range c.Request().Header.All() {
+			if strings.EqualFold(string(name), fiber.HeaderCookie) {
+				lines = append(lines, string(value))
+			}
+		}
+		return c.SendString(strings.Join(lines, "|"))
+	})
+	for _, tc := range []struct {
+		header http.Header
+		want   string
+	}{
+		{header: http.Header{"cookie": {`session=a\b`}}},
+		{header: http.Header{"Cookie": {"theme=dark"}, "cookie": {`session=a\b`}}, want: "theme=dark"},
+	} {
+		req := apptest.Req(fiber.MethodGet, "/")
+		req.Header = tc.header
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, tc.want)
+	}
+}
+
 // Test_Middleware_Duplicate_Cookie_Names covers a Cookie header that carries
 // the same name more than once (RFC 6265 Section 5.4). The handler must see
 // one entry per name holding the first value that decrypts, as c.Cookies
@@ -870,25 +918,56 @@ func Benchmark_Middleware_Request_Cookies_Refused(b *testing.B) {
 	}
 }
 
-func Test_Middleware_LeavesTimedOutResponse(t *testing.T) {
+func Test_Middleware_TimedOutResponse(t *testing.T) {
 	t.Parallel()
-	ctxCh := make(chan fiber.Ctx, 1)
-	release := make(chan struct{})
-	defer close(release)
-	app := newApp(Config{Key: GenerateKey(32)}, timeout.New(func(c fiber.Ctx) error {
-		c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"})
-		<-c.Context().Done()
-		ctxCh <- c
+	key := GenerateKey(32)
+	answertest.Run(t, &answertest.Case{
+		New:     func() fiber.Handler { return New(Config{Key: key}) },
+		Changes: fiber.HeaderSetCookie,
+		Handler: func(c fiber.Ctx) { c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"}) },
+		Check: func(t *testing.T, value string) {
+			t.Helper()
+			var cookie fasthttp.Cookie
+			require.NoError(t, cookie.Parse(value))
+			value, err := DecryptCookie("late", string(cookie.Value()), key)
+			require.NoError(t, err)
+			require.Equal(t, "plain", value)
+		},
+	})
+}
+
+// A fasthttp.TimeoutHandler that gives up after the timeout in front has answered returns no error, and its handler
+// still runs.
+func Test_Middleware_LeavesFastHTTPTimedOutResponse(t *testing.T) {
+	t.Parallel()
+	release, returned, answered, found := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan string, 1)
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	answer := sync.OnceFunc(func() { close(answered) })
+	defer answer()
+	app := fiber.New()
+	app.Use(timeout.New(func(c fiber.Ctx) error {
+		defer close(returned)
+		return c.Next()
+	}, timeout.Config{Timeout: 10 * time.Millisecond}), New(Config{Key: GenerateKey(32)}))
+	app.Get("/", func(c fiber.Ctx) error {
+		// Not before the server has sent the timeout response: fasthttp would write its own into the same field.
+		<-answered
+		return c.Next()
+	}, fasthttp.TimeoutHandler(func(fctx *fasthttp.RequestCtx) {
+		var cookie fasthttp.Cookie
+		cookie.SetKey("late")
+		cookie.SetValue("plain")
+		fctx.Response.Header.SetCookie(&cookie)
 		<-release
-		return nil
-	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+		found <- string(fctx.Response.Header.PeekCookie("late"))
+	}, 10*time.Millisecond, "late"))
 
 	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
-	c := <-ctxCh
-	cookie := fasthttp.Cookie{}
-	cookie.SetKey("late")
-	require.True(t, c.Response().Header.Cookie(&cookie))
-	require.Equal(t, "plain", string(cookie.Value()), "the timed-out handler still owns the response")
+	answer()
+	apptest.Recv(t, returned, 5*time.Second)
+	finish()
+	require.Equal(t, "late=plain", apptest.Recv(t, found, 5*time.Second), "the handler still owns the response")
 }
 
 // Test_KeyedAEAD covers the AEAD the middleware builds once for its key: its

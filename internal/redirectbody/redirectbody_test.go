@@ -113,8 +113,8 @@ func Test_Drop_RemovesEverySpelling(t *testing.T) {
 	}
 }
 
-// Test_Drop_ClearsTheParsedForm pins why the PostArgs reset is there:
-// Request.Write falls back to the parsed form when the body is empty, so a
+// Test_Drop_ClearsTheParsedForm pins that the form goes with the body it was
+// parsed off: Request.Write falls back to it when the body is empty, so a
 // caller that had read PostArgs would otherwise have sent the dropped body on
 // the redirected GET.
 func Test_Drop_ClearsTheParsedForm(t *testing.T) {
@@ -136,16 +136,9 @@ func Test_Drop_ClearsTheParsedForm(t *testing.T) {
 	require.NotContains(t, buf.String(), "a=1", "the dropped form must not come back as the body")
 }
 
-// Test_Drop_ReusedRequestSendsTheNewBody covers the request a caller
-// gets back and then reuses without resetting it.
-//
-// fasthttp clears its parsed-form flag beside the values here, which this cannot
-// reach: the field is unexported and only Request.Reset clears it, which would
-// take the URI and headers the redirect loop is still using. What survives that
-// gap has to be the part that matters — the body actually sent, and the earlier
-// form not reappearing in it or in a later read. An untouched fasthttp request
-// is no better here: SetBody does not invalidate the parsed form either, so it
-// answers a reused PostArgs with the previous body's values.
+// Test_Drop_ReusedRequestSendsTheNewBody covers the request a caller gets back
+// and then reuses without resetting it: it reads and sends the new form, and
+// nothing of the earlier one.
 func Test_Drop_ReusedRequestSendsTheNewBody(t *testing.T) {
 	t.Parallel()
 	req := pooledRequest(t)
@@ -162,8 +155,7 @@ func Test_Drop_ReusedRequestSendsTheNewBody(t *testing.T) {
 	req.Header.SetContentType("application/x-www-form-urlencoded")
 	req.SetBodyString("b=2")
 
-	require.NotContains(t, req.PostArgs().String(), "a=1",
-		"a reused request must not report the previous body's form values")
+	require.Equal(t, "b=2", req.PostArgs().String())
 
 	var buf bytes.Buffer
 	w := bufio.NewWriter(&buf)

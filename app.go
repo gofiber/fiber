@@ -117,9 +117,16 @@ type App struct {
 	headerHook func(*fasthttp.RequestHeader) fasthttp.RequestConfig
 	// connStateHook is the ConnState callback hookConnState installed, as headerHook
 	connStateHook func(net.Conn, fasthttp.ConnState)
+	// bodyHook, expectHook and errorHook are the Handler, the ExpectHandler and the ErrorHandler hookRequestBody
+	// installed, as headerHook
+	bodyHook   fasthttp.RequestHandler
+	expectHook func(*fasthttp.RequestCtx) int
+	errorHook  func(*fasthttp.RequestCtx, error)
 	// runs are the runs of Listen, Listener and the prefork processes that have not
 	// returned yet (see gracefulRun); every shutdown drains them. Guarded by mutex.
 	runs map[*gracefulRun]struct{}
+	// childHooks is what the shutdowns of a prefork child share. It is nil in another process. Guarded by mutex.
+	childHooks *shutdownHooks
 	// Route stack divided by HTTP methods
 	stack [][]*Route
 	// customConstraints is a list of external constraints
@@ -142,6 +149,8 @@ type App struct {
 	// from, which is the one GetRoute answers with, or nil since the stack or a
 	// name changed: GetRoute then reads the stack. See indexRouteNames.
 	routeNames atomic.Pointer[map[string]*Route]
+	// watcher is what openapi.Learn attached, or nil
+	watcher atomic.Pointer[requestWatcher]
 	// shutdowns is the channel ShutdownSignal returns
 	shutdowns shutdownSignal
 	// nextStop is the server stop that shutdowns with a ShutdownDelay wait for, or nil (see serverStop).
@@ -158,6 +167,10 @@ type App struct {
 	// holdsAutoHead is set once an automatic HEAD route was placed in the stack: until
 	// then there is none for a HEAD registration to replace (pruneAutoHeadRouteLocked).
 	holdsAutoHead bool
+	// readsBody is set once hookRequestBody has the server stream request bodies for the app to read
+	readsBody bool
+	// limitsBody is set once a HeaderReceived callback of the application may set the body limit of a request
+	limitsBody bool
 	// sendfilesMutex is a mutex used for sendfile operations
 	sendfilesMutex sync.RWMutex
 	mutex          sync.Mutex
@@ -245,7 +258,9 @@ func isNilViews(views any) bool {
 }
 
 // Config is a struct holding the server settings.
-type Config struct { //nolint:govet // Aligning the struct fields is not necessary. betteralign:ignore
+//
+//nolint:govet // Aligning the struct fields is not necessary.
+type Config struct { // betteralign:ignore - see above
 	// Enables the "Server: value" HTTP header.
 	//
 	// Default: ""
@@ -360,6 +375,7 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// The amount of time allowed to read the full request including body.
 	// It is reset after the request handler has returned.
 	// The connection's read deadline is reset when the connection opens.
+	// A new connection that sends nothing until then is closed without a response.
 	//
 	// Default: unlimited
 	ReadTimeout time.Duration `json:"read_timeout"`
@@ -430,6 +446,7 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	DisableKeepalive bool `json:"disable_keepalive"`
 
 	// When set to true, causes the default date header to be excluded from the response.
+	// A Date that a handler sets is sent then; the default one replaces it otherwise.
 	//
 	// Default: false
 	DisableDefaultDate bool `json:"disable_default_date"`
@@ -1527,6 +1544,9 @@ func (app *App) HandlersCount() uint32 {
 // failed, serving at most until the OnPreShutdown hooks are done. The next call that takes a shutdown
 // kept for it logs a warning, and a prefork master that takes one returns without spawning children.
 //
+// In a prefork master, a shutdown stops the children too and returns once they are gone. In a prefork
+// child, it stops only that child, which the master then replaces.
+//
 // Shutdown does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) Shutdown() error {
 	return app.ShutdownWithContext(context.Background())
@@ -1552,7 +1572,7 @@ func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 		defer cancel()
 		return app.ShutdownWithContext(ctx)
 	}
-	return app.runShutdown(context.Background(), timeout)
+	return app.runShutdown(context.Background(), timeout, true)
 }
 
 // ShutdownWithContext shuts down the server and stops waiting once ctx is done; connections still active are not closed.
@@ -1564,7 +1584,7 @@ func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 //
 // ShutdownWithContext does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) ShutdownWithContext(ctx context.Context) error {
-	return app.runShutdown(ctx, 0)
+	return app.runShutdown(ctx, 0, true)
 }
 
 // runShutdown is the body of every shutdown. ctx limits the ShutdownDelay and the wait for
@@ -1575,7 +1595,10 @@ func (app *App) ShutdownWithContext(ctx context.Context) error {
 // runs of the app that the server is about to stop accepting (see beginStop). A Serve that
 // has not registered its listener by then closes nothing in fasthttp's shutdown, and the listener
 // of its run finds the news instead.
-func (app *App) runShutdown(ctx context.Context, timeout time.Duration) error {
+//
+// In a prefork master, it stops the children, and the timeout starts only once the hooks of the master are done. byApp
+// tells that the app called for the shutdown, and not the watch of a run.
+func (app *App) runShutdown(ctx context.Context, timeout time.Duration, byApp bool) error {
 	start := time.Now()
 	app.shuttingDown.Add(1)
 	defer app.shuttingDown.Add(-1)
@@ -1589,6 +1612,9 @@ func (app *App) runShutdown(ctx context.Context, timeout time.Duration) error {
 	if delay > 0 {
 		next = app.nextStopLocked()
 	}
+	masters, childDelay := app.stopRecoveryLocked()
+	hooks := app.shutdownHooksLocked()
+	hooks.byApp = hooks.byApp || byApp
 	app.mutex.Unlock()
 
 	if server == nil {
@@ -1600,13 +1626,19 @@ func (app *App) runShutdown(ctx context.Context, timeout time.Duration) error {
 	var err error
 
 	// Execute the Shutdown hook
-	app.hooks.executeOnPreShutdownHooks()
+	hooks.pre.Do(app.hooks.executeOnPreShutdownHooks)
 	// Use a closure so the hooks receive the final error; a plain
 	// `defer ...(err)` would capture the nil value at registration time.
-	defer func() { app.hooks.executeOnPostShutdownHooks(err) }()
+	defer func() { hooks.post.Do(func() { app.hooks.executeOnPostShutdownHooks(err) }) }()
 
 	// The time the hooks took counts toward the timeout. The delay does not.
 	remaining := timeout - time.Since(start)
+	if len(masters) > 0 {
+		remaining = timeout + childDelay // the children begin only now, with their hooks
+	}
+	for _, master := range masters {
+		master.tell()
+	}
 	if next != nil {
 		waitShutdownDelay(ctx, delay, next.begun)
 	}
@@ -1625,6 +1657,11 @@ func (app *App) runShutdown(ctx context.Context, timeout time.Duration) error {
 	}
 	defer app.endStop(stop)
 	err = server.ShutdownWithContext(ctx)
+	for _, master := range masters {
+		if childErr := master.wait(ctx); childErr != nil {
+			err = childErr
+		}
+	}
 	stop.err = err
 	return err
 }
@@ -1887,6 +1924,9 @@ func (app *App) Test(req *http.Request, config ...TestConfig) (*http.Response, e
 	}
 
 	// Check for errors
+	if err == nil {
+		err = conn.refusal()
+	}
 	if err != nil && !errors.Is(err, fasthttp.ErrGetOnly) && !errors.Is(err, errTestConnClosed) {
 		return nil, err
 	}
@@ -2009,6 +2049,10 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	// timed-out handler may still be writing: leave the context alone.
 	if ctx.RequestCtx().LastTimeoutErrorResponse() != nil {
 		return nil
+	}
+
+	if watching.Load() {
+		defer resumeWatch(ctx, pauseWatch(ctx))
 	}
 
 	// Fast path: no mounted sub-apps, so no prefix lookup is needed
@@ -2135,7 +2179,7 @@ func (s *refusedStream) Read(p []byte) (int, error) {
 			if s.to.AddTrailerBytes(key) != nil {
 				continue
 			}
-			for _, value := range s.from.PeekAll(string(key)) {
+			for _, value := range s.from.PeekAllTrailer(string(key)) {
 				s.to.AddBytesV(string(key), value)
 			}
 		}
@@ -2231,7 +2275,7 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	c.setSkipNonUseRoutes(true)
 	// A method GETOnly refuses is not replayed: a Use handler that ends the chain would carry it out.
 	methodRefused := app.getOnlyRefuses(fctx)
-	// The trailers are dropped as the request handlers drop them, or a header the chain sets is filed with them.
+	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names.
 	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
 		// What the chain leaves is no response for the URL. The mark stays until the reset, which waits
 		// for a flushed net/http handler that still reads the user values.
@@ -2349,7 +2393,7 @@ type subAppTwins struct {
 // again at close. A callback set since is wrapped in turn, or it would replace
 // the hook for good; the hook itself is left alone. The caller holds app.mutex.
 func (app *App) hookConnState() {
-	if app.server == nil || sameConnStateFunc(app.server.ConnState, app.connStateHook) {
+	if app.server == nil || sameFunc(app.server.ConnState, app.connStateHook) {
 		return
 	}
 	user := app.server.ConnState
@@ -2381,6 +2425,7 @@ func (app *App) hookConnState() {
 func (app *App) hookServer() {
 	app.mutex.Lock()
 	app.hookConnState()
+	app.hookRequestBody()
 	app.mutex.Unlock()
 
 	app.hookHeaderReceived()
@@ -2402,17 +2447,28 @@ func (app *App) hookHeaderReceived() {
 		return
 	}
 	user := app.server.HeaderReceived
-	app.headerHook = func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
+	if user != nil && !app.limitsBody {
+		app.limitsBody = true
+	}
+	var hook func(*fasthttp.RequestHeader) fasthttp.RequestConfig
+	hook = func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
 		if bothFramingFields(header) {
 			header.SetConnectionClose()
 		}
-		if user != nil {
-			return user(header)
-		}
 		// The zero value keeps the server's own limits and timeouts.
-		return fasthttp.RequestConfig{}
+		var config fasthttp.RequestConfig
+		if user != nil {
+			config = user(header)
+		}
+		// Not in the hook of an earlier start, which the callback may still call: the limit it returns would be taken
+		// for one the application has set.
+		if app.readsBody && sameFunc(hook, app.headerHook) {
+			app.limitBody(header, &config)
+		}
+		return config
 	}
-	app.server.HeaderReceived = app.headerHook
+	app.headerHook = hook
+	app.server.HeaderReceived = hook
 }
 
 // Run onListen hooks. If they return an error, panic.

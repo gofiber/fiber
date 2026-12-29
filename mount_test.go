@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1239,7 +1240,10 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			root := sharedPathApp("root").config
-			for _, app := range []*App{New(root), ctxTestACustomApp(root)} {
+			for i, app := range []*App{New(root), ctxTestACustomApp(root), New(root), ctxTestACustomApp(root)} {
+				if i > 1 {
+					requestwatch.Attach[Ctx](app, &watchLog{}) // Next then does more
+				}
 				a := sharedPathApp("a")
 				a.Get("/a/ok", testEmptyHandler)
 				a.Get("/a/two", func(c Ctx) error { return errors.Join(c.Next(), page(c)) }, testEmptyHandler)
@@ -2116,6 +2120,84 @@ func Test_Mount_SharedAppStarts(t *testing.T) {
 
 	for _, path := range []string{"/left/shared/ping", "/right/shared/ping", "/again/shared/ping"} {
 		apptest.Expect(t, app, path, StatusOK)
+	}
+}
+
+// Test_Mount_SharedAppMergesApart verifies that a handler one app registers at the path of a shared sub-app's route
+// stays out of its copy of that route, and of the copy of another app.
+func Test_Mount_SharedAppMergesApart(t *testing.T) {
+	t.Parallel()
+	const host = "api.example.com"
+	onApp := func(app *App) Router { return app }
+	onDomain := func(app *App) Router { return app.Domain(host) }
+
+	for _, tc := range []struct {
+		register, mount, merge func(app *App) Router
+		name                   string
+	}{
+		{name: "plain mount", register: onApp, mount: onApp, merge: onApp},
+		{name: "plain mount of Domain routes", register: onDomain, mount: onApp, merge: onDomain},
+		{name: "Domain mount", register: onApp, mount: onDomain, merge: onDomain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sub := New()
+			for range 3 {
+				tc.register(sub).Get("/p", func(c Ctx) error { return c.Next() })
+			}
+
+			one, two := New(), New()
+			for _, app := range []*App{one, two} {
+				tc.mount(app).Use(sub)
+				app.Handler()
+			}
+			guard := func(c Ctx) error { return c.SendStatus(StatusForbidden) }
+			open := func(c Ctx) error { return c.SendStatus(StatusOK) }
+			tc.merge(one).Get("/p", guard)
+			tc.merge(two).Get("/p", open)
+
+			apptest.Expect(t, one, apptest.Req(MethodGet, "/p", apptest.WithHost(host)), StatusForbidden)
+			apptest.Expect(t, two, apptest.Req(MethodGet, "/p", apptest.WithHost(host)), StatusOK)
+
+			routes := one.stack[one.methodInt(MethodGet)]
+			require.Len(t, routes, 2)
+			require.Len(t, routes[0].InnerHandlers(), 3)
+			inner := routes[1].InnerHandlers()
+			require.Len(t, inner, 1)
+			require.Equal(t, handlerPointer(guard), handlerPointer(inner[0]))
+		})
+	}
+}
+
+// Test_App_Mount_ParentRouteAfterStart verifies that a route an app registers at the path of a mounted route runs as
+// its own, also after the start put the mounted routes in its stack: it was merged into the mounted one then.
+func Test_App_Mount_ParentRouteAfterStart(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		handler Handler
+		name    string
+		want    string
+	}{
+		{name: "MountPath", handler: func(c Ctx) error { return c.SendString(c.MountPath()) }},
+		// Not the settings of the app the mounted route is in, but of the one mounted last at the path.
+		{name: "ErrorHandler", want: "b", handler: domainTestBoom},
+		{name: "Views", want: "b", handler: func(c Ctx) error { return c.Render("page", nil) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, started := range []bool{false, true} {
+				app, a := New(), sharedPathApp("a")
+				a.Post("/x", func(c Ctx) error { return c.Next() })
+				app.Use("/api", a)
+				app.Use("/api", sharedPathApp("b"))
+				if started {
+					app.startupProcess()
+				}
+				app.Post("/api/x", tc.handler)
+				resp := apptest.Do(t, app, apptest.Req(MethodPost, "/api/x"))
+				require.Equal(t, tc.want, apptest.Body(t, resp), "started: %t", started)
+			}
+		})
 	}
 }
 
