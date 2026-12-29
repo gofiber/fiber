@@ -1549,7 +1549,7 @@ func (app *App) Handler() fasthttp.RequestHandler { //nolint:revive // Having bo
 }
 
 func (app *App) selectRequestHandler() fasthttp.RequestHandler {
-	if app.hasCustomCtx {
+	if app.hasCustomCtx || app.config.Router == RouterServeMux { // so that next does not have to ask for the router
 		return app.customRequestHandler
 	}
 	return app.defaultRequestHandler
@@ -2327,7 +2327,7 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		errorreplay.Mark(fctx)
 
 		var nextErr error
-		if d, isDefault := c.(*DefaultCtx); isDefault {
+		if d, isDefault := c.(*DefaultCtx); isDefault && app.mux == nil {
 			_, nextErr = app.next(d)
 		} else {
 			_, nextErr = app.nextCustom(c)

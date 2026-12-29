@@ -410,9 +410,12 @@ func (c *DefaultCtx) Next() error {
 func (c *DefaultCtx) nextRoute() (matched bool, err error) { //nolint:nonamedreturns // both branches set them
 	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
 	defer c.nextDone()                      // also when a handler panics
-	if c.handlerCtx != nil {
+	switch {
+	case c.handlerCtx != nil:
 		matched, err = c.app.nextCustom(c.handlerCtx)
-	} else {
+	case c.app.mux != nil:
+		matched, err = c.app.nextMux(c)
+	default:
 		matched, err = c.app.next(c)
 	}
 	if c.timeouts != nil {

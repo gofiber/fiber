@@ -161,7 +161,7 @@ func (s *muxState) answer(app *App, c CustomCtx) (bool, error) {
 	}
 }
 
-// nextMux is App.next for an app that routes with http.ServeMux. It runs the next Use route that covers the path, or
+// nextMux stands in for App.next and App.nextCustom in an app that routes with http.ServeMux. It runs the next Use route that covers the path, or
 // the route the mux picked once the Use routes registered before that one had their turn. No other route runs: the mux
 // knows of one route for a request, so Next goes on to the Use routes behind it.
 func (app *App) nextMux(c CustomCtx) (bool, error) {

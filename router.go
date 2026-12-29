@@ -804,9 +804,6 @@ func (r *Route) matchParams(detectionPath, path string, params *[maxParams]strin
 }
 
 func (app *App) next(c *DefaultCtx) (bool, error) {
-	if app.mux != nil {
-		return app.nextMux(c)
-	}
 	methodInt := c.methodInt
 	treeHash := int(c.treePathHash)
 	detectionPath := utils.UnsafeString(c.detectionPath)
