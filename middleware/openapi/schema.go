@@ -842,7 +842,7 @@ func parseJSONTag(field *reflect.StructField, key string) jsonTagInfo {
 		case tagOmitEmpty:
 			info.omitEmpty = true
 		case "omitzero":
-			info.omitZero = true
+			info.omitZero = key != tagMsgPack // github.com/shamaton/msgpack has no such option
 		case "string":
 			info.asString = key == tagJSON
 		case "attr":
