@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 
@@ -32,7 +33,7 @@ var (
 	}
 	oldInputPool = sync.Pool{
 		New: func() any {
-			return make(map[string]string)
+			return make(map[string][]string)
 		},
 	}
 )
@@ -175,16 +176,16 @@ func (r *Redirect) release() {
 	r.c = nil
 }
 
-func acquireOldInput() map[string]string {
-	oldInput, ok := oldInputPool.Get().(map[string]string)
+func acquireOldInput() map[string][]string {
+	oldInput, ok := oldInputPool.Get().(map[string][]string)
 	if !ok {
-		return make(map[string]string)
+		return make(map[string][]string)
 	}
 
 	return oldInput
 }
 
-func releaseOldInput(oldInput map[string]string) {
+func releaseOldInput(oldInput map[string][]string) {
 	if len(oldInput) > maxPoolableMapSize {
 		return
 	}
@@ -248,20 +249,25 @@ func (r *Redirect) WithInput() *Redirect {
 	oldInput := acquireOldInput()
 	defer releaseOldInput(oldInput)
 
+	bind := r.c.Bind()
 	switch ctype {
 	case MIMEApplicationForm, MIMEMultipartForm:
-		_ = r.c.Bind().Form(oldInput) //nolint:errcheck // not needed
+		bind.report(BindSourceBody, MIMEApplicationForm, oldInput)
+		_ = bind.form(oldInput, false) //nolint:errcheck // not needed
 	default:
-		_ = r.c.Bind().Query(oldInput) //nolint:errcheck // not needed
+		bind.report(BindSourceQuery, "", oldInput)
+		_ = bind.query(oldInput, false) //nolint:errcheck // not needed
 	}
 
 	// Add old input data
-	for k, v := range oldInput {
-		r.messages = append(r.messages, redirectionMsg{
-			key:        k,
-			value:      v,
-			isOldInput: true,
-		})
+	for k, values := range oldInput {
+		for _, v := range values {
+			r.messages = append(r.messages, redirectionMsg{
+				key:        k,
+				value:      v,
+				isOldInput: true,
+			})
+		}
 	}
 
 	return r
@@ -369,7 +375,7 @@ func (r *Redirect) OldInput(key string) OldInputData {
 	r.reparseFlashMessages()
 	msgs := r.c.flashMessages
 
-	for _, msg := range msgs {
+	for _, msg := range slices.Backward(msgs) {
 		if msg.key == key && msg.isOldInput {
 			return OldInputData{
 				Key:   msg.key,

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -637,6 +638,56 @@ func Test_Redirect_WithInput_ReusesClearedMap(t *testing.T) {
 	require.Len(t, c.redirect.messages, 1)
 	require.Contains(t, c.redirect.messages, redirectionMsg{key: "second", value: "2", isOldInput: true})
 	require.NotContains(t, c.redirect.messages, redirectionMsg{key: "first", value: "1", isOldInput: true})
+}
+
+func Test_Redirect_WithInput_RepeatedField(t *testing.T) {
+	t.Parallel()
+	const pairs = "name=Doe,%20John&color=red&color=green&color=blue"
+	body := &bytes.Buffer{}
+	writer := multipart.NewWriter(body)
+	require.NoError(t, writer.WriteField("name", "Doe, John"))
+	require.NoError(t, writer.WriteField("color", "red"))
+	require.NoError(t, writer.WriteField("color", "green"))
+	require.NoError(t, writer.WriteField("color", "blue"))
+	require.NoError(t, writer.Close())
+
+	name := OldInputData{Key: "name", Value: "Doe, John"}
+	colors := []OldInputData{{Key: "color", Value: "red"}, {Key: "color", Value: "green"}, {Key: "color", Value: "blue"}}
+
+	for _, tc := range []struct {
+		name  string
+		ctype string
+		query string
+		body  string
+		split bool
+	}{
+		{name: "query", query: pairs},
+		{name: "form", ctype: MIMEApplicationForm, body: pairs},
+		{name: "multipart form", ctype: writer.FormDataContentType(), body: body.String()},
+		{name: "query with splitting", query: pairs, split: true},
+		{name: "form with splitting", ctype: MIMEApplicationForm, body: pairs, split: true},
+		{name: "multipart form with splitting", ctype: writer.FormDataContentType(), body: body.String(), split: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{EnableSplittingOnParsers: tc.split})
+			c := apptest.CtxAs[*DefaultCtx](t, app)
+			c.Request().Header.SetMethod(MethodPost)
+			c.Request().Header.SetContentType(tc.ctype)
+			c.Request().URI().SetQueryString(tc.query)
+			c.Request().SetBodyString(tc.body)
+
+			require.NoError(t, c.Redirect().WithInput().To("/form"))
+
+			next := apptest.CtxAs[*DefaultCtx](t, app)
+			next.Request().Header.Set(HeaderCookie, c.GetRespHeader(HeaderSetCookie))
+			next.Redirect().parseAndClearFlashMessages()
+			oldInputs := next.Redirect().OldInputs()
+			require.Contains(t, oldInputs, name)
+			require.Equal(t, colors, slices.DeleteFunc(oldInputs, func(input OldInputData) bool { return input == name }))
+			require.Equal(t, "blue", next.Redirect().OldInput("color").Value)
+		})
+	}
 }
 
 func Test_Redirect_parseAndClearFlashMessages(t *testing.T) {
