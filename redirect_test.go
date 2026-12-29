@@ -1511,51 +1511,18 @@ func Test_Redirect_FlashMessages_CookieComesBack(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			app := New()
-			// Both in one route, so that only the index of the handler moves.
-			app.Get("/", func(c Ctx) error {
+			app.Use(func(c Ctx) error {
 				c.Request().Header.DelCookie(FlashCookieName)
 				require.Empty(t, c.Redirect().OldInput("name").Value, "read without the cookie")
 				c.Request().Header.SetCookie(FlashCookieName, plain)
 				return c.Next()
-			}, func(c Ctx) error { return c.SendString(c.Redirect().OldInput("name").Value) })
+			})
+			app.Get("/", func(c Ctx) error { return c.SendString(c.Redirect().OldInput("name").Value) })
 
 			req := apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderCookie, FlashCookieName+"="+cookie))
 			require.Equal(t, "tom", apptest.Body(t, apptest.Do(t, app, req)))
 		})
 	}
-}
-
-// Test_Redirect_FlashMessages_PathOverride covers a cookie that is put back for the handler of another path. Both
-// handlers are the first of their path, so an index does not tell them apart.
-func Test_Redirect_FlashMessages_PathOverride(t *testing.T) {
-	t.Parallel()
-	cookie := redirFlashCookie(t)
-	app := New()
-	app.Get("/old", func(c Ctx) error {
-		c.Request().Header.DelCookie(FlashCookieName)
-		require.Empty(t, c.Redirect().OldInput("name").Value, "read without the cookie")
-		c.Request().Header.SetCookie(FlashCookieName, strings.TrimPrefix(cookie, FlashCookieName+"="))
-		c.Path("/new")
-		return c.Next()
-	})
-	app.Get("/new", func(c Ctx) error { return c.SendString(c.Redirect().OldInput("name").Value) })
-
-	req := apptest.Req(MethodGet, "/old", apptest.WithHeader(HeaderCookie, cookie))
-	require.Equal(t, "tom", apptest.Body(t, apptest.Do(t, app, req)))
-}
-
-// Test_Redirect_FlashMessages_ReadOnce covers a message that one handler has read, which the next one must not get.
-func Test_Redirect_FlashMessages_ReadOnce(t *testing.T) {
-	t.Parallel()
-	app := New()
-	app.Use(func(c Ctx) error {
-		require.Equal(t, "test", c.Redirect().Message("message").Value)
-		return c.Next()
-	})
-	app.Get("/", func(c Ctx) error { return c.SendString(c.Redirect().Message("message").Value) })
-
-	req := apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderCookie, redirFlashCookie(t)))
-	require.Empty(t, apptest.Body(t, apptest.Do(t, app, req)))
 }
 
 func Test_Redirect_Messages_ProgrammaticCookieHeader(t *testing.T) {

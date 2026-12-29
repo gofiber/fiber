@@ -126,18 +126,10 @@ type FlashMessage struct {
 // Redirect is a struct that holds the redirect data.
 type Redirect struct {
 	c        *DefaultCtx     // Embed ctx
-	seenAt   chainPosition   // Handler that last compared seen with the cookie
 	seen     []byte          // Copy of the request's flash cookie as last decoded
 	messages redirectionMsgs // Flash messages and old input data
 	status   int             // Status code of redirection. Default: 303 StatusSeeOther
 	parsed   bool            // Whether the request's flash cookie was decoded, seen can be empty then
-}
-
-// chainPosition names the handler that is running. An index of the route would not do: it counts within the routes of one
-// method and path, and a handler can change both.
-type chainPosition struct {
-	route   *Route
-	handler int
 }
 
 // RedirectConfig A config to use with Redirect().Route()
@@ -179,10 +171,9 @@ func (r *Redirect) release() {
 	// array for as long as the pooled *Redirect lives.
 	clear(r.messages[:cap(r.messages)])
 	r.messages = r.messages[:0]
-	clear(r.seen[:cap(r.seen)])
+	clear(r.seen[:cap(r.seen)]) // holds old input too, and a shorter cookie leaves the end of a longer one behind
 	r.seen = r.seen[:0]
 	r.parsed = false
-	r.seenAt = chainPosition{}
 	r.c = nil
 }
 
@@ -285,6 +276,7 @@ func (r *Redirect) WithInput() *Redirect {
 
 // Messages Get flash messages.
 func (r *Redirect) Messages() []FlashMessage {
+	r.reparseFlashMessages()
 	if len(r.c.flashMessages) == 0 {
 		return nil
 	}
@@ -317,6 +309,7 @@ func (r *Redirect) Messages() []FlashMessage {
 
 // Message Get flash message by key.
 func (r *Redirect) Message(key string) FlashMessage {
+	r.reparseFlashMessages()
 	if len(r.c.flashMessages) == 0 {
 		return FlashMessage{}
 	}
@@ -351,6 +344,8 @@ func (r *Redirect) Message(key string) FlashMessage {
 
 // OldInputs Get old input data.
 func (r *Redirect) OldInputs() []OldInputData {
+	r.reparseFlashMessages()
+
 	// Count old inputs first to avoid allocation if none exist
 	count := 0
 	for _, msg := range r.c.flashMessages {
@@ -378,6 +373,7 @@ func (r *Redirect) OldInputs() []OldInputData {
 
 // OldInput Get old input data by key.
 func (r *Redirect) OldInput(key string) OldInputData {
+	r.reparseFlashMessages()
 	msgs := r.c.flashMessages
 
 	for _, msg := range slices.Backward(msgs) {
@@ -572,26 +568,13 @@ func (r *Redirect) parseFlashMessages() {
 	}
 
 	r.seen = append(r.seen[:0], cookie...)
-	r.seenAt = r.position()
 	r.parsed = true
 }
 
-func (r *Redirect) position() chainPosition {
-	return chainPosition{route: r.c.route, handler: r.c.indexHandler}
-}
-
 // reparseFlashMessages decodes the flash cookie again once middleware has rewritten or removed it, as encryptcookie
-// does: Fiber reads the cookie before any middleware runs, but not with Config.DisableFlashMessages. It looks once per
-// handler, because middleware hands the cookie on with Next, and a lookup for every message is slow.
+// does: Fiber reads the cookie before any middleware runs, but not with Config.DisableFlashMessages.
 func (r *Redirect) reparseFlashMessages() {
-	if r.parsed && r.seenAt != r.position() {
-		r.compareFlashCookie()
-	}
-}
-
-func (r *Redirect) compareFlashCookie() {
-	r.seenAt = r.position()
-	if string(r.seen) != r.c.Cookies(FlashCookieName) {
+	if r.parsed && string(r.seen) != r.c.Cookies(FlashCookieName) {
 		r.parseFlashMessages()
 	}
 }
