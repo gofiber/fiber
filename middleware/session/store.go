@@ -78,22 +78,13 @@ func readContext(c fiber.Ctx) context.Context {
 	return requestContext{Context: ctx, c: c}
 }
 
-// storeGetReadContext returns the context for a Store.Get read. A live context
-// carries its deadline and cancellation to storage. Once a middleware has called
-// c.Next(), the current handler is the route handler, so a read after it stays
-// uncancelled and still reads the session when the handler canceled its context.
+// storeGetReadContext is readContext for Store.Get, which also runs after c.Next(), when
+// a handler may have canceled the context it set: one that has ended bounds no new read.
 func storeGetReadContext(c fiber.Ctx) context.Context {
-	if !hasRequestContext(c) {
+	if hasRequestContext(c) && c.Context().Err() != nil {
 		return c
 	}
-	ctx := c.Context()
-	if ctx.Done() == nil {
-		return c
-	}
-	if ctx.Err() != nil && !c.IsMiddleware() {
-		return c
-	}
-	return requestContext{Context: ctx, c: c}
+	return readContext(c)
 }
 
 // idLockShards is a power of two so the shard index is a mask. Shared by every

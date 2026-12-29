@@ -2836,6 +2836,25 @@ func Test_CSRF_CanceledRequest_ContextAwareStorageFailsBeforeHandler(t *testing.
 	require.False(t, handlerRan)
 }
 
+// A session-backed GET with a token still runs when the context ended before the middleware.
+func Test_CSRF_CanceledRequest_SessionStoreStillRunsHandler(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	storage.HonorContext = true
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(storagetest.MarkedCanceled("request"))
+		return c.Next()
+	})
+	app.Use(New(Config{Session: session.NewStore(session.Config{Storage: storage})}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	req := apptest.Req(fiber.MethodGet, "/")
+	req.AddCookie(&http.Cookie{Name: ConfigDefault.CookieName, Value: "token"})
+	req.AddCookie(&http.Cookie{Name: "session_id", Value: "existing"})
+	apptest.Expect(t, app, req, fiber.StatusOK)
+}
+
 // Only a consumed single-use token skips the handler on its own after the
 // request context ends. A context-ignoring storage keeps the mainline GET
 // behavior for a canceled request, in storage and session modes.
