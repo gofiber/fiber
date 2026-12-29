@@ -38,7 +38,7 @@ type CustomCtx interface {
 	getMethodInt() int
 	getIndexRoute() int
 	getTreePathHash() int
-	pathSlashCount(app *App) int
+	getSlashes() pathSlashes
 	getDetectionPath() string
 	getPath() string
 	getPathOriginal() string

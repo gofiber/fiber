@@ -9,6 +9,7 @@ package fiber
 import (
 	"bytes"
 	"fmt"
+	"math/bits"
 	"regexp"
 	"slices"
 	"strconv"
@@ -21,26 +22,21 @@ import (
 	"github.com/gofiber/utils/v2/swar"
 )
 
-// routeParser holds the path segments and param names.
-//
-// The slash bounds lead the struct on purpose: Route.match consults them for
-// every parametric candidate it rejects, and Route embeds routeParser so that
-// they share a cache line with the other fields the router reads while
-// scanning. Keep them first when adding fields.
-//
-//nolint:govet // fieldalignment: the slash bounds lead deliberately, see above
-type routeParser struct { // betteralign:ignore - see above
+// routeParser holds the path segments and param names. The copies of a route, one for each method, share it, so it does
+// not change once the route is registered.
+type routeParser struct {
+	segs          []routeSegment  // the parsed segments of the route
+	params        []string        // that parameter names the parsed route
+	constraints   [][]*Constraint // the constraints of each parameter; nil when none has any
+	probe         constProbe      // first constant after a parameter, checked before getMatch; see computeProbe
 	minSlashes    int32           // minimum number of '/' a matching detection path can contain
 	maxSlashes    int32           // maximum number of '/' a matching detection path can contain; only valid when maxBounded is true
 	maxBounded    bool            // false when a parameter can swallow '/', making the maximum unknowable; false also disables the max check
 	constParam    bool            // route is exactly one const segment + one plain trailing param; see matchConstParam
 	yields        bool            // an optional parameter sits directly before another parameter; see matchBacktrack
 	constEscapes  bool            // a constant segment holds a '%', '?' or '#'; see buildRouteURL
-	probe         constProbe      // first constant after a parameter, checked before getMatch; see computeProbe
-	segs          []*routeSegment // the parsed segments of the route
-	params        []string        // that parameter names the parsed route
-	wildCardCount int             // number of wildcard parameters, used internally to give the wildcard parameter its number
-	plusCount     int             // number of plus parameters, used internally to give the plus parameter its number
+	wildCardCount uint8           // number of wildcard parameters, used internally to give the wildcard parameter its number
+	plusCount     uint8           // number of plus parameters, used internally to give the plus parameter its number
 }
 
 var routerParserPool = &sync.Pool{
@@ -49,21 +45,19 @@ var routerParserPool = &sync.Pool{
 	},
 }
 
-// routeSegment holds the segment metadata
+// routeSegment holds the segment metadata. The segments of a route lie next to each other, two in a cache line, for the
+// match that walks them; what it does not need, the names and the constraints of the parameters, is in routeParser.
 type routeSegment struct {
-	// const information
-	Const       string        // constant part of the route
-	ParamName   string        // name of the parameter for access to it, for wildcards and plus parameters access iterators starting with 1 are added
-	ComparePart string        // search part to find the end of the parameter
-	Constraints []*Constraint // Constraint type if segment is a parameter, if not it will be set to noConstraint by default
-	PartCount   int           // how often is the search part contained in the non-param segments? -> necessary for greedy search
-	Length      int           // length of the parameter for segment, when its 0 then the length is undetermined
+	Const     string // constant part of the route; for a parameter the text that ends it, less a trailing '/'
+	PartCount int32  // how often is Const contained in the non-param segments behind a parameter? -> necessary for greedy search
 	// future TODO: add support for optional groups "/abc(/def)?"
 	// parameter information
-	IsParam    bool // Truth value that indicates whether it is a parameter or a constant part
-	IsGreedy   bool // indicates whether the parameter is greedy or not, is used with wildcard and plus
-	IsOptional bool // indicates whether the parameter is optional or not
-	CanYield   bool // optional parameter directly before another parameter; only there can an empty retry help
+	IsParam     bool // Truth value that indicates whether it is a parameter or a constant part
+	IsGreedy    bool // indicates whether the parameter is greedy or not, is used with wildcard and plus
+	IsOptional  bool // indicates whether the parameter is optional or not
+	IsOneByte   bool // the parameter takes a single byte, since another one that is not greedy follows it directly
+	EndsAtSlash bool // the parameter takes the rest of its path segment; see findParamLen for the others
+	CanYield    bool // optional parameter directly before another parameter; only there can an empty retry help
 	// common information
 	IsLast           bool // shows if the segment is the last one for the route
 	HasOptionalSlash bool // segment has the possibility of an optional slash
@@ -273,7 +267,7 @@ func RoutePatternMatch(path, pattern string, cfg ...Config) bool {
 
 	// Does this route have parameters
 	if len(parser.params) > 0 {
-		return parser.getMatch(detectionPath, path, &ctxParams, false)
+		return parser.getMatch(detectionPath, path, &ctxParams, pathSlashes{}, false)
 	}
 	// Check for a simple match
 	return patternClean == detectionPath
@@ -317,33 +311,29 @@ func (parser *routeParser) adoptConstraints(raw *routeParser) {
 	if len(parser.params) != len(raw.params) {
 		return
 	}
-	j := 0
-	for _, seg := range parser.segs {
-		if !seg.IsParam {
-			continue
-		}
-		for j < len(raw.segs) && !raw.segs[j].IsParam {
-			j++
-		}
-		if j >= len(raw.segs) {
-			return
-		}
-		seg.Constraints = raw.segs[j].Constraints
-		j++
-	}
+	parser.constraints = raw.constraints
 	// A constraint rules out ParamTail and constParam alike, so both are decided again.
 	parser.markParamTails()
-	parser.constParam = isConstParamShape(parser.segs)
+	parser.constParam = parser.isConstParamShape()
 }
 
-func (parser *routeParser) paramConstraints() [][]*Constraint {
-	constraints := make([][]*Constraint, 0, len(parser.params))
-	for _, seg := range parser.segs {
-		if seg.IsParam {
-			constraints = append(constraints, seg.Constraints)
-		}
+// constraintsOf returns the constraints of parameter i.
+func (parser *routeParser) constraintsOf(i int) []*Constraint {
+	if i >= len(parser.constraints) {
+		return nil
 	}
-	return constraints
+	return parser.constraints[i]
+}
+
+// paramConstraints returns the constraints of every parameter.
+func (parser *routeParser) paramConstraints() [][]*Constraint {
+	if parser == nil {
+		return nil
+	}
+	if parser.constraints == nil {
+		return make([][]*Constraint, len(parser.params))
+	}
+	return parser.constraints
 }
 
 // keepConstraints restores the constraints the app that wrote each parameter resolved; the new parse only adds
@@ -352,37 +342,44 @@ func (parser *routeParser) keepConstraints(resolved [][]*Constraint, regexHandle
 	if len(resolved) != len(parser.params) {
 		return
 	}
-	i := 0
-	for _, seg := range parser.segs {
-		if !seg.IsParam {
+	merged := make([][]*Constraint, len(resolved))
+	for i, prior := range resolved {
+		added := parser.constraintsOf(i)
+		if len(prior) == 0 {
+			merged[i] = added
 			continue
 		}
-		if prior := resolved[i]; len(prior) > 0 {
-			kept := make([]*Constraint, 0, max(len(prior), len(seg.Constraints)))
-			for _, constraint := range prior {
-				if _, ok := constraint.handler.(regexConstraintType); ok {
-					constraint = newConstraint(regexConstraintType{regexHandler: regexHandler}, constraint.Name, constraint.Data)
-				}
+		kept := make([]*Constraint, 0, max(len(prior), len(added)))
+		for _, constraint := range prior {
+			if _, ok := constraint.handler.(regexConstraintType); ok {
+				constraint = newConstraint(regexConstraintType{regexHandler: regexHandler}, constraint.Name, constraint.Data)
+			}
+			kept = append(kept, constraint)
+		}
+		for _, constraint := range added {
+			if !slices.ContainsFunc(prior, func(existing *Constraint) bool { return existing.Name == constraint.Name }) {
 				kept = append(kept, constraint)
 			}
-			for _, constraint := range seg.Constraints {
-				if !slices.ContainsFunc(prior, func(existing *Constraint) bool { return existing.Name == constraint.Name }) {
-					kept = append(kept, constraint)
-				}
-			}
-			seg.Constraints = kept
 		}
-		i++
+		merged[i] = kept
+	}
+	if slices.ContainsFunc(merged, func(constraints []*Constraint) bool { return len(constraints) > 0 }) {
+		parser.constraints = merged
 	}
 	parser.markParamTails()
-	parser.constParam = isConstParamShape(parser.segs)
+	parser.constParam = parser.isConstParamShape()
 }
 
 // patternKey tells apart patterns that share the folded, unescaped Route.path by what the parser matches with:
 // each constant, and each parameter's kind and constraints.
 func (parser *routeParser) patternKey() string {
+	if parser == nil {
+		return ""
+	}
 	var key []byte
-	for _, seg := range parser.segs {
+	param := 0
+	for i := range parser.segs {
+		seg := &parser.segs[i]
 		if !seg.IsParam {
 			key = strconv.AppendQuote(key, seg.Const)
 			continue
@@ -397,7 +394,9 @@ func (parser *routeParser) patternKey() string {
 		default:
 			key = append(key, paramStarterChar)
 		}
-		for _, c := range seg.Constraints {
+		constraints := parser.constraintsOf(param)
+		param++
+		for _, c := range constraints {
 			// A built-in is one constraint however the pattern spells its name, a
 			// custom one is found by its exact name; see findConstraintHandler.
 			kind, name := paramConstraintStart, c.Name
@@ -417,7 +416,7 @@ func (parser *routeParser) patternKey() string {
 // mandatory under StrictRouting, so "/a/:id/" does not match "/a/x".
 func (parser *routeParser) applyStrictRouting() {
 	if n := len(parser.segs); n > 0 {
-		if last := parser.segs[n-1]; !last.IsParam && last.HasOptionalSlash {
+		if last := &parser.segs[n-1]; !last.IsParam && last.HasOptionalSlash {
 			last.HasOptionalSlash = false
 		}
 	}
@@ -780,16 +779,7 @@ func normalizeRequestPath(b []byte, unescapeAll bool) []byte { //nolint:revive /
 }
 
 func (parser *routeParser) reset() {
-	parser.segs = parser.segs[:0]
-	parser.params = parser.params[:0]
-	parser.wildCardCount = 0
-	parser.plusCount = 0
-	parser.minSlashes = 0
-	parser.maxSlashes = 0
-	parser.maxBounded = false
-	parser.constParam = false
-	parser.constEscapes = false
-	parser.probe = constProbe{}
+	*parser = routeParser{segs: parser.segs[:0], params: parser.params[:0]}
 }
 
 // parseRoute analyzes the route and divides it into segments for constant areas and parameters,
@@ -807,59 +797,73 @@ func (parser *routeParser) parseRouteLayout(pattern string) {
 
 func (parser *routeParser) parseRoutePattern(pattern string, parseConstraints bool, regexHandler any, customConstraints ...CustomConstraint) {
 	var n int
-	var seg *routeSegment
+	var seg routeSegment
 	if parser.segs == nil {
 		// A constant and a parameter take turns
 		starts := strings.Count(pattern, ":") + strings.Count(pattern, "*") + strings.Count(pattern, "+")
-		parser.segs = make([]*routeSegment, 0, 2*starts+1)
+		parser.segs = make([]routeSegment, 0, 2*starts+1)
 	}
 	for pattern != "" {
 		nextParamPosition := findNextParamPosition(pattern)
 		// handle the parameter part
 		if nextParamPosition == 0 {
 			n, seg = parser.analyseParameterPart(pattern, parseConstraints, regexHandler, customConstraints...)
-			parser.params, parser.segs = append(parser.params, seg.ParamName), append(parser.segs, seg)
 		} else {
 			n, seg = parser.analyseConstantPart(pattern, nextParamPosition)
-			parser.segs = append(parser.segs, seg)
 		}
+		parser.segs = append(parser.segs, seg)
 		pattern = pattern[n:]
 	}
 	// mark last segment
 	if len(parser.segs) > 0 {
 		parser.segs[len(parser.segs)-1].IsLast = true
 	}
-	parser.segs = addParameterMetaInfo(parser.segs)
-	for _, s := range parser.segs {
-		parser.yields = parser.yields || s.CanYield
-		parser.constEscapes = parser.constEscapes || (!s.IsParam && strings.ContainsAny(s.Const, "%?#"))
+	addParameterMetaInfo(parser.segs)
+	for i := range parser.segs {
+		seg := &parser.segs[i]
+		parser.yields = parser.yields || seg.CanYield
+		parser.constEscapes = parser.constEscapes || (!seg.IsParam && strings.ContainsAny(seg.Const, "%?#"))
 	}
 	parser.markParamTails()
-	parser.constParam = isConstParamShape(parser.segs)
+	parser.constParam = parser.isConstParamShape()
 }
 
 // markParamTails ends a plain parameter followed by text, '/' and a parameter, as in "/files/:name.json/*", where
 // the text ends its segment, as in "/files/:name.json/raw": addParameterMetaInfo trims that '/' from the compare part.
 func (parser *routeParser) markParamTails() {
-	for i := 1; i+2 < len(parser.segs); i++ {
-		c, p, text := parser.segs[i-1], parser.segs[i], parser.segs[i+1]
-		tail := utils.TrimRight(text.Const, slashDelimiter)
-		p.ParamTail = p.IsParam && !p.IsGreedy && !p.IsOptional && tail != "" && tail != text.Const &&
-			strings.IndexByte(tail, slashDelimiter) == -1 && endsAtTail(c, p, tail)
+	param := 0 // the number of the parameter p
+	for i := range parser.segs {
+		p := &parser.segs[i]
+		if !p.IsParam {
+			continue
+		}
+		p.ParamTail = i > 0 && i+1 < len(parser.segs) && !p.IsGreedy && !p.IsOptional &&
+			isParamTail(&parser.segs[i-1], &parser.segs[i+1], parser.constraintsOf(param))
+		param++
 	}
 }
 
-// isConstParamShape reports whether segs is the "/const/:param" shape that
+// isParamTail reports whether a parameter with these constraints, between c and text, may end where text ends the path
+// segment, with a '/' behind it.
+func isParamTail(c, text *routeSegment, constraints []*Constraint) bool {
+	if text.IsParam || text.IsLast {
+		return false
+	}
+	tail := utils.TrimRight(text.Const, slashDelimiter)
+	return tail != "" && tail != text.Const && strings.IndexByte(tail, slashDelimiter) == -1 && endsAtTail(c, constraints, tail)
+}
+
+// isConstParamShape reports whether the route is of the "/const/:param" shape that
 // matchConstParam specializes: exactly one constant segment followed by one
 // plain trailing parameter. Every condition here is one the specialized body
 // assumes rather than re-checks, so keep the two in step.
-func isConstParamShape(segs []*routeSegment) bool {
-	if len(segs) != 2 {
+func (parser *routeParser) isConstParamShape() bool {
+	if len(parser.segs) != 2 {
 		return false
 	}
-	c, p := segs[0], segs[1]
+	c, p := &parser.segs[0], &parser.segs[1]
 	return !c.IsParam && !c.HasOptionalSlash &&
-		p.IsParam && p.IsLast && !p.IsGreedy && !p.IsOptional && len(p.Constraints) == 0
+		p.IsParam && p.IsLast && !p.IsGreedy && !p.IsOptional && len(parser.constraintsOf(0)) == 0
 }
 
 // computeSlashBounds precomputes the minimum and maximum number of '/' bytes a
@@ -871,21 +875,22 @@ func (parser *routeParser) computeSlashBounds() {
 	minSlashes := 0
 	maxSlashes := 0
 	bounded := true
-	for _, seg := range parser.segs {
+	for i := range parser.segs {
+		seg := &parser.segs[i]
 		if seg.IsParam {
 			switch {
 			case seg.IsGreedy:
 				// '*' and '+' match across '/'
 				bounded = false
-			case !seg.IsLast && seg.Length == 1:
+			case seg.IsOneByte:
 				// adjacent parameters consume one byte each, possibly a '/'
 				bounded = false
-			case !seg.IsLast && len(seg.ComparePart) == 1 && seg.ComparePart[0] != slashDelimiter:
+			case !seg.IsLast && len(seg.Const) == 1 && seg.Const[0] != slashDelimiter:
 				// findParamLen's single-byte IndexByte search has no slash guard
 				bounded = false
 			}
 			// otherwise a non-greedy parameter never contains '/': the last
-			// segment stops at the next '/', and the multi-byte ComparePart
+			// segment stops at the next '/', and the multi-byte Const
 			// branch rejects parameters that would span one
 			continue
 		}
@@ -932,10 +937,10 @@ func (parser *routeParser) computeProbe() {
 	}
 	from := len(segs[0].Const)
 	skip := 0
-	for _, seg := range segs[1:] {
+	for i := range segs[1:] {
+		seg := &segs[1+i]
 		if seg.IsParam {
-			if seg.IsGreedy || seg.IsOptional || seg.Length != 0 ||
-				seg.ComparePart == "" || seg.ComparePart[0] != slashDelimiter {
+			if seg.IsOptional || !seg.EndsAtSlash || seg.IsLast {
 				return
 			}
 			continue
@@ -1097,7 +1102,7 @@ func parseRouteWithConstraints(pattern string, parseConstraints bool, regexHandl
 
 // addParameterMetaInfo add important meta information to the parameter segments
 // to simplify the search for the end of the parameter
-func addParameterMetaInfo(segs []*routeSegment) []*routeSegment {
+func addParameterMetaInfo(segs []routeSegment) {
 	var comparePart string
 	segLen := len(segs)
 	// loop from end to begin
@@ -1105,7 +1110,7 @@ func addParameterMetaInfo(segs []*routeSegment) []*routeSegment {
 		// set the compare part for the parameter
 		if segs[i].IsParam {
 			// important for finding the end of the parameter
-			segs[i].ComparePart = RemoveEscapeChar(comparePart)
+			segs[i].Const = RemoveEscapeChar(comparePart)
 		} else {
 			comparePart = segs[i].Const
 			if len(comparePart) > 1 {
@@ -1115,32 +1120,31 @@ func addParameterMetaInfo(segs []*routeSegment) []*routeSegment {
 	}
 
 	// loop from beginning to end
-	for i := range segLen {
-		// check how often the compare part is in the following const parts
-		if segs[i].IsParam {
-			segs[i].CanYield = segs[i].IsOptional && !segs[i].IsGreedy && segLen > i+1 && segs[i+1].IsParam
-			// check if parameter segments are directly after each other;
-			// when neither this parameter nor the next parameter are greedy, we only want one character
-			if segLen > i+1 && !segs[i].IsGreedy && segs[i+1].IsParam && !segs[i+1].IsGreedy {
-				segs[i].Length = 1
-			}
-			segs[i].BeforeWildcard = segLen > i+1 && !segs[i].IsGreedy && !segs[i].IsOptional && segs[i+1].IsGreedy
-			if segs[i].ComparePart == "" {
-				continue
-			}
-			for j := i + 1; j <= len(segs)-1; j++ {
-				if !segs[j].IsParam {
-					// count is important for the greedy match
-					segs[i].PartCount += strings.Count(segs[j].Const, segs[i].ComparePart)
-				}
-			}
+	for i := range segs {
+		seg := &segs[i]
+		if !seg.IsParam {
 			// check if the end of the segment is an optional slash and then if the segment is optional or the last one
-		} else if segs[i].Const != "" && segs[i].Const[len(segs[i].Const)-1] == slashDelimiter && (segs[i].IsLast || (segLen > i+1 && segs[i+1].IsOptional)) {
-			segs[i].HasOptionalSlash = true
+			seg.HasOptionalSlash = seg.Const != "" && seg.Const[len(seg.Const)-1] == slashDelimiter && (seg.IsLast || segs[i+1].IsOptional)
+			continue
+		}
+		followed := !seg.IsLast && segs[i+1].IsParam
+		seg.CanYield = seg.IsOptional && !seg.IsGreedy && followed
+		// check if parameter segments are directly after each other;
+		// when neither this parameter nor the next parameter are greedy, we only want one character
+		seg.IsOneByte = !seg.IsGreedy && followed && !segs[i+1].IsGreedy
+		seg.BeforeWildcard = !seg.IsGreedy && !seg.IsOptional && followed && segs[i+1].IsGreedy
+		seg.EndsAtSlash = !seg.IsGreedy && !seg.IsOneByte && !seg.BeforeWildcard && (seg.IsLast || (seg.Const != "" && seg.Const[0] == slashDelimiter))
+		if seg.Const == "" {
+			continue
+		}
+		// check how often the compare part is in the following const parts
+		for j := i + 1; j < segLen; j++ {
+			if !segs[j].IsParam {
+				// count is important for the greedy match
+				seg.PartCount += int32(strings.Count(segs[j].Const, seg.Const)) //nolint:gosec // G115 - less than the pattern is long
+			}
 		}
 	}
-
-	return segs
 }
 
 // findNextParamPosition search for the next possible parameter start position
@@ -1166,22 +1170,29 @@ func findNextParamPosition(pattern string) int {
 }
 
 // analyseConstantPart find the end of the constant part and create the route segment
-func (*routeParser) analyseConstantPart(pattern string, nextParamPosition int) (int, *routeSegment) {
+func (*routeParser) analyseConstantPart(pattern string, nextParamPosition int) (int, routeSegment) {
 	// handle the constant part
 	processedPart := pattern
 	if nextParamPosition != -1 {
 		// remove the constant part until the parameter
 		processedPart = pattern[:nextParamPosition]
 	}
-	constPart := RemoveEscapeChar(processedPart)
-	return len(processedPart), &routeSegment{
-		Const:  constPart,
-		Length: len(constPart),
+	return len(processedPart), routeSegment{Const: RemoveEscapeChar(processedPart)}
+}
+
+// addParam notes the name and the constraints of the next parameter.
+func (parser *routeParser) addParam(name string, constraints []*Constraint) {
+	if len(constraints) > 0 && parser.constraints == nil {
+		parser.constraints = make([][]*Constraint, len(parser.params), len(parser.params)+1)
+	}
+	parser.params = append(parser.params, name)
+	if parser.constraints != nil {
+		parser.constraints = append(parser.constraints, constraints)
 	}
 }
 
 // analyseParameterPart find the parameter end and create the route segment
-func (parser *routeParser) analyseParameterPart(pattern string, parseConstraints bool, regexHandler any, customConstraints ...CustomConstraint) (int, *routeSegment) { //nolint:revive // flag-parameter: parseRouteLayout skips the constraints adoptConstraints supplies
+func (parser *routeParser) analyseParameterPart(pattern string, parseConstraints bool, regexHandler any, customConstraints ...CustomConstraint) (int, routeSegment) { //nolint:revive // flag-parameter: parseRouteLayout skips the constraints adoptConstraints supplies
 	isWildCard := pattern[0] == wildcardParam
 	isPlusParam := pattern[0] == plusParam
 
@@ -1279,24 +1290,19 @@ func (parser *routeParser) analyseParameterPart(pattern string, parseConstraints
 
 	if isWildCard {
 		parser.wildCardCount++
-		paramName += strconv.Itoa(parser.wildCardCount)
+		paramName += strconv.Itoa(int(parser.wildCardCount))
 	} else if isPlusParam {
 		parser.plusCount++
-		paramName += strconv.Itoa(parser.plusCount)
+		paramName += strconv.Itoa(int(parser.plusCount))
 	}
 
-	segment := &routeSegment{
-		ParamName:  paramName,
+	parser.addParam(paramName, constraints)
+
+	return n, routeSegment{
 		IsParam:    true,
 		IsOptional: isWildCard || pattern[paramEndPosition] == optionalParam,
 		IsGreedy:   isWildCard || isPlusParam,
 	}
-
-	if len(constraints) > 0 {
-		segment.Constraints = constraints
-	}
-
-	return n, segment
 }
 
 // findNextNonEscapedCharPosition searches the next char position and skips the escaped characters
@@ -1344,71 +1350,101 @@ func hasPartialMatchBoundary(path string, matchedLength int) bool {
 	return false
 }
 
+// pathSlashes says where the '/' of a detection path are: parameters and path segments end at them, and a route can
+// only match a path that has as many as its pattern asks for. The zero value stands for a path nobody looked through.
+type pathSlashes struct {
+	// bits has bit i set if byte i is a '/', for the first slashBits bytes. A rooted path has bit 0 set.
+	bits uint64
+	// count is the number of them in the whole path
+	count int
+}
+
+// slashBits is how many bytes of a path pathSlashes.bits covers.
+const slashBits = 64
+
+// next returns the index of the first '/' of path at or after from, or len(path) when there is none. path is the one s
+// is of.
+func (s pathSlashes) next(path string, from int) int {
+	if uint(from) < slashBits {
+		if rest := s.bits >> uint(from); rest != 0 {
+			return from + bits.TrailingZeros64(rest)
+		}
+	}
+	return s.nextUnknown(path, from)
+}
+
+// nextUnknown is next where bits does not hold the answer.
+func (s pathSlashes) nextUnknown(path string, from int) int {
+	if s.bits != 0 && from < slashBits {
+		if len(path) <= slashBits {
+			return len(path)
+		}
+		from = slashBits
+	}
+	if i := strings.IndexByte(path[from:], slashDelimiter); i != -1 {
+		return from + i
+	}
+	return len(path)
+}
+
 // getMatch parses the passed url and tries to match it against the route segments and determine the parameter positions
-func (parser *routeParser) getMatch(detectionPath, path string, params *[maxParams]string, partialCheck bool) bool { //nolint:revive // Accepting a bool param is fine here
+func (parser *routeParser) getMatch(detectionPath, path string, params *[maxParams]string, slashes pathSlashes, partialCheck bool) bool { //nolint:revive // Accepting a bool param is fine here
 	if parser.constParam {
-		return parser.matchConstParam(detectionPath, path, params, partialCheck)
+		return parser.matchConstParam(detectionPath, path, params, slashes, partialCheck)
 	}
 	if parser.yields {
 		return parser.matchBacktrack(detectionPath, path, params, partialCheck)
 	}
 
-	originalDetectionPath := detectionPath
-	// offset indexes into the never-resliced path; it only advances by bytes consumed
-	// from detectionPath (never longer than path), so offset+i stays in bounds.
-	var i, paramsIterator, partLen, offset int
-	for _, segment := range parser.segs {
-		partLen = len(detectionPath)
+	// at is where the walk is in detectionPath, and in path, which is never shorter; param counts the parameters.
+	at, param := 0, 0
+	for i := range parser.segs {
+		segment := &parser.segs[i]
 		// check const segment
 		if !segment.IsParam {
-			i = segment.Length
-			// is optional part or the const part must match with the given string
-			// check if the end of the segment is an optional slash
-			// the unsigned compare proves 0 <= i <= len(detectionPath), keeping detectionPath[:i] bounds-check free
+			rest := detectionPath[at:]
+			if n := len(segment.Const); len(rest) >= n && rest[:n] == segment.Const {
+				at += n
+				continue
+			}
+			// The end of the segment is an optional slash, which only the end of the path may leave out.
 			// NOTE: computeSlashBounds' minSlashes accounts for this optional-slash drop
-			if segment.HasOptionalSlash && partLen == i-1 && detectionPath == segment.Const[:i-1] {
-				i--
-			} else if uint(i) > uint(len(detectionPath)) || detectionPath[:i] != segment.Const {
+			if !segment.HasOptionalSlash || rest != segment.Const[:len(segment.Const)-1] {
 				return false
 			}
-		} else {
-			// determine parameter length
-			i = findParamLen(detectionPath, segment)
-			if !segment.IsOptional && i == 0 {
-				return false
-			}
-			// take over the params positions
-			params[paramsIterator] = path[offset : offset+i]
+			at = len(detectionPath)
+			continue
+		}
 
-			if !segment.IsOptional || i != 0 {
-				// check constraint
-				for _, c := range segment.Constraints {
-					if matched := c.matchConstraint(params[paramsIterator]); !matched {
-						return false
-					}
+		// determine parameter length
+		var end int
+		if segment.EndsAtSlash {
+			end = slashes.next(detectionPath, at)
+		} else {
+			end = at + findParamLen(detectionPath[at:], segment)
+		}
+		if end == at && !segment.IsOptional {
+			return false
+		}
+		// take over the params positions
+		params[param] = path[at:end]
+
+		if parser.constraints != nil && end != at {
+			// The constraints are only asked about a value the text behind the parameter follows.
+			if segment.EndsAtSlash && end < len(detectionPath) && !strings.HasPrefix(detectionPath[end:], segment.Const) {
+				return false
+			}
+			for _, c := range parser.constraintsOf(param) {
+				if !c.matchConstraint(params[param]) {
+					return false
 				}
 			}
-
-			paramsIterator++
 		}
-
-		// reduce founded part from the string
-		if partLen > 0 {
-			detectionPath = detectionPath[i:]
-			offset += i
-		}
+		param++
+		at = end
 	}
-	if detectionPath != "" {
-		if !partialCheck {
-			return false
-		}
-		consumedLength := len(originalDetectionPath) - len(detectionPath)
-		if !hasPartialMatchBoundary(originalDetectionPath, consumedLength) {
-			return false
-		}
-	}
-
-	return true
+	// Only a prefix (use) route may stop short, and only on a segment boundary.
+	return at == len(detectionPath) || (partialCheck && hasPartialMatchBoundary(detectionPath, at))
 }
 
 type backtrackPoint struct {
@@ -1468,11 +1504,11 @@ segments:
 			return true
 		}
 
-		segment := parser.segs[segIdx]
+		segment := &parser.segs[segIdx]
 		partLen = len(detectionPath)
 
 		if !segment.IsParam {
-			i = segment.Length
+			i = len(segment.Const)
 			// is optional part or the const part must match with the given string
 			// check if the end of the segment is an optional slash
 			// the unsigned compare proves 0 <= i <= len(detectionPath), keeping detectionPath[:i] bounds-check free
@@ -1496,7 +1532,7 @@ segments:
 
 			if !segment.IsOptional || i != 0 {
 				paramValue := path[offset : offset+i]
-				for _, c := range segment.Constraints {
+				for _, c := range parser.constraintsOf(paramsIterator) {
 					if matched := c.matchConstraint(paramValue); !matched {
 						// an earlier optional may yield; this value itself is never retried as empty
 						if restore() {
@@ -1535,68 +1571,45 @@ segments:
 // straight-line rewrite of the generic segment walk for that shape, not a
 // different matcher: isConstParamShape gates on exactly the properties that
 // let each step below collapse.
-//
-// Walking the generic loop for two segments costs a pointer chase per segment,
-// the IsParam/IsOptional/IsLast branches, the constraint loop and the reslice
-// bookkeeping, all to reach the same three operations this does directly.
-func (parser *routeParser) matchConstParam(detectionPath, path string, params *[maxParams]string, partialCheck bool) bool { //nolint:revive // mirrors getMatch's signature
-	constSeg := parser.segs[0]
-
-	// Same guard as the generic const branch; HasOptionalSlash is excluded by
-	// the gate, so the trailing-slash-drop case cannot arise here.
-	n := constSeg.Length
-	if uint(n) > uint(len(detectionPath)) || detectionPath[:n] != constSeg.Const {
+func (parser *routeParser) matchConstParam(detectionPath, path string, params *[maxParams]string, slashes pathSlashes, partialCheck bool) bool { //nolint:revive // mirrors getMatch's signature
+	constant := parser.segs[0].Const
+	n := len(constant)
+	if len(detectionPath) < n || detectionPath[:n] != constant {
 		return false
 	}
 
-	// The parameter is last and non-greedy, so findParamLenForLastSegment would
-	// stop it at the next '/', or take the remainder when there is none.
-	rest := detectionPath[n:]
-	i := len(rest)
-	if idx := strings.IndexByte(rest, slashDelimiter); idx != -1 {
-		i = idx
-	}
 	// The gate excludes optional parameters, so an empty one is no match.
-	if i == 0 {
+	end := slashes.next(detectionPath, n)
+	if end == n {
 		return false
 	}
-
-	// offset into path, never resliced, exactly as the generic loop tracks it
-	params[0] = path[n : n+i]
-
-	if i == len(rest) {
-		return true
-	}
-	// Leftover detection path: only prefix (use) routes may stop short, and
-	// only on a segment boundary.
-	if !partialCheck {
-		return false
-	}
-	return hasPartialMatchBoundary(detectionPath, n+i)
+	params[0] = path[n:end]
+	return end == len(detectionPath) || (partialCheck && hasPartialMatchBoundary(detectionPath, end))
 }
 
 // findParamLen for the expressjs wildcard behavior (right to left greedy)
 // look at the other segments and take what is left for the wildcard from right to left
 //
 // NOTE: computeSlashBounds mirrors which branches here let a parameter consume
-// '/' (greedy, adjacent Length==1, single-byte ComparePart). When changing how
+// '/' (greedy, IsOneByte, single-byte Const). When changing how
 // parameters consume '/', update computeSlashBounds or the router's slash-count
 // quick-reject will wrongly filter routes.
-// CanYield relies on a parameter ending at the first occurrence of its ComparePart.
+// CanYield relies on a parameter ending at the first occurrence of its Const.
+// getMatch finds the end of an EndsAtSlash parameter without it.
 func findParamLen(s string, segment *routeSegment) int {
 	if segment.IsLast {
 		return findParamLenForLastSegment(s, segment)
 	}
 
-	if segment.Length != 0 && len(s) >= segment.Length {
-		return segment.Length
+	if segment.IsOneByte && s != "" {
+		return 1
 	} else if segment.IsGreedy {
 		if segment.GreedyTail {
-			return findGreedyTailLen(s, segment.ComparePart)
+			return findGreedyTailLen(s, segment.Const)
 		}
 		// Search the parameters until the next constant part
 		// special logic for greedy params
-		searchCount := strings.Count(s, segment.ComparePart)
+		searchCount := strings.Count(s, segment.Const)
 		if searchCount > 1 {
 			return findGreedyParamLen(s, searchCount, segment)
 		}
@@ -1606,8 +1619,8 @@ func findParamLen(s string, segment *routeSegment) int {
 		return findParamLenBeforeWildcard(s, segment)
 	}
 
-	if len(segment.ComparePart) == 1 {
-		if constPosition := strings.IndexByte(s, segment.ComparePart[0]); constPosition != -1 {
+	if len(segment.Const) == 1 {
+		if constPosition := strings.IndexByte(s, segment.Const[0]); constPosition != -1 {
 			// An optional parameter that swallowed a '/' would make the route
 			// match a path with more segments than the pattern has, so the
 			// compare part must sit in the same path segment.
@@ -1615,11 +1628,11 @@ func findParamLen(s string, segment *routeSegment) int {
 				return 0
 			}
 			if segment.ParamTail {
-				return findParamTailLen(s, segment.ComparePart, constPosition)
+				return findParamTailLen(s, segment.Const, constPosition)
 			}
 			return constPosition
 		}
-	} else if len(segment.ComparePart) > 1 && !segment.IsGreedy && segment.ComparePart[0] == slashDelimiter {
+	} else if len(segment.Const) > 1 && !segment.IsGreedy && segment.Const[0] == slashDelimiter {
 		// A non-greedy parameter cannot span a '/', so it ends at the first
 		// '/' of s, and only if the compare part sits there. Otherwise the
 		// answer is 0 whether the compare part occurs later or not at all:
@@ -1628,18 +1641,18 @@ func findParamLen(s string, segment *routeSegment) int {
 		if slash == -1 {
 			return len(s)
 		}
-		if strings.HasPrefix(s[slash:], segment.ComparePart) {
+		if strings.HasPrefix(s[slash:], segment.Const) {
 			return slash
 		}
 		return 0
-	} else if constPosition := strings.Index(s, segment.ComparePart); constPosition != -1 {
+	} else if constPosition := strings.Index(s, segment.Const); constPosition != -1 {
 		// if the compare part was found, but contains a slash although this part is not greedy, then it must not match
 		// example: /api/:param/fixedEnd -> path: /api/123/456/fixedEnd = no match , /api/123/fixedEnd = match
 		if !segment.IsGreedy && strings.IndexByte(s[:constPosition], slashDelimiter) != -1 {
 			return 0
 		}
 		if segment.ParamTail {
-			return findParamTailLen(s, segment.ComparePart, constPosition)
+			return findParamTailLen(s, segment.Const, constPosition)
 		}
 		return constPosition
 	}
@@ -1652,7 +1665,7 @@ func findParamLen(s string, segment *routeSegment) int {
 // below it end the parameter at the same place.
 func findParamLenBeforeWildcard(s string, segment *routeSegment) int {
 	n := findParamLenForLastSegment(s, segment)
-	text, _, _ := strings.Cut(segment.ComparePart, "/")
+	text, _, _ := strings.Cut(segment.Const, "/")
 	if len(text) < n && strings.HasSuffix(s[:n], text) {
 		return n - len(text)
 	}
@@ -1676,7 +1689,7 @@ func findGreedyParamLen(s string, searchCount int, segment *routeSegment) int {
 	for i := segment.PartCount; i > 0 && searchCount > 0; i-- {
 		searchCount--
 
-		constPosition := strings.LastIndex(s, segment.ComparePart)
+		constPosition := strings.LastIndex(s, segment.Const)
 		if constPosition == -1 {
 			break
 		}
@@ -1716,7 +1729,7 @@ func (parser *routeParser) greedyTail() *routeSegment {
 	if n < 2 || parser.wildCardCount+parser.plusCount != 1 {
 		return nil
 	}
-	g, last := parser.segs[n-2], parser.segs[n-1]
+	g, last := &parser.segs[n-2], &parser.segs[n-1]
 	if !g.IsGreedy || last.IsParam || last.Const == "" || last.Const[len(last.Const)-1] == slashDelimiter {
 		return nil
 	}
@@ -1732,19 +1745,19 @@ func (parser *routeParser) markTail() {
 	if n < 3 || parser.wildCardCount+parser.plusCount != 0 {
 		return
 	}
-	c, p, last := parser.segs[n-3], parser.segs[n-2], parser.segs[n-1]
-	if p.IsParam && !p.IsOptional && last.Const != "" && strings.IndexByte(last.Const, slashDelimiter) == -1 &&
-		endsAtTail(c, p, last.Const) {
+	c, p, last := &parser.segs[n-3], &parser.segs[n-2], &parser.segs[n-1]
+	if p.IsParam && !p.IsOptional && !last.IsParam && last.Const != "" && strings.IndexByte(last.Const, slashDelimiter) == -1 &&
+		endsAtTail(c, parser.constraintsOf(len(parser.params)-1), last.Const) {
 		p.ParamTail = true
 	}
 }
 
-// endsAtTail reports whether p, which follows c, may end where the text after it ends the path segment: a parameter
-// without a constraint that starts its segment, or one with a constraint and text that needs no delimiter, as in
-// "/:id<int>s".
-func endsAtTail(c, p *routeSegment, text string) bool {
-	if len(p.Constraints) == 0 {
-		return strings.IndexByte(c.Const, slashDelimiter) != -1
+// endsAtTail reports whether a parameter with these constraints, which follows c, may end where the text after it ends
+// the path segment: one without any that starts its segment, or one that has some and text that needs no delimiter, as
+// in "/:id<int>s".
+func endsAtTail(c *routeSegment, constraints []*Constraint, text string) bool {
+	if len(constraints) == 0 {
+		return !c.IsParam && strings.IndexByte(c.Const, slashDelimiter) != -1
 	}
 	return !parameterEndChars[text[0]]
 }
@@ -1755,7 +1768,8 @@ func keepsSlash(pattern string) bool {
 	var parser routeParser
 	parser.parseRouteLayout(utils.TrimRight(pattern, '/'))
 	tail := parser.greedyTail()
-	for _, seg := range parser.segs {
+	for i := range parser.segs {
+		seg := &parser.segs[i]
 		if seg.IsGreedy && !seg.IsLast && seg != tail {
 			return true
 		}

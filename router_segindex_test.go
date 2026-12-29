@@ -52,14 +52,14 @@ func Test_SegIndex_FindsEveryMatch(t *testing.T) {
 			for _, first := range []int{0, 1, len(routes) / 2, len(routes) - 1} {
 				var want, got []int
 				var scan routeScan
-				scan.init(detectionPath, pathHeadWord(detectionPath), c.pathSlashCount(app))
+				scan.init(detectionPath, pathHeadWord(detectionPath), c.slashes)
 				for i := first; i < len(routes); i++ {
-					if routes[i].match(detectionPath, path, &c.values, skipSlashFilters) {
+					if routes[i].match(detectionPath, path, &c.values, pathSlashes{}) {
 						want = append(want, i)
 					}
 				}
 				for i := scan.skip(filter, first, first, &c.pathPrint); i < len(routes); i = scan.skip(filter, i+1, first, &c.pathPrint) {
-					if routes[i].match(detectionPath, path, &c.values, skipSlashFilters) {
+					if routes[i].match(detectionPath, path, &c.values, pathSlashes{}) {
 						got = append(got, i)
 					}
 				}

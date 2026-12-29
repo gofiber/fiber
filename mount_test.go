@@ -1858,8 +1858,8 @@ func Test_Mount_RegexHandlerMayCallTheParent(t *testing.T) {
 			apptest.Expect(t, parent, base+"/items/x", StatusNotFound)
 			require.Positive(t, calls.Load())
 			for _, route := range parent.GetRoutes(true) {
-				for _, seg := range route.routeParser.segs {
-					for _, c := range seg.Constraints {
+				for _, constraints := range route.routeParser.constraints {
+					for _, c := range constraints {
 						if c.Name == ConstraintRegex {
 							require.NotNil(t, c.RegexCompiler, "the deprecated field is still set for %s", route.Path)
 						}
@@ -2055,8 +2055,8 @@ func Test_Mount_ConcurrentFirstStartsSettleTheConstraints(t *testing.T) {
 		defer parent.mutex.Unlock()
 		for _, routes := range parent.stack {
 			for _, route := range routes {
-				for _, seg := range route.routeParser.segs {
-					for _, c := range seg.Constraints {
+				for _, constraints := range route.routeParser.constraints {
+					for _, c := range constraints {
 						if len(c.typedData) > 0 {
 							if _, deferred := c.typedData[0].(*deferredConstraint); deferred {
 								return true

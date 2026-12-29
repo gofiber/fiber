@@ -202,16 +202,16 @@ func (idx *skipRouteIndex) buildLookahead(app *App) {
 
 // resolveSkip decides 404/405/run-chain. values is scratch: param/wildcard
 // middleware may overwrite it before the endpoint runs, so next() re-matches then.
-func (app *App) resolveSkip(methodInt, treeHash, pathSlashes int, detectionPath, path string, values *[maxParams]string) skipResult {
+func (app *App) resolveSkip(methodInt, treeHash int, slashes pathSlashes, detectionPath, path string, values *[maxParams]string) skipResult {
 	skip := &app.skip
 	methodBit := uint64(1) << methodInt
 
 	// Hashing detectionPath for the static index costs a pass over the whole
 	// path, and static endpoints match by exact compare, so a differing '/'
-	// count rules them all out before the map is touched. pathSlashes 0 means
-	// the count was never computed, which stands the filter down.
+	// count rules them all out before the map is touched. A count of 0 means
+	// it is unknown, which stands the filter down.
 	var staticMask uint64
-	if pathSlashes == 0 || pathSlashes >= 64 || skip.staticSlashes&(uint64(1)<<pathSlashes) != 0 {
+	if n := slashes.count; n == 0 || n >= 64 || skip.staticSlashes&(uint64(1)<<n) != 0 {
 		staticMask = skip.staticMethods[detectionPath]
 	}
 
@@ -231,7 +231,7 @@ func (app *App) resolveSkip(methodInt, treeHash, pathSlashes int, detectionPath,
 	scan := routeScan{detectionPath: detectionPath, head: pathHeadWord(detectionPath)}
 
 	// Tier 2: scan this method's parametric candidates.
-	if i := app.skipCandidate(b, methodInt, treeHash, pathSlashes, path, values, &scan); i >= 0 {
+	if i := app.skipCandidate(b, methodInt, treeHash, slashes, path, values, &scan); i >= 0 {
 		return skipResult{decision: skipRunChain, matchIndex: i}
 	}
 
@@ -250,7 +250,7 @@ func (app *App) resolveSkip(methodInt, treeHash, pathSlashes int, detectionPath,
 		if m == methodInt || allow&bit != 0 || b.paramMask&bit == 0 {
 			continue
 		}
-		if app.skipCandidate(b, m, treeHash, pathSlashes, path, values, &scan) >= 0 {
+		if app.skipCandidate(b, m, treeHash, slashes, path, values, &scan) >= 0 {
 			allow |= bit
 		}
 	}
@@ -265,7 +265,7 @@ func (app *App) resolveSkip(methodInt, treeHash, pathSlashes int, detectionPath,
 // only asks about a method that has none for the path, so the static routes a scan of the whole bucket goes through do
 // not match either.
 func (app *App) skipCandidate(
-	b *skipBucket, method, treeHash, pathSlashes int, path string, values *[maxParams]string, scan *routeScan,
+	b *skipBucket, method, treeHash int, slashes pathSlashes, path string, values *[maxParams]string, scan *routeScan,
 ) int {
 	cands := b.cands[method]
 	indexed := b.indexed&(uint64(1)<<method) != 0
@@ -274,7 +274,7 @@ func (app *App) skipCandidate(
 	}
 	// Leading-byte filter first
 	for _, cand := range cands {
-		if !cand.route.prefixRejects(scan.head) && cand.route.match(scan.detectionPath, path, values, pathSlashes) {
+		if !cand.route.prefixRejects(scan.head) && cand.route.match(scan.detectionPath, path, values, slashes) {
 			return cand.idx
 		}
 	}
@@ -283,7 +283,7 @@ func (app *App) skipCandidate(
 	}
 
 	if scan.slash == 0 { // init always sets a bit
-		scan.init(scan.detectionPath, scan.head, pathSlashes)
+		scan.init(scan.detectionPath, scan.head, slashes)
 	}
 	var pathPrint uint64 // an indexed bucket has no fingerprints to compare
 	tree, filter := app.treeIndex[method].lookup(treeHash)
@@ -396,7 +396,7 @@ func (app *App) appendAllow(c *DefaultCtx, mask uint64) {
 // Benchmark_Router_Handler. The difference is placement alone; with function
 // order randomized (-ldflags=-randlayout) the two placements measure alike.
 func (app *App) methodNotAllowed(
-	c *DefaultCtx, methodInt, treeHash int, detectionPath, path string, head uint64, pathSlashes int, scan *routeScan,
+	c *DefaultCtx, methodInt, treeHash int, detectionPath, path string, head uint64, slashes pathSlashes, scan *routeScan,
 ) error {
 	exists := false
 	methods := app.config.RequestMethods
@@ -423,7 +423,7 @@ func (app *App) methodNotAllowed(
 			// A filtered bucket is walked as next walks one
 			if scan == nil {
 				scan = &lateScan
-				scan.init(detectionPath, head, pathSlashes)
+				scan.init(detectionPath, head, slashes)
 			}
 			if scan.endpoint(tree, filter, 0, path, &c.values, &c.pathPrint) >= 0 {
 				exists = true
@@ -442,7 +442,7 @@ func (app *App) methodNotAllowed(
 			}
 			// Check if it matches the request path
 			// No match, next route
-			if route.match(detectionPath, path, &c.values, pathSlashes) {
+			if route.match(detectionPath, path, &c.values, slashes) {
 				// We matched
 				exists = true
 				// Add method to Allow header

@@ -95,7 +95,7 @@ type scanHead struct {
 	// a filtered bucket holds one per route. A probe they cannot hold, which
 	// takes a leading constant over 64 KiB or more than 255 parameters before
 	// the probe, is not checked before the full match: match skips its own
-	// copy in a filtered bucket (see skipSlashFilters), and getMatch compares
+	// copy in a filtered bucket, and getMatch compares
 	// the same constant, so such a route only loses the quick reject.
 	probeFrom uint16
 	probeSkip uint8
@@ -137,7 +137,7 @@ func (h *scanHead) init(r *Route) {
 			h.slashMask = uint32(1) << n
 		}
 	default:
-		p := &r.routeParser
+		p := r.routeParser
 		// Every count from the minimum up, capped at maxSlashBit, which a
 		// count at or past the minimum always sets.
 		h.slashMask <<= min(max(p.minSlashes, 0), maxSlashBit)
@@ -194,10 +194,10 @@ func lanesMask(n int) uint64 {
 
 // slashBit is the bit a detection path's slash count selects in a scanHead's
 // slashMask: bit n for n '/' bytes, bit maxSlashBit for that many or more, and
-// bit 0 for a count of 0, which is how pathSlashCount reports one it did not
-// compute and which every head accepts.
-func slashBit(pathSlashes int) uint32 {
-	return uint32(1) << min(pathSlashes, maxSlashBit)
+// bit 0 for a count of 0, which stands for an unknown one and which every head
+// accepts.
+func slashBit(count int) uint32 {
+	return uint32(1) << min(count, maxSlashBit)
 }
 
 // rejects reports whether the leading-byte filter or the slash-count filter
@@ -222,8 +222,9 @@ type routeScan struct {
 	// head and head2 are the path's first two words, packed by pathHeadWord
 	head  uint64
 	head2 uint64
-	// slash is slashBit of the path's slash count
-	slash uint32
+	// slashes are those of the path, and slash is slashBit of their count
+	slashes pathSlashes
+	slash   uint32
 	// probes shares the constant probes' slash search among candidates
 	probes probeMemo
 	// key is segmentsKey of the path for depth, 0 when depth is 0
@@ -232,10 +233,9 @@ type routeScan struct {
 }
 
 // init sets up s, a zero routeScan, for detectionPath, whose leading bytes
-// pathHeadWord packed into head and which holds pathSlashes '/' bytes (0 when
-// the count was not computed). It fills s in place, since copying the struct
-// out of a constructor stalled.
-func (s *routeScan) init(detectionPath string, head uint64, pathSlashes int) {
+// pathHeadWord packed into head and whose '/' bytes slashes says. It fills s in
+// place, since copying the struct out of a constructor stalled.
+func (s *routeScan) init(detectionPath string, head uint64, slashes pathSlashes) {
 	s.detectionPath = detectionPath
 	s.head = head
 	if n := len(detectionPath); n > swar.WordLen {
@@ -246,7 +246,8 @@ func (s *routeScan) init(detectionPath string, head uint64, pathSlashes int) {
 		off := min(n, 2*swar.WordLen) - swar.WordLen
 		s.head2 = swar.Load8(detectionPath, off) >> (8 * (swar.WordLen - off))
 	}
-	s.slash = slashBit(pathSlashes)
+	s.slashes = slashes
+	s.slash = slashBit(slashes.count)
 }
 
 // skip returns the index of the first route at or after i that f, the filter
@@ -311,7 +312,7 @@ func (s *routeScan) endpoint(tree []*Route, f *bucketFilter, from int, path stri
 			continue
 		}
 		// skip applied the slash count and the probe
-		if route.match(s.detectionPath, path, values, skipSlashFilters) {
+		if route.match(s.detectionPath, path, values, pathSlashes{bits: s.slashes.bits}) {
 			return i
 		}
 	}

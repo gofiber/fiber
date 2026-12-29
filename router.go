@@ -93,21 +93,23 @@ type Route struct { // betteralign:ignore - see below
 	// ### important: always keep in sync with the copy method "app.copyRoute" and all creations of Route struct ###
 	//
 	// Field order is load-bearing. App.next scans a bucket of routes and
-	// discards most of them, so the fields it needs to do that lead the struct
-	// and a rejected candidate costs one cache line instead of touching the
-	// whole thing. prefix/prefixMask come first because they alone reject the
-	// common case; path, Params' length, the routing flags and routeParser's
-	// slash bounds follow for the candidates that survive. Keep new routing
-	// state up here and everything else below routeParser. (A bucket of
-	// filterMinBucket routes or more is filtered on its scanHeads instead, and
-	// only the candidates they let through are loaded.)
+	// discards most of them, so what it needs to do that is in the first 64
+	// bytes, up to the length of Params: a rejected candidate costs one cache
+	// line instead of touching the whole thing. Keep new routing state in
+	// routeParser, which the copies of a route share, and everything else
+	// below Params. The struct takes 256 bytes, which is a size the allocator
+	// hands out and which keeps those 64 in one line; one more field makes it
+	// 288. (A bucket of filterMinBucket routes or more is filtered on its
+	// scanHeads instead, and only the candidates they let through are loaded.)
 
 	prefix     uint64 // leading path bytes packed little-endian, see buildPrefixFilter
 	prefixMask uint64 // covers the bytes of prefix that are known constants; 0 disables the filter
 
 	path string // Prettified path
 
-	Params []string `json:"params"` // Case-sensitive param keys
+	// routeParser is the parsed path. The per-method copies of a registration
+	// share it, and nothing writes to it once they are registered.
+	routeParser *routeParser
 
 	// Data for routing
 	use           bool // USE matches path prefixes
@@ -119,7 +121,9 @@ type Route struct { // betteralign:ignore - see below
 	unescapePath  bool // Whether request routing decodes escaped slashes
 	strictRouting bool // Whether request routing keeps trailing slashes
 
-	routeParser routeParser // Parameter parser
+	Params []string `json:"params"` // Case-sensitive param keys
+
+	Handlers []Handler `json:"-"` // Ctx handlers
 
 	// id identifies the registration this route was created by and is shared
 	// by its per-method copies, so one of them can be found again in another
@@ -127,8 +131,6 @@ type Route struct { // betteralign:ignore - see below
 	id uint64
 	// copies is the number of method stacks the registration filed a copy in.
 	copies int
-
-	Handlers []Handler `json:"-"` // Ctx handlers
 
 	group *Group // Group instance. used for routes in groups
 
@@ -341,7 +343,7 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 		return "", ErrRouteNotRepresentable
 	}
 
-	if len(route.routeParser.segs) == 0 {
+	if route.routeParser == nil || len(route.routeParser.segs) == 0 {
 		return urlnorm.RootedPath(route.Path), nil
 	}
 
@@ -349,7 +351,9 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 	checkDotSegments := false
 	adjacentParams := false
 
-	for i, segment := range route.routeParser.segs {
+	param := 0
+	for i := range route.routeParser.segs {
+		segment := &route.routeParser.segs[i]
 		if !segment.IsParam {
 			// constEscapes keeps the scan off the path of routes whose constants
 			// hold none of these bytes.
@@ -374,7 +378,9 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 
 		adjacentParams = adjacentParams || (i > 0 && route.routeParser.segs[i-1].IsParam)
 
-		if val, found := route.urlParam(segment, params); found {
+		name := route.routeParser.params[param]
+		param++
+		if val, found := route.urlParam(name, segment.IsGreedy, params); found {
 			value := utils.ToString(val)
 			if !checkDotSegments {
 				if segment.IsGreedy {
@@ -414,15 +420,15 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 	return location, nil
 }
 
-// urlParam looks up the value params holds for segment, as described at buildRouteURL.
-func (r *Route) urlParam(segment *routeSegment, params Map) (any, bool) {
+// urlParam looks up the value params holds for the parameter called name, as described at buildRouteURL.
+func (r *Route) urlParam(name string, greedy bool, params Map) (any, bool) { //nolint:revive // flag-parameter: only a greedy one has fallbacks
 	// Prefer an exact parameter name match
-	val, found := params[segment.ParamName]
+	val, found := params[name]
 	if !found && !r.caseSensitive {
 		// Fall back to a case-insensitive match using a deterministic winner
 		var matchedKey string
 		for key := range params {
-			if utils.EqualFold(key, segment.ParamName) && (!found || key < matchedKey) {
+			if utils.EqualFold(key, name) && (!found || key < matchedKey) {
 				matchedKey = key
 				found = true
 			}
@@ -433,8 +439,8 @@ func (r *Route) urlParam(segment *routeSegment, params Map) (any, bool) {
 	}
 
 	// For greedy parameters, fall back to generic greedy keys
-	if !found && segment.IsGreedy {
-		for _, greedyKey := range preferredGreedyParameters(segment.ParamName) {
+	if !found && greedy {
+		for _, greedyKey := range preferredGreedyParameters(name) {
 			if val, found = params[greedyKey]; found {
 				break
 			}
@@ -462,17 +468,18 @@ func (r *Route) paramsRoundTrip(location string, params Map) bool {
 	}
 
 	var matched [maxParams]string
-	if !r.routeParser.getMatch(detectionPath, path, &matched, r.use) {
+	if !r.routeParser.getMatch(detectionPath, path, &matched, pathSlashes{}, r.use) {
 		return false
 	}
 
 	i := 0
-	for _, segment := range r.routeParser.segs {
+	for j := range r.routeParser.segs {
+		segment := &r.routeParser.segs[j]
 		if !segment.IsParam {
 			continue
 		}
 		want := ""
-		if val, found := r.urlParam(segment, params); found {
+		if val, found := r.urlParam(r.routeParser.params[i], segment.IsGreedy, params); found {
 			want = utils.ToString(val)
 		}
 		if segment.IsGreedy && segment.IsLast && !r.strictRouting {
@@ -533,9 +540,9 @@ func (r *Route) constSurvivesNormalization(c string) bool {
 // its value always leaves the parameter and the route cannot be expressed as a URL.
 func (*Route) slashLeavesParam(segment *routeSegment, value string) bool {
 	return !segment.IsGreedy &&
-		(segment.IsLast || (segment.IsOptional && len(segment.ComparePart) == 1) ||
-			(segment.Length == 1 && len(value) > 1) ||
-			(segment.Length != 1 && (segment.BeforeWildcard || len(segment.ComparePart) != 1 || segment.ComparePart[0] == slashDelimiter)))
+		(segment.IsLast || (segment.IsOptional && len(segment.Const) == 1) ||
+			(segment.IsOneByte && len(value) > 1) ||
+			(!segment.IsOneByte && (segment.BeforeWildcard || len(segment.Const) != 1 || segment.Const[0] == slashDelimiter)))
 }
 
 // valueSplitsParam reports whether the router would end the parameter inside its
@@ -543,7 +550,7 @@ func (*Route) slashLeavesParam(segment *routeSegment, value string) bool {
 // UnescapePath the router matches value as escaped in the URL. Greedy, last and
 // adjacent parameters end by other rules and are not checked.
 func (r *Route) valueSplitsParam(segment *routeSegment, value string, escaped []byte) bool {
-	if segment.IsLast || segment.Length != 0 || segment.ComparePart == "" {
+	if segment.IsLast || segment.IsOneByte || segment.Const == "" {
 		return false
 	}
 	if !r.unescapePath {
@@ -551,7 +558,7 @@ func (r *Route) valueSplitsParam(segment *routeSegment, value string, escaped []
 	}
 	// Without its first byte in value, in either case, the terminator cannot start
 	// early. Checked before ToLower, which allocates for an uppercase letter.
-	first := segment.ComparePart[:1]
+	first := segment.Const[:1]
 	if !strings.Contains(value, first) && !strings.Contains(value, utilsstrings.ToUpper(first)) {
 		return false
 	}
@@ -562,7 +569,7 @@ func (r *Route) valueSplitsParam(segment *routeSegment, value string, escaped []
 		// the wildcard's value may start with a '/', so value has to survive as a whole path segment
 		return findParamLen(value+"/", segment) != len(value)
 	}
-	return findParamLen(value+segment.ComparePart, segment) != len(value)
+	return findParamLen(value+segment.Const, segment) != len(value)
 }
 
 // urlHasDotSegment checks the composed path, since constants can complete or
@@ -736,7 +743,7 @@ func staticFingerprint(r *Route) uint64 {
 	return pathFingerprint(r.path)
 }
 
-func (r *Route) match(detectionPath, path string, params *[maxParams]string, pathSlashes int) bool {
+func (r *Route) match(detectionPath, path string, params *[maxParams]string, slashes pathSlashes) bool {
 	// root detectionPath check
 	if r.root && len(detectionPath) == 1 && detectionPath[0] == '/' {
 		return true
@@ -754,7 +761,7 @@ func (r *Route) match(detectionPath, path string, params *[maxParams]string, pat
 
 	// Does this route have parameters?
 	if len(r.Params) > 0 {
-		return r.matchParams(detectionPath, path, params, pathSlashes)
+		return r.matchParams(detectionPath, path, params, slashes)
 	}
 
 	// Middleware route?
@@ -780,22 +787,15 @@ func (r *Route) match(detectionPath, path string, params *[maxParams]string, pat
 	return false
 }
 
-// skipSlashFilters is the slash count to pass match for it to skip its quick
-// rejects on the route's slash bounds and probe, which is what 0 means to it:
-// a real detection path holds at least one '/'. pathSlashCount returns it when
-// no route consults the count, and a filtered bucket's scan passes it for a
-// route whose scan head already applied both filters.
-const skipSlashFilters = 0
-
 // matchParams is the parametric branch of match, kept out of line so match
 // stays small on the middleware and static-endpoint paths every request takes.
-func (r *Route) matchParams(detectionPath, path string, params *[maxParams]string, pathSlashes int) bool {
+func (r *Route) matchParams(detectionPath, path string, params *[maxParams]string, slashes pathSlashes) bool {
 	// Quick-reject on the precomputed slash-count bounds before walking segments,
-	// unless pathSlashes is skipSlashFilters; prefix (use) routes may extend
-	// past the pattern, so only the lower bound applies to them.
-	p := &r.routeParser
-	if pathSlashes > 0 {
-		if pathSlashes < int(p.minSlashes) || (!r.use && p.maxBounded && pathSlashes > int(p.maxSlashes)) {
+	// unless the count is unknown; prefix (use) routes may extend past the
+	// pattern, so only the lower bound applies to them.
+	p := r.routeParser
+	if slashes.count > 0 {
+		if slashes.count < int(p.minSlashes) || (!r.use && p.maxBounded && slashes.count > int(p.maxSlashes)) {
 			return false
 		}
 		// Then the probe constant, one masked compare; see constProbe.
@@ -804,7 +804,7 @@ func (r *Route) matchParams(detectionPath, path string, params *[maxParams]strin
 		}
 	}
 	// Match params using precomputed routeParser
-	return p.getMatch(detectionPath, path, params, r.use)
+	return p.getMatch(detectionPath, path, params, slashes, r.use)
 }
 
 func (app *App) next(c *DefaultCtx) (bool, error) {
@@ -818,13 +818,13 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 	indexRoute := max(c.indexRoute+1, 0)
 	start := indexRoute
 	// Hoist loop invariants: route.match takes &c.values, so these would reload each iteration.
-	pathSlashes := c.pathSlashCount(app)
+	slashes := c.slashes
 	firstMatchIndex := c.firstMatchIndex
 	skipNonUse := c.shouldSkipNonUseRoutes
 	skipHasParamUse := app.skip.hasParamUse
 	// A filtered bucket is walked by scan.skip, which applies the slash count
-	// and the probe before the route is loaded, so match is then passed
-	// skipSlashFilters, which stands its own copies of those filters down.
+	// and the probe before the route is loaded, so match is then passed no
+	// count, which stands its own copies of those filters down.
 	// The scan is only set up for one: a small app routes a few ns faster
 	// without it on the stack. Its first inlineCandidates candidates are
 	// tested as an unfiltered bucket's are, and the scan is initialized only
@@ -839,16 +839,16 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 	for ; indexRoute < len(tree); indexRoute++ {
 		// Rule routes out before loading them where the bucket has a filter,
 		// else on the leading path bytes before touching the rest of the route
-		matchSlashes := pathSlashes
+		matchSlashes := slashes
 		if scan != nil && indexRoute >= start+inlineCandidates {
 			if !scanReady {
-				scan.init(detectionPath, head, pathSlashes)
+				scan.init(detectionPath, head, slashes)
 				scanReady = true
 			}
 			if indexRoute = scan.skip(filter, indexRoute, start, &c.pathPrint); indexRoute >= len(tree) {
 				break
 			}
-			matchSlashes = skipSlashFilters
+			matchSlashes.count = 0
 		} else if tree[indexRoute].prefixRejects(head) {
 			continue
 		}
@@ -918,7 +918,7 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 		// Not initialized, so no better than the one methodNotAllowed sets up
 		scan = nil
 	}
-	return false, app.methodNotAllowed(c, methodInt, treeHash, detectionPath, path, head, pathSlashes, scan)
+	return false, app.methodNotAllowed(c, methodInt, treeHash, detectionPath, path, head, slashes, scan)
 }
 
 func (app *App) nextCustom(c CustomCtx) (bool, error) {
@@ -933,7 +933,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 	head := pathHeadWord(detectionPath)
 	path := c.getPath()
 	values := c.getValues()
-	pathSlashes := c.pathSlashCount(app)
+	slashes := c.getSlashes()
 	firstMatchIndex := c.getFirstMatchIndex()
 	skipNonUse := c.getSkipNonUseRoutes()
 	skipHasParamUse := app.skip.hasParamUse
@@ -950,16 +950,16 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 	for ; indexRoute < len(tree); indexRoute++ {
 		// Rule routes out before loading them where the bucket has a filter,
 		// else on the leading path bytes before touching the rest of the route
-		matchSlashes := pathSlashes
+		matchSlashes := slashes
 		if scan != nil && indexRoute >= start+inlineCandidates {
 			if !scanReady {
-				scan.init(detectionPath, head, pathSlashes)
+				scan.init(detectionPath, head, slashes)
 				scanReady = true
 			}
 			if indexRoute = scan.skip(filter, indexRoute, start, &pathPrint); indexRoute >= len(tree) {
 				break
 			}
-			matchSlashes = skipSlashFilters
+			matchSlashes.count = 0
 		} else if tree[indexRoute].prefixRejects(head) {
 			continue
 		}
@@ -1046,7 +1046,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 				scan = &lateScan
 			}
 			if !scanReady {
-				scan.init(detectionPath, head, pathSlashes)
+				scan.init(detectionPath, head, slashes)
 				scanReady = true
 			}
 			if scan.endpoint(tree, filter, 0, path, values, &pathPrint) >= 0 {
@@ -1062,7 +1062,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 			}
 			// Check if it matches the request path
 			// No match, next route
-			if route.match(detectionPath, path, values, pathSlashes) {
+			if route.match(detectionPath, path, values, slashes) {
 				// We matched
 				exists = true
 				// Add method to Allow header
@@ -1122,7 +1122,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	// (without middleware next() already answers 404/405 cheaply). CORS preflight is
 	// exempt so cors middleware can answer paths that lack an explicit OPTIONS route.
 	if app.skip.enabled && !ctx.IsPreflight() {
-		res := app.resolveSkip(ctx.methodInt, int(ctx.treePathHash), ctx.pathSlashCount(app),
+		res := app.resolveSkip(ctx.methodInt, int(ctx.treePathHash), ctx.slashes,
 			utils.UnsafeString(ctx.detectionPath), utils.UnsafeString(ctx.path), &ctx.values)
 		switch res.decision {
 		case skipNotFound:
@@ -1195,7 +1195,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	// (without middleware next() already answers 404/405 cheaply). CORS preflight is
 	// exempt so cors middleware can answer paths that lack an explicit OPTIONS route.
 	if app.skip.enabled && !ctx.IsPreflight() {
-		res := app.resolveSkip(ctx.getMethodInt(), ctx.getTreePathHash(), ctx.pathSlashCount(app),
+		res := app.resolveSkip(ctx.getMethodInt(), ctx.getTreePathHash(), ctx.getSlashes(),
 			ctx.getDetectionPath(), ctx.getPath(), ctx.getValues())
 		switch res.decision {
 		case skipNotFound:
@@ -1358,10 +1358,10 @@ func (app *App) addPrefixToRoute(prefix string, route *Route, regexHandler any, 
 	// stops matching entirely. Read from the unprettified path, as register
 	// does, so parameter names keep the case they were registered with.
 	if prettyPath == prefixedPath {
-		route.routeParser = parseRoute(prefixedPath, regexHandler, customConstraints...)
+		route.routeParser = new(parseRoute(prefixedPath, regexHandler, customConstraints...))
 		route.Params = route.routeParser.params
 	} else {
-		route.routeParser = parseRouteLayout(prettyPath)
+		route.routeParser = new(parseRouteLayout(prettyPath))
 		// As in register: the constraints come from the pattern as written.
 		rawParser := parseRoute(prefixedPath, regexHandler, customConstraints...)
 		route.routeParser.adoptConstraints(&rawParser)
@@ -1695,7 +1695,7 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 			hosts:         hosts,
 
 			path:        pathClean,
-			routeParser: parsedPretty,
+			routeParser: &parsedPretty,
 			Params:      parsedRaw.params,
 			group:       group,
 
@@ -2219,7 +2219,6 @@ func (app *App) buildTree() *App { //nolint:unparam // main's signature, kept so
 	// The scratch below is shared by the methods, cleared between them: a
 	// method's routes share a few prefixes between them, so a map sized for
 	// the routes rather than the prefixes was most of what a rebuild allocated.
-	hasParamRoutes := false
 	var treePaths []int
 	prefixCounts := make(map[int]int)
 	for method := range app.config.RequestMethods {
@@ -2234,17 +2233,9 @@ func (app *App) buildTree() *App { //nolint:unparam // main's signature, kept so
 			// The leading-byte filter is deliberately not rebuilt here; see
 			// buildPrefixFilter. These routes are live for in-flight requests.
 
-			// Star routes resolve before the slash-count quick-reject in
-			// Route.match, so only non-star parametric routes consult it.
-			if len(route.Params) > 0 && !route.star {
-				hasParamRoutes = true
-			}
-
-			if len(route.routeParser.segs) > 0 && len(route.routeParser.segs[0].Const) >= maxDetectionPaths &&
-				!dropsOptionalSlashBelowTreeHash(route.routeParser.segs[0]) {
-				treePaths[i] = int(route.routeParser.segs[0].Const[0])<<16 |
-					int(route.routeParser.segs[0].Const[1])<<8 |
-					int(route.routeParser.segs[0].Const[2])
+			if segs := route.routeParser.segs; len(segs) > 0 && !segs[0].IsParam && len(segs[0].Const) >= maxDetectionPaths &&
+				!dropsOptionalSlashBelowTreeHash(&segs[0]) {
+				treePaths[i] = int(segs[0].Const[0])<<16 | int(segs[0].Const[1])<<8 | int(segs[0].Const[2])
 			}
 
 			if treePaths[i] == 0 {
@@ -2298,7 +2289,6 @@ func (app *App) buildTree() *App { //nolint:unparam // main's signature, kept so
 		tree.routes = slices.Clone(routes)
 		app.treeIndex[method] = tree
 	}
-	app.hasParamRoutes = hasParamRoutes
 
 	app.buildSkipIndexes()
 	app.indexRouteNames()

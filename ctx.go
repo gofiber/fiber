@@ -12,8 +12,10 @@ import (
 	"io"
 	"maps"
 	"math"
+	"math/bits"
 	"mime/multipart"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,6 +23,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
+	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/fasthttp"
 )
 
@@ -70,15 +74,15 @@ type DefaultCtx struct {
 	pathOriginal           string                       // Original HTTP path
 	flashMessages          redirectionMsgs              // Flash messages
 	path                   []byte                       // HTTP path with the modifications by the configuration
-	detectionPath          []byte                       // Route detection path
+	detectionPath          []byte                       // Route detection path, with swar.WordLen bytes to spare
 	pathSpare              []byte                       // Buffer the first Path override of a request writes to
+	slashes                pathSlashes                  // Where the '/' of the detection path are
 	pathPrint              uint64                       // Fingerprint of the detection path; 0 until the route scan hashes it
 	indexRoute             int                          // Index of the current route
 	indexHandler           int                          // Index of the current handler
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
 	treePathHash           uint32                       // Hash of the path for the search in the tree
-	pathSlashes            int32                        // Number of '/' in the detection path, used to quick-reject routes
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
 	isReleased             atomic.Bool                  // The request handler is done with an abandoned ctx, so the server sends the response
 	isEnding               atomic.Bool                  // End writes the response
@@ -613,7 +617,7 @@ func (c *DefaultCtx) Endpoint() *Route {
 	detectionPath := utils.UnsafeString(c.detectionPath)
 	path := utils.UnsafeString(c.path)
 	head := pathHeadWord(detectionPath)
-	pathSlashes := c.pathSlashCount(c.app)
+	slashes := c.slashes
 
 	// SkipUnmatchedRoutes already resolved the endpoint, but the index only answers
 	// while routing has not walked past it, and a route registered mid-request can
@@ -637,8 +641,8 @@ func (c *DefaultCtx) Endpoint() *Route {
 	for i := start; i < len(tree); i++ {
 		if filter != nil && i >= start+inlineCandidates {
 			if scan.slash == 0 { // init always sets a bit
-				scan.init(detectionPath, head, pathSlashes)
-				pathSlashes = skipSlashFilters // skip applies them
+				scan.init(detectionPath, head, slashes)
+				slashes.count = 0 // skip applies it, and the probe
 			}
 			if i = scan.skip(filter, i, start, &c.pathPrint); i >= len(tree) {
 				break
@@ -650,7 +654,7 @@ func (c *DefaultCtx) Endpoint() *Route {
 		}
 		// A Domain route declines a request for another hostname, and next() then
 		// goes on to the routes behind it.
-		if route.match(detectionPath, path, &scratch, pathSlashes) && route.servesHost(c) {
+		if route.match(detectionPath, path, &scratch, slashes) && route.servesHost(c) {
 			return route
 		}
 	}
@@ -914,57 +918,45 @@ func (c *DefaultCtx) configDependentPaths() {
 	// Path. normalizeRequestPath owns request-path decoding according to
 	// UnescapePath; route-pattern preprocessing must not decode it again.
 	// The path is normalized as RFC 3986 Section 6.2.2 describes before any
-	// route sees it (see normalizeRequestPath). The detection path is what a
-	// route is matched against: the case fold of the path unless CaseSensitive
-	// is set. Most requests need no normalization, and under the default
-	// configuration both are then written in a single pass over the original,
-	// which counts the detection path's slashes on the way. Elsewhere the
-	// count stays 0, which pathSlashCount takes as not computed yet.
-	slashes, counted := 0, false
-	switch {
-	case c.pathNeedsNorm:
-		c.path = append(c.path[:0], c.pathOriginal...)
-		c.path = normalizeRequestPath(c.path, c.app.config.UnescapePath)
-		if c.app.config.CaseSensitive {
-			c.detectionPath = append(c.detectionPath[:0], c.path...)
-		} else {
-			c.detectionPath = appendLowerASCII(c.detectionPath[:0], c.path)
-		}
-	case !c.app.config.CaseSensitive:
-		c.path, c.detectionPath, slashes = appendCopyLowerASCII(c.path, c.detectionPath, c.pathOriginal)
-		counted = true
-	default:
-		c.path = append(c.path[:0], c.pathOriginal...)
-		c.detectionPath = append(c.detectionPath[:0], c.path...)
+	// route sees it (see normalizeRequestPath); most requests need none of it.
+	config := &c.app.config
+	path := utils.UnsafeBytes(c.pathOriginal)
+	if c.pathNeedsNorm {
+		c.path = normalizeRequestPath(append(c.path[:0], c.pathOriginal...), config.UnescapePath)
+		path = c.path
+	}
+	// The detection path is what a route is matched against: the case fold of
+	// the path unless CaseSensitive is set. One pass writes both, over a
+	// normalized path in place, and finds the slashes on the way.
+	n := len(path)
+	c.path = slices.Grow(c.path[:0], n)[:n]
+	c.detectionPath = slices.Grow(c.detectionPath[:0], n+swar.WordLen)[:n]
+	slashes := simd.CopyLowerMask(c.path, c.detectionPath, path, slashDelimiter)
+	if config.CaseSensitive {
+		copy(c.detectionPath, c.path)
 	}
 	// If StrictRouting is disabled, we strip all trailing slashes
-	if !c.app.config.StrictRouting && len(c.detectionPath) > 1 && c.detectionPath[len(c.detectionPath)-1] == '/' {
-		n := len(c.detectionPath)
-		c.detectionPath = utils.TrimRight(c.detectionPath, '/')
-		if len(c.detectionPath) == 0 {
-			// Slashes alone are the root, as "/a//" is "/a"; emptied, the path
-			// skipped every root Use while "/*" still matched it.
-			c.detectionPath = c.detectionPath[:1]
-		}
-		if counted {
-			// every byte trimmed was a '/' the count included
-			slashes -= n - len(c.detectionPath)
-		}
+	if !config.StrictRouting && n > 1 && c.detectionPath[n-1] == '/' {
+		// Slashes alone are the root, as "/a//" is "/a"; emptied, the path
+		// skipped every root Use while "/*" still matched it.
+		n = max(len(utils.TrimRight(c.detectionPath, '/')), 1)
+		c.detectionPath = c.detectionPath[:n]
+		slashes &= uint64(1)<<n - 1 // a shift by 64 or more leaves them all
 	}
 
 	// Define the path for dividing routes into areas for fast tree detection, so that fewer routes need to be traversed,
 	// since the first three characters area select a list of routes
 	c.treePathHash = 0
-	if len(c.detectionPath) >= maxDetectionPaths {
+	if n >= maxDetectionPaths {
 		c.treePathHash = uint32(c.detectionPath[0])<<16 |
 			uint32(c.detectionPath[1])<<8 |
 			uint32(c.detectionPath[2])
 	}
 
-	// The slash count of the detection path, or 0 when it was not counted
-	// above, in which case pathSlashCount counts it when route matching first
-	// needs it.
-	c.pathSlashes = int32(slashes)
+	c.slashes = pathSlashes{bits: slashes, count: bits.OnesCount64(slashes)}
+	if n > slashBits {
+		c.slashes.count += bytes.Count(c.detectionPath[slashBits:], slashDelimiterBytes)
+	}
 	c.pathPrint = 0
 }
 
@@ -1350,18 +1342,8 @@ func (c *DefaultCtx) getTreePathHash() int {
 	return int(c.treePathHash)
 }
 
-// pathSlashCount lazily counts the '/' bytes of the detection path and caches
-// the result for the request; matching uses it to reject route candidates
-// without walking their segments. app is the serving App, which can differ
-// from c.app when an App value was copied. When it registers no route that
-// consults the count, counting is skipped and 0 is returned — a real detection
-// path always contains a '/', so 0 doubles as the "unknown" state that makes
-// Route.match skip the quick-reject entirely.
-func (c *DefaultCtx) pathSlashCount(app *App) int {
-	if c.pathSlashes == 0 && app.hasParamRoutes {
-		c.pathSlashes = int32(bytes.Count(c.detectionPath, slashDelimiterBytes)) //nolint:gosec // G115 - a request line is far shorter
-	}
-	return int(c.pathSlashes)
+func (c *DefaultCtx) getSlashes() pathSlashes {
+	return c.slashes
 }
 
 func (c *DefaultCtx) getDetectionPath() string {

@@ -327,28 +327,26 @@ func Test_Route_Match_SlashInParams(t *testing.T) {
 	}...)
 }
 
-// Test_App_HasParamRoutes verifies the slash-count gate: apps whose routes
-// never consult the per-request slash count (static and star only) skip the
-// counting, and rebuilding the tree after adding a parametric route re-enables
-// it so param routes still match.
-func Test_App_HasParamRoutes(t *testing.T) {
+// Test_Route_Layout pins what the field order of Route is for: a scan reads the first 64 bytes, up to the length of
+// Params, and the struct is as large as a size the allocator hands out. The copies of a route share its parser.
+func Test_Route_Layout(t *testing.T) {
 	t.Parallel()
+	if strconv.IntSize == 64 {
+		require.Equal(t, uintptr(256), unsafe.Sizeof(Route{}))
+		require.LessOrEqual(t, unsafe.Offsetof(Route{}.Params)+unsafe.Sizeof(""), uintptr(64)) // a pointer and a length
+		require.Equal(t, uintptr(32), unsafe.Sizeof(routeSegment{}))
+	}
+
 	app := New()
-	app.Get("/static/route", testEmptyHandler)
-	app.Get("/*", func(c Ctx) error { return c.SendString(c.Params("*")) })
+	app.Use("/api/:version", testEmptyHandler)
+	app.Get("/users/:id", testEmptyHandler)
 	app.startupProcess()
-	require.False(t, app.hasParamRoutes)
-
-	// static and star routing work without the per-request count
-	apptest.Expect(t, app, "/static/route", StatusOK)
-	apptest.ExpectBody(t, app, "/anything/else", StatusOK, "anything/else")
-
-	// the GET star route would shadow a GET param route, so use POST
-	app.Post("/users/:id", func(c Ctx) error { return c.SendString(c.Params("id")) })
-	app.RebuildTree()
-	require.True(t, app.hasParamRoutes)
-
-	apptest.ExpectBody(t, app, apptest.Req(MethodPost, "/users/42"), StatusOK, "42")
+	get, head := app.routesForMethod(MethodGet), app.routesForMethod(MethodHead)
+	require.Len(t, head, len(get))
+	for i := range get {
+		require.NotSame(t, get[i], head[i])
+		require.Same(t, get[i].routeParser, head[i].routeParser)
+	}
 }
 
 // Test_Route_Match_Star calls Route.match directly on a star route; the routing
@@ -356,19 +354,19 @@ func Test_App_HasParamRoutes(t *testing.T) {
 func Test_Route_Match_Star(t *testing.T) {
 	t.Parallel()
 	// without parameter
-	route := Route{star: true, path: "/*", routeParser: routeParser{}}
+	route := Route{star: true, path: "/*", routeParser: &routeParser{}}
 	params := [maxParams]string{}
-	match := route.match("", "", &params, 0)
+	match := route.match("", "", &params, pathSlashes{})
 	require.True(t, match)
 	require.Equal(t, [maxParams]string{}, params)
 
 	// with parameter
-	match = route.match("/favicon.ico", "/favicon.ico", &params, 1)
+	match = route.match("/favicon.ico", "/favicon.ico", &params, pathSlashes{})
 	require.True(t, match)
 	require.Equal(t, [maxParams]string{"favicon.ico"}, params)
 
 	// without parameter again
-	match = route.match("", "", &params, 0)
+	match = route.match("", "", &params, pathSlashes{})
 	require.True(t, match)
 	require.Equal(t, [maxParams]string{}, params)
 }
@@ -1541,7 +1539,7 @@ func routerBenchRootHandler(cfg ...Config) fasthttp.RequestHandler {
 func routerBenchRoute(pattern, path string) *Route {
 	parsed := parseRoute(pattern, regexp.MustCompile)
 	return &Route{
-		star: pattern == "/*", root: pattern == "/", routeParser: parsed, Params: parsed.params,
+		star: pattern == "/*", root: pattern == "/", routeParser: &parsed, Params: parsed.params,
 		path: path, Path: path, Method: MethodDelete, Handlers: []Handler{func(_ Ctx) error { return nil }},
 	}
 }
@@ -1825,9 +1823,9 @@ func Benchmark_Router_Next_Default_Parallel_Immutable(b *testing.B) {
 func Benchmark_Route_Match(b *testing.B) {
 	var match bool
 	var params [maxParams]string
-	route := routerBenchRoute("/user/keys/:id", "/user/keys/:id")
+	route, slashes := routerBenchRoute("/user/keys/:id", "/user/keys/:id"), slashesOf("/user/keys/1337")
 	for b.Loop() {
-		match = route.match("/user/keys/1337", "/user/keys/1337", &params, 3)
+		match = route.match("/user/keys/1337", "/user/keys/1337", &params, slashes)
 	}
 	require.True(b, match)
 	require.Equal(b, []string{"1337"}, params[0:len(route.Params)])
@@ -1838,7 +1836,7 @@ func Benchmark_Route_Match_Star(b *testing.B) {
 	var params [maxParams]string
 	route := routerBenchRoute("/*", "/user/keys/bla")
 	for b.Loop() {
-		match = route.match("/user/keys/bla", "/user/keys/bla", &params, 3)
+		match = route.match("/user/keys/bla", "/user/keys/bla", &params, pathSlashes{})
 	}
 	require.True(b, match)
 	require.Equal(b, []string{"user/keys/bla"}, params[0:len(route.Params)])
@@ -1849,7 +1847,7 @@ func Benchmark_Route_Match_Root(b *testing.B) {
 	var params [maxParams]string
 	route := routerBenchRoute("/", "/")
 	for b.Loop() {
-		match = route.match("/", "/", &params, 1)
+		match = route.match("/", "/", &params, pathSlashes{})
 	}
 	require.True(b, match)
 	require.Equal(b, []string{}, params[0:len(route.Params)])
@@ -2099,7 +2097,7 @@ func Test_NextCustom_MethodNotAllowed(t *testing.T) {
 	t.Parallel()
 	app := newCustomApp()
 	app.Get("/foo", func(c Ctx) error { return c.SendStatus(StatusOK) })
-	useRoute := &Route{use: true, path: "/foo", Path: "/foo", routeParser: parseRoute("/foo", regexp.MustCompile)}
+	useRoute := &Route{use: true, path: "/foo", Path: "/foo", routeParser: new(parseRoute("/foo", regexp.MustCompile))}
 	m := app.methodInt(MethodGet)
 	app.stack[m] = append([]*Route{useRoute}, app.stack[m]...)
 	app.hasRoutesRefreshed = true
@@ -2174,8 +2172,8 @@ func Test_NextCustom_SkipMountAndNoHandlers(t *testing.T) {
 	t.Parallel()
 	app := newCustomApp()
 	m := app.methodInt(MethodGet)
-	mountR := &Route{path: "/skip", Path: "/skip", routeParser: parseRoute("/skip", regexp.MustCompile), mount: true}
-	empty := &Route{path: "/foo", Path: "/foo", routeParser: parseRoute("/foo", regexp.MustCompile)}
+	mountR := &Route{path: "/skip", Path: "/skip", routeParser: new(parseRoute("/skip", regexp.MustCompile)), mount: true}
+	empty := &Route{path: "/foo", Path: "/foo", routeParser: new(parseRoute("/foo", regexp.MustCompile))}
 	app.stack[m] = []*Route{mountR, empty}
 	app.hasRoutesRefreshed = true
 	app.RebuildTree()
@@ -2335,18 +2333,18 @@ func Benchmark_Router_Next_Default_Immutable_Parallel(b *testing.B) {
 }
 
 func Benchmark_Route_Match_Parallel(b *testing.B) {
-	route := routerBenchRoute("/user/keys/:id", "/user/keys/:id")
+	route, slashes := routerBenchRoute("/user/keys/:id", "/user/keys/:id"), slashesOf("/user/keys/1337")
 	b.RunParallel(func(pb *testing.PB) {
 		// Each worker gets its own local variables to avoid data races
 		var params [maxParams]string
 		for pb.Next() {
-			_ = route.match("/user/keys/1337", "/user/keys/1337", &params, 3)
+			_ = route.match("/user/keys/1337", "/user/keys/1337", &params, slashes)
 		}
 	})
 
 	// Single-threaded verification to preserve correctness checks
 	var verifyParams [maxParams]string
-	match := route.match("/user/keys/1337", "/user/keys/1337", &verifyParams, 3)
+	match := route.match("/user/keys/1337", "/user/keys/1337", &verifyParams, slashes)
 	require.True(b, match)
 	require.Equal(b, []string{"1337"}, verifyParams[0:len(route.Params)])
 }
@@ -2395,7 +2393,7 @@ func Benchmark_Route_Match_Star_Parallel(b *testing.B) {
 	route := routerBenchRoute("/*", "/user/keys/bla")
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			match = route.match("/user/keys/bla", "/user/keys/bla", &params, 3)
+			match = route.match("/user/keys/bla", "/user/keys/bla", &params, pathSlashes{})
 		}
 	})
 	require.True(b, match)
@@ -2408,7 +2406,7 @@ func Benchmark_Route_Match_Root_Parallel(b *testing.B) {
 	route := routerBenchRoute("/", "/")
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			match = route.match("/", "/", &params, 1)
+			match = route.match("/", "/", &params, pathSlashes{})
 		}
 	})
 	require.True(b, match)
@@ -3333,7 +3331,7 @@ func Test_Route_PrefixFilter_Differential(t *testing.T) {
 		for _, route := range registerFilterRoutes(t, patterns, use) {
 			for _, path := range paths {
 				var params [maxParams]string
-				if !route.match(path, path, &params, 0) {
+				if !route.match(path, path, &params, pathSlashes{}) {
 					continue
 				}
 				if routeFilterRejects(route, path) {
@@ -3363,7 +3361,7 @@ func routeFilterRejects(route *Route, path string) bool {
 		return true
 	}
 	var scan routeScan
-	scan.init(path, head, strings.Count(path, "/"))
+	scan.init(path, head, slashesOf(path))
 	h := newScanHead(route)
 	return h.rejects(scan.head, scan.head2, scan.slash) ||
 		h.probeLen != 0 && scan.probes.headRejects(&h, path)
@@ -3437,7 +3435,7 @@ func Test_Route_PrefixFilter_Fixture(t *testing.T) {
 				// it in the root/star/exact branches the filters stay behind.
 				// A count of 0 stands match's own filters down.
 				var params [maxParams]string
-				if !route.match(c.url, c.url, &params, 0) {
+				if !route.match(c.url, c.url, &params, pathSlashes{}) {
 					continue
 				}
 				require.False(t, routeFilterRejects(route, c.url),
@@ -3550,7 +3548,8 @@ func Benchmark_Router_GitHub_API_Serial(b *testing.B) {
 // deliberately switched off.
 //
 //   - the leading-byte filter is bypassed by not applying it
-//   - the slash-count quick-reject is bypassed by passing an unknown count (0)
+//   - the slash-count quick-reject and the slash positions are bypassed by
+//     passing unknown ones
 //   - the "/const/:param" specialization is bypassed on a parser copy
 //
 // Those three may only ever skip work, so the router has to land on the same
@@ -3572,13 +3571,14 @@ func referenceEndpoint(app *App, method int, detectionPath, path string) (*Route
 			continue
 		}
 
-		// Route is a value copy; routeParser is a value field and segs is only
-		// read, so clearing the specialization here cannot affect the real one.
-		ref := *route
-		ref.routeParser.constParam = false
+		// Both are copies, so clearing the specialization here cannot affect
+		// the real one.
+		ref, parser := *route, *route.routeParser
+		parser.constParam = false
+		ref.routeParser = &parser
 
 		var got [maxParams]string
-		if ref.match(detectionPath, path, &got, 0) {
+		if ref.match(detectionPath, path, &got, pathSlashes{}) {
 			return route, got
 		}
 	}
@@ -4007,13 +4007,13 @@ func Test_Route_PrefixFilter_UnconstrainedShapes(t *testing.T) {
 	require.NotEmpty(t, parser.segs)
 	require.True(t, parser.segs[0].IsParam, "expected a leading parameter segment")
 
-	leadingParam := &Route{routeParser: parser, Params: parser.params, path: ":name", Path: ":name"}
+	leadingParam := &Route{routeParser: &parser, Params: parser.params, path: ":name", Path: ":name"}
 	word, mask := computePrefixFilter(leadingParam)
 	require.Zero(t, mask, "a leading parameter must disable the filter")
 	require.Zero(t, word)
 
 	// A parametric route with no parsed segments at all.
-	empty := &Route{Params: []string{"x"}}
+	empty := &Route{Params: []string{"x"}, routeParser: &routeParser{}}
 	word, mask = computePrefixFilter(empty)
 	require.Zero(t, mask, "an empty parser must disable the filter")
 	require.Zero(t, word)
@@ -5887,8 +5887,7 @@ func Test_Route_Fingerprint_MatchesMatch(t *testing.T) {
 				continue // not rejected; match decides as usual
 			}
 			var params [maxParams]string
-			slashes := strings.Count(path, "/")
-			require.False(t, route.match(path, path, &params, slashes),
+			require.False(t, route.match(path, path, &params, slashesOf(path)),
 				"filter drops %q for %q but match accepts it", route.path, path)
 		}
 	}
@@ -6347,7 +6346,7 @@ func Test_ScanHead_PrefixWords(t *testing.T) {
 		"/api/v1/users/1/extra": true, // too many slashes for the endpoint
 	} {
 		var scan routeScan
-		scan.init(path, pathHeadWord(path), strings.Count(path, "/"))
+		scan.init(path, pathHeadWord(path), slashesOf(path))
 		require.Equal(t, rejected, users.rejects(scan.head, scan.head2, scan.slash), "path %q", path)
 	}
 }

@@ -169,6 +169,16 @@ func init() {
 			),
 			// chars in front of a parameter
 			pathTestRoute("/name::name", pathTestMatch("/name:john", "john")),
+			// the first of two adjacent parameters takes one byte, also ahead of a '/'
+			pathTestRoute("/:x:y/fixed",
+				pathTestMatch("/ab/fixed", "a", "b"), pathTestMatch("/abc/fixed", "a", "bc"),
+				pathTestMiss("/a/fixed"), pathTestMiss("/ab/c/fixed"),
+			),
+			// text at the end of the pattern ends the parameter where it is first found, with a '/' behind it as without
+			pathTestRoute("/files/:name.json/",
+				pathTestMatch("/files/a.json/", "a"), pathTestMatch("/files/a.json", "a"),
+				pathTestMiss("/files/a.json.json/"), pathTestMiss("/files/a/b.json/"),
+			),
 			pathTestRoute("/@:name", pathTestMatch("/@john", "john")),
 			pathTestRoute("/-:name", pathTestMatch("/-john", "john")),
 			pathTestRoute("/.:name", pathTestMatch("/.john", "john")),
