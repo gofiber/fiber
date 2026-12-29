@@ -16,7 +16,6 @@ import (
 	"github.com/gofiber/utils/v2"
 	utilsbytes "github.com/gofiber/utils/v2/bytes"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/bodystream"
@@ -294,15 +293,7 @@ func (r *DefaultReq) RequestCtx() *fasthttp.RequestCtx {
 // FullURL returns the full request URL (protocol + host + original URL). Of an absolute-form
 // request target ("GET http://example.com/search") only the path and query follow the host.
 func (r *DefaultReq) FullURL() string {
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
-
-	buf.WriteString(r.Scheme())
-	buf.WriteString("://")
-	buf.WriteString(r.Host())
-	buf.WriteString(afterAuthority(r.OriginalURL()))
-
-	return buf.String()
+	return r.Scheme() + "://" + r.Host() + afterAuthority(r.OriginalURL())
 }
 
 // afterAuthority returns what follows the authority in target as it arrived: all of an origin-form target, the path

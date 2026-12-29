@@ -9,9 +9,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/fiber/v3/internal/logtemplate"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/bytebufferpool"
 )
 
 var errContextTestWrite = errors.New("context test write failure")
@@ -46,8 +46,7 @@ func buildTestTemplate(t *testing.T, format string, custom map[string]ContextTag
 func executeContextTemplate(t *testing.T, tmpl *compiledContext, ctx any) string {
 	t.Helper()
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	require.NoError(t, tmpl.Execute(buf, ctx, &ContextData{}))
 	return buf.String()
@@ -118,7 +117,7 @@ func Test_ContextTemplate_KeyValueFieldQuoted(t *testing.T) {
 	tmpl = buildTestTemplate(t, "user=${username}", map[string]ContextTagFunc{
 		TagUsername: func(Buffer, any, *ContextData, string) (int, error) { return 0, errContextTestWrite },
 	})
-	require.ErrorIs(t, tmpl.Execute(new(bytebufferpool.ByteBuffer), nil, &ContextData{}), errContextTestWrite)
+	require.ErrorIs(t, tmpl.Execute(&bufpool.Buffer{}, nil, &ContextData{}), errContextTestWrite)
 }
 
 func Test_ContextTemplate_ValueTagSanitizesControlChars(t *testing.T) {
@@ -348,10 +347,10 @@ func Test_ContextTemplate_ConcurrentRegistration(t *testing.T) {
 			if tmpl == nil {
 				continue
 			}
-			buf := bytebufferpool.Get()
+			buf := bufpool.Logs.Get()
 			//nolint:errcheck // race-stress test intentionally ignores transient errors
 			_ = tmpl.Execute(buf, context.Background(), &ContextData{})
-			bytebufferpool.Put(buf)
+			bufpool.Logs.Put(buf)
 		}
 	}
 
@@ -369,8 +368,7 @@ func Benchmark_ContextTemplate_Execute(b *testing.B) {
 	tmpl, err := logtemplate.Build[any, ContextData]("[${requestid}] ", tags)
 	require.NoError(b, err)
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	b.ReportAllocs()
 	for b.Loop() {
@@ -384,8 +382,7 @@ func Benchmark_ContextTemplate_Execute(b *testing.B) {
 func Benchmark_DefaultContextValueTag(b *testing.B) {
 	ctx := testUserValueContext{"request_id": "req-42"}
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	b.ReportAllocs()
 	for b.Loop() {
@@ -397,7 +394,7 @@ func Benchmark_DefaultContextValueTag(b *testing.B) {
 }
 
 func Benchmark_writeSanitizedString(b *testing.B) {
-	buf := &bytebufferpool.ByteBuffer{}
+	buf := &bufpool.Buffer{}
 	inputs := []string{
 		"GET /api/v1/users completed in 3ms", "user login ok request-id=6ba7b810-9dad-11d1-80b4-00c04fd430c8", "short",
 	}

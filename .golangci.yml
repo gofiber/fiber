@@ -85,9 +85,9 @@ linters:
       exclude-functions:
         - errors.AsType
         - (*bytes.Buffer).Write
-        - (*github.com/valyala/bytebufferpool.ByteBuffer).Write
-        - (*github.com/valyala/bytebufferpool.ByteBuffer).WriteByte
-        - (*github.com/valyala/bytebufferpool.ByteBuffer).WriteString
+        - (*github.com/gofiber/fiber/v3/internal/bufpool.Buffer).Write
+        - (*github.com/gofiber/fiber/v3/internal/bufpool.Buffer).WriteByte
+        - (*github.com/gofiber/fiber/v3/internal/bufpool.Buffer).WriteString
     errchkjson:
       report-no-exported: true
     exhaustive:

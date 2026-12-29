@@ -5,8 +5,8 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/bytebufferpool"
 )
 
 type testData struct {
@@ -25,8 +25,7 @@ func Test_Template_Execute(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	require.NoError(t, tmpl.Execute(buf, "ctx-", &testData{value: "data"}))
 	require.Equal(t, "a ctx-data name z", buf.String())
@@ -36,8 +35,7 @@ func Test_Template_NilTemplateExecuteIsNoop(t *testing.T) {
 	t.Parallel()
 	var tmpl *Template[string, testData]
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	require.NoError(t, tmpl.Execute(buf, "ctx", &testData{}))
 	require.Equal(t, 0, buf.Len())
@@ -55,8 +53,7 @@ func Test_Template_UnterminatedTagPreserved(t *testing.T) {
 	tmpl, err := Build[string, testData]("prefix ${unterminated", nil)
 	require.NoError(t, err)
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	require.NoError(t, tmpl.Execute(buf, "ctx", &testData{}))
 	require.Equal(t, "prefix ${unterminated", buf.String())
@@ -76,8 +73,7 @@ func Test_Template_BuildCopiesFormat(t *testing.T) {
 
 	clear(mutable)
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	require.NoError(t, tmpl.Execute(buf, "ctx", &testData{}))
 	require.Equal(t, "prefix value suffix", buf.String())
@@ -128,16 +124,14 @@ func Test_Template_FuncReturnsError(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	require.ErrorIs(t, tmpl.Execute(buf, "ctx", &testData{}), tagErr)
 }
 
 func Test_ExecuteChainsRejectsMismatchedLengths(t *testing.T) {
 	t.Parallel()
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	require.EqualError(t, ExecuteChains[string, testData](buf, "ctx", &testData{}, nil, []Func[string, testData]{nil}), "logtemplate: invalid chain lengths: fixedParts=0 funcChain=1")
 	require.Empty(t, buf.String())
@@ -172,8 +166,7 @@ func Benchmark_Template_Execute(b *testing.B) {
 	})
 	require.NoError(b, err)
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := &bufpool.Buffer{}
 
 	b.ReportAllocs()
 	for b.Loop() {

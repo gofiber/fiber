@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/fiber/v3/internal/byterange"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -34,7 +35,6 @@ import (
 	"github.com/gofiber/utils/v2"
 	"github.com/gofiber/utils/v2/simd"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
 
@@ -1036,8 +1036,8 @@ func (r *DefaultRes) JSONP(data any, callback ...string) error {
 	}
 
 	// Build JSONP response: callback(data);
-	// Use bytebufferpool to avoid string concatenation allocations
-	buf := bytebufferpool.Get()
+	// Not in place: raw may be the current body, if a custom encoder returned what it was given
+	buf := bufpool.Pages.Get()
 	buf.WriteString(cb)
 	buf.WriteByte('(')
 	buf.Write(raw)
@@ -1047,7 +1047,7 @@ func (r *DefaultRes) JSONP(data any, callback ...string) error {
 	r.c.fasthttp.Response.Header.SetContentType(MIMETextJavaScriptCharsetUTF8)
 	// Use SetBody (not SetBodyRaw) to copy the bytes before returning buffer to pool
 	r.c.fasthttp.Response.SetBody(buf.Bytes())
-	bytebufferpool.Put(buf)
+	bufpool.Pages.Put(buf)
 	return nil
 }
 
@@ -1219,30 +1219,30 @@ func (r *DefaultRes) Links(link ...string) {
 	if len(link) == 0 {
 		return
 	}
-	bb := bytebufferpool.Get()
+	bb := make([]byte, 0, 512) // stays on the stack unless the value is longer; first, prev, next and last fit
 	existing, _ := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, HeaderLink)
 	if len(existing) > 0 {
-		bb.Write(existing)
-		bb.WriteByte(',')
+		bb = append(bb, existing...)
+		bb = append(bb, ',')
 		// The lines are copied into bb; remove them in every spelling so the
 		// folded value is not sent beside them.
 		r.Del(HeaderLink)
 	}
 	for i := range link {
 		if i%2 == 0 {
-			bb.WriteByte('<')
-			bb.WriteString(escapeLocation(link[i]))
-			bb.WriteByte('>')
+			bb = append(bb, '<')
+			bb = append(bb, escapeLocation(link[i])...)
+			bb = append(bb, '>')
 		} else {
-			bb.WriteString(`; rel="`)
+			bb = append(bb, `; rel="`...)
 			// The rel value sits inside a quoted-string, so quotes and
 			// backslashes must be escaped (RFC 9110 Section 5.6.4).
-			bb.WriteString(quotedstring.Escape(link[i]))
-			bb.WriteString(`",`)
+			bb = append(bb, quotedstring.Escape(link[i])...)
+			bb = append(bb, `",`...)
 		}
 	}
-	r.setCanonical(HeaderLink, utils.TrimRight(r.c.app.toString(bb.Bytes()), ','))
-	bytebufferpool.Put(bb)
+	// The header copies the value.
+	r.setCanonical(HeaderLink, utils.TrimRight(utils.UnsafeString(bb), ','))
 }
 
 // Location sets the response Location HTTP header to the specified path parameter.
@@ -1334,8 +1334,8 @@ func (r *DefaultRes) GetRouteURL(routeName string, params Map) (string, error) {
 // Render does not modify bind, so a Map may be reused across requests.
 func (r *DefaultRes) Render(name string, bind any, layouts ...string) error {
 	// Get new buffer from pool
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := bufpool.Pages.Get()
+	defer bufpool.Pages.Put(buf)
 
 	// Initialize empty bind map if bind is nil
 	if bind == nil {
@@ -1607,12 +1607,8 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	// parameter carried into filepath.Join stays one segment instead of decoding,
 	// after the join was cleaned, into a step out of the caller's directory. Set
 	// as the request line instead, "public//x://secret.txt" lost "public//x:" to
-	// a scheme and an authority. SetPathBytes copies the escaped name, so a pooled
-	// buffer holds it only for the call.
-	uriBuf := bytebufferpool.Get()
-	uriBuf.B = utils.AppendPathSegmentsEscape(uriBuf.B[:0], file)
-	request.URI().SetPathBytes(uriBuf.B)
-	bytebufferpool.Put(uriBuf)
+	// a scheme and an authority. SetPathBytes copies the escaped name.
+	request.URI().SetPathBytes(utils.AppendPathSegmentsEscape(make([]byte, 0, 256), file))
 
 	// The path is the name that is opened, with its dot segments resolved. A copy left by a former version would give
 	// away a file that a check on its name in the handler refuses.

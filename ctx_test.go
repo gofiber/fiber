@@ -15,6 +15,7 @@ import (
 	"crypto/tls"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -45,12 +46,12 @@ import (
 	"weak"
 
 	"github.com/fxamacker/cbor/v2"
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/shamaton/msgpack/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -368,25 +369,18 @@ func Test_Ctx_HasHeaderValue(t *testing.T) {
 	require.False(t, c.HasHeaderValue(HeaderCacheControl, "public"))
 }
 
-func Test_Ctx_FullURL_DoesNotAliasPooledBuffer(t *testing.T) {
+func Test_Ctx_FullURL_DoesNotAliasRequest(t *testing.T) {
 	t.Parallel()
-	const bufferPoolReuseAttempts = 128
-
 	c := apptest.Ctx(t, New())
-
 	c.Request().Header.SetHost("example.com")
 	c.Request().SetRequestURI("/search?q=fiber")
 
 	fullURL := c.FullURL()
 	require.Equal(t, "http://example.com/search?q=fiber", fullURL)
 
-	for range bufferPoolReuseAttempts {
-		buf := bytebufferpool.Get()
-		buf.Reset()
-		buf.WriteString("https://mutated.example/rewritten")
-		bytebufferpool.Put(buf)
-	}
-
+	// The next request on the connection is written over this one.
+	c.Request().Header.SetHost("mutated.org")
+	c.Request().SetRequestURI("/mutate?q=other")
 	require.Equal(t, "http://example.com/search?q=fiber", fullURL)
 }
 
@@ -2290,16 +2284,16 @@ func ctxTestMultipartField(t *testing.T, name, value string) (body []byte, conte
 
 // ctxTestMultipartFile returns a multipart body that uploads data as the form file field, named filename, and the
 // Content-Type that announces it.
-func ctxTestMultipartFile(t *testing.T, field, filename string, data []byte) (body []byte, contentType string) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
-	t.Helper()
+func ctxTestMultipartFile(tb testing.TB, field, filename string, data []byte) (body []byte, contentType string) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
+	tb.Helper()
 	buf := &bytes.Buffer{}
 	writer := multipart.NewWriter(buf)
 	part, err := writer.CreateFormFile(field, filename)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 	n, err := part.Write(data)
-	require.NoError(t, err)
-	require.Len(t, data, n)
-	require.NoError(t, writer.Close())
+	require.NoError(tb, err)
+	require.Len(tb, data, n)
+	require.NoError(tb, writer.Close())
 	return buf.Bytes(), writer.FormDataContentType()
 }
 
@@ -6240,18 +6234,18 @@ func Test_Ctx_SaveFile(t *testing.T) {
 
 // createMultipartFileHeader returns the header of data uploaded as the form file "file", named filename, parsed
 // from the multipart body ctxTestMultipartFile builds; the parsed form is removed when the test ends.
-func createMultipartFileHeader(t *testing.T, filename string, data []byte) *multipart.FileHeader {
-	t.Helper()
-	body, contentType := ctxTestMultipartFile(t, "file", filename, data)
+func createMultipartFileHeader(tb testing.TB, filename string, data []byte) *multipart.FileHeader {
+	tb.Helper()
+	body, contentType := ctxTestMultipartFile(tb, "file", filename, data)
 	_, params, err := mime.ParseMediaType(contentType)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 
 	form, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).ReadForm(int64(len(body)))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, form.RemoveAll()) })
+	require.NoError(tb, err)
+	tb.Cleanup(func() { require.NoError(tb, form.RemoveAll()) })
 
 	files := form.File["file"]
-	require.Len(t, files, 1)
+	require.Len(tb, files, 1)
 
 	return files[0]
 }
@@ -6302,6 +6296,26 @@ func Test_Ctx_SaveFileToStorage_Stores(t *testing.T) {
 			stored, err := storage.Get("key")
 			require.NoError(t, err)
 			require.Equal(t, tc.payload, stored)
+		})
+	}
+}
+
+// The size in a file header is only a claim about the file, and an exported field.
+func Test_Ctx_SaveFileToStorage_WrongSize(t *testing.T) {
+	t.Parallel()
+	payload := bytes.Repeat([]byte("0123456789"), 500)
+	for _, size := range []int64{-1, 0, 1, 4999, 5000, 5001, 100_000} {
+		t.Run(strconv.FormatInt(size, 10), func(t *testing.T) {
+			t.Parallel()
+			storage := memory.New()
+			fh := createMultipartFileHeader(t, "file.bin", payload)
+			fh.Size = size
+
+			require.NoError(t, apptest.Ctx(t, New()).SaveFileToStorage(fh, "key", storage))
+
+			stored, err := storage.Get("key")
+			require.NoError(t, err)
+			require.Equal(t, payload, stored)
 		})
 	}
 }
@@ -6453,6 +6467,22 @@ func Test_Ctx_SaveFileToStorage_BufferNotReused(t *testing.T) {
 	require.Equal(t, secondPayload, storage.data["second"])
 
 	require.Equal(t, firstPayload, firstStored, "stored data must not rely on pooled buffers")
+}
+
+func Benchmark_Ctx_SaveFileToStorage(b *testing.B) {
+	for _, size := range []int{1 << 10, 1 << 20} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			c := apptest.CtxAs[*DefaultCtx](b, New())
+			storage := memory.New()
+			fh := createMultipartFileHeader(b, "upload.bin", bytes.Repeat([]byte{'a'}, size))
+			var err error
+			b.ReportAllocs()
+			for b.Loop() {
+				err = c.SaveFileToStorage(fh, "key", storage)
+			}
+			require.NoError(b, err)
+		})
+	}
 }
 
 type mockContextAwareStorage struct {
@@ -8634,6 +8664,20 @@ func Test_Ctx_JSONP_SanitizesCallback(t *testing.T) {
 	}
 }
 
+// A custom encoder may return memory it was given, which can be the body that the response already has.
+func Test_Ctx_JSONP_EncoderReturnsBody(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New(Config{JSONEncoder: func(v any) ([]byte, error) {
+		raw, ok := v.(json.RawMessage)
+		require.True(t, ok)
+		return raw, nil
+	}}))
+	c.Response().SetBodyString("123")
+
+	require.NoError(t, c.JSONP(json.RawMessage(c.Response().Body()), "cb"))
+	require.Equal(t, "cb(123);", string(c.Response().Body()))
+}
+
 func Benchmark_Ctx_JSONP(b *testing.B) {
 	c := apptest.CtxAs[*DefaultCtx](b, New())
 
@@ -9048,13 +9092,48 @@ func Test_Ctx_Render_Variants(t *testing.T) {
 			require.NoError(t, c.Render(tc.template, tc.bind))
 
 			// The body must not alias the pooled buffer the template was rendered into.
-			buf := bytebufferpool.Get()
+			buf := bufpool.Pages.Get()
 			buf.WriteString("overwrite")
-			defer bytebufferpool.Put(buf)
+			defer bufpool.Pages.Put(buf)
 
 			require.Equal(t, tc.want, string(c.Response().Body()))
 		})
 	}
+}
+
+// pageViews renders a page of the given size in small pieces, as template engines do.
+type pageViews int
+
+func (pageViews) Load() error { return nil }
+
+func (size pageViews) Render(w io.Writer, _ string, _ any, _ ...string) error {
+	piece := bytes.Repeat([]byte("x"), 128)
+	for range int(size) / len(piece) {
+		if _, err := w.Write(piece); err != nil {
+			return fmt.Errorf("write page: %w", err)
+		}
+	}
+	return nil
+}
+
+// A page outgrows the buffers for log lines, so it needs the pool that keeps larger ones. Growing a new buffer for
+// every page takes several times its size.
+// conventions:ignore parallel: reads runtime.MemStats, which parallel tests would disturb
+func Test_Ctx_Render_ReusesPageBuffer(t *testing.T) {
+	const size = 200 << 10
+	c := apptest.Ctx(t, New(Config{Views: pageViews(size)}))
+
+	// The fewest of 30: under -race, sync.Pool drops a quarter of what it is handed.
+	fewest := uint64(math.MaxUint64)
+	var before, after runtime.MemStats
+	for range 30 {
+		runtime.ReadMemStats(&before)
+		require.NoError(t, c.Render("page", nil))
+		runtime.ReadMemStats(&after)
+		fewest = min(fewest, after.TotalAlloc-before.TotalAlloc)
+	}
+	require.Len(t, c.Response().Body(), size)
+	require.Less(t, fewest, uint64(size/2))
 }
 
 func Test_Ctx_Matched_AfterNext(t *testing.T) {

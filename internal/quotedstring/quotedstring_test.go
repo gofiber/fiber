@@ -1,6 +1,7 @@
 package quotedstring
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,7 @@ func Test_Escape(t *testing.T) {
 		{"tab", "a\tb", "a%09b"},
 		{"mixed", "test \"A\n\r" + string([]byte{1}) + "\\", `test \"A\n\r%01\\`},
 		{"non-ASCII", "café", "café"},
+		{"longer than the stack buffer", strings.Repeat(`a"`, 200), strings.Repeat(`a\"`, 200)},
 	}
 
 	for _, test := range cases {
@@ -34,18 +36,6 @@ func Test_Escape(t *testing.T) {
 			require.Equal(t, test.out, Escape(test.in))
 		})
 	}
-}
-
-// Test_Escape_DetachesFromPooledBuffer verifies that later pool reuse cannot
-// mutate an earlier result.
-func Test_Escape_DetachesFromPooledBuffer(t *testing.T) {
-	t.Parallel()
-	first := Escape(`A\B`)
-	second := Escape(`C"D`)
-
-	require.Equal(t, `A\\B`, first)
-	require.Equal(t, `C\"D`, second)
-	require.Equal(t, `A\\B`, first)
 }
 
 func Benchmark_Escape(b *testing.B) {
