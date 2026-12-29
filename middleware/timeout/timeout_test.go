@@ -884,6 +884,7 @@ func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 	for name, tc := range map[string]struct {
 		timeout time.Duration // of timeout.New
 		limit   time.Duration // of the fasthttp.TimeoutHandler
+		late    time.Duration // how long the middleware in between holds the handler back
 		after   time.Duration // how long the middleware in between goes on
 		answer  time.Duration // how long one in front of timeout.New holds the answer back
 		wrapped time.Duration // the limit of another fasthttp.TimeoutHandler that the app is behind, if any
@@ -895,11 +896,13 @@ func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 	}{
 		"which gives up last":                          {timeout: 20 * ms, limit: 200 * ms, runsOn: true, status: 503, gaveUp: true},
 		"which gives up last, without a server":        {timeout: 20 * ms, limit: 200 * ms, runsOn: true, status: 503, gaveUp: true, alone: true},
+		"which gives up last, behind a slow answer":    {timeout: 20 * ms, limit: 50 * ms, answer: 500 * ms, status: 503},
 		"which gives up first":                         {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, status: 408, gaveUp: true},
 		"which gives up first, on one that runs on":    {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, runsOn: true, status: 408, gaveUp: true},
 		"which gives up first, without a server":       {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, runsOn: true, status: 408, gaveUp: true, alone: true},
 		"which does not give up":                       {timeout: 20 * ms, limit: time.Hour, status: 503},
 		"which does not give up, behind a slow answer": {timeout: 20 * ms, limit: time.Hour, answer: 500 * ms, status: 503},
+		"which starts late, behind a slow answer":      {timeout: 20 * ms, late: 40 * ms, limit: time.Hour, answer: 500 * ms, status: 503},
 		"which does not give up, in an app behind one": {timeout: 20 * ms, limit: time.Hour, answer: 200 * ms, wrapped: time.Hour, status: 503},
 		"in an app behind one that gives up first":     {timeout: 200 * ms, limit: time.Hour, after: 400 * ms, wrapped: 10 * ms, status: 408, gaveUp: true},
 		"whose handler calls TimeoutError first":       {timeout: 200 * ms, limit: 100 * ms, after: 200 * ms, retains: 10 * ms, status: 408, gaveUp: true},
@@ -920,6 +923,7 @@ func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 			}, outerTimeout(Config{Timeout: tc.timeout}), func(c fiber.Ctx) error {
 				c.Locals("resource", closerFunc(func() { closed.Add(1) }))
 				before := answer.Before(c.RequestCtx())
+				time.Sleep(tc.late)
 				err := c.Next()
 				time.Sleep(tc.after)
 				seen <- outcome{gaveUp: before.After(c.IsAbandoned()).Unfinished(), closed: closed.Load()}

@@ -128,11 +128,10 @@ func timeoutField[T any](name string) func(ctx *fasthttp.RequestCtx) *T {
 //
 //nolint:revive // flag-parameter: left is a state of the request
 func TimeoutHandlerRuns(ctx *fasthttp.RequestCtx, left bool) bool {
-	var limit time.Duration
-	if left {
-		limit = 1024 * time.Millisecond
+	if !left && servedByFasthttp(ctx) {
+		return true
 	}
-	return !timeoutHandlersDone(ctx, limit)
+	return !timeoutHandlersDone(ctx, 1024*time.Millisecond)
 }
 
 // servedByFasthttp reports whether fasthttp's server serves ctx, and so lets go of it once it has timed out.
@@ -187,12 +186,7 @@ func (*TimeoutAnswer) CtxCopyOmits() bool { return true }
 type TimeoutInFront struct {
 	Answer *TimeoutAnswer
 	Run    *answer.Run
-	left   bool // before the handler ran
 }
-
-// Left reports whether that timeout.New gave up on the handler while it ran. A handler that starts later may be in front
-// of it, where a middleware went on after the timeout: the client waits for that one.
-func (f TimeoutInFront) Left() bool { return f.Run.Left() && !f.left }
 
 // TimeoutInFrontOf returns that for a handler that is about to run on ctx. Ask before it does: one that was given up on
 // may write the locals this reads, and a timeout.New of an app it calls leaves its own there.
@@ -201,8 +195,7 @@ func TimeoutInFrontOf(ctx *fasthttp.RequestCtx) TimeoutInFront {
 	if !ok {
 		return TimeoutInFront{}
 	}
-	run := answer.RunOf(ctx)
-	return TimeoutInFront{Answer: inFront, Run: run, left: run.Left()}
+	return TimeoutInFront{Answer: inFront, Run: answer.RunOf(ctx)}
 }
 
 type timeoutWatchKey struct{}

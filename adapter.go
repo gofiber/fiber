@@ -274,8 +274,10 @@ func abandonTimedOut(c Ctx, front wiretarget.TimeoutInFront) error {
 	case inFront != nil && !abandoned && inFront.Mu.TryLock():
 		defer inFront.Mu.Unlock()
 	case inFront != nil && (abandoned || front.Run.Left()):
-		if inFront.Foreign(fctx) || inFront.Sent() && wiretarget.TimeoutHandlerRuns(fctx, front.Left()) {
+		if inFront.Foreign(fctx) {
 			front.Run.GiveUp()
+		} else if inFront.Sent() {
+			front.Run.GiveUpIf(func() bool { return wiretarget.TimeoutHandlerRuns(fctx, front.Run.Left()) })
 		}
 		return nil
 	case abandoned:
