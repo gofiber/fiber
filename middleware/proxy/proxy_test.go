@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -710,6 +711,24 @@ func Test_Proxy_ConnectionCannotRemoveForwardingHeaders(t *testing.T) {
 				"X-Forwarded-Proto=https",
 				"Forwarded=" + forwarded,
 			}, <-seen, "the forwarding fields reach the upstream; X-Gateway-Policy, which the listing may remove, does not")
+		})
+	}
+}
+
+// Test_Proxy_ConnectionCannotRemoveEarlyData checks that Early-Data reaches the upstream although the client lists it in
+// Connection: an intermediary MUST NOT remove it, and it MUST NOT be listed there (RFC 8470 Section 5.1).
+func Test_Proxy_ConnectionCannotRemoveEarlyData(t *testing.T) {
+	t.Parallel()
+	for _, tc := range trailerHandlers() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			addr, seen := proxyTestFieldLinesUpstream(t, "OK", fiber.HeaderEarlyData)
+			app := fiber.New()
+			app.Use(tc.build(addr))
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHost("example.com"),
+				apptest.WithHeader(fiber.HeaderEarlyData, "1"), apptest.WithHeader(fiber.HeaderConnection, "early-data"))
+			apptest.Expect(t, app, req, fiber.StatusOK)
+			require.Equal(t, []string{"Early-Data=1"}, <-seen)
 		})
 	}
 }
@@ -3558,7 +3577,10 @@ func Test_Proxy_MaxForwards(t *testing.T) {
 				startServer(upstream, ln)
 				app := fiber.New()
 				app.Use(tc.build(ln.Addr().String()))
-				for maxForwards, want := range map[string]string{"2": "1", "": "", "x": "x"} {
+				// The last one is past any int: the largest value the proxy supports goes out for it.
+				for maxForwards, want := range map[string]string{
+					"2": "1", "": "", "x": "x", "99999999999999999999": strconv.Itoa(math.MaxInt - 1),
+				} {
 					req := apptest.Req(method, "/", apptest.WithHeaderIf(fiber.HeaderMaxForwards, maxForwards))
 					apptest.ExpectBody(t, app, req, fiber.StatusOK, want)
 				}
@@ -3571,7 +3593,7 @@ func Test_Proxy_MaxForwards(t *testing.T) {
 					require.Equal(t, "0", resp.Header.Get(fiber.HeaderContentLength))
 					require.Equal(t, strings.Join(fiber.DefaultMethods, ", "), resp.Header.Get(fiber.HeaderAllow))
 				}
-				require.Equal(t, int32(3), forwarded.Load(), "the request with Max-Forwards: 0 stays at this hop")
+				require.Equal(t, int32(4), forwarded.Load(), "the request with Max-Forwards: 0 stays at this hop")
 			})
 		}
 	}
@@ -3589,6 +3611,34 @@ func Test_Proxy_MaxForwards(t *testing.T) {
 		require.Equal(t, "GET, OPTIONS, PURGE", resp.Header.Get(fiber.HeaderAllow))
 		require.Equal(t, fiber.HeaderOrigin, resp.Header.Get(fiber.HeaderVary), "the answer is the app's own")
 	})
+}
+
+// Test_Proxy_TraceWithContent checks that no helper forwards a TRACE that carries content, which a client MUST NOT send
+// (RFC 9110 Section 9.3.8), however it is framed and whether or not the server streams it.
+func Test_Proxy_TraceWithContent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range trailerHandlers() {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s stream=%t", tc.name, stream), func(t *testing.T) {
+				t.Parallel()
+				var forwarded atomic.Int32
+				upstream := fiber.New()
+				upstream.Use(func(fiber.Ctx) error {
+					forwarded.Add(1)
+					return nil
+				})
+				app := fiber.New(fiber.Config{StreamRequestBody: stream})
+				app.Use(tc.build(listenUpstream(t, upstream)))
+				apptest.Expect(t, app, apptest.Req(fiber.MethodTrace, "/"), fiber.StatusOK)
+				for _, size := range []int64{2, -1} { // -1 is sent chunked
+					req := httptest.NewRequest(fiber.MethodTrace, "/", strings.NewReader("hi"))
+					req.ContentLength = size
+					apptest.Expect(t, app, req, fiber.StatusBadRequest)
+				}
+				require.Equal(t, int32(1), forwarded.Load())
+			})
+		}
+	}
 }
 
 // Test_Proxy_DoRedirects_MaxForwards checks that a redirect hop, sent as the request or as a copy of it, carries the
