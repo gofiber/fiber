@@ -547,6 +547,12 @@ func Test_CORS_AllowOriginsFuncRejectsNonSerializedOrigins(t *testing.T) {
 		{Name: "QueryPresent", Origin: "http://example.com?query=1", Method: fiber.MethodOptions, SetPreflightMethod: true},
 		{Name: "FragmentPresent", Origin: "http://example.com#section", Method: fiber.MethodGet},
 		{Name: "WildcardHost", Origin: "http://*.example.com", Method: fiber.MethodGet},
+		{Name: "TrailingSlash", Origin: "http://example.com/", Method: fiber.MethodGet},
+		{Name: "EmptyQuery", Origin: "http://example.com?", Method: fiber.MethodGet},
+		{Name: "EmptyFragment", Origin: "http://example.com#", Method: fiber.MethodGet},
+		{Name: "SchemeMissing", Origin: "//example.com", Method: fiber.MethodGet},
+		{Name: "NonASCIIHost", Origin: "http://münchen.example", Method: fiber.MethodGet},
+		{Name: "NonASCIIHostRejectedByIDNA", Origin: "http://\u0301example.com", Method: fiber.MethodGet},
 		{Name: "StandaloneWildcard", Origin: "*", Method: fiber.MethodGet},
 		{Name: "NullOriginUppercase", Origin: "NULL", Method: fiber.MethodGet},
 		{Name: "NullOriginMixedCase", Origin: "Null", Method: fiber.MethodGet},
@@ -1089,6 +1095,44 @@ func Test_CORS_PreflightSplitRequestHeaders(t *testing.T) {
 
 	require.Equal(t, fiber.StatusNoContent, fctx.Response.StatusCode())
 	require.Equal(t, "X-One, X-Two", corsTestHeader(fctx, fiber.HeaderAccessControlAllowHeaders))
+}
+
+// Test_CORS_ListsHoldOnlyTokens checks that a list this middleware sends has no empty element
+// (RFC 9110 Section 5.6.1.1) and no element that is not a token, wherever the list came from.
+func Test_CORS_ListsHoldOnlyTokens(t *testing.T) {
+	t.Parallel()
+	configured := Config{
+		AllowMethods:  []string{fiber.MethodGet, "", fiber.MethodPut},
+		AllowHeaders:  []string{"X-One", ""},
+		ExposeHeaders: []string{"", "X-Two"},
+	}
+	tests := []struct {
+		name      string
+		requested string
+		header    string
+		want      string
+		cfg       Config
+	}{
+		{name: "well-formed echo is untouched", requested: "x-one,x-two", header: fiber.HeaderAccessControlAllowHeaders, want: "x-one,x-two"},
+		{name: "echo with empty elements", requested: "x-one,, x-two,", header: fiber.HeaderAccessControlAllowHeaders, want: "x-one, x-two"},
+		{name: "echo with non-token elements", requested: "x one, (x), \xff, x-two", header: fiber.HeaderAccessControlAllowHeaders, want: "x-two"},
+		{name: "echo without any name", requested: ",", header: fiber.HeaderAccessControlAllowHeaders},
+		{name: "AllowMethods", cfg: configured, header: fiber.HeaderAccessControlAllowMethods, want: "GET, PUT"},
+		{name: "AllowHeaders", cfg: configured, header: fiber.HeaderAccessControlAllowHeaders, want: "X-One"},
+		{name: "ExposeHeaders", cfg: configured, header: fiber.HeaderAccessControlExposeHeaders, want: "X-Two"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(tt.cfg))
+			ctx := corsTestRequest(app.Handler(), fiber.MethodOptions, "http://example.com",
+				fiber.HeaderAccessControlRequestMethod, fiber.MethodPut,
+				fiber.HeaderAccessControlRequestHeaders, tt.requested)
+			require.Equal(t, tt.want, corsTestHeader(ctx, tt.header))
+		})
+	}
 }
 
 // Test_CORS_ConfiguredEmptyAllowHeaders pins the difference between an
