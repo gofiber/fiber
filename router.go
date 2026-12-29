@@ -890,9 +890,9 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 	// Loop over the route stack starting from previous index
 	for ; indexRoute < len(routes); indexRoute++ {
 		// A filter leads past the routes the path cannot match without loading
-		// them. The first one is tested directly unless it has parameters: most
-		// hops of a middleware chain end there, and a mismatch costs little.
-		if filter != nil && (indexRoute != start || len(routes[start].Params) > 0) {
+		// them. Middleware without parameters is tested directly if it is next:
+		// most hops of a chain end there, and a mismatch costs little.
+		if filter != nil && (indexRoute != start || !routes[start].use || len(routes[start].Params) > 0) {
 			if indexRoute = c.nextCandidate(filter, indexRoute, 0); indexRoute >= len(routes) {
 				break
 			}

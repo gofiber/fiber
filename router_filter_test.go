@@ -5,6 +5,7 @@
 package fiber
 
 import (
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -23,9 +24,9 @@ import (
 func Test_RouteTree_LeadsToEveryMatch(t *testing.T) {
 	t.Parallel()
 	plain := []string{"users", "Users", "teams", "v1", "v2", "x.json", "a-segment-of-over-16-bytes", ":a", ":b"}
-	other := []string{":c?", "*", "+", ":d.json", ":e-:f", ":g:h", "pre-:i", "pre-:k?", ":j<int>", ""}
+	other := []string{":c?", "*", "+", ":d.json", ":e-:f", ":g:h", "pre-:i", "pre-:k?", ":j<int>", "", strings.Repeat("z", 60) + ":l"}
 	values := []string{"users", "TEAMS", "v1", "v2", "x.json", "a-segment-of-over-16-bytes", "7", "a-b", "pre-1", "", strings.Repeat("z", 60)}
-	matched, listed := 0, 0
+	matched, listed, guessed := 0, 0, 0
 	for seed := range 400 {
 		dice := rand.New(rand.NewPCG(uint64(seed), 0))
 		pick := func(from []string) string { return from[dice.IntN(len(from))] }
@@ -75,23 +76,36 @@ func Test_RouteTree_LeadsToEveryMatch(t *testing.T) {
 			bucket := c.bucketIn(app.tree)
 			stops := bucket.routes
 			if bucket.filter != nil {
-				stops = nil
-				for i := c.nextCandidate(bucket.filter, 0, 0); i < len(bucket.routes); i = c.nextCandidate(bucket.filter, i+1, 0) {
-					stops = append(stops, bucket.routes[i])
-				}
-				if bucket.filter.listSeg != noSegment {
-					listed++
-				}
+				listed++
 				// Where a scan goes on does not depend on where it has been: Endpoint and the lookahead go ahead of Next.
+				filter := *bucket.filter
+				filter.first.notCounts = [2]uint16{math.MaxUint16, math.MaxUint16} // a scan from the start
 				var from, got [4]int
 				var not [4]uint32
 				for i := range got {
 					from[i], not[i] = dice.IntN(len(bucket.routes)+1), dice.Uint32N(2)*sigMiddleware
-					got[i] = c.nextCandidate(bucket.filter, from[i], not[i])
+					got[i] = c.nextCandidate(&filter, from[i], not[i])
 				}
 				for i := range got {
 					c.scan.filter = nil
-					require.Equal(t, c.nextCandidate(bucket.filter, from[i], not[i]), got[i], "app %d: from %v for %q", seed, from[:i+1], c.pathOriginal)
+					require.Equal(t, c.nextCandidate(&filter, from[i], not[i]), got[i], "app %d: from %v for %q", seed, from[:i+1], c.pathOriginal)
+				}
+				// Nor does it pass a match when it starts at the first endpoint, or for one, and does without a scan.
+				at := int(bucket.filter.first.at)
+				for i, not := range []uint32{0, sigMiddleware} {
+					c.scan.filter = nil
+					first := c.nextCandidate(bucket.filter, at*(1-i), not)
+					if c.scan.filter == nil {
+						guessed++
+					}
+					for _, route := range bucket.routes[at:first] {
+						require.False(t, (i == 0 || !route.use) && route.match(string(c.detectionPath), string(c.path), &c.values, pathSlashes{}),
+							"app %d: passes %s for %q", seed, route.Path, c.pathOriginal)
+					}
+				}
+				stops, c.scan.filter = nil, nil
+				for i := c.nextCandidate(bucket.filter, 0, 0); i < len(bucket.routes); i = c.nextCandidate(bucket.filter, i+1, 0) {
+					stops = append(stops, bucket.routes[i])
 				}
 			}
 			for _, route := range app.stack[c.methodInt] {
@@ -108,6 +122,7 @@ func Test_RouteTree_LeadsToEveryMatch(t *testing.T) {
 	}
 	require.Greater(t, matched, 20000, "the corpus must match")
 	require.Greater(t, listed, 5000, "the corpus must go through lists")
+	require.Greater(t, guessed, 500, "the corpus must do without a scan at times")
 }
 
 // Test_SegmentKey compares the keys of a path's segments with those of the segments it splits into, with slashes ahead of,
@@ -170,12 +185,10 @@ func Test_BucketFilter_Narrows(t *testing.T) {
 		{name: "SomeDeeper", path: "/api/x/#/y", patterns: []string{"/api/:x", "/api/:x/#/:y", "/api/:x/#/:y/:z"}, n: 25, through: 2, listSeg: 2, sigSeg: noSegment},
 		{name: "TwoSegments", path: "/api/x/#/b", patterns: []string{"/api/:x/#/a", "/api/:x/#/b", "/api/:x/#/c"}, n: 25, through: 2, listSeg: 2, sigSeg: 3},
 		{name: "OptionalParameter", path: "/api/#/7", patterns: []string{"/api/#/:x?"}, n: 25, through: 2, listSeg: 1, sigSeg: noSegment},
-		{name: "PartOfASegment", path: "/api/x/#-42", patterns: []string{"/api/:x/#-:id", "/api/:x/#"}, n: 50, through: 2, listSeg: 2, sigSeg: noSegment},
+		{name: "PartOfASegment", path: "/api/x/#-42", patterns: []string{"/api/:x/#-:id/y", "/api/:x/#-:id", "/api/:x/#"}, n: 50, through: 2, listSeg: 2, sigSeg: noSegment},
 		{name: "AheadOfAPart", path: "/api/#/res-42", patterns: []string{"/api/#/res-:id"}, n: 50, through: 2, listSeg: 1, sigSeg: noSegment},
 		{name: "ManyInAList", path: "/api/x/users", patterns: []string{"/api/:x/users", "/api/:x/#"}, n: 50, through: 51, listSeg: 2, sigSeg: noSegment},
 		{name: "BehindTheBitmap", path: "/api/" + strings.Repeat("x", slashBits) + "/#", patterns: []string{"/api/:x/#"}, n: 50, through: 2, listSeg: 2, sigSeg: noSegment},
-		{name: "FewerSlashes", path: "/api/#", patterns: []string{"/api/:#", "/api/:#/:id"}, n: 50, through: 51, listSeg: noSegment, sigSeg: noSegment},
-		{name: "MoreSlashes", path: "/api/#/x", patterns: []string{"/api/:#", "/api/:#/:id"}, n: 50, through: 51, listSeg: noSegment, sigSeg: noSegment},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -207,6 +220,48 @@ func Test_BucketFilter_Narrows(t *testing.T) {
 			}
 			require.Equal(t, tc.through, most)
 		})
+	}
+}
+
+// The first resource behind the middleware, a list and an item, is reached without a scan: as Next goes on, and as the
+// lookahead starts.
+func Test_BucketFilter_FirstResource(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Use(func(c Ctx) error { return c.Next() })
+	for i := range filterMinBucket {
+		app.Get("/api/v1/res"+strconv.Itoa(i), testEmptyHandler)
+		app.Get("/api/v1/res"+strconv.Itoa(i)+"/:id", testEmptyHandler)
+	}
+	app.Post("/api/v1/res0", testEmptyHandler)
+	app.Use("/api/v1/res0", func(c Ctx) error { return c.Next() })
+	app.Post("/api/v1/res0/:id", testEmptyHandler)
+	for i := range filterMinBucket {
+		app.Post("/api/v1/other"+strconv.Itoa(i), testEmptyHandler)
+		app.Put("/api/v1/res0/:id/"+string(rune('a'+i)), testEmptyHandler)
+	}
+	app.startupProcess()
+	for _, tc := range []struct {
+		method, path   string
+		next, endpoint int // the positions a hop from the first endpoint and one for an endpoint lead to
+		scans          bool
+	}{
+		{method: MethodGet, path: "/api/v1/res0", next: 1, endpoint: 1},
+		{method: MethodGet, path: "/api/v1/res0/42", next: 2, endpoint: 2},
+		{method: MethodGet, path: "/api/v1/res1", next: 3, endpoint: 3, scans: true},
+		{method: MethodGet, path: "/api/v1/res1/42", next: 4, endpoint: 4, scans: true},
+		{method: MethodPost, path: "/api/v1/res0", next: 1, endpoint: 1},
+		{method: MethodPost, path: "/api/v1/res0/42", next: 2, endpoint: 3, scans: true},  // a middleware is in between
+		{method: MethodPut, path: "/api/v1/res0/42/b", next: 1, endpoint: 3, scans: true}, // its constant is not all that tells the first one apart
+	} {
+		c := app.AcquireCtx(routerTestRequestCtx(tc.method, tc.path)).(*DefaultCtx) //nolint:errcheck,forcetypeassert // default app returns DefaultCtx
+		filter := c.bucketIn(app.tree).filter
+		require.Equal(t, tc.next, c.nextCandidate(filter, 1, 0), "%s %s", tc.method, tc.path)
+		require.Equal(t, tc.scans, c.scan.filter != nil, "%s %s", tc.method, tc.path)
+		c.scan.filter = nil
+		require.Equal(t, tc.endpoint, c.nextCandidate(filter, 0, sigMiddleware), "%s %s", tc.method, tc.path)
+		require.Equal(t, tc.scans, c.scan.filter != nil, "%s %s", tc.method, tc.path)
+		app.ReleaseCtx(c)
 	}
 }
 
@@ -264,19 +319,23 @@ func Test_BucketFilter_NotSharedAcrossKinds(t *testing.T) {
 	require.Equal(t, "GET, HEAD, POST", resp.Header.Get(HeaderAllow))
 }
 
-// Middleware that runs for every path does not make a bucket worth a filter.
+// Neither middleware that runs for every path makes a bucket worth a filter, nor do routes that no segment tells apart.
 func Test_BucketFilter_CountsWhatItCanRuleOut(t *testing.T) {
 	t.Parallel()
 	app := New()
 	for i := range filterMinBucket {
 		app.Use(func(c Ctx) error { return c.Next() })
 		app.Get("/r"+strconv.Itoa(i), testEmptyHandler)
+		app.Post("/api/:p"+strconv.Itoa(i), testEmptyHandler)
+		app.Post("/api/:p"+strconv.Itoa(i)+"/:id", testEmptyHandler)
 	}
 	app.Get("/api/v1", testEmptyHandler)
 	app.startupProcess()
-	routes, filter := routerTestBucket(app, MethodGet, "/ap")
-	require.Len(t, routes, filterMinBucket+1)
-	require.Nil(t, filter)
+	for method, n := range map[string]int{MethodGet: filterMinBucket + 1, MethodPost: 3 * filterMinBucket} {
+		routes, filter := routerTestBucket(app, method, "/ap")
+		require.Len(t, routes, n)
+		require.Nil(t, filter, method)
+	}
 }
 
 // countingConstraint refuses every value and counts how often it is asked.
