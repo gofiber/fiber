@@ -685,8 +685,8 @@ func Test_Session_ReadUsesRequestContext(t *testing.T) {
 	}
 }
 
-// Store.Get honors a request context that already ended before the handler runs.
-func Test_Session_StoreGet_HonorsExpiredContextBeforeHandler(t *testing.T) {
+// A context that ended before Store.Get is called does not fail the read, before the handler either.
+func Test_Session_StoreGet_ReadsUnderEndedContext(t *testing.T) {
 	t.Parallel()
 	run := func(t *testing.T, newCtx func() (context.Context, context.CancelFunc)) {
 		t.Helper()
@@ -714,9 +714,9 @@ func Test_Session_StoreGet_HonorsExpiredContextBeforeHandler(t *testing.T) {
 
 		req := httptest.NewRequest(fiber.MethodGet, "/", http.NoBody)
 		req.AddCookie(&http.Cookie{Name: "session_id", Value: "existing"})
-		apptest.Expect(t, app, req, fiber.StatusInternalServerError)
-		require.Error(t, captured)
-		require.False(t, handlerRan)
+		apptest.Expect(t, app, req, fiber.StatusOK)
+		require.NoError(t, captured)
+		require.True(t, handlerRan)
 	}
 	t.Run("expired", func(t *testing.T) {
 		t.Parallel()
@@ -780,15 +780,51 @@ func Test_Session_StoreGet_AfterHandlerContextCanceled(t *testing.T) {
 		}
 		return c.SendString(user)
 	})
-	app.Get("/", func(c fiber.Ctx) error {
+	cancelsOnReturn := func(c fiber.Ctx) error {
 		ctx, cancel := context.WithTimeout(c.Context(), time.Second)
 		defer cancel()
 		c.SetContext(ctx)
 		return c.SendStatus(fiber.StatusOK)
-	})
+	}
+	app.Use("/middleware", cancelsOnReturn) // ends the chain without a route handler
+	app.Get("/", cancelsOnReturn)
 
 	req := apptest.Req(fiber.MethodGet, "/", withCookies(map[string]string{"session_id": id}))
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, "alice")
+	req = apptest.Req(fiber.MethodGet, "/middleware", withCookies(map[string]string{"session_id": id}))
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "alice")
+}
+
+// cancelingStorage cancels the request while it reads.
+type cancelingStorage struct {
+	fiber.Storage
+	cancel context.CancelFunc
+}
+
+func (s *cancelingStorage) GetWithContext(ctx context.Context, _ string) ([]byte, error) {
+	s.cancel()
+	return nil, ctx.Err() //nolint:wrapcheck // the test checks for this error
+}
+
+// A context that ends during Store.Get still ends the read.
+func Test_Session_StoreGet_ContextEndsDuringRead(t *testing.T) {
+	t.Parallel()
+	storage := &cancelingStorage{Storage: storagetest.New()}
+	store := NewStore(Config{Storage: storage})
+	app := fiber.New()
+	var got error
+	app.Get("/", func(c fiber.Ctx) error {
+		ctx, cancel := context.WithCancel(c.Context())
+		defer cancel()
+		storage.cancel = cancel
+		c.SetContext(ctx)
+		_, got = store.Get(c)
+		return nil
+	})
+
+	req := apptest.Req(fiber.MethodGet, "/", withCookies(map[string]string{"session_id": "existing"}))
+	apptest.Expect(t, app, req, fiber.StatusOK)
+	require.ErrorIs(t, got, context.Canceled)
 }
 
 // requestContext.Value uses the same Fiber values as a save, so storage that
