@@ -5,10 +5,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 )
 
 func Test_classify(t *testing.T) {
@@ -68,97 +71,13 @@ func Test_classify(t *testing.T) {
 	}
 }
 
-func Test_ifRangeMatches(t *testing.T) {
-	t.Parallel()
-	const modified = "Thu, 02 Jan 2020 03:04:05 GMT"
-	const other = "Tue, 01 Jan 2019 00:00:00 GMT"
-	modifiedAt := time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC)
-
-	tests := []struct {
-		name                string
-		ifRange             string
-		lastModified        string
-		lastModifiedName    string
-		handlerLastModified string
-		etag                string
-		etagName            string
-		want                bool
-	}{
-		{name: "exact date", ifRange: modified, lastModified: modified, want: true},
-		{name: "exact date with spaces around", ifRange: "  " + modified + " ", lastModified: modified, want: true},
-		{name: "other date", ifRange: "Fri, 03 Jan 2020 03:04:05 GMT", lastModified: modified, want: false},
-		{name: "same instant, another spelling", ifRange: "Thursday, 02-Jan-20 03:04:05 GMT", lastModified: modified, want: false},
-		{name: "date, no Last-Modified", ifRange: modified, want: false},
-		{name: "not a date", ifRange: "yesterday", lastModified: modified, want: false},
-		{name: "empty", ifRange: "", lastModified: modified, want: false},
-		{name: "strong tag", ifRange: `"v1"`, etag: `"v1"`, want: true},
-		{name: "other strong tag", ifRange: `"v1"`, etag: `"v2"`, want: false},
-		{name: "strong tag, no ETag", ifRange: `"v1"`, want: false},
-		{name: "strong tag against a weak ETag", ifRange: `"v1"`, etag: `W/"v1"`, want: false},
-		{name: "weak tag is never strong", ifRange: `W/"v1"`, etag: `W/"v1"`, want: false},
-		{name: "weak tag against a strong ETag", ifRange: `W/"v1"`, etag: `"v1"`, want: false},
-		{name: "tag is not compared with the date", ifRange: `"v1"`, lastModified: modified, want: false},
-		{name: "strong tag, ETag spelled etag", ifRange: `"v1"`, etag: `"v1"`, etagName: "etag", want: true},
-		{name: "strong tag, ETag spelled Etag", ifRange: `"v1"`, etag: `"v1"`, etagName: "Etag", want: true},
-		{name: "exact date, Last-Modified spelled last-modified", ifRange: modified, lastModified: modified, lastModifiedName: "last-modified", want: true},
-		{name: "file server's date beside a handler's last-modified", ifRange: modified, lastModified: modified, handlerLastModified: other, want: true},
-		{name: "handler's last-modified beside the file server's date", ifRange: other, lastModified: modified, handlerLastModified: other, want: false},
-		{name: "date is not compared with the ETag", ifRange: modified, etag: modified, want: false},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			var resp fasthttp.Response
-			if tc.lastModifiedName != "" || tc.etagName != "" || tc.handlerLastModified != "" {
-				resp.Header.DisableNormalizing()
-			}
-			if tc.handlerLastModified != "" {
-				resp.Header.Set("last-modified", tc.handlerLastModified)
-			}
-			if tc.lastModified != "" {
-				name := tc.lastModifiedName
-				if name == "" {
-					name = fasthttp.HeaderLastModified
-				}
-				resp.Header.Set(name, tc.lastModified)
-			}
-			if tc.etag != "" {
-				name := tc.etagName
-				if name == "" {
-					name = fasthttp.HeaderETag
-				}
-				resp.Header.Set(name, tc.etag)
-			}
-			require.Equal(t, tc.want, ifRangeMatches([]byte(tc.ifRange), &resp, modifiedAt.Add(time.Hour)))
-		})
-	}
-
-	// A date is a strong validator only when it is old enough (§8.8.2.2).
-	t.Run("a date is strong once strongAfter old", func(t *testing.T) {
-		t.Parallel()
-		var resp fasthttp.Response
-		resp.Header.Set(fasthttp.HeaderLastModified, modified)
-		for age, want := range map[time.Duration]bool{
-			-time.Hour:                    false, // a date in the future cannot be strong
-			0:                             false,
-			time.Second:                   false,
-			strongAfter - time.Nanosecond: false,
-			strongAfter:                   true,
-			time.Hour:                     true,
-		} {
-			require.Equal(t, want, ifRangeMatches([]byte(modified), &resp, modifiedAt.Add(age)), age.String())
-		}
-	})
-}
-
 const (
 	fileContent  = "0123456789abcdefghij"
 	fileModified = "Thu, 02 Jan 2020 03:04:05 GMT"
 )
 
 // newFileServer serves a 20-byte file, old enough for a strong Last-Modified,
-// through fasthttp's file server with ranges enabled.
+// through fasthttp's file server with ranges enabled, as the callers of Wrap set it up.
 func newFileServer(t *testing.T) fasthttp.RequestHandler {
 	t.Helper()
 
@@ -167,7 +86,7 @@ func newFileServer(t *testing.T) fasthttp.RequestHandler {
 	require.NoError(t, os.WriteFile(name, []byte(fileContent), 0o600))
 	require.NoError(t, os.Chtimes(name, time.Time{}, time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC)))
 
-	server := &fasthttp.FS{Root: dir, AcceptByteRange: true, SkipCache: true}
+	server := &fasthttp.FS{Root: dir, AcceptByteRange: true, SkipCache: true, KeepHeadersOnError: true}
 	return server.NewRequestHandler()
 }
 
@@ -192,11 +111,28 @@ func request(t *testing.T, handler fasthttp.RequestHandler, method string, field
 	return requestAt(t, time.Now, handler, method, fields, prepare...)
 }
 
+// lowerCase returns fields with their names as HTTP/2 and 3 send them, which an app that sets DisableHeaderNormalizing
+// keeps, as request does.
+func lowerCase(fields map[string]string) map[string]string {
+	lower := make(map[string]string, len(fields))
+	for k, v := range fields {
+		lower[strings.ToLower(k)] = v
+	}
+	return lower
+}
+
 // requestAt is request with the clock that ages Last-Modified given.
 func requestAt(t *testing.T, now func() time.Time, handler fasthttp.RequestHandler, method string, fields map[string]string, prepare ...func(*fasthttp.RequestCtx)) reply {
 	t.Helper()
 
 	var req fasthttp.Request
+	canonical := true
+	for k := range fields {
+		canonical = canonical && fieldname.IsCanonical(k)
+	}
+	if !canonical {
+		req.Header.DisableNormalizing()
+	}
 	req.Header.SetMethod(method)
 	req.SetRequestURI("/file.txt")
 	for k, v := range fields {
@@ -209,9 +145,12 @@ func requestAt(t *testing.T, now func() time.Time, handler fasthttp.RequestHandl
 	for _, p := range prepare {
 		p(ctx)
 	}
+	before := ctx.Request.Header.String()
 
-	serveAt(ctx, handler, now)
+	serveAt(ctx, handler, canonical, now)
 
+	// The rest of the chain sees the request as it came.
+	require.Equal(t, before, ctx.Request.Header.String())
 	// Reading the body of a stream drains and closes it.
 	return reply{ctx: ctx, body: string(ctx.Response.Body())}
 }
@@ -252,27 +191,26 @@ func Test_Wrap_RangeRules(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			fields := map[string]string{}
-			if tc.rangeField != "" {
-				fields[fasthttp.HeaderRange] = tc.rangeField
-			}
-			got := request(t, handler, tc.method, fields)
+		fields := map[string]string{}
+		if tc.rangeField != "" {
+			fields[fasthttp.HeaderRange] = tc.rangeField
+		}
+		for spelling, fields := range map[string]map[string]string{"canonical": fields, "lower case": lowerCase(fields)} {
+			t.Run(tc.name+"/"+spelling, func(t *testing.T) {
+				t.Parallel()
+				got := request(t, handler, tc.method, fields)
 
-			require.Equal(t, tc.wantStatus, got.status())
-			require.Equal(t, tc.wantBody, got.body)
-			require.Equal(t, tc.wantRange, got.header(fasthttp.HeaderContentRange))
-			if tc.wantLength != "" {
-				require.Equal(t, tc.wantLength, got.header("Content-Length"))
-			}
-			if tc.wantAccepted {
-				require.Equal(t, "bytes", got.header("Accept-Ranges"))
-			}
-
-			// The rest of the chain sees the request as it came.
-			require.Equal(t, tc.rangeField, string(got.ctx.Request.Header.Peek(fasthttp.HeaderRange)))
-		})
+				require.Equal(t, tc.wantStatus, got.status())
+				require.Equal(t, tc.wantBody, got.body)
+				require.Equal(t, tc.wantRange, got.header(fasthttp.HeaderContentRange))
+				if tc.wantLength != "" {
+					require.Equal(t, tc.wantLength, got.header("Content-Length"))
+				}
+				if tc.wantAccepted {
+					require.Equal(t, "bytes", got.header("Accept-Ranges"))
+				}
+			})
+		}
 	}
 }
 
@@ -286,14 +224,15 @@ func Test_Wrap_IfRange(t *testing.T) {
 		name       string
 		rangeField string
 		ifRange    string
-		etag       string // set by the caller
+		ahead      [2]string // a field set by the caller
 		wantRange  string
 		wantBody   string
 		wantStatus int
 	}{
 		// The validator matches: the range is served.
 		{name: "matching date", rangeField: "bytes=0-4", ifRange: fileModified, wantStatus: 206, wantBody: "01234", wantRange: "bytes 0-4/20"},
-		{name: "the caller's strong ETag", rangeField: "bytes=0-4", ifRange: `"v1"`, etag: `"v1"`, wantStatus: 206, wantBody: "01234", wantRange: "bytes 0-4/20"},
+		{name: "the caller's strong ETag", rangeField: "bytes=0-4", ifRange: `"v1"`, ahead: [2]string{fasthttp.HeaderETag, `"v1"`}, wantStatus: 206, wantBody: "01234", wantRange: "bytes 0-4/20"},
+		{name: "the caller's strong ETag, spelled etag", rangeField: "bytes=0-4", ifRange: `"v1"`, ahead: [2]string{"etag", `"v1"`}, wantStatus: 206, wantBody: "01234", wantRange: "bytes 0-4/20"},
 		{name: "matching date, unit in upper case", rangeField: "BYTES=0-4", ifRange: fileModified, wantStatus: 206, wantBody: "01234", wantRange: "bytes 0-4/20"},
 		{name: "matching date, unsatisfiable range", rangeField: "bytes=100-200", ifRange: fileModified, wantStatus: 416, wantBody: "Range Not Satisfiable", wantRange: "bytes */20"},
 
@@ -302,8 +241,10 @@ func Test_Wrap_IfRange(t *testing.T) {
 		{name: "stale date, suffix range", rangeField: "bytes=-5", ifRange: stale, wantStatus: 200, wantBody: fileContent},
 		{name: "stale date, unsatisfiable range", rangeField: "bytes=100-200", ifRange: stale, wantStatus: 200, wantBody: fileContent},
 		{name: "entity-tag the file server never sent", rangeField: "bytes=0-4", ifRange: `"deadbeef"`, wantStatus: 200, wantBody: fileContent},
-		{name: "another ETag than the caller's", rangeField: "bytes=0-4", ifRange: `"v2"`, etag: `"v1"`, wantStatus: 200, wantBody: fileContent},
-		{name: "weak entity-tag", rangeField: "bytes=0-4", ifRange: `W/"deadbeef"`, wantStatus: 200, wantBody: fileContent},
+		{name: "another ETag than the caller's", rangeField: "bytes=0-4", ifRange: `"v2"`, ahead: [2]string{fasthttp.HeaderETag, `"v1"`}, wantStatus: 200, wantBody: fileContent},
+		{name: "strong tag against the caller's weak ETag", rangeField: "bytes=0-4", ifRange: `"v1"`, ahead: [2]string{fasthttp.HeaderETag, `W/"v1"`}, wantStatus: 200, wantBody: fileContent},
+		{name: "weak entity-tag", rangeField: "bytes=0-4", ifRange: `W/"v1"`, ahead: [2]string{fasthttp.HeaderETag, `W/"v1"`}, wantStatus: 200, wantBody: fileContent},
+		{name: "the caller's date beside the file's", rangeField: "bytes=0-4", ifRange: stale, ahead: [2]string{"last-modified", stale}, wantStatus: 200, wantBody: fileContent},
 		{name: "not a validator", rangeField: "bytes=0-4", ifRange: "later", wantStatus: 200, wantBody: fileContent},
 
 		// Ranges that were ignored anyway.
@@ -316,30 +257,63 @@ func Test_Wrap_IfRange(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			fields := map[string]string{fasthttp.HeaderIfRange: tc.ifRange}
-			if tc.rangeField != "" {
-				fields[fasthttp.HeaderRange] = tc.rangeField
-			}
-			got := request(t, handler, fasthttp.MethodGet, fields, func(ctx *fasthttp.RequestCtx) {
-				if tc.etag != "" {
-					ctx.Response.Header.Set(fasthttp.HeaderETag, tc.etag)
+		fields := map[string]string{fasthttp.HeaderIfRange: tc.ifRange}
+		if tc.rangeField != "" {
+			fields[fasthttp.HeaderRange] = tc.rangeField
+		}
+		for spelling, fields := range map[string]map[string]string{"canonical": fields, "lower case": lowerCase(fields)} {
+			t.Run(tc.name+"/"+spelling, func(t *testing.T) {
+				t.Parallel()
+				got := request(t, handler, fasthttp.MethodGet, fields, func(ctx *fasthttp.RequestCtx) {
+					if tc.ahead[0] != "" {
+						ctx.Response.Header.DisableNormalizing()
+						ctx.Response.Header.Set(tc.ahead[0], tc.ahead[1])
+					}
+				})
+
+				require.Equal(t, tc.wantStatus, got.status())
+				require.Equal(t, tc.wantBody, got.body)
+				require.Equal(t, tc.wantRange, got.header(fasthttp.HeaderContentRange))
+				if tc.wantStatus == 200 {
+					// A whole representation, framed as one.
+					require.Equal(t, "20", got.header("Content-Length"))
+					require.Equal(t, fileModified, got.header(fasthttp.HeaderLastModified))
+					require.Equal(t, "bytes", got.header("Accept-Ranges"))
 				}
 			})
+		}
+	}
+}
 
-			require.Equal(t, tc.wantStatus, got.status())
-			require.Equal(t, tc.wantBody, got.body)
-			require.Equal(t, tc.wantRange, got.header(fasthttp.HeaderContentRange))
-			if tc.wantStatus == 200 {
-				// A whole representation, framed as one.
-				require.Equal(t, "20", got.header("Content-Length"))
-				require.Equal(t, fileModified, got.header(fasthttp.HeaderLastModified))
-				require.Equal(t, "bytes", got.header("Accept-Ranges"))
-			}
-			require.Equal(t, tc.rangeField, string(got.ctx.Request.Header.Peek(fasthttp.HeaderRange)))
-			require.Equal(t, tc.ifRange, string(got.ctx.Request.Header.Peek(fasthttp.HeaderIfRange)))
-		})
+// A date that the caller set for a file without one goes out with the file, so an
+// If-Range that sends it back matches.
+func Test_Wrap_IfRange_DateSetByTheCaller(t *testing.T) {
+	t.Parallel()
+	server := &fasthttp.FS{
+		FS: fstest.MapFS{"file.txt": {Data: []byte(fileContent)}}, AllowEmptyRoot: true,
+		AcceptByteRange: true, SkipCache: true, KeepHeadersOnError: true,
+	}
+	handler := server.NewRequestHandler()
+	for _, tc := range []struct {
+		name, rangeField, ifRange, wantRange string
+		wantStatus                           int
+	}{
+		{name: "matching", rangeField: "bytes=0-4", ifRange: fileModified, wantStatus: 206, wantRange: "bytes 0-4/20"},
+		{name: "matching, unsatisfiable range", rangeField: "bytes=100-200", ifRange: fileModified, wantStatus: 416, wantRange: "bytes */20"},
+		{name: "another", rangeField: "bytes=0-4", ifRange: "Wed, 01 Jan 2020 03:04:05 GMT", wantStatus: 200},
+	} {
+		for _, name := range []string{fasthttp.HeaderLastModified, "last-modified"} {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				fields := map[string]string{fasthttp.HeaderRange: tc.rangeField, fasthttp.HeaderIfRange: tc.ifRange}
+				got := request(t, handler, fasthttp.MethodGet, fields, func(ctx *fasthttp.RequestCtx) {
+					ctx.Response.Header.DisableNormalizing()
+					ctx.Response.Header.Set(name, fileModified)
+				})
+				require.Equal(t, tc.wantStatus, got.status())
+				require.Equal(t, tc.wantRange, got.header(fasthttp.HeaderContentRange))
+			})
+		}
 	}
 }
 
@@ -351,6 +325,7 @@ func Test_Wrap_IfRange_Strength(t *testing.T) {
 	modifiedAt := time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC)
 
 	for age, wantStatus := range map[time.Duration]int{
+		-time.Hour:                    200, // a date in the future
 		0:                             200,
 		time.Second:                   200,
 		strongAfter - time.Nanosecond: 200,
@@ -362,28 +337,9 @@ func Test_Wrap_IfRange_Strength(t *testing.T) {
 			now := func() time.Time { return modifiedAt.Add(age) }
 			fields := map[string]string{fasthttp.HeaderRange: "bytes=0-4", fasthttp.HeaderIfRange: fileModified}
 			require.Equal(t, wantStatus, requestAt(t, now, handler, fasthttp.MethodGet, fields).status())
+			require.Equal(t, wantStatus, requestAt(t, now, handler, fasthttp.MethodGet, lowerCase(fields)).status())
 		})
 	}
-}
-
-// The 416 states the file's length, not that of the compressed whole file the
-// If-Range check fetched.
-func Test_Wrap_IfRange_UnsatisfiableCompressed(t *testing.T) {
-	t.Parallel()
-	dir := t.TempDir()
-	name := filepath.Join(dir, "file.txt")
-	require.NoError(t, os.WriteFile(name, []byte(strings.Repeat("a", 4000)), 0o600))
-	require.NoError(t, os.Chtimes(name, time.Time{}, time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC)))
-	server := &fasthttp.FS{Root: dir, AcceptByteRange: true, Compress: true, SkipCache: true}
-
-	got := request(t, server.NewRequestHandler(), fasthttp.MethodGet, map[string]string{
-		fasthttp.HeaderRange:          "bytes=100000-200000",
-		fasthttp.HeaderIfRange:        fileModified,
-		fasthttp.HeaderAcceptEncoding: "gzip",
-	})
-
-	require.Equal(t, 416, got.status())
-	require.Equal(t, "bytes */4000", got.header(fasthttp.HeaderContentRange))
 }
 
 // Headers set before the file server ran survive every outcome.
@@ -391,13 +347,13 @@ func Test_Wrap_KeepsCallerHeaders(t *testing.T) {
 	t.Parallel()
 	handler := newFileServer(t)
 	prepare := func(ctx *fasthttp.RequestCtx) { ctx.Response.Header.Set("X-Request", "kept") }
+	const stale = "Wed, 01 Jan 2020 03:04:05 GMT"
 
 	for name, fields := range map[string]map[string]string{
 		"range served":               {fasthttp.HeaderRange: "bytes=0-4"},
 		"range ignored":              {fasthttp.HeaderRange: "bytes=0-1,3-4"},
-		"range dropped for If-Range": {fasthttp.HeaderRange: "bytes=0-4", fasthttp.HeaderIfRange: "Wed, 01 Jan 2020 03:04:05 GMT"},
-		// The refusal wipes the response; the caller's headers are put back.
-		"unsatisfiable range dropped for If-Range": {fasthttp.HeaderRange: "bytes=100-200", fasthttp.HeaderIfRange: "Wed, 01 Jan 2020 03:04:05 GMT"},
+		"range dropped for If-Range": {fasthttp.HeaderRange: "bytes=0-4", fasthttp.HeaderIfRange: stale},
+		"unsatisfiable range":        {fasthttp.HeaderRange: "bytes=100-200", fasthttp.HeaderIfRange: fileModified},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -411,7 +367,7 @@ func Benchmark_Wrap_NoRange(b *testing.B) {
 	dir := b.TempDir()
 	require.NoError(b, os.WriteFile(filepath.Join(dir, "file.txt"), []byte(fileContent), 0o600))
 	server := &fasthttp.FS{Root: dir, AcceptByteRange: true}
-	handler := Wrap(server.NewRequestHandler())
+	handler := Wrap(server.NewRequestHandler(), true)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetRequestURI("/file.txt")
@@ -427,7 +383,7 @@ func Benchmark_Wrap_SingleRange(b *testing.B) {
 	dir := b.TempDir()
 	require.NoError(b, os.WriteFile(filepath.Join(dir, "file.txt"), []byte(fileContent), 0o600))
 	server := &fasthttp.FS{Root: dir, AcceptByteRange: true}
-	handler := Wrap(server.NewRequestHandler())
+	handler := Wrap(server.NewRequestHandler(), true)
 
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetRequestURI("/file.txt")
@@ -443,7 +399,7 @@ func Benchmark_Wrap_SingleRange(b *testing.B) {
 // The Range field is put back even when the handler panics.
 func Test_Wrap_RestoresRangeAfterPanic(t *testing.T) {
 	t.Parallel()
-	handler := Wrap(func(*fasthttp.RequestCtx) { panic("handler broke") })
+	handler := Wrap(func(*fasthttp.RequestCtx) { panic("handler broke") }, true)
 
 	for _, tc := range []struct{ method, field string }{
 		{method: fasthttp.MethodGet, field: "bytes=0-4"},

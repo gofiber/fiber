@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,14 +19,26 @@ type Server[C any] interface {
 	Shutdown() error
 }
 
-// Serve serves app on an in-memory listener until tb ends, when the app is shut down and the
-// error Listener returned is checked, and returns the listener, ready to dial: a server that
-// stops before it serves, as one whose BeforeServeFunc fails does, fails the test with its error
-// instead of leaving a dial waiting for an accept that never comes.
+// servedListener tells when it was closed, as the shutdown of the app it serves does.
+type servedListener struct {
+	*fasthttputil.InmemoryListener
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (ln *servedListener) Close() error {
+	ln.once.Do(func() { close(ln.closed) })
+	return ln.InmemoryListener.Close() //nolint:wrapcheck // the listener's own
+}
+
+// Serve serves app on an in-memory listener until tb ends, when the app is shut down, unless the
+// test did so itself, and the error Listener returned is checked. It returns the listener, ready
+// to dial: a server that stops before it serves, as one whose BeforeServeFunc fails does, fails the
+// test with its error instead of leaving a dial waiting for an accept that never comes.
 func Serve[C any](tb testing.TB, app Server[C], config ...C) *fasthttputil.InmemoryListener {
 	tb.Helper()
 
-	ln := fasthttputil.NewInmemoryListener()
+	ln := &servedListener{InmemoryListener: fasthttputil.NewInmemoryListener(), closed: make(chan struct{})}
 	var listenErr error
 	stopped := make(chan struct{})
 	go func() {
@@ -36,11 +49,11 @@ func Serve[C any](tb testing.TB, app Server[C], config ...C) *fasthttputil.Inmem
 	}()
 	tb.Cleanup(func() {
 		select {
-		case <-stopped: // nothing left to shut down
+		case <-ln.closed: // shut down already: another shutdown would run the app's hooks once more
 		default:
 			require.NoError(tb, app.Shutdown())
-			<-stopped
 		}
+		<-stopped
 		if listenErr != nil && !errors.Is(listenErr, net.ErrClosed) {
 			require.NoError(tb, listenErr)
 		}
@@ -60,7 +73,7 @@ func Serve[C any](tb testing.TB, app Server[C], config ...C) *fasthttputil.Inmem
 		require.FailNow(tb, "the server stopped before it served")
 	default:
 	}
-	return ln
+	return ln.InmemoryListener
 }
 
 // Dial opens a connection to ln with a five-second deadline, closed when tb ends, for a test

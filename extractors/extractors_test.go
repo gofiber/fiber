@@ -1527,7 +1527,7 @@ func Test_Chain_Concurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// token68Samples are the shapes the table and the scan it replaced could most
+// token68Samples are the shapes isValidToken68 and the reference could most
 // easily disagree about. The fuzz target seeds its corpus with them.
 var token68Samples = []string{
 	"", "=", "==", "===", "=a", "a", "a=", "a==", "a===", "a=b", "a==b",
@@ -1535,8 +1535,8 @@ var token68Samples = []string{
 	benchToken, "-._~+/", "a b", "a\tb", "a\nb", "token@invalid",
 }
 
-// isValidToken68Reference is the range-compare scan the table replaced, kept
-// as the definition it is checked against.
+// isValidToken68Reference takes a byte at a time and compares ranges. It is the
+// definition isValidToken68 is checked against.
 func isValidToken68Reference(token string) bool {
 	if token == "" {
 		return false
@@ -1564,25 +1564,28 @@ func isValidToken68Reference(token string) bool {
 	return true
 }
 
-// Test_isValidToken68_MatchesReference checks the table against the scan it
-// replaced, on every byte in every position that could distinguish them.
+// Test_isValidToken68_MatchesReference checks isValidToken68 against the reference,
+// on every byte in every position that could distinguish them.
 func Test_isValidToken68_MatchesReference(t *testing.T) {
 	t.Parallel()
 	t.Run("every byte in every position", func(t *testing.T) {
 		t.Parallel()
+		// Longer than a vector: the scan takes inputs from 8, 16 and 32 bytes on differently.
+		const valid = "aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStT"
 		for c := range 256 {
 			// From the byte, not rune(c): the high half must be one invalid
 			// byte, not two UTF-8 ones.
 			b := string([]byte{byte(c)})
-			for _, in := range []string{
-				b,             // alone
-				b + "aA",      // at the start
-				"a" + b + "A", // in the middle
-				"aA" + b,      // at the end
-				"aA" + b + "==",
-				"aA==" + b,
-			} {
-				require.Equal(t, isValidToken68Reference(in), isValidToken68(in), "input %q", in)
+			for n := range len(valid) + 1 {
+				for _, in := range []string{
+					b + valid[:n],             // at the start, or alone
+					valid[:n] + b + valid[n:], // in the middle
+					valid[:n] + b,             // at the end
+					valid[:n] + b + "==",
+					valid[:n] + "==" + b,
+				} {
+					require.Equal(t, isValidToken68Reference(in), isValidToken68(in), "input %q", in)
+				}
 			}
 		}
 	})

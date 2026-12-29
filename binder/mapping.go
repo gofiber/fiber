@@ -1,6 +1,7 @@
 package binder
 
 import (
+	"cmp"
 	"encoding"
 	"fmt"
 	"iter"
@@ -634,16 +635,13 @@ func fieldName(f *reflect.StructField, aliasTag string) string {
 	if f == nil {
 		return ""
 	}
+	return utilsstrings.ToLower(fieldAlias(f, aliasTag))
+}
 
-	name := f.Tag.Get(aliasTag)
-	if first, _, found := utils.CutByte(name, ','); found {
-		name = first
-	}
-	if name == "" {
-		name = f.Name
-	}
-
-	return utilsstrings.ToLower(name)
+// fieldAlias is fieldName as it is written.
+func fieldAlias(f *reflect.StructField, aliasTag string) string {
+	name, _, _ := utils.CutByte(f.Tag.Get(aliasTag), ',')
+	return cmp.Or(name, f.Name)
 }
 
 // fieldInfo describes how the keys of one struct type resolve to fields, so a

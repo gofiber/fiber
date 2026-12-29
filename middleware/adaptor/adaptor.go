@@ -21,13 +21,13 @@ import (
 	"unsafe"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
-	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
@@ -164,9 +164,9 @@ type pooledCtx struct {
 	conn     noopConn
 	tlsConn  tlsNoopConn
 	lr       io.LimitedReader
+	fctx     fasthttp.RequestCtx
 	received []byte
 	uri      fasthttp.URI
-	fctx     fasthttp.RequestCtx
 	probe    [1]byte // takes the read that reports the end of a body, see readDeclared
 }
 
@@ -184,6 +184,9 @@ var ctxPool = sync.Pool{
 // The request first, as fasthttp's server resets them: that closes the values the request left on it, and what a
 // value still writes to the response as it is closed must not be in the response of another request.
 func (p *pooledCtx) reset() {
+	// Set by the Fiber context. Cleared as fasthttp's server clears them, so that the body buffers go back to their pools.
+	p.fctx.Request.KeepBodyBuffer = false
+	p.fctx.Response.KeepBodyBuffer = false
 	p.fctx.Request.Reset()
 	p.fctx.Response.Reset()
 	// After the values, which may still read the addresses and the TLS state as they are closed.
@@ -779,8 +782,8 @@ func snapshotHeaders(h http.Header) []headerPair {
 func clearCopiedHeaders(req *fasthttp.Request) {
 	fhdr := &req.Header
 	// Not sized from fhdr.Len(): that counts by walking every header, so
-	// pre-sizing would traverse them twice — and the walk also collects the
-	// cookie store and re-serializes it, on a per-request path.
+	// pre-sizing would traverse them twice — and the walk also joins the
+	// cookies into one line, on a per-request path.
 	var (
 		removed []string
 		over    bool
@@ -1022,7 +1025,9 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 			err = c.Next()
 		}
 
-		if closeConnection {
+		// A handler timeout.New gave up on may still write the response, and the timeout response closes the
+		// connection by itself.
+		if closeConnection && !answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 			// The close instruction has to go on the response to have any effect:
 			// fasthttp stores the request flag before calling the handler and never
 			// reads it again, whereas the response flag is what the server consults
@@ -1174,6 +1179,44 @@ func routedRequestURI(r *http.Request) string {
 	return r.RequestURI
 }
 
+// hasAmbiguousDots reports whether net/http may resolve the dot segments of the path of target to another path than Fiber
+// does, which decodes them and keeps empty segments. http.ServeMux takes one spelled with an escape for a name, and any
+// for a CONNECT request, whose path it does not clean. URL.Path holds an escaped slash as a slash and path.Clean drops
+// empty segments first, so a ".." behind either removes another segment there.
+func hasAmbiguousDots(target string, connect bool) bool { //nolint:revive // connect is what the request is, no mode
+	path, _, _ := strings.Cut(target, "?")
+	if strings.IndexByte(path, '%') < 0 && !strings.Contains(path, "/.") {
+		return false
+	}
+	name, dots := 0, 0 // the bytes of the segment, decoded, and how many of them are dots
+	spelled := connect // the segment holds an escaped dot, or begins or ends at an escaped slash
+	uneven := false    // an empty segment or an escaped slash came before
+	for i := 1; i <= len(path); i++ {
+		c, escaped := byte('/'), false // the end of path ends the last segment as a slash does
+		if i < len(path) {
+			c = path[i]
+		}
+		if c == '%' && i+2 < len(path) && isHex(path[i+1]) && isHex(path[i+2]) {
+			c, escaped = fromHex(path[i+1])<<4|fromHex(path[i+2]), true
+			i += 2
+		}
+		spelled = spelled || escaped && (c == '.' || c == '/')
+		if c != '/' {
+			name++
+			if c == '.' {
+				dots++
+			}
+			continue
+		}
+		if name == dots && (dots == 1 && spelled || dots == 2 && (spelled || uneven)) {
+			return true
+		}
+		uneven = uneven || escaped || name == 0
+		name, dots, spelled = 0, 0, escaped || connect
+	}
+	return false
+}
+
 // hasOpaqueTarget reports whether net/http read r's request line as an opaque URL, such as "http:admin/users",
 // which leaves URL.Path empty and is no request target (RFC 9112 Section 3.2). CONNECT may carry its authority there.
 func hasOpaqueTarget(r *http.Request) bool {
@@ -1266,7 +1309,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		fctx := &pctx.fctx
 		// The connection is net/http's, so a hijack here sends no response, whatever flag the handler sets: middleware
 		// must not store or count one.
-		unsent.MarkHijack(fctx)
+		answer.MarkHijack(fctx)
 		defer func() {
 			switch {
 			case fctx.LastTimeoutErrorResponse() != nil || fctx.Hijacked():
@@ -1276,7 +1319,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 				// A net/http handler flushed and outlived its response, as it does once the client has left. The reset
 				// waits for it, which Fiber's server does on the goroutine of the connection; net/http's server ends
 				// the exchange when this returns, so the reset is left to a goroutine. The ctx is not reused after it:
-				// what the handler left running may still read the body of its request, which is a view of this ctx.
+				// what the handler left running may still read a local of its request that is a view of this ctx.
 				go pctx.resetAfterHandler()
 			default:
 				pctx.reset()
@@ -1285,8 +1328,11 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		}()
 
 		// Refused as fasthttp's server refuses them: a target without a path, and a host its URI parser rejects,
-		// which the next SetRequestURI (the proxy middleware, c.SendFile) would read as the path "/".
-		if hasOpaqueTarget(r) || (r.Host != "" && pctx.uri.Parse(utils.UnsafeBytes(r.Host), rootTarget) != nil) {
+		// which the next SetRequestURI (the proxy middleware, c.SendFile) would read as the path "/". So is a path whose
+		// dot segments a handler in front may have read as another path.
+		target := routedRequestURI(r)
+		if hasOpaqueTarget(r) || hasAmbiguousDots(target, r.Method == http.MethodConnect) ||
+			(r.Host != "" && pctx.uri.Parse(utils.UnsafeBytes(r.Host), rootTarget) != nil) {
 			http.Error(w, utils.StatusMessage(fiber.StatusBadRequest), fiber.StatusBadRequest)
 			return
 		}
@@ -1367,7 +1413,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			bodyLength = n
 		}
 		// net/http reads no fragment in a request line, where fasthttp would end the path or the query.
-		req.SetRequestURI(strings.ReplaceAll(routedRequestURI(r), "#", "%23"))
+		req.SetRequestURI(strings.ReplaceAll(target, "#", "%23"))
 		req.SetHost(r.Host)
 		req.Header.SetHost(r.Host)
 		// Propagate the real protocol version so protocol-dependent behavior
