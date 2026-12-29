@@ -2720,12 +2720,15 @@ func Test_CacheNotModifiedEndsAnEntryItChanges(t *testing.T) {
 	const lifetime, expires = "max-age=60", "Fri, 31 Dec 2100 00:00:00 GMT"
 	for _, tc := range []struct {
 		name, etag, cacheControl, expires, reload, want string
+		undated                                         bool // the stored response has no Expires
 	}{
 		{name: "restricted", etag: `"a"`, cacheControl: "no-cache", reload: "max-age=0", want: cacheMiss},
 		{name: "restricted, under no-cache", etag: `"a"`, cacheControl: "no-cache", reload: "no-cache", want: cacheMiss},
 		{name: "weak tag", etag: `W/"a"`, cacheControl: "max-age=1", reload: "max-age=0", want: cacheMiss},
 		{name: "another Expires", etag: `"a"`, cacheControl: lifetime, expires: "0", reload: "max-age=0", want: cacheMiss},
 		{name: "empty Expires", etag: `"a"`, cacheControl: lifetime, expires: " ", reload: "max-age=0", want: cacheMiss},
+		{name: "empty Expires where none is stored", etag: `"a"`, cacheControl: lifetime, expires: " ", undated: true, reload: "max-age=0", want: cacheMiss},
+		{name: "empty Cache-Control", etag: `"a"`, cacheControl: " ", reload: "max-age=0", want: cacheMiss},
 		{name: "same fields", etag: `"a"`, cacheControl: lifetime, expires: expires, reload: "max-age=0", want: cacheHit},
 		{name: "no fields", etag: `"a"`, reload: "max-age=0", want: cacheHit},
 		{name: "another tag", etag: `"b"`, cacheControl: "no-cache", reload: "max-age=0", want: cacheHit},
@@ -2743,12 +2746,14 @@ func Test_CacheNotModifiedEndsAnEntryItChanges(t *testing.T) {
 					if c.Get(fiber.HeaderIfNoneMatch) == "" {
 						c.Set(fiber.HeaderETag, `"a"`)
 						c.Set(fiber.HeaderCacheControl, lifetime)
-						c.Set(fiber.HeaderExpires, expires)
+						if !tc.undated {
+							c.Set(fiber.HeaderExpires, expires)
+						}
 						return c.SendString("ok")
 					}
 					c.Set(fiber.HeaderETag, tc.etag)
 					if tc.cacheControl != "" {
-						c.Set(fiber.HeaderCacheControl, tc.cacheControl)
+						c.Set(fiber.HeaderCacheControl, strings.TrimSpace(tc.cacheControl))
 					}
 					if tc.expires != "" {
 						c.Set(fiber.HeaderExpires, strings.TrimSpace(tc.expires))
