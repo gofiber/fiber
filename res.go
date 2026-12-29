@@ -1222,62 +1222,114 @@ func (r *DefaultRes) Links(link ...string) {
 
 // Location sets the response Location HTTP header to the specified path parameter.
 //
-// The field value is a URI reference (RFC 9110 Section 10.2.2), which holds
-// neither a control, a space, a non-ASCII byte nor any of "<> (RFC 3986
-// Section 2). Those are percent-encoded, as a browser encodes them wherever
-// they stand in a URL; the escapes path already has are kept, so an encoded URL
-// is sent as it was given.
+// The field value is a URI reference (RFC 9110 Section 10.2.2), so every byte
+// that cannot stand in one (RFC 3986 Section 2) is percent-encoded: controls,
+// spaces, non-ASCII bytes, "<>\^`{|}, a "%" that starts no escape and a bracket
+// outside an IP literal. The escapes path already has are kept, so an encoded
+// URL is sent as it was given.
 func (r *DefaultRes) Location(path string) {
 	r.setCanonical(HeaderLocation, escapeLocation(path))
 }
 
-// escapeLocation percent-encodes the bytes of location that no part of a URI
-// reference holds and that a browser encodes in every part of a URL: the C0
-// controls, the space, '"', '<', '>', DEL and the bytes outside ASCII. It
-// returns location itself when it has none.
-//
-// The other bytes RFC 3986 leaves out, a "%" that starts no escape and
-// \^`{|}, stay as they are. A browser reads them differently from one part of a
-// URL to the next, a backslash in the path of an http URL as a slash, so encoding
-// them would send it somewhere else than the same Location did before.
+// escapeLocation percent-encodes the bytes of location that cannot stand in a
+// URI reference (RFC 3986 Section 2): the C0 controls, the space, DEL, the bytes
+// outside ASCII, "<>\^`{|}, a "%" that starts no escape, and "[" and "]" but for
+// the pair around an IP literal (Section 3.2.2). It returns location itself when
+// it has none.
 func escapeLocation(location string) string {
-	i := locationEscapeIndex(location, 0)
+	i := locationSuspectIndex(location, 0)
 	if i < 0 {
 		return location
 	}
 
 	const upperHex = "0123456789ABCDEF"
-	// Room for a few escapes; a location that needs more grows once.
-	escaped := make([]byte, 0, len(location)+16)
+	var escaped []byte
 	start := 0
+	open, closing := -1, -1
+	bracketsRead := false
 	for i >= 0 {
 		c := location[i]
-		escaped = append(escaped, location[start:i]...)
-		escaped = append(escaped, '%', upperHex[c>>4], upperHex[c&0x0F])
-		start = i + 1
-		i = locationEscapeIndex(location, start)
+		next := i + 1
+		keep := false
+		switch c {
+		case '%':
+			if i+2 < len(location) && unhex(location[i+1]) >= 0 && unhex(location[i+2]) >= 0 {
+				keep, next = true, i+3
+			}
+		case '[', ']':
+			if !bracketsRead {
+				open, closing = ipLiteralBrackets(location)
+				bracketsRead = true
+			}
+			keep = i == open || i == closing
+		default:
+			// Every other byte the scan stops at stands nowhere in a URI.
+		}
+		if !keep {
+			if escaped == nil {
+				// Room for a few escapes; a location that needs more grows once.
+				escaped = make([]byte, 0, len(location)+16)
+			}
+			escaped = append(escaped, location[start:i]...)
+			escaped = append(escaped, '%', upperHex[c>>4], upperHex[c&0x0F])
+			start = next
+		}
+		i = locationSuspectIndex(location, next)
+	}
+	if escaped == nil {
+		return location
 	}
 	escaped = append(escaped, location[start:]...)
 	return utils.UnsafeString(escaped)
 }
 
-// locationEscapeIndex returns the index of the first byte of s, from i on, that
-// escapeLocation encodes, or -1. It scans eight bytes at a time: every redirect
-// and every link target passes through here, and nearly all of them hold none.
-func locationEscapeIndex(s string, i int) int {
+// ipLiteralBrackets returns the indexes of the brackets around the IP literal
+// that is the host of location, as in "http://[::1]:8080/x" and "//[::1]/x", or
+// -1, -1 when its host is none.
+func ipLiteralBrackets(location string) (open, closing int) { //nolint:nonamedreturns // the pair is two indexes; names say which is which
+	start := 0
+	if i := strings.IndexAny(location, ":/?#"); i > 0 && location[i] == ':' {
+		start = i + 1 // behind the scheme
+	}
+	if !strings.HasPrefix(location[start:], "//") {
+		return -1, -1
+	}
+	start += 2
+	end := len(location)
+	if i := strings.IndexAny(location[start:], "/?#"); i >= 0 {
+		end = start + i
+	}
+	// Behind the userinfo, if any.
+	open = start + strings.LastIndexByte(location[start:end], '@') + 1
+	closing = open + strings.IndexByte(location[open:end], ']')
+	if closing < open || location[open] != '[' || (closing+1 < end && location[closing+1] != ':') {
+		return -1, -1
+	}
+	return open, closing
+}
+
+// locationSuspectIndex returns the index of the first byte of s, from i on, that
+// escapeLocation has to look at, or -1: one no URI holds, a "%" or a bracket. It
+// scans eight bytes at a time: every redirect and every link target passes
+// through here, and nearly all of them hold none.
+func locationSuspectIndex(s string, i int) int {
 	n := len(s)
 	for ; i+swar.WordLen <= n; i += swar.WordLen {
 		w := swar.Load8(s, i)
 		// The lanes outside 0x21 to 0x7E, which are the controls, the space, DEL and the bytes
-		// outside ASCII, and the three bytes inside it.
+		// outside ASCII, and the ones inside it: "%<>` alone, [\]^ and {|} as ranges.
 		m := swar.MatchRangeMask(w, 0x21, 0x7e) ^ swar.HighBits
-		m |= swar.MatchByteMask(w, '"') | swar.MatchByteMask(w, '<') | swar.MatchByteMask(w, '>')
+		m |= swar.MatchByteMask(w, '"') | swar.MatchByteMask(w, '%') | swar.MatchByteMask(w, '<') |
+			swar.MatchByteMask(w, '>') | swar.MatchByteMask(w, '`') |
+			swar.MatchRangeMask(w, '[', '^') | swar.MatchRangeMask(w, '{', '}')
 		if m != 0 {
 			return i + swar.FirstLane(m)
 		}
 	}
 	for ; i < n; i++ {
-		if c := s[i]; c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>' {
+		switch c := s[i]; {
+		case c <= ' ', c >= '{' && c != '~', c >= '[' && c <= '^',
+			c == '"', c == '%', c == '<', c == '>', c == '`':
 			return i
 		}
 	}
