@@ -1012,6 +1012,20 @@ func Test_Timeout_AnsweredFurtherIn_NotHeldUp(t *testing.T) {
 	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
 }
 
+// A middleware in front can go on after the timeout. The client waits for the fasthttp handler it gets to, so that one must
+// not wait for fasthttp to let go of the request.
+func Test_Timeout_HandlerAfterTheAnswer_NotHeldUp(t *testing.T) {
+	t.Parallel()
+	answered := make(chan struct{})
+	defer close(answered)
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error { _ = c.Next(); return c.Next() }) //nolint:errcheck // that of the timeout
+	app.Get("/", New(func(fiber.Ctx) error { <-answered; return nil }, Config{Timeout: time.Millisecond}),
+		fasthttp.RequestHandler(func(*fasthttp.RequestCtx) {}))
+	resp := apptest.Do(t, app, "/", fiber.TestConfig{Timeout: 700 * time.Millisecond, FailOnTimeout: true})
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+}
+
 // Random stacks of timeout.New (T), a fasthttp.TimeoutHandler that runs an app (H) and a handler that calls one (A), whose
 // handlers take their time. Whoever gives up on whom and when, a request is closed once, after its last handler, and no
 // other request gets one of its contexts before that.
