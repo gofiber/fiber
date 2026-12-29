@@ -459,6 +459,7 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
+	c.isMatched = false
 	if c.route != nil && len(c.route.Params) > 0 {
 		return c.nextKeepingParams()
 	}

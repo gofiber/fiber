@@ -9317,6 +9317,80 @@ func Test_Ctx_Matched_RouteError(t *testing.T) {
 	apptest.Expect(t, app, "/", StatusNotFound)
 }
 
+func Test_Ctx_RestartRouting_ResetsMatched(t *testing.T) {
+	t.Parallel()
+	type customCtx struct{ DefaultCtx }
+	for _, tc := range []struct {
+		name        string
+		targetPath  string
+		targetMeth  string
+		wantAllow   string
+		wantStatus  int
+		useCustom   bool
+		wantMatched bool
+	}{
+		{name: "path_rewrite_to_405", targetPath: "/only-post", wantStatus: StatusMethodNotAllowed, wantAllow: MethodPost, wantMatched: false},
+		{name: "path_rewrite_to_405_custom_ctx", targetPath: "/only-post", wantStatus: StatusMethodNotAllowed, wantAllow: MethodPost, useCustom: true, wantMatched: false},
+		{name: "method_rewrite_to_405", targetPath: "/items", targetMeth: MethodDelete, wantStatus: StatusMethodNotAllowed, wantAllow: MethodPost, wantMatched: false},
+		{name: "path_rewrite_to_404", targetPath: "/missing", wantStatus: StatusNotFound, wantMatched: false},
+		{name: "path_rewrite_to_404_custom_ctx", targetPath: "/missing", wantStatus: StatusNotFound, useCustom: true, wantMatched: false},
+		{name: "path_rewrite_to_matched_route", targetPath: "/ok", wantStatus: StatusOK, wantMatched: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			setMatchedHeader := func(c Ctx) {
+				if c.Matched() {
+					c.Set("X-Matched", "true")
+				} else {
+					c.Set("X-Matched", "false")
+				}
+			}
+			cfg := Config{
+				ErrorHandler: func(c Ctx, err error) error {
+					setMatchedHeader(c)
+					return DefaultErrorHandler(c, err)
+				},
+			}
+			var app *App
+			if tc.useCustom {
+				app = NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} }, cfg)
+			} else {
+				app = New(cfg)
+			}
+			app.Use(func(c Ctx) error {
+				err := c.Next()
+				if err == nil {
+					setMatchedHeader(c)
+				}
+				return err
+			})
+			app.Get("/old", func(c Ctx) error {
+				if tc.targetPath != "" {
+					c.Path(tc.targetPath)
+				}
+				if tc.targetMeth != "" {
+					c.Method(tc.targetMeth)
+				}
+				return c.RestartRouting()
+			})
+			app.Post("/only-post", func(c Ctx) error { return c.SendString("post") })
+			app.Post("/items", func(c Ctx) error { return c.SendString("items") })
+			app.Get("/ok", func(c Ctx) error { return c.SendString("ok") })
+
+			resp := apptest.Do(t, app, "/old")
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			if tc.wantMatched {
+				require.Equal(t, "true", resp.Header.Get("X-Matched"))
+			} else {
+				require.Equal(t, "false", resp.Header.Get("X-Matched"))
+			}
+			if tc.wantAllow != "" {
+				require.Equal(t, tc.wantAllow, resp.Header.Get(HeaderAllow))
+			}
+		})
+	}
+}
+
 func Test_Ctx_IsMiddleware(t *testing.T) {
 	t.Parallel()
 	app := New()
