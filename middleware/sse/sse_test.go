@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -139,6 +140,7 @@ func Test_SSE_EventFrames(t *testing.T) {
 		// Only an id must not hold NUL: a client keeps it in an event name or the data.
 		{name: "keeps NUL in name and data", event: Event{Name: "a\x00b", Data: "c\x00d"}, want: "event: a\x00b\ndata: c\x00d\n\n"},
 		{name: "writes UTF-8 id", event: Event{ID: "évé-1", Data: "x"}, want: "id: évé-1\ndata: x\n\n"},
+		{name: "trims tabs around id only", event: Event{ID: "\t 4\t2 \t", Data: "x"}, want: "id: 4\t2\ndata: x\n\n"},
 		{name: "writes raw JSON data", event: Event{Data: json.RawMessage(`{"hello":"world"}`)}, want: "data: {\"hello\":\"world\"}\n\n"},
 		{name: "writes byte slice data", event: Event{Data: []byte("hello\nworld")}, want: "data: hello\ndata: world\n\n"},
 		{name: "writes typed nil byte slice", event: Event{Data: []byte(nil)}, want: "data: \n\n"},
@@ -250,9 +252,12 @@ func Test_SSE_EventRejectsFieldInjection(t *testing.T) {
 		{name: "invalid id", event: Event{ID: "42\nretry: 1", Data: "ignored"}, want: errInvalidField},
 		{name: "invalid name", event: Event{ID: "42", Name: "update\rretry: 1", Data: "ignored"}, want: errInvalidField},
 		// A client ignores an id that holds NUL, and decodes one that is not UTF-8 into
-		// another, so neither comes back in Last-Event-ID as it was written.
+		// another, so neither comes back in Last-Event-ID as it was written. The server answers
+		// one that holds another ASCII control character with 400, and EventSource then gives up.
 		{name: "id with NUL", event: Event{ID: "4\x002", Data: "ignored"}, want: errInvalidID},
 		{name: "id not UTF-8", event: Event{ID: "42\xff", Data: "ignored"}, want: errInvalidID},
+		{name: "id with control character", event: Event{ID: "4\x012", Data: "ignored"}, want: errInvalidID},
+		{name: "id with DEL", event: Event{ID: "4\x7f2", Data: "ignored"}, want: errInvalidID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -372,6 +377,36 @@ func Test_SSE_NewWritesHeadersAndEvents(t *testing.T) {
 	require.Equal(t, "no", resp.Header.Get("X-Accel-Buffering"))
 
 	require.Equal(t, "retry: 1000\n\nevent: ready\ndata: ok\n\n", apptest.Body(t, resp))
+}
+
+// A client that reconnects sends back the last ID it got. Whatever character the ID holds, the
+// server has to take it, and LastEventID to return it as the client got it.
+func Test_SSE_ReconnectSendsBackTheID(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		Handler: func(c fiber.Ctx, stream *Stream) error {
+			if last := stream.LastEventID(); last != "" {
+				return stream.Event(Event{Data: last})
+			}
+			return stream.Event(Event{ID: c.Query("id")})
+		},
+	}))
+
+	reconnects := 0
+	for char := range rune(0x100) {
+		target := "/events?id=" + url.QueryEscape(fmt.Sprintf("%c4%c2%c", char, char, char))
+		_, field, sent := strings.Cut(apptest.Body(t, apptest.Expect(t, app, target, fiber.StatusOK)), "id: ")
+		if !sent {
+			continue // Event refused the ID, so the client has none to send back
+		}
+		id, _, _ := strings.Cut(field, "\n")
+		req := apptest.Req(fiber.MethodGet, target, apptest.WithHeader(fiber.HeaderLastEventID, id))
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, sseTestOpening+"data: "+id+"\n\n")
+		reconnects++
+	}
+	require.Equal(t, 0x100-32, reconnects, "Event refuses every ASCII control character but a tab")
 }
 
 // The server says whether the connection persists: nothing for HTTP/1.1, where it is the

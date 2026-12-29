@@ -783,6 +783,7 @@ func Test_PaginateBadRequest(t *testing.T) {
 		{withoutNew, "FromContext without New", "/"},
 		{paginateTestApp(Config{Next: func(_ fiber.Ctx) bool { return true }}), "Next skips the middleware", "/"},
 		{paginateTestApp(), "Invalid base64 cursor", "/?cursor=not-valid!!!"},
+		{paginateTestApp(), "Cursor with a line break", "/?cursor=eyJp%0D%0AZCI6MX0"},
 		{paginateTestApp(), "Valid base64 cursor but invalid JSON", "/?cursor=" + notJSON},
 		{paginateTestApp(), "Cursor longer than maxCursorLen", "/?cursor=" + oversizedCursor()},
 	} {

@@ -397,14 +397,14 @@ No extractor is secure or insecure in itself. Security depends on:
 
 ### Authorization Header (RFC 9110 & RFC 7235)
 
-The `FromAuthHeader` extractor validates the Authorization header format described below with strict security checks, and keeps to the RFCs except for one documented restriction:
+The `FromAuthHeader` extractor validates the Authorization header format described below with strict security checks:
 
 #### RFC 9110 Compliance (Authorization Header Format)
 
-- Section 11.6.2 format: enforces the `credentials = auth-scheme SP token68` structure
-- Single space (intentional deviation): RFC 9110 allows `1*SP` between the auth-scheme and the token. The extractor requires exactly one space, which is what clients send, and rejects anything else, so the parse stays unambiguous
+- Section 11.6.2 format: enforces the `credentials = auth-scheme 1*SP token68` structure
+- One or more spaces between the auth-scheme and the token, the `1*SP` of Section 11.4
 - Case-insensitive scheme matching: `Bearer`, `bearer` and `BEARER` all work
-- Rejects tabs between scheme and token (only a single space is allowed)
+- Rejects tabs between scheme and token (only spaces are allowed)
 - token68 credentials only: when a scheme is given, credentials made of `auth-param` lists (such as `Digest`) are rejected. Use `FromAuthHeader("")` to read the raw header value instead
 
 #### RFC 7235 Token68 Validation
@@ -429,6 +429,7 @@ extractor := extractors.FromAuthHeader("Bearer")
 // ✅ Valid cases:
 // "Bearer abc123" -> "abc123"
 // "bearer ABC123" -> "ABC123" (case-insensitive scheme)
+// "Bearer  token" -> "token" (one or more spaces after scheme)
 // "Bearer token123=" -> "token123=" (valid padding)
 // "Bearer token==" -> "token==" (valid multiple padding)
 
@@ -437,7 +438,6 @@ extractor := extractors.FromAuthHeader("Bearer")
 // "Bearer abc\tdef" -> rejected (tab in token)
 // "Bearer =abc" -> rejected (padding at start)
 // "Bearer ab=cd" -> rejected (padding in middle)
-// "Bearer  token" -> rejected (multiple spaces after scheme)
 // "Bearer\ttoken" -> rejected (tab after scheme)
 // "Bearertoken" -> rejected (no space after scheme)
 
@@ -448,7 +448,7 @@ rawExtractor := extractors.FromAuthHeader("")
 
 #### Benefits
 
-The extractor follows RFC 9110 and RFC 7235 for the supported format, with the single-space restriction above as its one intentional deviation. Its parsing prevents common authentication bypass vulnerabilities and behaves the same across client implementations, and its clear validation rules reduce authentication bugs.
+The extractor follows RFC 9110 and RFC 7235 for the supported format. Its parsing prevents common authentication bypass vulnerabilities and behaves the same across client implementations, and its clear validation rules reduce authentication bugs.
 
 ## Troubleshooting
 

@@ -194,21 +194,31 @@ func Test_CSRF_CrossOriginProtection_MatchesNetHTTPCheck(t *testing.T) {
 	}
 }
 
-// net/http allows this request: "null" parses to an empty host, which equals an empty Host.
+// net/http allows these requests: the empty host of the Origin equals that of the Host header.
 func Test_CSRF_CrossOriginProtection_EmptyHost(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
 	app.Use(NewCrossOriginProtection())
 	app.Post("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) })
+	h := app.Handler()
 
-	ctx := &fasthttp.RequestCtx{}
-	ctx.Request.Header.SetMethod(fiber.MethodPost)
-	ctx.Request.SetRequestURI("/")
-	ctx.Request.Header.Set(fiber.HeaderOrigin, "null")
-	app.Handler()(ctx)
+	for _, tc := range []struct{ name, host, origin string }{
+		{name: "null", origin: "null"},
+		{name: "only a port", host: ":443", origin: "https://:443"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Request.Header.SetMethod(fiber.MethodPost)
+			ctx.Request.SetRequestURI("/")
+			ctx.Request.Header.SetHost(tc.host)
+			ctx.Request.Header.Set(fiber.HeaderOrigin, tc.origin)
+			h(ctx)
 
-	require.Empty(t, ctx.Request.Header.Host())
-	require.Equal(t, fiber.StatusForbidden, ctx.Response.StatusCode())
+			require.Equal(t, tc.host, string(ctx.Request.Header.Host()))
+			require.Equal(t, fiber.StatusForbidden, ctx.Response.StatusCode())
+		})
+	}
 }
 
 // c.Host() honors X-Forwarded-Host behind a trusted proxy; rule 4 must not.

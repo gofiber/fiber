@@ -269,12 +269,23 @@ func handleTimeout(
 		var resp *fasthttp.Response
 		resp, timeoutErr = snap.runOnTimeout(ctx, cfg)
 
-		// If the response is still the default 200/empty, ensure a sensible timeout
-		// response is captured for fasthttp to send. ResetBody closes a body
-		// stream rather than draining it, so a reader OnTimeout never finishes
-		// writing cannot block this path.
-		if resp.StatusCode() == fiber.StatusOK && timeoutResponseUnwritten(resp) {
+		// ResetBody closes a body stream rather than draining it, so a reader OnTimeout
+		// never finishes writing cannot block this path. The fields that describe that
+		// body go with it: the answer to HEAD would name a length or framing the GET does
+		// not have (RFC 9110 Section 8.6), and the default body below is not encoded.
+		unwritten := timeoutResponseUnwritten(resp)
+		if unwritten {
 			resp.ResetBody()
+			resp.Header.Del(fiber.HeaderContentLength)
+			resp.Header.Del(fiber.HeaderTransferEncoding)
+			resp.Header.Del(fiber.HeaderContentEncoding)
+		}
+
+		// If the response is still the default 200/empty, ensure a sensible timeout
+		// response is captured for fasthttp to send. The same goes for a 206, which
+		// has to carry its range (RFC 9110 Section 15.3.7).
+		if unwritten && (resp.StatusCode() == fiber.StatusOK || resp.StatusCode() == fiber.StatusPartialContent) {
+			resp.Header.Del(fiber.HeaderContentRange)
 			// An error OnTimeout returned is the response the client will see.
 			status, message := fiber.StatusServiceUnavailable, fiber.ErrServiceUnavailable.Message
 			var fiberErr *fiber.Error
@@ -442,7 +453,8 @@ func invokeOnTimeout(ctx fiber.Ctx, cfg Config, snap *snapshot) error {
 		err := cfg.OnTimeout(ctx)
 		// Left as it is, the response would go out as an empty 200. A stream is a
 		// written response here: nothing copies the response on this path, so it is sent.
-		if err == nil && resp.StatusCode() == fiber.StatusOK && !resp.IsBodyStream() && len(resp.Body()) == 0 {
+		// So is one marked to go without its body, as the file server marks the answer to HEAD.
+		if err == nil && resp.StatusCode() == fiber.StatusOK && !resp.SkipBody && !resp.IsBodyStream() && len(resp.Body()) == 0 {
 			return fiber.ErrServiceUnavailable
 		}
 		return err

@@ -86,6 +86,16 @@ func isCookieHeader(name string) bool {
 	return utils.EqualFold(name, fiber.HeaderSetCookie) || utils.EqualFold(name, fiber.HeaderSetCookie2)
 }
 
+// requiredHeaders are the headers RFC 9110 requires a server to send with the body or the status they describe, so they
+// are kept whatever Config.KeepResponseHeaders names: Content-Encoding with an encoded body (Section 8.4), Content-Range
+// with 206 (Section 15.3.7.1), WWW-Authenticate with 401 (Section 15.5.2), Allow with 405 (Section 15.5.6),
+// Proxy-Authenticate with 407 (Section 15.5.8), and Upgrade with 426 (Section 15.5.22), which Connection has to name
+// (Section 7.8).
+var requiredHeaders = []string{
+	fiber.HeaderContentEncoding, fiber.HeaderContentRange, fiber.HeaderWWWAuthenticate, fiber.HeaderAllow,
+	fiber.HeaderProxyAuthenticate, fiber.HeaderUpgrade, fiber.HeaderConnection,
+}
+
 // replacedHeaders returns the names of the headers of which the handler replaced or deleted a line that earlier
 // middleware had set: the lines upstream still counts. It leaves out those whose stored lines a replay adds to the ones
 // it finds: Vary, as a cache needs the fields of both, and the cookies, each of them a header of its own. Content-Type
@@ -181,14 +191,14 @@ func New(config ...Config) fiber.Handler {
 
 	// keepHeader reports whether a header the handler wrote is stored and a
 	// stored one is replayed: with no list, every header but the cookies, which
-	// only a name in the list keeps; with one, the named headers alone.
+	// only a name in the list keeps; with one, the named headers and the
+	// requiredHeaders alone.
 	keepHeader := func(header string) bool {
 		if keepResponseHeaders == nil {
 			return !isCookieHeader(header)
 		}
-		return slices.ContainsFunc(keepResponseHeaders, func(keep string) bool {
-			return utils.EqualFold(header, keep)
-		})
+		named := func(keep string) bool { return utils.EqualFold(header, keep) }
+		return slices.ContainsFunc(keepResponseHeaders, named) || slices.ContainsFunc(requiredHeaders, named)
 	}
 
 	// maybeWriteCachedResponse writes the response stored under key, if there is one. One stored for a method,

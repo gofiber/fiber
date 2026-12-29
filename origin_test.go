@@ -37,6 +37,7 @@ func Test_IsSameOrigin(t *testing.T) {
 		{name: "a subdomain", scheme: "https", host: "example.com", origin: "https://app.example.com"},
 		{name: "no origin", scheme: "https", host: "api.example.com", origin: ""},
 		{name: "the origin of a page that has none to name", scheme: "https", host: "api.example.com", origin: "null"},
+		{name: "no host on either side", scheme: "https", host: ":443", origin: "https://:443"},
 		{name: "what is no URL", scheme: "https", host: "api.example.com", origin: "https://api.example.com:port"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

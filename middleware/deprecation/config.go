@@ -97,7 +97,7 @@ func configDefault(config ...Config) Config {
 
 // isURIReference reports whether s is a URI reference that can be written
 // between the angle brackets of a Link header (RFC 8288 Section 3): only the
-// characters RFC 3986 allows, '%' only to start a percent-encoding, parsable,
+// characters RFC 3986 allows, each only where it allows them, parsable,
 // without userinfo, and with a host when it is an http or https URI or a
 // network-path reference (RFC 9110 Section 4.2). A relative reference is
 // allowed, and recipients resolve it against the request URI.
@@ -114,6 +114,12 @@ func isURIReference(s string) bool {
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.User != nil {
+		return false
+	}
+	// url.Parse also accepts '[' and ']' outside an IP literal, a zone identifier
+	// inside one, which u.Host holds decoded, and a '#' within the fragment
+	// (RFC 3986 Sections 3.2.2 and 3.5).
+	if strings.ContainsAny(strings.Replace(s, u.Host, "", 1), "[]") || strings.Count(s, "#") > 1 {
 		return false
 	}
 	if u.Scheme != "http" && u.Scheme != "https" && !strings.HasPrefix(s, "//") {

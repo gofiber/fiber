@@ -439,7 +439,7 @@ func Test_Cache_Security_HitNamesTheHeadersTheKeySplitsBy(t *testing.T) {
 // No Vary names a body, so a hit for a request with one is private, unless it is a QUERY's (RFC 10008).
 func Test_Cache_Security_HitNamesTheBodyTheKeySplitsBy(t *testing.T) {
 	t.Parallel()
-	const keyHeaders, bodyFields = "Accept, Accept-Encoding, Accept-Language", ", Content-Encoding, Content-Type"
+	const keyHeaders, bodyFields = "Accept, Accept-Encoding, Accept-Language", ", Content-Encoding, Content-Type, Content-Language, Content-Location"
 	for _, tc := range []struct {
 		name, method, body, encoding string
 		wantCC, wantVary             string
@@ -1265,6 +1265,9 @@ func Test_Cache_Security_QueryBody_KeyedWithItsMetadata(t *testing.T) {
 		"the same bytes as JSON are a different query")
 	require.NotEqual(t, cacheHit, doQuery(fiber.HeaderContentEncoding, "gzip").cache,
 		"the same bytes declared compressed are a different query")
+	// The rest of the metadata of RFC 9110 Section 8 a request describes its content with (RFC 10008 Section 2.7).
+	cacheTestCRequireReply(t, doQuery(fiber.HeaderContentLanguage, "de"), cacheMiss, "category=shoes")
+	cacheTestCRequireReply(t, doQuery(fiber.HeaderContentLocation, "/filter"), cacheMiss, "category=shoes")
 	cacheTestCRequireReply(t, doQuery(fiber.HeaderContentType, fiber.MIMEApplicationJSON), cacheHit, "category=shoes")
 }
 
@@ -1821,6 +1824,22 @@ func Test_CachedRedirectKeepsItsLocation(t *testing.T) {
 	// A Location the response names in Connection is hop-by-hop (RFC 9110 Section 7.6.1), so it is not kept.
 	cacheTestAExpect(t, app, "/hop", cacheMiss)
 	require.Empty(t, cacheTestAExpect(t, app, "/hop", cacheHit).Header.Values(fiber.HeaderLocation))
+}
+
+// A 405 must carry Allow (RFC 9110 Section 15.5.6), so a hit sends it without StoreResponseHeaders as well.
+func Test_CachedMethodNotAllowedKeepsItsAllow(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/:status", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderAllow, "POST, PUT")
+		return c.SendStatus(fiber.Params[int](c, "status"))
+	})
+
+	cacheTestAExpect(t, app, "/405", cacheMiss)
+	require.Equal(t, "POST, PUT", cacheTestAExpect(t, app, "/405", cacheHit).Header.Get(fiber.HeaderAllow))
+	cacheTestAExpect(t, app, "/200", cacheMiss)
+	require.Empty(t, cacheTestAExpect(t, app, "/200", cacheHit).Header.Get(fiber.HeaderAllow))
 }
 
 // With DisableHeaderNormalizing a credential under another spelling, even beside an empty canonical line, is seen.
