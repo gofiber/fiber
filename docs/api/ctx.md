@@ -4270,6 +4270,8 @@ A field name is a token ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110
 A field value holds no control character but the tab ([RFC 9110 §5.5](https://www.rfc-editor.org/rfc/rfc9110#section-5.5)). `Set`, `Add` and `Append` write a space in place of any other, such as a NUL or a line break.
 :::
 
+Under [`DisableHeaderNormalizing`](./fiber.md#disableheadernormalizing), `Set` replaces the field in whatever case it is stored: `c.Set("x-request-id", "b")` replaces an `X-Request-ID`.
+
 ```go title="Signature"
 func (c fiber.Ctx) Set(key, val string)
 func (r fiber.Res) Set(key, val string)

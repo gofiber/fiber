@@ -22,10 +22,10 @@ type Res interface {
 	Append(field string, values ...string)
 	// storedUnderOtherSpelling reports whether the field line Append or Vary read
 	// for key (existing) is stored under a spelling other than the one Set writes,
-	// as a lower-case name kept by DisableHeaderNormalizing is. Set only rewrites
-	// the first line stored under key's own spelling, so such a line, like the
-	// extra lines of a multi-line field, has to be removed with Del, which removes
-	// every spelling.
+	// as a lower-case name of a proxied response can be. Without
+	// DisableHeaderNormalizing, Set only replaces the lines stored under key's own
+	// spelling, so such a line has to be removed with Del, which removes every
+	// spelling.
 	storedUnderOtherSpelling(key string, existing []byte) bool
 	// Add appends the value as a new field line, where Append folds values into one
 	// comma-separated line. The headers fasthttp keeps in a slot of their own are
@@ -241,8 +241,14 @@ type Res interface {
 	// logged and not set, as Add and Append leave it.
 	// A field value holds no control character but the tab (RFC 9110 Section 5.5), so
 	// Set, Add and Append write a space in place of any other.
+	// Under Config.DisableHeaderNormalizing, Set replaces the field in whatever case it is stored.
 	Set(key, val string)
 	setCanonical(key, val string)
+	// delOtherSpellings removes the lines that Set, which finds only key's own spelling, would leave beside its own under
+	// DisableHeaderNormalizing. The callers check that option, so the default pays no call. Set-Cookie is left alone, as
+	// Set adds to it, and so is Content-Length, which has one slot for all spellings and keeps its value when the new one
+	// is invalid.
+	delOtherSpellings(key string)
 	// Status sets the HTTP status for the response.
 	// This method is chainable.
 	//

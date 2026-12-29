@@ -9789,6 +9789,35 @@ func Test_Res_FieldValueControls(t *testing.T) {
 	}
 }
 
+// Test_Res_Set_ReplacesOtherSpellings pins that Set leaves one line of a field (RFC 9110 Sections 5.1 and 5.3) where
+// names are kept as written, Set-Cookie apart, to which Set adds a line.
+func Test_Res_Set_ReplacesOtherSpellings(t *testing.T) {
+	t.Parallel()
+	app := New(Config{DisableHeaderNormalizing: true})
+	app.Get("/", func(c Ctx) error {
+		c.Set("X-Request-ID", "a")
+		c.Res().Add("X-REQUEST-ID", "b")
+		c.Res().Add("x-request-id", "c")
+		c.Set("x-request-id", "d")
+		c.Set("location", "/old")
+		c.Location("/new")
+		c.Set("Content-Length", "2")
+		c.Set("content-length", "none")
+		require.Equal(t, 2, c.Res().ContentLength())
+		c.Set("Set-Cookie", "a=1")
+		c.Set("set-cookie", "b=2")
+		c.Set("X-Other", "kept")
+		return c.SendString("ok")
+	})
+
+	resp := apptest.ExpectBody(t, app, "/", StatusOK, "ok")
+	for name, want := range map[string][]string{
+		"X-Request-Id": {"d"}, HeaderLocation: {"/new"}, HeaderSetCookie: {"a=1", "b=2"}, "X-Other": {"kept"},
+	} {
+		require.Equal(t, want, resp.Header.Values(name), name)
+	}
+}
+
 func Benchmark_Ctx_Set(b *testing.B) {
 	c := apptest.Ctx(b, New())
 
