@@ -287,20 +287,22 @@ func (w *TimeoutWatch) Leave(ctx *fasthttp.RequestCtx) bool {
 // Once nothing uses the request any more, run gets what the contexts gave Done: the one of the first Hold, for all.
 func (w *TimeoutWatch) Hold(ctx *fasthttp.RequestCtx, run func(done []func())) {
 	first := w.first()
-	end := first.end.Load()
-	if end == nil {
-		end = &requestEnd{run: run}
+	for {
+		if end := first.end.Load(); end != nil {
+			end.users.Add(1)
+			break
+		}
+		end := &requestEnd{run: run}
 		if ctx.LastTimeoutErrorResponse() != nil {
 			end.ctx = ctx
 		}
-		end.users.Store(1) // the first context
-		if !first.end.CompareAndSwap(nil, end) {
-			end = first.end.Load()
+		end.users.Store(2) // the first context, which can leave as soon as it finds the end, and that of w
+		if first.end.CompareAndSwap(nil, end) {
+			break
 		}
 	}
-	end.users.Add(1)
 	if first.left.Load() { // possibly before there was an end to tell, if a fasthttp.TimeoutHandler gave up on the app of w
-		end.leave()
+		first.end.Load().leave()
 	}
 }
 
