@@ -482,6 +482,7 @@ type Ctx interface {
 	// Make copies or use the Immutable setting instead.
 	// Please use Config.TrustProxy to prevent header spoofing if your app is behind a proxy.
 	// Behind a trusted proxy it is the first non-empty X-Forwarded-Host element when there is one, trimmed but neither validated nor case-folded.
+	// For a CONNECT request it is otherwise the authority of the request target (RFC 9112 Section 3.3).
 	Host() string
 	// Hostname contains the hostname derived from the X-Forwarded-Host or Host HTTP header using the c.Host() method.
 	// Returned value is only valid within the handler. Do not store any references.

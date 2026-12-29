@@ -2220,6 +2220,7 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	// Acquire Ctx with fasthttp request from pool
 	c := app.AcquireCtx(fctx)
 	defer app.ReleaseCtx(c)
+	connect := fctx.Request.Header.IsConnect() // a handler can change the method
 
 	var (
 		errNetOP    *net.OpError
@@ -2306,8 +2307,8 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		return
 	}
 	// As after the handlers: an ErrorHandler that answers with a 205 sends no content.
-	if !c.IsAbandoned() && finish.Needed(fctx.Response.StatusCode()) {
-		finish.Response(fctx)
+	if !c.IsAbandoned() && finish.Needed(fctx.Response.StatusCode(), connect) {
+		finish.Response(fctx, connect)
 	}
 }
 

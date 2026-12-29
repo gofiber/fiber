@@ -301,8 +301,8 @@ func (app *App) emitSkip(c *DefaultCtx, allowMask uint64, err error) {
 	}
 	// As after the handlers: an error handler that answers with a 205 sends no content, and the response of a
 	// request a timeout gave up on, which its handler may still write, is not read.
-	if !c.IsAbandoned() && finish.Needed(c.fasthttp.Response.StatusCode()) {
-		finish.Response(c.fasthttp)
+	if !c.IsAbandoned() && finish.Needed(c.fasthttp.Response.StatusCode(), c.sentConnect) {
+		finish.Response(c.fasthttp, c.sentConnect)
 	}
 	if watching.Load() {
 		watchResponse(c)
@@ -311,6 +311,7 @@ func (app *App) emitSkip(c *DefaultCtx, allowMask uint64, err error) {
 
 // emitSkipCustom is the CustomCtx counterpart of emitSkip; Append allocates here.
 func (app *App) emitSkipCustom(c CustomCtx, allowMask uint64, err error) {
+	connect := c.RequestCtx().IsConnect()
 	if allowMask != 0 {
 		methods := app.config.RequestMethods
 		for i := range methods {
@@ -322,8 +323,8 @@ func (app *App) emitSkipCustom(c CustomCtx, allowMask uint64, err error) {
 	if catch := app.ErrorHandler(c, err); catch != nil {
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 	}
-	if !c.IsAbandoned() && finish.Needed(c.RequestCtx().Response.StatusCode()) {
-		finish.Response(c.RequestCtx())
+	if !c.IsAbandoned() && finish.Needed(c.RequestCtx().Response.StatusCode(), connect) {
+		finish.Response(c.RequestCtx(), connect)
 	}
 	if watching.Load() {
 		watchResponse(c)

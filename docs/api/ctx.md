@@ -1773,6 +1773,8 @@ app.Get("/", func(c fiber.Ctx) error {
 
 Returns the host derived from the [Host](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host) HTTP header. When the request comes from a trusted proxy (see [`TrustProxy`](fiber.md#trustproxy)), the first non-empty value of the `X-Forwarded-Host` header is used instead, reading repeated lines in the order received; when it has none, the `Host` header is used.
 
+For a `CONNECT` request, the authority of the request target (`example.com:443` in `CONNECT example.com:443 HTTP/1.1`) stands in for the `Host` header ([RFC 9112 §3.3](https://www.rfc-editor.org/rfc/rfc9112#section-3.3)).
+
 [`Host`](#host) is the hostname combined with the port number used for connecting, if there is one, while [`Hostname`](#hostname) is only the name assigned to a device on a network, without any port.
 
 ```go title="Signature"

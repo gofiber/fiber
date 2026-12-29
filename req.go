@@ -893,6 +893,7 @@ func (r *DefaultReq) GetHeaders() map[string][]string {
 // Make copies or use the Immutable setting instead.
 // Please use Config.TrustProxy to prevent header spoofing if your app is behind a proxy.
 // Behind a trusted proxy it is the first non-empty X-Forwarded-Host element when there is one, trimmed but neither validated nor case-folded.
+// For a CONNECT request it is otherwise the authority of the request target (RFC 9112 Section 3.3).
 func (r *DefaultReq) Host() string {
 	if r.IsProxyTrusted() {
 		// Received order, as for X-Forwarded-For: fasthttp reorders repeated lines when it deletes a header.

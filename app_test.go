@@ -228,7 +228,7 @@ func Test_App_RegisterNetHTTPHandler(t *testing.T) {
 		{name: "Post", register: (*App).Post, method: http.MethodPost, expectBody: true},
 		{name: "Put", register: (*App).Put, method: http.MethodPut, expectBody: true},
 		{name: "Delete", register: (*App).Delete, method: http.MethodDelete, expectBody: true},
-		{name: "Connect", register: (*App).Connect, method: http.MethodConnect, expectBody: true},
+		{name: "Connect", register: (*App).Connect, method: http.MethodConnect},
 		{name: "Options", register: (*App).Options, method: http.MethodOptions, expectBody: true},
 		{name: "Trace", register: (*App).Trace, method: http.MethodTrace, expectBody: true},
 		{name: "Patch", register: (*App).Patch, method: http.MethodPatch, expectBody: true},

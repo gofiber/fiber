@@ -511,6 +511,15 @@ func ReadAsOriginForm(fctx *fasthttp.RequestCtx, target []byte) {
 	uri.SetPathBytes(path)
 }
 
+// SetConnectHost makes the authority a CONNECT request names in its request line the host of the request: it is the
+// authority of the target URI, whatever the Host header says (RFC 9112 Section 3.3). A target that is no authority,
+// such as the path of a net/rpc client, leaves the Host header in place.
+func SetConnectHost(fctx *fasthttp.RequestCtx) {
+	if target := fctx.Request.Header.RequestURI(); isAuthority(utils.UnsafeString(target)) {
+		fctx.Request.URI().SetHostBytes(target)
+	}
+}
+
 // SaveURI returns a pooled copy of the URI of fctx's request, with what handlers changed in it, for RestoreURI.
 func SaveURI(fctx *fasthttp.RequestCtx) *fasthttp.URI {
 	saved := fasthttp.AcquireURI()

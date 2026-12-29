@@ -1097,6 +1097,12 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// A Host no URI can name is malformed (RFC 9112 Section 3.2), as are those fasthttp refuses before this.
+	if !validHost(&rctx.Request.Header) {
+		_ = ctx.SendStatus(StatusBadRequest) //nolint:errcheck // Always return nil
+		return
+	}
+
 	// Before a handler reads a header under a name the client announced as a trailer.
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
@@ -1137,8 +1143,8 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 	// A handler a timeout gave up on may still write the response, so it is only read when none did.
-	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
-		finish.Response(rctx)
+	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode(), ctx.sentConnect) {
+		finish.Response(rctx, ctx.sentConnect)
 	}
 	if watching.Load() {
 		watchResponse(ctx)
@@ -1158,6 +1164,12 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	// Check if the HTTP method is valid
 	if ctx.getMethodInt() == -1 {
 		_ = ctx.SendStatus(StatusNotImplemented) //nolint:errcheck // Always return nil
+		return
+	}
+
+	// A Host no URI can name is malformed (RFC 9112 Section 3.2), as are those fasthttp refuses before this.
+	if !validHost(&rctx.Request.Header) {
+		_ = ctx.SendStatus(StatusBadRequest) //nolint:errcheck // Always return nil
 		return
 	}
 
@@ -1191,6 +1203,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 
+	tunnel := rctx.IsConnect() // before a handler can change the method
 	_, err := app.nextCustom(ctx)
 	err = ctx.leaveTimedOut(err)
 	if err != nil {
@@ -1199,8 +1212,8 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		}
 	}
 	// As in defaultRequestHandler.
-	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
-		finish.Response(rctx)
+	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode(), tunnel) {
+		finish.Response(rctx, tunnel)
 	}
 	if watching.Load() {
 		watchResponse(ctx)
@@ -1255,6 +1268,38 @@ func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader, size int) bool {
 	}
 	// Comparing two streams panics if their type is not comparable. Those of fasthttp's server are pointers.
 	return reflect.TypeOf(upload).Kind() != reflect.Pointer || read != upload
+}
+
+// hostBytes marks the bytes a Host may hold (RFC 3986 Section 3.2.2): unreserved, sub-delims, the "%" of an escape, the
+// ":" in front of a port or in an IPv6 literal, and the brackets around one.
+var hostBytes = func() [256]bool {
+	var t [256]bool
+	for c := range t {
+		t[c] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+	}
+	for _, c := range []byte("-._~!$&'()*+,;=%:[]") {
+		t[c] = true
+	}
+	return t
+}()
+
+// validHost reports whether the Host field value of a request holds only bytes a URI can name a host with. That of an
+// absolute-form request is ignored (RFC 9112 Section 3.2.2).
+//
+// fasthttp has checked the rest of the syntax by then: brackets, port, escapes and IPv6 literals. It lets a zone
+// through, which RFC 3986 has no syntax for and which means nothing outside the client (RFC 9844).
+func validHost(header *fasthttp.RequestHeader) bool {
+	host := header.Host()
+	for _, c := range host {
+		if !hostBytes[c] {
+			return isAbsoluteForm(header.RequestURI())
+		}
+	}
+	return len(host) == 0 || host[0] != '[' || bytes.IndexByte(host, '%') < 0 || isAbsoluteForm(header.RequestURI())
+}
+
+func isAbsoluteForm(target []byte) bool {
+	return len(target) > 0 && target[0] != '/' && bytes.Contains(target, []byte("://"))
 }
 
 // dropTrailers drops the trailer section a request carries into the handlers, since no header is read under a name

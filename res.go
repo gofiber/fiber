@@ -1995,10 +1995,10 @@ func (r *DefaultRes) End() error {
 	if r.c.sentHead || ctx.Request.Header.IsHead() {
 		ctx.Response.SkipBody = true
 	}
-	// The request handler leaves a 205 without content, and a refusal without freshness, only after the handler
+	// The request handler leaves a 205 or a 2xx to CONNECT without content, and a refusal without freshness, only after the handler
 	// returns as well.
-	if finish.Needed(ctx.Response.StatusCode()) {
-		finish.Response(ctx)
+	if finish.Needed(ctx.Response.StatusCode(), r.c.sentConnect) {
+		finish.Response(ctx, r.c.sentConnect)
 	}
 	ctx.Response.SetConnectionClose()
 
