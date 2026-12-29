@@ -95,17 +95,20 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		name    string
 		ahead   string   // the ETag set ahead of the file server
 		method  string   // GET when empty
+		span    string   // the Range, none when empty
 		lines   []string // the If-None-Match lines, sent alone and with an If-Modified-Since that holds
 		status  int      // the status set ahead, 200 when zero
 		want    int
-		ranged  bool
 		missing bool
 	}{
 		{name: "tag set ahead", ahead: `"a"`, lines: []string{`"a"`}, want: fasthttp.StatusNotModified},
 		{name: "weak, in a list", ahead: `"a"`, lines: []string{`"b", W/"a"`}, want: fasthttp.StatusNotModified},
 		{name: "on a later line", ahead: `"a"`, lines: []string{`"b"`, `"a"`}, want: fasthttp.StatusNotModified},
 		{name: "wildcard", ahead: `"a"`, lines: []string{"*"}, want: fasthttp.StatusNotModified},
-		{name: "range", ahead: `"a"`, lines: []string{`"a"`}, ranged: true, want: fasthttp.StatusNotModified},
+		{name: "range", ahead: `"a"`, lines: []string{`"a"`}, span: "bytes=0-3", want: fasthttp.StatusNotModified},
+		// The tag comes before the Range (§13.2.2).
+		{name: "range past the end", ahead: `"a"`, lines: []string{`"a"`}, span: "bytes=5-", want: fasthttp.StatusNotModified},
+		{name: "another tag, range past the end", ahead: `"a"`, lines: []string{`"b"`}, span: "bytes=5-", want: fasthttp.StatusRequestedRangeNotSatisfiable},
 		{name: "another tag", ahead: `"a"`, lines: []string{`"b"`}, want: fasthttp.StatusOK},
 		{name: "no tag set ahead", lines: []string{`"a"`}, want: fasthttp.StatusOK},
 		{name: "missing file", ahead: `"a"`, lines: []string{`"a"`}, missing: true, want: fasthttp.StatusNotFound},
@@ -120,8 +123,8 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		for _, line := range tc.lines {
 			lines = append(lines, fasthttp.HeaderIfNoneMatch, line)
 		}
-		if tc.ranged {
-			lines = append(lines, fasthttp.HeaderRange, "bytes=0-3")
+		if tc.span != "" {
+			lines = append(lines, fasthttp.HeaderRange, tc.span)
 		}
 		for name, lines := range map[string][]string{
 			"alone": lines, "and date": append(slices.Clone(lines), fasthttp.HeaderIfModifiedSince, modified),
@@ -169,8 +172,8 @@ const (
 )
 
 // fileServer stands for fasthttp's, as far as the conditions go: it misses a file that is not there, answers 412 to
-// an If-Match that names a tag and to an If-Unmodified-Since, 304 to an If-Modified-Since that is not before modified
-// and 206 to a Range, and sends the whole file otherwise.
+// an If-Match that names a tag and to an If-Unmodified-Since, 304 to an If-Modified-Since that is not before modified,
+// 206 to a Range and 416 to one past the end of the file, and sends the whole file otherwise.
 type fileServer struct {
 	seen     [][]string // the fields of partial each call was run with
 	missing  bool
@@ -208,7 +211,12 @@ func (f *fileServer) serve(ctx *fasthttp.RequestCtx) {
 			// As fasthttp's file server does, it streams the file, of the length it declares.
 			ctx.Response.SetBodyStream(bytes.NewReader(nil), 0)
 		}
-		if field(ctx, fasthttp.HeaderRange) != "" {
+		switch field(ctx, fasthttp.HeaderRange) {
+		case "":
+		case "bytes=5-":
+			ctx.Response.SetStatusCode(fasthttp.StatusRequestedRangeNotSatisfiable)
+			ctx.Response.ResetBody()
+		default:
 			ctx.Response.SetStatusCode(fasthttp.StatusPartialContent)
 			ctx.Response.SetBodyString("part")
 		}
@@ -270,11 +278,15 @@ func Test_Wrap_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		},
 		{
 			name: "date of the file and a range, then the tag", tag: `"a"`,
-			lines: []string{since, modified, byRng, "bytes=0-3", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 2,
+			lines: []string{since, modified, byRng, "bytes=0-3", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 1,
 		},
 		{
-			name: "date of the file and a range, then the tag, the file replaced in between", tag: `"a"`, replaced: true,
-			lines: []string{since, modified, byRng, "bytes=0-3", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 412, calls: 2,
+			name: "date of the file and a range past the end, then the tag", tag: `"a"`,
+			lines: []string{since, modified, byRng, "bytes=5-", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 1,
+		},
+		{
+			name: "date of the file and a range, then the tag, the file replaced after", tag: `"a"`, replaced: true,
+			lines: []string{since, modified, byRng, "bytes=0-3", fasthttp.HeaderIfNoneMatch, `"a"`}, status: 304, calls: 1,
 		},
 		{name: "earlier date comes before the tag", tag: `"a"`, lines: []string{since, earlier, fasthttp.HeaderIfNoneMatch, `"a"`}, status: 412, calls: 1},
 		{name: "earlier date comes before not modified since", lines: []string{since, earlier, fasthttp.HeaderIfModifiedSince, modified}, status: 412, calls: 1},

@@ -2,6 +2,7 @@ package compress
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -444,6 +446,189 @@ func Test_Compress_Head_MatchesGet(t *testing.T) {
 	require.Equal(t, "Accept-Encoding", headResp.Header.Get(fiber.HeaderVary))
 	require.Equal(t, "W/\"abc\"", getResp.Header.Get(fiber.HeaderETag))
 	require.Equal(t, "W/\"abc\"", headResp.Header.Get(fiber.HeaderETag))
+}
+
+// A handler of net/http and an upstream answer a HEAD with the length of the GET but without its content, and an
+// upstream may send that length with a 304. It is not the length of what the GET or the 200 is encoded to, so it is
+// not sent (RFC 9110 Section 8.6).
+func Test_Compress_NoContent_ContentLength(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, method, contentType, length, encoding string
+		wantLength, wantETag                        string
+		status                                      int
+	}{
+		{
+			name: "HEAD", method: fiber.MethodHead, contentType: "text/plain", length: "2400", encoding: "gzip",
+			wantETag: `W/"abc"`, status: fiber.StatusOK,
+		},
+		{
+			name: "304", method: fiber.MethodGet, contentType: "text/plain", length: "2400", encoding: "gzip",
+			wantETag: `W/"abc"`, status: fiber.StatusNotModified,
+		},
+		{
+			name: "304, type not encoded", method: fiber.MethodGet, contentType: "image/png", length: "2400",
+			encoding: "gzip", wantLength: "2400", wantETag: `W/"abc"`, status: fiber.StatusNotModified,
+		},
+		{
+			name: "304, too short to encode", method: fiber.MethodGet, contentType: "text/plain", length: "199",
+			encoding: "gzip", wantLength: "199", wantETag: `W/"abc"`, status: fiber.StatusNotModified,
+		},
+		{
+			name: "HEAD, no coding accepted", method: fiber.MethodHead, contentType: "text/plain", length: "2400",
+			wantLength: "2400", wantETag: `"abc"`, status: fiber.StatusOK,
+		},
+		{
+			name: "HEAD, type not encoded", method: fiber.MethodHead, contentType: "image/png", length: "2400",
+			encoding: "gzip", wantLength: "2400", wantETag: `"abc"`, status: fiber.StatusOK,
+		},
+		{
+			name: "HEAD, too short to encode", method: fiber.MethodHead, contentType: "text/plain", length: "199",
+			encoding: "gzip", wantLength: "199", wantETag: `"abc"`, status: fiber.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := compressTestApp(func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderContentType, tc.contentType)
+				c.Set(fiber.HeaderContentLength, tc.length)
+				c.Set("Repr-Digest", "sha-256=:AAAA=:")
+				c.Set(fiber.HeaderETag, `"abc"`)
+				c.Status(tc.status)
+				return nil
+			})
+			resp := apptest.Do(t, app, apptest.Req(tc.method, "/", apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, tc.encoding)), testConfig)
+			require.Equal(t, tc.status, resp.StatusCode)
+			require.Equal(t, tc.wantLength, resp.Header.Get(fiber.HeaderContentLength))
+			require.Equal(t, tc.wantLength != "", resp.Header.Get("Repr-Digest") != "", "the digest stays with the length")
+			require.Equal(t, tc.wantETag, resp.Header.Get(fiber.HeaderETag))
+		})
+	}
+}
+
+// A digest is one of the bytes sent (RFC 9530 Sections 2 and 3), so one a handler made of the unencoded content stays
+// only on a response that is not encoded.
+func Test_Compress_Digest(t *testing.T) {
+	t.Parallel()
+	const digest = "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:"
+	for _, disable := range []bool{false, true} {
+		app := fiber.New(fiber.Config{DisableHeaderNormalizing: disable})
+		app.Use(New())
+		app.Get("/", func(c fiber.Ctx) error {
+			c.Set("Content-Digest", digest)
+			c.Set("repr-digest", digest)
+			return compressTestSendReadme(c)
+		})
+		for encoding, want := range map[string]string{"gzip": "", "identity": digest} {
+			t.Run(fmt.Sprintf("%s, DisableHeaderNormalizing %v", encoding, disable), func(t *testing.T) {
+				t.Parallel()
+				resp := compressTestGet(t, app, encoding)
+				require.Equal(t, want, resp.Header.Get("Content-Digest"))
+				require.Equal(t, want, resp.Header.Get("Repr-Digest"))
+			})
+		}
+	}
+}
+
+// A digest in the trailer section goes as well, in the spelling it was announced in.
+func Test_Compress_Digest_Trailer(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"Repr-Digest", "repr-digest"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+			app.Use(New())
+			app.Get("/", func(c fiber.Ctx) error {
+				if err := c.Response().Header.AddTrailer(name); err != nil {
+					return err
+				}
+				c.Response().Header.Set(name, "sha-256=:AAAA=:")
+				return compressTestSendReadme(c)
+			})
+			resp := compressTestGet(t, app, "gzip")
+			require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
+			require.NotEmpty(t, apptest.Body(t, resp))
+			require.Empty(t, resp.Trailer.Get("Repr-Digest"))
+		})
+	}
+}
+
+// A date in If-Range names the compressed file as well as the stored one, so it is no strong validator and the Range is
+// ignored (RFC 9110 Sections 8.8.1 and 13.1.5). An entity tag tells them apart, as the compressed file has a weak one.
+func Test_Compress_IfRange(t *testing.T) {
+	t.Parallel()
+	modified := time.Now().Add(-time.Hour)
+	date := modified.UTC().Format(http.TimeFormat)
+	files := fstest.MapFS{"f.txt": {Data: filedata, ModTime: modified}, "f.mp4": {Data: filedata, ModTime: modified}}
+	for _, tc := range []struct {
+		name, target, contentType, ifRange, encoding string
+		cfg                                          Config
+		wantStatus                                   int
+		disableNormalizing                           bool
+	}{
+		{name: "date", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusOK},
+		{
+			name: "date, names not normalized", ifRange: date, encoding: "gzip", wantStatus: fiber.StatusOK,
+			disableNormalizing: true,
+		},
+		{name: "date, no coding accepted", ifRange: date, wantStatus: fiber.StatusOK},
+		{
+			name: "date, a type that is not encoded", target: "/f.mp4", ifRange: date, encoding: "gzip",
+			wantStatus: fiber.StatusPartialContent,
+		},
+		{
+			name: "date, an event stream", contentType: "text/event-stream", ifRange: date, encoding: "gzip",
+			wantStatus: fiber.StatusPartialContent,
+		},
+		{
+			name: "another date", target: "/f.mp4", ifRange: "Mon, 02 Jan 2006 15:04:05 GMT", encoding: "gzip",
+			wantStatus: fiber.StatusOK,
+		},
+		{
+			name: "date, disabled", ifRange: date, encoding: "gzip", cfg: Config{Level: LevelDisabled},
+			wantStatus: fiber.StatusPartialContent,
+		},
+		{
+			name: "date, skipped by Next", ifRange: date, encoding: "gzip",
+			cfg: Config{Next: func(fiber.Ctx) bool { return true }}, wantStatus: fiber.StatusPartialContent,
+		},
+		{name: "entity tag", ifRange: `"v1"`, encoding: "gzip", wantStatus: fiber.StatusPartialContent},
+		{name: "no If-Range", encoding: "gzip", wantStatus: fiber.StatusPartialContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			names := [2]string{fiber.HeaderRange, fiber.HeaderIfRange}
+			if tc.disableNormalizing {
+				names = [2]string{"range", "if-range"}
+			}
+			var before, after string
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: tc.disableNormalizing})
+			app.Use(func(c fiber.Ctx) error {
+				before = c.Get(names[0])
+				err := c.Next()
+				after = c.Get(names[0])
+				return err
+			}, New(tc.cfg), func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderETag, `"v1"`)
+				if tc.contentType != "" {
+					c.Set(fiber.HeaderContentType, tc.contentType)
+				}
+				c.Request().Header.Add("X-Behind", "bytes=9-9") // may not end up in the value read in front
+				return c.Next()
+			}, static.New("", static.Config{FS: files, ByteRange: true}))
+
+			req := apptest.Req(fiber.MethodGet, cmp.Or(tc.target, "/f.txt"), apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, tc.encoding))
+			req.Header[names[0]] = []string{"bytes=5-"}
+			if tc.ifRange != "" {
+				req.Header[names[1]] = []string{tc.ifRange}
+			}
+			resp := apptest.Do(t, app, req, testConfig)
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding)) // as of any request with a Range
+			require.Equal(t, tc.wantStatus == fiber.StatusPartialContent, resp.Header.Get(fiber.HeaderContentRange) != "")
+			require.Equal(t, [2]string{"bytes=5-", "bytes=5-"}, [2]string{before, after})
+		})
+	}
 }
 
 // What keeps a GET from being compressed keeps its HEAD from it as well.
