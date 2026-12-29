@@ -311,7 +311,7 @@ func lastHop(c fiber.Ctx, req *fasthttp.Request, normalized bool) (last bool, re
 // part of the encoded one would be sent the rest of the other (RFC 9110 Section 13.1.5). It returns the func that puts
 // the fields back, for the caller to run once the exchange is over, as lastHop does, or nil.
 func dropDatedRange(c fiber.Ctx, req *fasthttp.Request, normalized bool) (restore func()) { //nolint:revive,nonamedreturns // flag-parameter: normalized is a property of the header store; the name tells what the func does
-	if !byterange.DateIsWeak(c.RequestCtx()) {
+	if !byterange.DateIsWeak(c.RequestCtx()) || !byterange.IsDate(fieldname.First(&req.Header, fiber.HeaderIfRange, normalized)) {
 		return nil
 	}
 	restore = restoreLines(&req.Header, normalized, fiber.HeaderRange, fiber.HeaderIfRange)

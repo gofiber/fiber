@@ -136,8 +136,13 @@ func WeakenDate(ctx *fasthttp.RequestCtx, encodes func(contentType []byte) bool)
 
 // DateIsWeak reports whether WeakenDate was called for the request of ctx, its RequestCtx or a context that answers with
 // its user values. A server that does not tell the types of its files ahead, such as a net/http handler or an upstream,
-// is to be handed the request without its Range then, and so without its If-Range.
+// is to be handed the request without its Range then, and so without its If-Range, if that still IsDate: a handler in
+// front of it may have changed the field since.
 func DateIsWeak(ctx context.Context) bool { return ctx.Value(weakDateKey{}) != nil }
+
+// IsDate reports whether ifRange, the value of an If-Range, is a date rather than an entity tag. A weak tag passes for
+// one, as it is no strong validator either.
+func IsDate[T []byte | string](ifRange T) bool { return len(ifRange) > 0 && ifRange[0] != '"' }
 
 // Wrap returns handler, a fasthttp file server with byte ranges enabled, with the
 // Range field handled as RFC 9110 asks. The field is ignored, and the whole file

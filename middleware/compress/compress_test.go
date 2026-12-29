@@ -651,6 +651,9 @@ func Test_Compress_IfRange_HTTPHandler(t *testing.T) {
 			disableNormalizing: true,
 		},
 		{name: "HTTPHandler, no If-Range", handlers: []any{adaptor.HTTPHandler(server)}, want: filedata[5:]},
+		{name: "HTTPHandler, If-Range removed ahead of it", ifRange: date, handlers: []any{
+			func(c fiber.Ctx) error { c.Request().Header.Del(fiber.HeaderIfRange); return c.Next() }, adaptor.HTTPHandler(server),
+		}, want: filedata[5:]},
 		{name: "HTTPHandlerWithContext", ifRange: date, handlers: []any{adaptor.HTTPHandlerWithContext(server)}, want: filedata},
 		{name: "a handler of the route", ifRange: date, handlers: []any{server}, want: filedata},
 		{name: "a middleware in front of static", target: "/f.mp4", ifRange: date, handlers: []any{

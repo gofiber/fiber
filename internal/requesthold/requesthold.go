@@ -168,7 +168,7 @@ func first(ctx *fasthttp.RequestCtx, hd *hold) {
 // byterange.DateIsWeak.
 func NewEndpointHandler(h http.Handler) fasthttp.RequestHandler {
 	return NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if byterange.DateIsWeak(r.Context()) {
+		if byterange.DateIsWeak(r.Context()) && byterange.IsDate(r.Header.Get("If-Range")) {
 			r.Header.Del("Range")
 			r.Header.Del("If-Range")
 		}

@@ -3848,6 +3848,11 @@ func Test_Proxy_IfRangeBehindCompress(t *testing.T) {
 		{name: "Forward", handler: forward, ifRange: date, want: content},
 		{name: "Forward, names not normalized", handler: forward, ifRange: date, want: content, disableNormalizing: true},
 		{name: "Forward, no If-Range", handler: forward, want: content[5:]},
+		{name: "Forward, If-Range removed ahead of it", ifRange: date, want: content[5:], handler: func(c fiber.Ctx) error {
+			c.Request().Header.Del(fiber.HeaderIfRange)
+			defer c.Request().Header.Set(fiber.HeaderIfRange, date)
+			return forward(c)
+		}},
 		{name: "Balancer", handler: balancer, ifRange: date, want: content},
 		{name: "Balancer, no If-Range", handler: balancer, want: content[5:]},
 	} {
