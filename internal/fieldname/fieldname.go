@@ -19,6 +19,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/fasthttp"
 )
 
@@ -770,29 +771,9 @@ func Canonical(h *fasthttp.ResponseHeader) bool {
 	// in .golangci.yml rather than by an inline directive, which the lint cache
 	// leaves reported as unused on some runs.
 	h.VisitAll(func(k, _ []byte) {
-		if canonical && !isCanonicalName(k) {
-			canonical = false
-		}
+		canonical = canonical && IsCanonical(utils.UnsafeString(k))
 	})
 	return canonical
-}
-
-// isCanonicalName reports whether name is upper case at the start of each
-// "-"-separated token and lower case everywhere else, which is what fasthttp's
-// normalization produces.
-func isCanonicalName(name []byte) bool {
-	upper := true
-	for _, c := range name {
-		if upper {
-			if c >= 'a' && c <= 'z' {
-				return false
-			}
-		} else if c >= 'A' && c <= 'Z' {
-			return false
-		}
-		upper = c == '-'
-	}
-	return true
 }
 
 // exactLookupFinds reports whether a byte-exact lookup of name finds the canonical names a caller vouches for:
@@ -977,17 +958,40 @@ func IsToken(name []byte) bool {
 // Test_IsCanonical_MatchesFasthttp keeps the form in step.
 func IsCanonical(name string) bool {
 	n := len(name)
-	if n == 0 {
-		return false
+	if n < swar.WordLen {
+		return isCanonicalBytewise(name)
 	}
 	// Names such as X-Request-ID fail only at their last byte, so the tail is
 	// checked first: an upper-case letter not following a '-' cannot end a
 	// canonical name.
-	if n > 1 && name[n-1] >= 'A' && name[n-1] <= 'Z' && name[n-2] != '-' {
+	if name[n-1] >= 'A' && name[n-1] <= 'Z' && name[n-2] != '-' {
 		return false
 	}
+	// Every Set checks its name, so the rest goes a word at a time, the last one overlapping the one before it.
+	for i, last := 0, n-swar.WordLen; ; i = min(i+swar.WordLen, last) {
+		w := swar.Load8(name, i)
+		letters := swar.MatchRangeMask(w|0x20*swar.Ones, 'a', 'z')
+		dashes := swar.MatchByteMask(w, '-')
+		if letters|dashes != swar.HighBits {
+			return isCanonicalBytewise(name) // a digit, or no token
+		}
+		starts := dashes << 8 // the lanes behind a '-', and the first one of the name
+		if i == 0 || name[i-1] == '-' {
+			starts |= 0x80
+		}
+		lower := letters & (w << 2) // the case bit of a letter is two below the highest one
+		if starts&lower|(letters^lower)&^starts != 0 {
+			return false
+		}
+		if i == last {
+			return true
+		}
+	}
+}
+
+func isCanonicalBytewise(name string) bool {
 	upper := true
-	for i := range n {
+	for i := range len(name) {
 		c := name[i]
 		switch keyClass[c] {
 		case keyInvalid:
@@ -1003,7 +1007,7 @@ func IsCanonical(name string) bool {
 		}
 		upper = c == '-'
 	}
-	return true
+	return name != ""
 }
 
 // Peek is fasthttp's byte-exact Peek, minus the key normalization when name is

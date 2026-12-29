@@ -283,13 +283,13 @@ func invalidates(invalidator func(fiber.Ctx) bool, c fiber.Ctx, m *manager, e *i
 // request, see precondition.TagWith. That middleware makes no tag of a response without content, of an event stream
 // or of one with an ETag of its own, as one the handler set, so it is asked here as it asks itself, of the response
 // built from the entry and of the stored body.
-func leftToETag(c fiber.Ctx, canonical bool, body []byte) bool {
+func leftToETag(c fiber.Ctx, body []byte) bool {
 	if !precondition.Tagged(c.RequestCtx()) || len(body) == 0 {
 		return false
 	}
 	respHeader := &c.Response().Header
 	return !mediatype.IsEventStream(respHeader.ContentType()) &&
-		len(fieldname.Lines(respHeader, fiber.HeaderETag, canonical && fieldname.Canonical(respHeader))) == 0
+		!fieldname.Has(respHeader, fiber.HeaderETag)
 }
 
 // New creates a new middleware handler
@@ -1123,7 +1123,7 @@ func New(config ...Config) fiber.Handler {
 					// middleware: a cache leaves an If-Match alone (RFC 9111 Section 4.3.2).
 					notModified := e.status == fiber.StatusOK &&
 						sendsValidator(&c.Request().Header, canonical) && c.Fresh()
-					if notModified && leftToETag(c, canonical, e.body) {
+					if notModified && leftToETag(c, e.body) {
 						precondition.LeaveUnmodified(c.RequestCtx())
 						notModified = false
 					}

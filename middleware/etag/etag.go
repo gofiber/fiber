@@ -161,12 +161,8 @@ func New(config ...Config) fiber.Handler {
 		// handler spelled the name in — a second line would be a conflicting
 		// validator (RFC 9110 Section 8.8.3). Checked before a stream is read,
 		// which it then need not be.
-		//
-		// fasthttp canonicalizes ETag to "Etag", which a byte-exact read of
-		// fiber.HeaderETag misses where the store does not normalize: Lines
-		// checks that, and the app's setting only saves the walk over the names.
 		respHeader := &c.Response().Header
-		if len(fieldname.Lines(respHeader, fiber.HeaderETag, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))) > 0 {
+		if fieldname.Has(respHeader, fiber.HeaderETag) {
 			return answerUnmodified(c)
 		}
 		body := tagSource(c)
