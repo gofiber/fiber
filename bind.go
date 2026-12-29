@@ -259,7 +259,7 @@ func (b *Bind) returnErr(err error) error {
 
 // returnBindErr runs returnErr and, if the result is not a *Error, wraps it in *BindError.
 // Use for binding parse failures; use returnErr directly for Custom and validation errors.
-// A form past BodyLimit is a 413 in both modes.
+// A form past its size limit is a 413 in both modes.
 func (b *Bind) returnBindErr(err error, source string) error {
 	if retErr := b.returnErr(err); retErr != nil {
 		if errors.Is(err, formTooLargeError{}) {
@@ -504,7 +504,8 @@ func (b *Bind) xml(out any) error { //nolint:revive // confusing-naming: the twi
 
 // Form binds the form into the struct, map[string]string and map[string][]string.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
-// A form past BodyLimit fails with an error that wraps ErrRequestEntityTooLarge in both.
+// A form past BodyLimit, or past DecompressedBodyLimit if it is sent compressed, fails with an error that wraps
+// ErrRequestEntityTooLarge in both.
 // If Content-Type is "application/x-www-form-urlencoded" or "multipart/form-data", it will bind the form values.
 // Multipart file fields are supported using *multipart.FileHeader, []*multipart.FileHeader, or *[]*multipart.FileHeader.
 func (b *Bind) Form(out any) error {

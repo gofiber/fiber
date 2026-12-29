@@ -1406,17 +1406,13 @@ func Test_App_DecompressedBodyLimit(t *testing.T) {
 			_, formErr := c.MultipartForm()
 			bound.Name = ""
 			bindErr = request(formType, StrGzip, ctxTestACompress(t, StrGzip, form)).Bind().Form(&bound)
-			switch tc.want {
-			case nil:
+			if tc.want == nil {
 				require.NoError(t, errors.Join(formErr, bindErr))
 				require.Equal(t, "decompressed", c.FormValue("name"))
 				require.Equal(t, "decompressed", bound.Name)
-			case ErrUnsupportedMediaType:
-				require.Same(t, tc.want, formErr)
-				require.Same(t, tc.want, bindErr)
-			default:
-				require.ErrorIs(t, formErr, fasthttp.ErrBodyTooLarge)
-				require.ErrorIs(t, bindErr, fasthttp.ErrBodyTooLarge)
+			} else {
+				require.ErrorIs(t, formErr, tc.want)
+				require.ErrorIs(t, bindErr, tc.want)
 			}
 
 			require.JSONEq(t, payload, string(request(MIMEApplicationJSON, StrIdentity, []byte(payload)).Body()))
