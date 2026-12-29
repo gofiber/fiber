@@ -630,6 +630,18 @@ func Test_ETag_FileAnswersCarryTheTag(t *testing.T) {
 	}
 }
 
+// Test_ETag_PartThatAHandlerChanges pins that a 206 whose body a handler changed goes out without the tag of the file.
+func Test_ETag_PartThatAHandlerChanges(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "f.txt")
+	require.NoError(t, os.WriteFile(path, []byte("Hello, file!"), 0o600))
+	app := etagTestApp(static.New(path, static.Config{ByteRange: true, ModifyResponse: func(c fiber.Ctx) error {
+		return c.Send(bytes.ToUpper(c.Response().Body()))
+	}}))
+	req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderRange, "bytes=7-11"))
+	require.Empty(t, apptest.ExpectBody(t, app, req, fiber.StatusPartialContent, "FILE!").Header.Get(fiber.HeaderETag))
+}
+
 // Test_ETag_IfNoneMatchBeforeRangeOfAFile pins that a tag the client holds is answered 304 ahead of the Range (RFC 9110
 // Section 13.2.2).
 func Test_ETag_IfNoneMatchBeforeRangeOfAFile(t *testing.T) {

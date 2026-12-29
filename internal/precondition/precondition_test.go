@@ -574,7 +574,7 @@ func Test_TagWith(t *testing.T) {
 	for _, tc := range []struct {
 		first, second                 func(ctx *fasthttp.RequestCtx)
 		name, field, ahead, body, tag string
-		noneMatch                     string
+		noneMatch, unmodifiedSince    string
 		status                        int
 		unmodified                    bool
 	}{
@@ -590,6 +590,7 @@ func Test_TagWith(t *testing.T) {
 			ctx.Response.SetBodyStream(strings.NewReader("01234"), 10)
 		}, status: 206, body: "234"},
 		{name: "a 206 of a file replaced once it was read", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/10", "bytes 2-4/11"), second: tagTestWhole(date), status: 200, body: "0123456789"},
+		{name: "a 206 of a file replaced past the date of the request", field: fasthttp.HeaderRange, unmodifiedSince: date, first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date, later), status: 412},
 		{name: "a 206 with a tag set ahead", field: fasthttp.HeaderRange, ahead: `"set"`, first: tagTestPart("bytes 2-4/10"), status: 206, body: "234", tag: `"set"`},
 		{name: "a 206 of a file too large to tag", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/4294967296"), status: 206, body: "234"},
 		{name: "a 206 without a range to read", field: fasthttp.HeaderRange, first: tagTestPart("bytes"), status: 206, body: "234"},
@@ -601,6 +602,9 @@ func Test_TagWith(t *testing.T) {
 			ctx.Request.Header.Set(tc.field, date)
 			if tc.noneMatch != "" {
 				ctx.Request.Header.Set(fasthttp.HeaderIfNoneMatch, tc.noneMatch)
+			}
+			if tc.unmodifiedSince != "" {
+				ctx.Request.Header.Set(fasthttp.HeaderIfUnmodifiedSince, tc.unmodifiedSince)
 			}
 			if tc.ahead != "" {
 				ctx.Response.Header.Set(fasthttp.HeaderETag, tc.ahead)
@@ -618,6 +622,7 @@ func Test_TagWith(t *testing.T) {
 				}
 				tc.second(ctx)
 			}, true)(&ctx)
+			TagPart(&ctx)
 			require.Equal(t, tc.status, ctx.Response.StatusCode())
 			require.Equal(t, tc.body, string(ctx.Response.Body()))
 			require.Equal(t, tc.unmodified, Unmodified(&ctx))
@@ -626,10 +631,12 @@ func Test_TagWith(t *testing.T) {
 	}
 }
 
-// tagTestWhole returns a file server that sends a whole file of ten bytes, last modified at date.
-func tagTestWhole(date string) fasthttp.RequestHandler {
+// tagTestWhole returns a file server that sends a whole file of ten bytes, last modified at each of dates in turn.
+func tagTestWhole(dates ...string) fasthttp.RequestHandler {
+	calls := 0
 	return func(ctx *fasthttp.RequestCtx) {
-		ctx.Response.Header.Set(fasthttp.HeaderLastModified, date)
+		ctx.Response.Header.Set(fasthttp.HeaderLastModified, dates[min(calls, len(dates)-1)])
+		calls++
 		ctx.Response.SetBodyStream(strings.NewReader("0123456789"), 10)
 	}
 }

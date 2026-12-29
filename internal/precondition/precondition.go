@@ -95,7 +95,15 @@ type (
 	tagKey struct{}
 	// unmodifiedKey is the user value under which LeaveUnmodified records that a 200 was sent in place of a 304.
 	unmodifiedKey struct{}
+	// partKey is the user value under which the file server leaves the part of a file it sent, see TagPart.
+	partKey struct{}
 )
+
+// part is the body of a 206 and the entity tag of the file it is cut from.
+type part struct {
+	stream io.Reader
+	tag    []byte
+}
 
 // Tagger makes the entity tag of a file, see TagWith.
 type Tagger func(file io.Reader, size int) []byte
@@ -125,6 +133,17 @@ func Unmodified(ctx *fasthttp.RequestCtx) bool {
 	return ctx.UserValue(unmodifiedKey{}) != nil
 }
 
+// TagPart gives a 206 that a file server sent for ctx the entity tag of its file, see TagWith, unless the response has
+// one. A body that a handler read or replaced since, as ModifyResponse of the static middleware can, may be a part of
+// other content than the file, and is left without.
+func TagPart(ctx *fasthttp.RequestCtx) {
+	// Only a stream of the file server's is recorded, a pointer, so this compares without a panic.
+	p, ok := ctx.UserValue(partKey{}).(part)
+	if ok && p.stream != nil && ctx.Response.BodyStream() == p.stream && !fieldname.Has(&ctx.Response.Header, fasthttp.HeaderETag) {
+		ctx.Response.Header.SetCanonical(etagKey, p.tag)
+	}
+}
+
 // Wrap returns handler, a fasthttp file server, run under the preconditions of
 // the request. canonical says whether the request header stores its names in
 // fasthttp's canonical form, where a keyed read finds every spelling. The file
@@ -151,7 +170,13 @@ func Unmodified(ctx *fasthttp.RequestCtx) bool {
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func Wrap(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		if tag, ok := ctx.UserValue(tagKey{}).(Tagger); ok && ctx.IsGet() &&
+		tag, ok := ctx.UserValue(tagKey{}).(Tagger)
+		if ok {
+			// Left by a file sent before this one, whose pooled stream this one may come in.
+			ctx.RemoveUserValue(unmodifiedKey{})
+			ctx.RemoveUserValue(partKey{})
+		}
+		if ok && ctx.IsGet() &&
 			ctx.Response.StatusCode() == fasthttp.StatusOK && !fieldname.Has(&ctx.Response.Header, fasthttp.HeaderETag) {
 			serveTagged(ctx, handler, canonical, tag)
 		} else {
@@ -186,7 +211,7 @@ func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, cano
 
 	switch resp.StatusCode() {
 	case fasthttp.StatusNotModified:
-		serveAgain(ctx, handler, canonical, ahead, selecting)
+		serveAgain(ctx, handler, canonical, ahead, partial)
 		if int64(resp.Header.ContentLength()) > math.MaxUint32 {
 			ctx.NotModified() // the caller makes no tag of it
 			return
@@ -215,9 +240,7 @@ func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, cano
 			return
 		}
 
-		resp.ResetBody()
-		ahead.Header.CopyTo(&resp.Header)
-		serve(ctx, handler, canonical)
+		serveAgain(ctx, handler, canonical, ahead, nil)
 		if value == nil || resp.StatusCode() != fasthttp.StatusPartialContent {
 			return
 		}
@@ -225,18 +248,18 @@ func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, cano
 			serveAgain(ctx, handler, canonical, ahead, stored)
 			return
 		}
-		resp.Header.SetCanonical(etagKey, value)
+		ctx.SetUserValue(partKey{}, part{stream: resp.BodyStream(), tag: value})
 	default:
 	}
 }
 
-// serveAgain runs handler for the file once more, without the request fields in names, on the response as it stood
-// ahead of the file server.
+// serveAgain runs serve once more, without the request fields in names, on the response as it stood ahead of the file
+// server. The conditions left are judged again, as the file may have been replaced since.
 func serveAgain(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, ahead *fasthttp.Response, names []string) { //nolint:revive // flag-parameter: see Wrap
 	// Dropping the body closes the file it streams.
 	ctx.Response.ResetBody()
 	ahead.Header.CopyTo(&ctx.Response.Header)
-	fieldname.Without(&ctx.Request.Header, canonical, func() { handler(ctx) }, names...)
+	fieldname.Without(&ctx.Request.Header, canonical, func() { serve(ctx, handler, canonical) }, names...)
 }
 
 // rangeSize returns the size of the file a 206 is cut from, of the Content-Range the file server writes on it, "bytes
@@ -264,8 +287,8 @@ var (
 	partial = []string{fasthttp.HeaderRange, fasthttp.HeaderIfRange, fasthttp.HeaderIfModifiedSince}
 	// selecting names those and the ones that make it refuse the request.
 	selecting = append([]string{fasthttp.HeaderIfMatch, fasthttp.HeaderIfUnmodifiedSince}, partial...)
-	// stored names those and the one that gives the file a coding, which a part of it never has.
-	stored = append([]string{fasthttp.HeaderAcceptEncoding}, selecting...)
+	// stored names those of partial and the one that gives the file a coding, which a part of it never has.
+	stored = append([]string{fasthttp.HeaderAcceptEncoding}, partial...)
 )
 
 // sendsCondition reports whether the request carries an If-Match or an If-Unmodified-Since. It runs for every

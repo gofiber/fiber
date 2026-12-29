@@ -151,7 +151,10 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// Don't generate ETags for invalid responses
-		if c.Res().StatusCode() != fiber.StatusOK {
+		if status := c.Res().StatusCode(); status != fiber.StatusOK {
+			if status == fiber.StatusPartialContent {
+				precondition.TagPart(c.RequestCtx())
+			}
 			return nil
 		}
 		// Skip ETag if any field line is already present, whatever case the
