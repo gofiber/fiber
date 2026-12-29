@@ -6194,6 +6194,8 @@ func Test_Ctx_SaveFileToStorage_Stores(t *testing.T) {
 	}{
 		{name: "large upload", filename: "large.bin", payload: bytes.Repeat([]byte{'a'}, 5*1024*1024), bodyLimit: 8 * 1024 * 1024},
 		{name: "default body limit fallback", filename: "small.txt", payload: []byte("hello"), zeroLimit: true},
+		// Zero falls back to the default, so this is how to ask for no limit.
+		{name: "no body limit", filename: "small.txt", payload: []byte("hello"), bodyLimit: math.MaxInt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

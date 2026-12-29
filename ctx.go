@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"mime/multipart"
 	"net"
 	"sync"
@@ -758,7 +759,8 @@ func (c *DefaultCtx) SaveFileToStorage(fileheader *multipart.FileHeader, path st
 	buf := bytebufferpool.Get()
 	defer bytebufferpool.Put(buf)
 
-	limitedReader := io.LimitReader(file, int64(maxUploadSize)+1)
+	// One byte past the limit tells a too-large file apart, without overflowing.
+	limitedReader := io.LimitReader(file, int64(min(maxUploadSize, math.MaxInt-1))+1)
 	if _, err = buf.ReadFrom(limitedReader); err != nil {
 		return fmt.Errorf("%w: %q: %w", ErrFileRead, fileheader.Filename, err)
 	}
