@@ -219,7 +219,7 @@ Route parameters are dynamic segments in a path, either named or unnamed, used t
 The characters `:`, `+`, and `*` introduce parameters. Append `?` to a named parameter to make it optional. `+` is a greedy, required wildcard (it must match at least one character); `*` is a greedy, optional wildcard (it can match nothing).
 
 :::note Coming from `net/http`
-Fiber does not read the patterns of `net/http`'s `ServeMux`: it registers `/users/{id}` as literal text, which matches no request. Write `{id}` as `:id`, `{path...}` as `*` and drop `{$}`, since a Fiber route matches its path exactly. A middleware mounted with `Use` matches every path under its prefix instead, so one that stood behind `{$}` has to compare `c.Path()` itself. Register the method with its own function, `app.Get("/users", h)`, rather than in the path: `"GET /users"` is registered as literal text as well.
+Fiber's own router does not read the patterns of `net/http`'s `ServeMux`: it registers `/users/{id}` as literal text, which matches no request. To keep those patterns, let [ServeMux](#servemux-router) itself find the routes. Otherwise, write `{id}` as `:id`, `{path...}` as `*` and drop `{$}`, since a Fiber route matches its path exactly. A middleware mounted with `Use` matches every path under its prefix instead, so one that stood behind `{$}` has to compare `c.Path()` itself. Register the method with its own function, `app.Get("/users", h)`, rather than in the path: `"GET /users"` is registered as literal text as well.
 :::
 
 An optional parameter makes only its value optional, never the text around it: literal characters after it must still be present. `/user/:name?/books` matches `/user/john/books` and `/user//books`, but not `/user/books`, so register a second route for the shorter form. At the end of a path the slash before the parameter can be left out as well: `/user/:name?` matches `/user`, `/user/` and `/user/john`. An optional parameter followed by a single character stays within its path segment: `/file/:name?.:ext` matches `/file/b.txt` but not `/file/a/b.txt`.
@@ -672,6 +672,37 @@ app.Get("/users/:id", handler) // HEAD /users/:id now returns 405 unless you add
 Each app decides for its own routes. A mounted sub-app that sets `DisableHeadAutoRegister`, or that leaves `HEAD` out of its `RequestMethods`, gets no automatic `HEAD` routes when it is mounted, so a `HEAD` request for its routes answers 405 even though the app it is mounted in registers them for its own routes. A sub-app that does not serve `HEAD` registers its middleware only for the methods it serves, so a synthesized `HEAD` route would run its handlers without that middleware. A sub-app mounted on a [`Domain`](../api/app.md#domain) follows the same rule. The app mounted on decides as well: one that sets `DisableHeadAutoRegister` takes no automatic `HEAD` routes from the apps mounted into it, whether or not they would register their own, since a guard it registered with `Get`, such as `app.Get("/admin/*", auth)`, has no `HEAD` companion to run in front of them. Register such a guard with `Use`, or add the `HEAD` routes yourself.
 
 Auto-generated `HEAD` routes participate in every router scope, including `Group` hierarchies, mounted sub-apps, parameterized and wildcard paths, and static file helpers. They also appear in route listings such as `app.Stack()` so tooling sees both the `GET` and `HEAD` entries.
+
+## ServeMux router
+
+Set [`Router`](../api/fiber.md#router) to let [`http.ServeMux`](https://pkg.go.dev/net/http#ServeMux) find the routes instead of Fiber's own router:
+
+```go title="Routes found by ServeMux"
+app := fiber.New(fiber.Config{Router: fiber.RouterServeMux})
+
+app.Use(logger.New())                              // runs in front of the route, as always
+app.Get("/{$}", home)                              // "/" alone would match every path
+app.Get("/users/{id}", auth, showUser)             // c.Params("id")
+app.Get("/users/new", newUser)                     // more specific, so it wins in any order
+app.Get("/files/{path...}", static.New("./files")) // the rest of the path
+```
+
+ServeMux is the router then, with its own rules:
+
+- **Patterns**: Only its [patterns](https://pkg.go.dev/net/http#hdr-Patterns-ServeMux) work. A path that holds one of Fiber's router, such as `/users/:id` or `/files/*`, panics when it is registered; write `%3A` or `%2A` to match such a character itself. The method comes from `Get`, `Post` and the like, and `All` stands for a pattern without one. A host comes from [`Domain`](../api/app.md#domain), where a route takes no `:parameter`.
+- **Precedence**: The most specific route answers a request, not the one registered first. If two routes match the same request and neither is more specific, or if a route is registered twice, the app panics when it starts.
+- **Paths**: `/Users` is not `/users`, and `/users/` is not `/users`. A pattern that ends in a slash matches every path below it, and a request without that slash is redirected to it. A path is still [normalized](#path-normalization) first.
+- **HEAD**: A `GET` route answers `HEAD` too, middleware included.
+
+[`CaseSensitive`](../api/fiber.md#casesensitive), [`StrictRouting`](../api/fiber.md#strictrouting), [`DisableHeadAutoRegister`](../api/fiber.md#disableheadautoregister) and [`RegexHandler`](../api/fiber.md#regexhandler) have no effect, and apps mounted on each other have to use the same router. `c.Params` returns a parameter as the path spells it, unless [`UnescapePath`](../api/fiber.md#unescapepath) is set; `r.PathValue` in a `net/http` handler returns it decoded.
+
+Middleware registered with `Use` runs as with Fiber's router: in the order of registration, for every path below its prefix, which can hold parameters (`/orgs/{org}`). ServeMux picks one route for a request, so `c.Next()` goes on to the next middleware or to the next handler of that route, and never to another route.
+
+:::caution
+Register a guard with `Use`. A guard registered as a route, such as `app.All("/admin/{path...}", auth)`, does not run for `/admin/users` when that path has a route of its own: ServeMux picks the more specific one alone.
+:::
+
+ServeMux takes longer to find a route than Fiber's router does, and allocates memory for it.
 
 ## Handler types
 
