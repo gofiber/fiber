@@ -4468,14 +4468,16 @@ func Test_App_serverErrorHandler_RestartRoutingUnregisteredMethod(t *testing.T) 
 func Test_App_Connect_EndsConnection(t *testing.T) {
 	t.Parallel()
 	ok := func(c Ctx) error { return c.SendStatus(StatusOK) }
+	refuse := func(c Ctx) error { return c.SendStatus(StatusForbidden) }
 	for name, r := range map[string]struct {
 		handler Handler
 		rest    string
 		body    string
 	}{
 		"answered":       {handler: ok},
-		"another method": {handler: func(c Ctx) error { c.Method(MethodGet); return ok(c) }},
-		"unread upload":  {handler: ok, rest: "Content-Length: 10000\r\n\r\n" + strings.Repeat("a", 10000)},
+		"refused":        {handler: refuse, body: "Forbidden"},
+		"another method": {handler: func(c Ctx) error { c.Method(MethodGet); return refuse(c) }, body: "Forbidden"},
+		"unread upload":  {handler: refuse, rest: "Content-Length: 10000\r\n\r\n" + strings.Repeat("a", 10000), body: "Forbidden"},
 		"timed out": {body: "OK", handler: func(c Ctx) error {
 			c.Abandon()
 			c.RequestCtx().TimeoutErrorWithCode("OK", StatusOK)
@@ -4486,7 +4488,9 @@ func Test_App_Connect_EndsConnection(t *testing.T) {
 			return ok(c)
 		}},
 	} {
-		for ctx, newApp := range map[string]func(config ...Config) *App{"default": New, "custom": ctxTestACustomApp} {
+		for ctx, newApp := range map[string]func(config ...Config) *App{"default": New, "custom": ctxTestACustomApp, "changing": func(config ...Config) *App {
+			return NewWithCustomCtx(func(app *App) CustomCtx { return &getCtx{DefaultCtx: *NewDefaultCtx(app)} }, config...)
+		}} {
 			t.Run(name+" with a "+ctx+" ctx", func(t *testing.T) {
 				t.Parallel()
 				app := newApp(Config{StreamRequestBody: true})

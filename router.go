@@ -1080,7 +1080,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 	upload, size := uploadOf(&rctx.Request)
-	connect := ctx.methodInt == app.connectMethod // a handler can change the method
+	connect := ctx.sentConnect && ctx.methodInt >= 0 // one the app has no method for is refused, so it opens no tunnel
 	defer func() {
 		if connect || app.IsShuttingDown() {
 			closeConnection(rctx, upload, size, connect)
@@ -1153,7 +1153,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	tunnel := rctx.IsConnect() // before the Reset of the context or a handler can change the method
 	ctx := app.AcquireCtx(rctx)
 	upload, size := uploadOf(&rctx.Request)
-	connect := ctx.getMethodInt() == app.connectMethod // a handler can change the method
+	connect := tunnel && ctx.getMethodInt() >= 0 // as in defaultRequestHandler
 	defer func() {
 		if connect || app.IsShuttingDown() {
 			closeConnection(rctx, upload, size, connect)
