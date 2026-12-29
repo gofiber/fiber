@@ -620,6 +620,10 @@ func Test_ETag_FileAnswersCarryTheTag(t *testing.T) {
 			req := apptest.Req(fiber.MethodGet, tc.target, apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, tc.coding), apptest.WithHeaderIf(fiber.HeaderRange, tc.rangeField))
 			if tc.status == 304 {
 				req.Header.Set(fiber.HeaderIfModifiedSince, date)
+			} else {
+				// The file is not read for its tag without a tag to compare.
+				require.Empty(t, apptest.ExpectBody(t, app, req, tc.status, tc.body).Header.Get(fiber.HeaderETag))
+				req.Header.Set(fiber.HeaderIfNoneMatch, `"other"`)
 			}
 			resp := apptest.ExpectBody(t, app, req, tc.status, tc.body)
 			for _, name := range []string{fiber.HeaderETag, fiber.HeaderCacheControl, fiber.HeaderVary, fiber.HeaderLastModified} {
@@ -638,7 +642,7 @@ func Test_ETag_PartThatAHandlerChanges(t *testing.T) {
 	app := etagTestApp(static.New(path, static.Config{ByteRange: true, ModifyResponse: func(c fiber.Ctx) error {
 		return c.Send(bytes.ToUpper(c.Response().Body()))
 	}}))
-	req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderRange, "bytes=7-11"))
+	req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderRange, "bytes=7-11"), apptest.WithHeader(fiber.HeaderIfNoneMatch, `"other"`))
 	require.Empty(t, apptest.ExpectBody(t, app, req, fiber.StatusPartialContent, "FILE!").Header.Get(fiber.HeaderETag))
 }
 

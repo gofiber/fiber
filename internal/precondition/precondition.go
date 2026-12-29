@@ -110,7 +110,7 @@ type Tagger func(file io.Reader, size int) []byte
 
 // TagWith tells the file server that runs for ctx that the caller gives a 200 the entity tag that tag makes of its
 // body, as the etag middleware does. A 304 and a 206 have to carry it as well (RFC 9110 Sections 15.4.5 and 15.3.7),
-// and it is made of the whole file, which neither holds, see serveTagged. An ETag set ahead of the file server stays
+// and it is made of the whole file, which neither holds, see serveTagged for the 206 that goes out without. An ETag set ahead of the file server stays
 // the tag of the file. tag reads a file of size bytes, at most math.MaxUint32, and returns nil if it does not get them.
 func TagWith(ctx *fasthttp.RequestCtx, tag Tagger) {
 	ctx.SetUserValue(tagKey{}, tag)
@@ -200,8 +200,9 @@ func serveHead(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canoni
 //
 // In place of a 304 the whole file is sent, for the caller to tag and to answer the 304 itself: a middleware between
 // them, as one that compresses, may give the file another content, and with it another tag. So it is for a 206 whose
-// If-None-Match names the tag, which comes before the Range (§13.2.2). Any other 206 is cut from the file as it is
-// stored, so its tag is made here, of that file, which is read in blocks and not kept.
+// If-None-Match names the tag, which comes before the Range (§13.2.2). If it names another one, the 206 is cut from the
+// file as it is stored, so its tag is made here, of that file, which is read in blocks and not kept. Without that field
+// the 206 goes out untagged, against §15.3.7: a client that fetches a large file in parts would have all of it read for each.
 func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, tag Tagger) { //nolint:revive // flag-parameter: see Wrap
 	resp := &ctx.Response
 	ahead := fasthttp.AcquireResponse()
@@ -218,6 +219,10 @@ func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, cano
 		}
 		LeaveUnmodified(ctx)
 	case fasthttp.StatusPartialContent:
+		noneMatch := headerlist.Join(fieldname.Lines(&ctx.Request.Header, fasthttp.HeaderIfNoneMatch, canonical))
+		if len(noneMatch) == 0 {
+			return
+		}
 		size := rangeSize(resp)
 		if size < 0 || int64(size) > math.MaxUint32 {
 			return
@@ -234,7 +239,6 @@ func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, cano
 			file = bytes.NewReader(resp.Body())
 		}
 		value := tag(file, size)
-		noneMatch := headerlist.Join(fieldname.Lines(&ctx.Request.Header, fasthttp.HeaderIfNoneMatch, canonical))
 		if etag.AnyMatch(utils.UnsafeString(noneMatch), utils.UnsafeString(value)) {
 			serveAgain(ctx, handler, canonical, ahead, stored)
 			return

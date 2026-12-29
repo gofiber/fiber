@@ -592,7 +592,7 @@ func Test_TagWith(t *testing.T) {
 			},
 		},
 		{
-			name: "a 206", field: rng,
+			name: "a 206", field: rng, noneMatch: `"other"`,
 			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 206, body: "234", tag: `"10"`,
 		},
 		{
@@ -600,7 +600,7 @@ func Test_TagWith(t *testing.T) {
 			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 200, body: "0123456789",
 		},
 		{
-			name: "a 206 of a file that fails to be read", field: rng,
+			name: "a 206 of a file that fails to be read", field: rng, noneMatch: `"other"`,
 			first: tagTestPart("bytes 2-4/10"), status: 206, body: "234",
 			second: func(ctx *fasthttp.RequestCtx) {
 				tagTestWhole(date)(ctx)
@@ -608,25 +608,31 @@ func Test_TagWith(t *testing.T) {
 			},
 		},
 		{
-			name: "a 206 of a file replaced once it was read", field: rng,
+			name: "a 206 of a file replaced once it was read", field: rng, noneMatch: `"other"`,
 			first: tagTestPart("bytes 2-4/10", "bytes 2-4/11"), second: tagTestWhole(date),
 			status: 200, body: "0123456789",
 		},
 		{
-			name: "a 206 of a file replaced past the date of the request", field: rng, unmodifiedSince: date,
+			name: "a 206 of a file replaced past the date of the request", field: rng, noneMatch: `"other"`, unmodifiedSince: date,
 			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date, later), status: 412,
 		},
 		{
-			name: "a 206 with a tag set ahead", field: rng, ahead: `"set"`,
+			name: "a 206 with a tag set ahead", field: rng, noneMatch: `"other"`, ahead: `"set"`,
 			first: tagTestPart("bytes 2-4/10"), status: 206, body: "234", tag: `"set"`,
 		},
 		{
-			name: "a 206 of a file too large to tag", field: rng,
+			name: "a 206 of a file too large to tag", field: rng, noneMatch: `"other"`,
 			first: tagTestPart("bytes 2-4/4294967296"), status: 206, body: "234",
 		},
-		{name: "a 206 without a range to read", field: rng, first: tagTestPart("bytes"), status: 206, body: "234"},
 		{
-			name: "a 206 of a file replaced since", field: rng,
+			name: "a 206 without a range to read", field: rng, noneMatch: `"other"`,
+			first: tagTestPart("bytes"), status: 206, body: "234",
+		},
+		{ // there is no second, so asking for the file again would panic
+			name: "a 206 without If-None-Match", field: rng, first: tagTestPart("bytes 2-4/10"), status: 206, body: "234",
+		},
+		{
+			name: "a 206 of a file replaced since", field: rng, noneMatch: `"other"`,
 			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(later), status: 200, body: "0123456789",
 		},
 	} {
