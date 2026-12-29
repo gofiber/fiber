@@ -31,3 +31,14 @@ If you want to say **thank you** and/or support the active development of `Fiber
 2. Tweet about the project [on your 𝕏 (Twitter)](https://x.com/intent/tweet?text=%F0%9F%9A%80%20Fiber%20%E2%80%94%20is%20an%20Express.js%20inspired%20web%20framework%20build%20on%20Fasthttp%20for%20%23Go%20https%3A%2F%2Fgithub.com%2Fgofiber%2Ffiber).
 3. Write a review or tutorial on [Medium](https://medium.com/), [Dev.to](https://dev.to/) or personal blog.
 4. Support the project by becoming a [GitHub Sponsor](https://github.com/sponsors/gofiber).
+
+## Generated API documentation
+
+Some documentation pages take signatures, doc comments and examples from the Go source, for example
+[`docs/addon/retry.md`](../docs/addon/retry.md). Everything between a `<!-- go:doc ... -->` and a `<!-- /go:doc -->`
+line is generated: change the Go code instead, run `make generate` and commit the updated page. The text around the
+blocks is handwritten, so do not repeat generated facts such as default values there.
+
+A page with `<!-- go:doc-all -->` has to list every exported name of its package, so new API there needs a
+documentation update. The [`api-docs` section](https://github.com/gofiber/.github#api-docs) of `gofiber/.github`
+describes all markers and how to add them to another page.

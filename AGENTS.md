@@ -79,9 +79,10 @@ Use `make help` to list all available commands. Common targets include:
 - **betteralign**: optimize struct field alignment. To keep a deliberate field order, put
   `//nolint:govet // <reason>` on the line above the type and `// betteralign:ignore - <reason>` on the line
   of its opening brace, as `Route` in `router.go` does: both are read only at the start of a comment.
-- **generate**: run `go generate` after installing msgp and ifacemaker. On a pull request a maintainer
-  can get the same result without a local toolchain by commenting `/generate`, which runs the target
-  and pushes the regenerated files onto the branch.
+- **generate**: run `go generate` after installing msgp and ifacemaker, then rewrite the
+  `<!-- go:doc -->` blocks in the API doc pages. On a pull request a maintainer can get the same result
+  without a local toolchain by commenting `/generate`, which runs the target and pushes the regenerated
+  files and docs onto the branch.
 
 These targets can be invoked via `make <target>` as needed during development and testing.
 
