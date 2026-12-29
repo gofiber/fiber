@@ -631,6 +631,54 @@ func Test_Compress_IfRange(t *testing.T) {
 	}
 }
 
+// A net/http handler does not tell which types it serves, so it is given no Range that goes by a date and sends the
+// whole file. A net/http middleware is, for the file server behind it to judge.
+func Test_Compress_IfRange_HTTPHandler(t *testing.T) {
+	t.Parallel()
+	modified := time.Now().Add(-time.Hour)
+	date := modified.UTC().Format(http.TimeFormat)
+	files := fstest.MapFS{"f.txt": {Data: filedata, ModTime: modified}, "f.mp4": {Data: filedata, ModTime: modified}}
+	server := http.FileServerFS(files)
+	for _, tc := range []struct {
+		name, target, ifRange string
+		handlers              []any
+		want                  []byte
+		disableNormalizing    bool
+	}{
+		{name: "HTTPHandler", ifRange: date, handlers: []any{adaptor.HTTPHandler(server)}, want: filedata},
+		{
+			name: "HTTPHandler, names not normalized", ifRange: date, handlers: []any{adaptor.HTTPHandler(server)}, want: filedata,
+			disableNormalizing: true,
+		},
+		{name: "HTTPHandler, no If-Range", handlers: []any{adaptor.HTTPHandler(server)}, want: filedata[5:]},
+		{name: "HTTPHandler, If-Range removed ahead of it", ifRange: date, handlers: []any{
+			func(c fiber.Ctx) error { c.Request().Header.Del(fiber.HeaderIfRange); return c.Next() }, adaptor.HTTPHandler(server),
+		}, want: filedata[5:]},
+		{name: "HTTPHandlerWithContext", ifRange: date, handlers: []any{adaptor.HTTPHandlerWithContext(server)}, want: filedata},
+		{name: "a handler of the route", ifRange: date, handlers: []any{server}, want: filedata},
+		{name: "a middleware in front of static", target: "/f.mp4", ifRange: date, handlers: []any{
+			adaptor.HTTPMiddleware(func(next http.Handler) http.Handler { return next }), static.New("", static.Config{FS: files, ByteRange: true}),
+		}, want: filedata[5:]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: tc.disableNormalizing})
+			app.Use(New())
+			app.Get("/*", tc.handlers[0], tc.handlers[1:]...)
+			req := apptest.Req(fiber.MethodGet, cmp.Or(tc.target, "/f.txt"), apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
+			names := [2]string{fiber.HeaderRange, fiber.HeaderIfRange}
+			if tc.disableNormalizing {
+				names = [2]string{"range", "if-range"}
+			}
+			req.Header[names[0]] = []string{"bytes=5-"}
+			if tc.ifRange != "" {
+				req.Header[names[1]] = []string{tc.ifRange}
+			}
+			require.Equal(t, string(tc.want), apptest.Body(t, apptest.Do(t, app, req, testConfig)))
+		})
+	}
+}
+
 // What keeps a GET from being compressed keeps its HEAD from it as well.
 func Test_Compress_Head_SkipsAsGet(t *testing.T) {
 	t.Parallel()

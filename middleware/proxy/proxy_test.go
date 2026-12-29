@@ -30,6 +30,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/tlstest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/compress"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/valyala/fasthttp"
 )
@@ -3824,5 +3825,57 @@ func Test_Proxy_MaxForwardsSpellingLimit(t *testing.T) {
 				require.Equal(t, int32(1), forwarded.Load())
 			})
 		}
+	}
+}
+
+// Behind compress a date in If-Range names two forms of a file, the encoded one and the upstream's, so the upstream is
+// given no Range that goes by it (RFC 9110 Section 13.1.5). A middleware in front of the proxy sees the request as it came.
+func Test_Proxy_IfRangeBehindCompress(t *testing.T) {
+	t.Parallel()
+	const content = "0123456789"
+	modified := time.Now().Add(-time.Hour)
+	date := modified.UTC().Format(http.TimeFormat)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "f.txt", modified, strings.NewReader(content))
+	}))
+	t.Cleanup(upstream.Close)
+	forward, balancer := Forward(upstream.URL), Balancer(Config{Servers: []string{upstream.URL}})
+	for _, tc := range []struct {
+		handler             fiber.Handler
+		name, ifRange, want string
+		disableNormalizing  bool
+	}{
+		{name: "Forward", handler: forward, ifRange: date, want: content},
+		{name: "Forward, names not normalized", handler: forward, ifRange: date, want: content, disableNormalizing: true},
+		{name: "Forward, no If-Range", handler: forward, want: content[5:]},
+		{name: "Forward, If-Range removed ahead of it", ifRange: date, want: content[5:], handler: func(c fiber.Ctx) error {
+			c.Request().Header.Del(fiber.HeaderIfRange)
+			defer c.Request().Header.Set(fiber.HeaderIfRange, date)
+			return forward(c)
+		}},
+		{name: "Balancer", handler: balancer, ifRange: date, want: content},
+		{name: "Balancer, no If-Range", handler: balancer, want: content[5:]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			names := [2]string{fiber.HeaderRange, fiber.HeaderIfRange}
+			if tc.disableNormalizing {
+				names = [2]string{"range", "if-range"}
+			}
+			var after [2]string
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: tc.disableNormalizing})
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				after = [2]string{c.Get(names[0]), c.Get(names[1])}
+				return err
+			}, compress.New(), tc.handler)
+			req := apptest.Req(fiber.MethodGet, "/f.txt")
+			req.Header[names[0]] = []string{"bytes=5-"}
+			if tc.ifRange != "" {
+				req.Header[names[1]] = []string{tc.ifRange}
+			}
+			require.Equal(t, tc.want, apptest.Body(t, apptest.Do(t, app, req)))
+			require.Equal(t, [2]string{"bytes=5-", tc.ifRange}, after)
+		})
 	}
 }

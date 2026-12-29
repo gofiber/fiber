@@ -471,7 +471,7 @@ func HTTPHandlerFunc(h http.HandlerFunc) fiber.Handler {
 // (r.PathValue), its path as r.Pattern, and a context that answers with c.Locals and the values of c.Context() and ends
 // when the handler returns (see requesthold.Context).
 func HTTPHandler(h http.Handler) fiber.Handler {
-	handler := requesthold.NewFastHTTPHandler(h)
+	handler := requesthold.NewEndpointHandler(h)
 	return func(c fiber.Ctx) error {
 		return serveRouted(c, handler)
 	}
@@ -480,7 +480,7 @@ func HTTPHandler(h http.Handler) fiber.Handler {
 // HTTPHandlerWithContext is like HTTPHandler, but additionally stores Fiber’s user context in the request context,
 // so that LocalContextFromHTTPRequest returns it. Its values are in r.Context() with any of the adaptors.
 func HTTPHandlerWithContext(h http.Handler) fiber.Handler {
-	handler := requesthold.NewFastHTTPHandler(h)
+	handler := requesthold.NewEndpointHandler(h)
 	return func(c fiber.Ctx) error {
 		// Store the Fiber user context (c.Context()) in the fasthttp request context
 		// so adapted net/http handlers can retrieve it via adaptor.LocalContextFromHTTPRequest(r)
