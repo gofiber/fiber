@@ -25,7 +25,7 @@ func (w *watchLog) addf(c Ctx, format string, args ...any) {
 	w.lines = append(w.lines, c.Route().Path+" "+fmt.Sprintf(format, args...))
 }
 
-func (w *watchLog) Bind(c Ctx, handler int, bind BindData) {
+func (w *watchLog) Bind(c Ctx, handler int, bind requestwatch.Bind) {
 	w.addf(c, "bind %T from %s in handler %d", bind.Out, bind.Source, handler)
 }
 
@@ -49,7 +49,7 @@ type watchCtx struct{ DefaultCtx }
 func (c *watchCtx) Route() *Route { c.Get("X-Route"); return c.DefaultCtx.Route() }
 
 // Test_RequestWatch pins what the watcher of an app is told, and that it is not told about reads and binds unless it is
-// certain which handler of the route runs. That is not so after a Next has returned, in the ErrorHandler and in a hook.
+// certain which handler of the route runs. That is not so after a Next has returned and in the ErrorHandler.
 func Test_RequestWatch(t *testing.T) {
 	t.Parallel()
 	type page struct {
@@ -96,10 +96,9 @@ func Test_RequestWatch(t *testing.T) {
 				t.Parallel()
 				app, log := newApp(), &watchLog{}
 				var core *DefaultCtx
-				requestwatch.Attach[Ctx, BindData](app, log)
-				requestwatch.Attach[Ctx, BindData](app, &watchLog{})
+				requestwatch.Attach[Ctx](app, log)
+				requestwatch.Attach[Ctx](app, &watchLog{})
 				require.Same(t, log, requestwatch.Of(app), "an app keeps its first watcher")
-				app.Hooks().OnBind(func(c Ctx, _ BindData) { c.Get("X-Hook") })
 				app.Use(func(c Ctx) (err error) { //nolint:nonamedreturns // set once a handler panicked
 					core = lockWatched(c)
 					core.watched.mu.Unlock()
@@ -169,7 +168,7 @@ func Test_RequestWatch_Abandoned(t *testing.T) {
 	t.Parallel()
 	for i := range 20 {
 		app, log := New(), &watchLog{}
-		requestwatch.Attach[Ctx, BindData](app, log)
+		requestwatch.Attach[Ctx](app, log)
 		started := make(chan struct{})
 		app.Use(func(c Ctx) error {
 			c.Abandon()
@@ -203,7 +202,7 @@ func Test_RequestWatch_Abandoned(t *testing.T) {
 func Test_RequestWatch_ReusedWhileReading(t *testing.T) {
 	t.Parallel()
 	app := New()
-	requestwatch.Attach[Ctx, BindData](app, &watchLog{})
+	requestwatch.Attach[Ctx](app, &watchLog{})
 	core := lockWatched(app.AcquireCtx(&fasthttp.RequestCtx{}))
 	core.Reset(&fasthttp.RequestCtx{})
 	core.watched.mu.Unlock()
@@ -231,7 +230,7 @@ func (*looseCtx) Params(string, ...string) string { return "7" }
 func Test_RequestWatch_HoldsValue(t *testing.T) {
 	t.Parallel()
 	app := New()
-	requestwatch.Attach[Ctx, BindData](app, &watchLog{})
+	requestwatch.Attach[Ctx](app, &watchLog{})
 	c := apptest.Ctx(t, app)
 	require.False(t, requestwatch.HoldsValue(c), "nothing was encoded")
 	c.Response().SetBodyString("value")
@@ -255,7 +254,7 @@ func Test_RequestWatch_HoldsValue(t *testing.T) {
 func Test_RequestWatch_Mock(t *testing.T) {
 	t.Parallel()
 	app := New()
-	requestwatch.Attach[Ctx, BindData](app, &watchLog{})
+	requestwatch.Attach[Ctx](app, &watchLog{})
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Request.SetRequestURI("/?page=8")
 	fctx.Request.Header.Set("X-Limit", "9")
@@ -264,4 +263,135 @@ func Test_RequestWatch_Mock(t *testing.T) {
 	require.Equal(t, 7, Params[int](&looseCtx{}, "id"))
 	require.Equal(t, 8, Query[int](mock, "page"))
 	require.Equal(t, 9, GetReqHeader[int](mock, "X-Limit"))
+}
+
+// bindLog is a watcher that keeps the binds it is told about.
+type bindLog struct {
+	watchLog
+	binds []requestwatch.Bind
+}
+
+func (w *bindLog) Bind(_ Ctx, _ int, bind requestwatch.Bind) { w.binds = append(w.binds, bind) }
+
+// bindsOf returns the binds that the watcher of app is told about while handler runs.
+func bindsOf(t *testing.T, app *App, handler Handler) []requestwatch.Bind {
+	t.Helper()
+	log := &bindLog{}
+	requestwatch.Attach[Ctx](app, log)
+	app.Post("/", handler)
+	apptest.Expect(t, app, apptest.Req(MethodPost, "/"), StatusOK)
+	return log.binds
+}
+
+// Test_RequestWatch_BindSources binds, with each Bind method, a request that fills every source with a JSON body. A bind
+// is reported before it decodes anything, so the body formats that fail on that body are reported all the same.
+func Test_RequestWatch_BindSources(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		bind      func(b *Bind, out any) error
+		name      string
+		source    string // "" for a method that reports nothing
+		mediaType string
+	}{
+		{name: "Header", bind: (*Bind).Header, source: BindSourceHeader},
+		{name: "Cookie", bind: (*Bind).Cookie, source: BindSourceCookie},
+		{name: "Query", bind: (*Bind).Query, source: BindSourceQuery},
+		{name: "URI", bind: (*Bind).URI, source: BindSourceURI},
+		{name: "Body once, not again as JSON", bind: (*Bind).Body, source: BindSourceBody},
+		{name: "JSON", bind: (*Bind).JSON, source: BindSourceBody, mediaType: MIMEApplicationJSON},
+		{name: "XML", bind: (*Bind).XML, source: BindSourceBody, mediaType: MIMEApplicationXML},
+		{name: "Form", bind: (*Bind).Form, source: BindSourceBody, mediaType: MIMEApplicationForm},
+		{name: "CBOR", bind: (*Bind).CBOR, source: BindSourceBody, mediaType: MIMEApplicationCBOR},
+		{name: "MsgPack", bind: (*Bind).MsgPack, source: BindSourceBody, mediaType: MIMEApplicationMsgPack},
+		{name: "All once, not again for each source it binds", bind: (*Bind).All, source: requestwatch.SourceAll},
+		{name: "RespHeader not", bind: (*Bind).RespHeader},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var out struct {
+				Name string `json:"name" query:"name"`
+			}
+			var err error
+			binds := bindsOf(t, New(), func(c Ctx) error {
+				bindTestAllRequest().ApplyTo(c)
+				err = tc.bind(c.Bind(), &out)
+				return nil
+			})
+			var want []requestwatch.Bind
+			if tc.source != "" {
+				want = []requestwatch.Bind{{Out: &out, Source: tc.source, MediaType: tc.mediaType}}
+			}
+			require.Equal(t, want, binds, "the bind returned %v", err)
+		})
+	}
+}
+
+// Auto handling stays on for the later binds of the request until it is turned off, and a report has it as it is then.
+func Test_RequestWatch_BindAutoHandling(t *testing.T) {
+	t.Parallel()
+	var out struct{}
+	binds := bindsOf(t, New(), func(c Ctx) error {
+		return errors.Join(c.Bind().WithAutoHandling().Header(&out), c.Bind().Query(&out), c.Bind().WithoutAutoHandling().Query(&out))
+	})
+	require.Equal(t, []requestwatch.Bind{
+		{Out: &out, Source: BindSourceHeader, AutoHandling: true},
+		{Out: &out, Source: BindSourceQuery, AutoHandling: true},
+		{Out: &out, Source: BindSourceQuery},
+	}, binds)
+}
+
+// contextBinder is a custom binder for text/json that binds the body as JSON with the context it receives, and
+// panics instead when panics is set.
+type contextBinder struct{ panics bool }
+
+func (*contextBinder) Name() string        { return "context" }
+func (*contextBinder) MIMETypes() []string { return []string{"text/json"} }
+
+func (b *contextBinder) Parse(c Ctx, out any) error {
+	if b.panics {
+		panic("parse")
+	}
+	return c.Bind().JSON(out)
+}
+
+// Body reports its call once when it runs a custom binder, and not what the binder binds with the context. Custom does
+// not report, so that is reported. The reports resume after a binder that panics.
+func Test_RequestWatch_CustomBinder(t *testing.T) {
+	t.Parallel()
+	binder := &contextBinder{}
+	app := New()
+	app.RegisterCustomBinder(binder)
+	var out struct {
+		ID int `json:"id"`
+	}
+	binds := bindsOf(t, app, func(c Ctx) error {
+		c.Request().Header.SetContentType("text/json")
+		c.Request().SetBody([]byte(`{"id":1}`))
+		err := errors.Join(c.Bind().Body(&out), c.Bind().Custom("context", &out))
+		binder.panics = true
+		assert.PanicsWithValue(t, "parse", func() { _ = c.Bind().Body(&out) }) //nolint:errcheck // it panics
+		return errors.Join(err, c.Bind().Query(&out))
+	})
+	require.Equal(t, 1, out.ID, "the binder's own bind fills the struct")
+	require.Equal(t, []requestwatch.Bind{
+		{Out: &out, Source: BindSourceBody},
+		{Out: &out, Source: BindSourceBody, MediaType: MIMEApplicationJSON},
+		{Out: &out, Source: BindSourceBody},
+		{Out: &out, Source: BindSourceQuery},
+	}, binds)
+}
+
+// A source that panics inside All, whose panic the caller recovers, leaves the later binds of the request reported, and
+// validated.
+func Test_RequestWatch_BindAllPanics(t *testing.T) {
+	t.Parallel()
+	var out struct{}
+	binds := bindsOf(t, New(Config{JSONDecoder: func([]byte, any) error { panic("decoder") }}), func(c Ctx) error {
+		c.Request().Header.SetContentType(MIMEApplicationJSON)
+		c.Request().SetBody([]byte(`{}`))
+		assert.PanicsWithValue(t, "decoder", func() { _ = c.Bind().All(&out) }) //nolint:errcheck // it panics
+		assert.False(t, c.Bind().ValidationSkipped(), "All turned validation off for its sources only")
+		return c.Bind().Query(&out)
+	})
+	require.Equal(t, []requestwatch.Bind{{Out: &out, Source: requestwatch.SourceAll}, {Out: &out, Source: BindSourceQuery}}, binds)
 }

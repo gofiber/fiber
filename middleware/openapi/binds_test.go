@@ -8,6 +8,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/stretchr/testify/require"
 )
 
@@ -303,7 +304,7 @@ func Test_bindParts(t *testing.T) {
 	require.Nil(t, body, "a media type that does not parse documents no body rather than panic")
 	require.True(t, badRequest, "a bind that answers its own 400 says so whatever it binds")
 	models, body, badRequest = bindParts(fiber.MethodGet, []bindDoc{
-		{model: userRequest{}, source: fiber.BindSourceAll},
+		{model: userRequest{}, source: requestwatch.SourceAll},
 		{model: &modelAddress{}, source: fiber.BindSourceBody},
 	})
 	require.Len(t, models, 3, "All on a GET splits off its path, query and header fields but no body, as Typed does")
@@ -350,7 +351,7 @@ func Test_bindParts_AllBindsTheSourcesItsTagLists(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			models, body, _ := bindParts(fiber.MethodPost, []bindDoc{{model: tc.model, source: fiber.BindSourceAll}})
+			models, body, _ := bindParts(fiber.MethodPost, []bindDoc{{model: tc.model, source: requestwatch.SourceAll}})
 			var in []ParamLocation
 			for _, model := range models {
 				in = append(in, model.In)

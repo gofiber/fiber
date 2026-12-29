@@ -7,14 +7,13 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/valyala/fasthttp"
-
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
-	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/fasthttp"
 )
 
 // Logger variables
@@ -98,17 +97,17 @@ func MustRegisterTag(tag string, fn LogFunc) {
 
 // createTagMap function merged the default with the custom tags
 func createTagMap(cfg *Config) map[string]LogFunc {
-	// Set default tags. Those reading the request log nothing once data.timeoutResp is set:
+	// Set default tags. Those reading the request log nothing for a timed-out request:
 	// the timed-out handler may still use it, and even fasthttp's reads write shared state.
 	tagFunctions := map[string]LogFunc{
 		TagReferer: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			return writeSanitizedString(output, c.Get(fiber.HeaderReferer))
 		},
 		TagProtocol: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return output.Write(data.req.protocol)
 			}
 			return output.WriteString(c.Protocol())
@@ -128,7 +127,7 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return writeSanitizedString(output, clientIP(c, data))
 		},
 		TagIPs: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			// Ask the framework for the chain rather than read the header a second way:
@@ -156,7 +155,7 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			if proxyHeadersInUse(c, data) {
 				return 0, nil
 			}
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				host, _ := hostname.SplitPort(utils.TrimSpace(utils.UnsafeString(data.req.host)))
 				return writeSanitizedString(output, host)
 			}
@@ -166,19 +165,19 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return writeSanitizedString(output, requestPath(c, data))
 		},
 		TagURL: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return writeSanitizedString(output, utils.UnsafeString(data.req.url))
 			}
 			return writeSanitizedString(output, c.OriginalURL())
 		},
 		TagUA: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			return writeSanitizedString(output, c.Get(fiber.HeaderUserAgent))
 		},
 		TagBody: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			if err := bufferBodyStream(c); err != nil {
@@ -198,7 +197,7 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return writeSanitized(output, body)
 		},
 		TagBytesReceived: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			return appendInt(output, c.Req().ContentLength())
@@ -208,7 +207,7 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 		},
 		TagRoute: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
 			// A timed-out handler's c.Next may still be setting it.
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			// Normally the registered pattern, but Ctx.Route falls back to a
@@ -217,8 +216,8 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return writeSanitizedString(output, c.Route().Path)
 		},
 		TagResBody: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if resp := data.timeoutResp; resp != nil {
-				return writeSanitized(output, resp.Body())
+			if data.answer.TimedOut() {
+				return writeSanitized(output, data.answer.Response().Body())
 			}
 			// Res.Body answers nil for a streamed response rather than draining
 			// it, so logging cannot buffer an SSE or SendFile body it was only
@@ -226,7 +225,7 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return writeSanitized(output, c.Res().Body())
 		},
 		TagReqHeaders: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			out := make(map[string][]string)
@@ -246,7 +245,7 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return writeSanitizedString(output, strings.Join(reqHeaders, "&"))
 		},
 		TagQueryStringParams: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			return writeSanitizedString(output, c.Req().URI().QueryArgs().String())
@@ -290,7 +289,7 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return output.WriteString("-")
 		},
 		TagReqHeader: func(output Buffer, c fiber.Ctx, data *Data, extraParam string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			return writeSanitizedString(output, c.Get(extraParam))
@@ -299,13 +298,13 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return writeSanitized(output, fieldname.Peek(&response(c, data).Header, extraParam))
 		},
 		TagQuery: func(output Buffer, c fiber.Ctx, data *Data, extraParam string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			return writeSanitizedString(output, fiber.Query[string](c, extraParam))
 		},
 		TagForm: func(output Buffer, c fiber.Ctx, data *Data, extraParam string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			if req := c.Request(); req.IsBodyStream() {
@@ -318,13 +317,13 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return writeSanitizedString(output, c.FormValue(extraParam))
 		},
 		TagCookie: func(output Buffer, c fiber.Ctx, data *Data, extraParam string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			return writeSanitizedString(output, c.Cookies(extraParam))
 		},
 		TagLocals: func(output Buffer, c fiber.Ctx, data *Data, extraParam string) (int, error) {
-			if data.timeoutResp != nil {
+			if data.answer.TimedOut() {
 				return 0, nil
 			}
 			switch v := c.Locals(extraParam).(type) {
@@ -382,19 +381,10 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 	return tagFunctions
 }
 
-// timeoutResponse returns what fasthttp sends for a request timeout.New gave up on, or nil.
-// IsAbandoned goes first: its atomic load orders the read after the timeout middleware's write.
-func timeoutResponse(c fiber.Ctx) *fasthttp.Response {
-	if !c.IsAbandoned() {
-		return nil
-	}
-	return c.RequestCtx().LastTimeoutErrorResponse()
-}
-
 // response returns the response the client receives: the timed-out handler may still write c's own.
 func response(c fiber.Ctx, data *Data) *fasthttp.Response {
-	if data.timeoutResp != nil {
-		return data.timeoutResp
+	if data.answer.TimedOut() {
+		return data.answer.Response()
 	}
 	return c.Response()
 }
@@ -403,7 +393,8 @@ func response(c fiber.Ctx, data *Data) *fasthttp.Response {
 // keeps its status: its handler usually writes the answer itself, as a WebSocket upgrade does.
 func statusCode(c fiber.Ctx, data *Data) int {
 	status := response(c, data).StatusCode()
-	if data.timeoutResp == nil && unsent.Marked(c.RequestCtx()) {
+	// Not asked of data.answer, which is empty in a Data that a LoggerFunc made itself.
+	if !data.answer.TimedOut() && answer.Of(false, c.RequestCtx()).Dropped() {
 		return statusUnsent
 	}
 	return status
@@ -411,7 +402,7 @@ func statusCode(c fiber.Ctx, data *Data) int {
 
 // requestMethod is c.Method, or what it was before the handler of a timed-out request could override it.
 func requestMethod(c fiber.Ctx, data *Data) string {
-	if data.timeoutResp != nil {
+	if data.answer.TimedOut() {
 		return data.req.method
 	}
 	return c.Method()
@@ -419,7 +410,7 @@ func requestMethod(c fiber.Ctx, data *Data) string {
 
 // requestPath is c.Path, or what it was before the handler of a timed-out request could override it.
 func requestPath(c fiber.Ctx, data *Data) string {
-	if data.timeoutResp != nil {
+	if data.answer.TimedOut() {
 		return utils.UnsafeString(data.req.path)
 	}
 	return c.Path()
@@ -428,7 +419,7 @@ func requestPath(c fiber.Ctx, data *Data) string {
 // proxyHeadersInUse reports whether IP, Host and Scheme would read the headers of a request
 // timeout.New gave up on, which its handler may still be reading.
 func proxyHeadersInUse(c fiber.Ctx, data *Data) bool {
-	return data.timeoutResp != nil && c.IsProxyTrusted()
+	return data.answer.TimedOut() && c.IsProxyTrusted()
 }
 
 // clientIP is c.IP, or empty where that would read headers the timed-out handler may still read.
