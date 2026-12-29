@@ -1337,7 +1337,7 @@ Fiber v3 introduces a new shared `extractors` package that consolidates value ex
 
 ### Available Extractors
 
-- `FromAuthHeader(authScheme string)`: Extract from Authorization header with scheme support
+- `FromAuthHeader(authScheme string)`: Extract from Authorization header with scheme support. One or more spaces may separate the scheme from the token, as RFC 9110 Section 11.4 allows
 - `FromCookie(key string)`: Extract from HTTP cookies
 - `FromParam(param string)`: Extract from URL path parameters
 - `FromForm(param string)`: Extract from form data
@@ -2201,6 +2201,8 @@ The old string-based `KeyLookup` configuration has been replaced with an `Extrac
 New `Challenge`, `Error`, `ErrorDescription`, `ErrorURI`, and `Scope` fields allow customizing the `WWW-Authenticate` header, returning Bearer error details, and specifying required scopes. `ErrorURI` values are validated as absolute, a default `ApiKey` challenge is emitted when using non-Authorization extractors, Bearer `error` values are validated, credentials must conform to RFC 7235 `token68` syntax, and `scope` values are checked against RFC 6750's `scope-token` format. The header is also emitted only after the status code is finalized, and the Bearer `error`, `error_description`, `error_uri`, and `scope` parameters are left out when the request carried no credentials, `Bearer` with no token after it, or an Authorization scheme other than Bearer, as RFC 6750 section 3.1 asks, unless the extractor failed with an error other than `extractors.ErrNotFound`.
 
 A custom `ErrorHandler` that answers the status RFC 6750 pairs with the configured `Error`, `403` for `insufficient_scope` and `400` for `invalid_request` ([Section 3.1](https://www.rfc-editor.org/rfc/rfc6750#section-3.1)), keeps the Bearer challenge. The challenge used to be sent with `401` and `407` alone, so a handler that returned `fiber.ErrForbidden` for `Error: keyauth.ErrorInsufficientScope` answered without the `WWW-Authenticate` field a resource server must include when a token gives no access ([Section 3](https://www.rfc-editor.org/rfc/rfc6750#section-3)); it now answers `403` with `Bearer realm="Restricted", error="insufficient_scope", scope="read"`. The default `ErrorHandler` still answers `401` whatever the code. A Bearer token that was presented and refused is also told why when `Error` is left empty: the challenge carries `error="invalid_token"`, where it was a bare `Bearer realm="Restricted"`. A request without credentials, or with `Bearer` and no token after it, still gets the challenge without an error, unless the extractor fails for it with an error other than `extractors.ErrNotFound`. An `extractors.Chain` fails with the last error it met, so the error of a custom extractor in one counts only when no child after it fails; have it return `extractors.ErrNotFound` when the request carries nothing it reads.
+
+Characters that [RFC 6750 section 3](https://www.rfc-editor.org/rfc/rfc6750#section-3) does not allow in `error_description` and `error_uri` are percent-encoded: a `"` in `ErrorDescription` or `ErrorURI` is sent as `%22`, where it was sent as `\"`, and non-ASCII characters are no longer sent as they are.
 
 ### Logger
 
@@ -3853,7 +3855,7 @@ options to further control authentication behavior.
 
 The keyauth middleware was updated to introduce a configurable `Realm` field for the `WWW-Authenticate` header.
 The old string-based `KeyLookup` configuration has been replaced with an `Extractor` field, and the `AuthScheme` field has been removed. The auth scheme is now inferred from the extractor used (e.g., `extractors.FromAuthHeader`). Use the helpers of the shared [`extractors`](#-extractors-package) package, such as `extractors.FromHeader`, `extractors.FromAuthHeader`, or `extractors.FromCookie`, to define where the key should be retrieved from. Multiple sources can be combined with `extractors.Chain`.
-New `Challenge`, `Error`, `ErrorDescription`, `ErrorURI`, and `Scope` options let you customize challenge responses, include Bearer error parameters, and specify required scopes. `ErrorURI` values are validated as absolute, credentials containing whitespace are rejected, and when multiple authorization extractors are chained, all schemes are advertised in the `WWW-Authenticate` header. The middleware defers emitting `WWW-Authenticate` until a 401 status is final, and `extractors.FromAuthHeader` requires exactly one space after the scheme and validates the credential as `token68`.
+New `Challenge`, `Error`, `ErrorDescription`, `ErrorURI`, and `Scope` options let you customize challenge responses, include Bearer error parameters, and specify required scopes. `ErrorURI` values are validated as absolute, credentials containing whitespace are rejected, and when multiple authorization extractors are chained, all schemes are advertised in the `WWW-Authenticate` header. The middleware defers emitting `WWW-Authenticate` until a 401 status is final, and `extractors.FromAuthHeader` requires one or more spaces after the scheme and validates the credential as `token68`.
 
 ```go
 // Before
