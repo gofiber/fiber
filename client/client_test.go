@@ -32,7 +32,6 @@ import (
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
 )
@@ -378,21 +377,20 @@ func Test_Client_Add_Hook(t *testing.T) {
 
 	t.Run("request hooks run in the order they were added", func(t *testing.T) {
 		t.Parallel()
-		buf := bytebufferpool.Get()
-		defer bytebufferpool.Put(buf)
-		write := func(s string) RequestHook {
+		var calls []string
+		record := func(name string) RequestHook {
 			return func(_ *Client, _ *Request) error {
-				buf.WriteString(s)
+				calls = append(calls, name)
 				return nil
 			}
 		}
 
-		client := New().AddRequestHook(write("hook1")).AddRequestHook(write("hook2")).AddRequestHook(write("hook3"))
+		client := New().AddRequestHook(record("hook1")).AddRequestHook(record("hook2")).AddRequestHook(record("hook3"))
 		for _, hook := range client.RequestHook() {
 			require.NoError(t, hook(client, &Request{}))
 		}
 
-		require.Equal(t, "hook1hook2hook3", buf.String())
+		require.Equal(t, []string{"hook1", "hook2", "hook3"}, calls)
 	})
 }
 
@@ -1552,6 +1550,8 @@ func Test_Client_SetProxyURL(t *testing.T) {
 		proxy.Use("*", func(c fiber.Ctx) error {
 			// The tunnel ends here; a 2xx answer to CONNECT has no content, whatever follows it is tunnel data.
 			if c.Method() == fiber.MethodConnect {
+				tunneled := &fasthttp.Server{Handler: proxy.Handler()}
+				c.RequestCtx().Hijack(func(conn net.Conn) { _ = tunneled.ServeConn(conn) }) //nolint:errcheck // the client's to report
 				return nil
 			}
 

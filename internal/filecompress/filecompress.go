@@ -165,9 +165,55 @@ func accepted(ctx *fasthttp.RequestCtx) int {
 	return -1
 }
 
-// serve is the handler of the file server. The file as it is stored is asked for first, which says whether there is
-// one for this request. That answer goes out if there is no compressed copy to replace its body with.
+// codedKey is the user value under which serve records that the answer stands for a compressed file, see WeakenETag.
+type codedKey struct{}
+
+// WeakenETag marks a strong ETag that was set ahead of the file server as weak if the file went out compressed or, for a
+// 304, if the 200 to the same request does. The tag names the file as stored, from which a Range is served, so it is no
+// strong validator of the compressed one (RFC 9110 Sections 8.8.1 and 8.8.3): a client that resumed that one under it
+// would join bytes of both.
+func WeakenETag(ctx *fasthttp.RequestCtx) {
+	header := &ctx.Response.Header
+	if ctx.UserValue(codedKey{}) == nil || !fieldname.Has(header, fasthttp.HeaderETag) {
+		return
+	}
+	tag := fieldname.First(header, fasthttp.HeaderETag, false)
+	if len(tag) == 0 || bytes.HasPrefix(tag, []byte("W/")) {
+		return
+	}
+	weak := "W/" + string(tag)
+	fieldname.Del(header, fasthttp.HeaderETag, false)
+	header.Set(fasthttp.HeaderETag, weak)
+}
+
+// serve is the handler of the file server. For a tag set ahead it records what it sent, for WeakenETag: a caller that
+// answers 304 in place of a file, or that hid a Range it ignores, has another response and request by then.
 func (s *server) serve(ctx *fasthttp.RequestCtx) {
+	tagged := fieldname.Has(&ctx.Response.Header, fasthttp.HeaderETag)
+	s.answer(ctx)
+	if !tagged {
+		return
+	}
+	header := &ctx.Request.Header
+	unchanged := ctx.Response.StatusCode() == fasthttp.StatusNotModified && accepted(ctx) >= 0
+	if unchanged {
+		// The 304 carries the tag of the 200 (Section 15.4.5), and only that tells whether the file is worth compressing.
+		ctx.Response.SetStatusCode(fasthttp.StatusOK)
+		fieldname.Without(header, !header.NormalizingDisabled(), func() { s.answer(ctx) }, fasthttp.HeaderIfModifiedSince)
+	}
+	if ctx.Response.StatusCode() == fasthttp.StatusOK && len(ctx.Response.Header.ContentEncoding()) > 0 {
+		ctx.SetUserValue(codedKey{}, struct{}{})
+	} else {
+		ctx.RemoveUserValue(codedKey{})
+	}
+	if unchanged {
+		ctx.NotModified()
+	}
+}
+
+// answer sends the file. The file as it is stored is asked for first, which says whether there is
+// one for this request. That answer goes out if there is no compressed copy to replace its body with.
+func (s *server) answer(ctx *fasthttp.RequestCtx) {
 	header := &ctx.Response.Header
 	date := string(header.PeekCanonical(lastModifiedKey)) // set by the app, before the file server writes its own
 	s.stored(ctx)

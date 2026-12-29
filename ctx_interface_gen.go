@@ -133,11 +133,6 @@ type Ctx interface {
 	ViewBind(vars Map) error
 	// Route returns the matched Route struct.
 	Route() *Route
-	// routeFallback builds the synthetic route for the fasthttp error handler.
-	// Its Method field is resolved like c.Method() (including the raw-header
-	// fallback for unregistered methods) so Route and Method always agree.
-	// Never inlined: inlining it would push Route over the inlining budget.
-	routeFallback() *Route
 	// Endpoint returns the route that will handle this request, without advancing the
 	// handler chain, so global middleware can read its Path or Name before calling
 	// Next. Returns nil when no endpoint will run: 404, 405, and while the error
@@ -487,6 +482,7 @@ type Ctx interface {
 	// Make copies or use the Immutable setting instead.
 	// Please use Config.TrustProxy to prevent header spoofing if your app is behind a proxy.
 	// Behind a trusted proxy it is the first non-empty X-Forwarded-Host element when there is one, trimmed but neither validated nor case-folded.
+	// For a CONNECT request it is otherwise the authority of the request target (RFC 9112 Section 3.3), unless that is a path.
 	Host() string
 	// Hostname contains the hostname derived from the X-Forwarded-Host or Host HTTP header using the c.Host() method.
 	// Returned value is only valid within the handler. Do not store any references.
@@ -577,6 +573,7 @@ type Ctx interface {
 	IsIdempotent() bool
 	// MultipartForm parse form entries from binary.
 	// This returns a map[string][]string, so given a key, the value will be a string slice.
+	// A form past BodyLimit fails with an error that wraps ErrRequestEntityTooLarge.
 	//
 	// On a form request this lowercases the case-insensitive parts of the request's
 	// own Content-Type, so a value obtained earlier from Get(HeaderContentType) —
@@ -667,10 +664,10 @@ type Ctx interface {
 	Append(field string, values ...string)
 	// storedUnderOtherSpelling reports whether the field line Append or Vary read
 	// for key (existing) is stored under a spelling other than the one Set writes,
-	// as a lower-case name kept by DisableHeaderNormalizing is. Set only rewrites
-	// the first line stored under key's own spelling, so such a line, like the
-	// extra lines of a multi-line field, has to be removed with Del, which removes
-	// every spelling.
+	// as a lower-case name of a proxied response can be. Without
+	// DisableHeaderNormalizing, Set only replaces the lines stored under key's own
+	// spelling, so such a line has to be removed with Del, which removes every
+	// spelling.
 	storedUnderOtherSpelling(key string, existing []byte) bool
 	// Add appends the value as a new field line, where Append folds values into one
 	// comma-separated line. The headers fasthttp keeps in a slot of their own are
@@ -680,7 +677,7 @@ type Ctx interface {
 	// Config.DisableDefaultDate, and the current one in its place otherwise. Set-Cookie is
 	// slotted too but does append, though Cookie builds that field value for you. Trailer
 	// accumulates, extending the announced set.
-	// A key that is not a token is logged and not added; see Set.
+	// A key that is not a token is logged and not added, and a control character in val becomes a space; see Set.
 	Add(key, val string)
 	// Attachment sets the HTTP response Content-Disposition header field to attachment.
 	Attachment(filename ...string)
@@ -779,11 +776,11 @@ type Ctx interface {
 	Links(link ...string)
 	// Location sets the response Location HTTP header to the specified path parameter.
 	//
-	// The field value is a URI reference (RFC 9110 Section 10.2.2), which holds
-	// neither a control, a space, a non-ASCII byte nor any of "<> (RFC 3986
-	// Section 2). Those are percent-encoded, as a browser encodes them wherever
-	// they stand in a URL; the escapes path already has are kept, so an encoded URL
-	// is sent as it was given.
+	// The field value is a URI reference (RFC 9110 Section 10.2.2), so every byte
+	// that cannot stand in one (RFC 3986 Section 2) is percent-encoded: controls,
+	// spaces, non-ASCII bytes, "<>\^`{|}, a "%" that starts no escape and a bracket
+	// outside an IP literal. The escapes path already has are kept, so an encoded
+	// URL is sent as it was given.
 	Location(path string)
 	// getLocationFromRoute gets the URL location from a route using parameters.
 	// Nil receivers and missing routes return ErrNotFound to match Route.URL semantics.
@@ -843,8 +840,17 @@ type Ctx interface {
 	// as an empty key or one that holds a space, a colon or a non-ASCII byte, names
 	// no field: the line fasthttp would write under it is malformed. Such a key is
 	// logged and not set, as Add and Append leave it.
+	// A field value holds no control character but the tab (RFC 9110 Section 5.5), so
+	// Set, Add and Append write a space in place of any other.
+	// Under Config.DisableHeaderNormalizing, Set replaces the field in whatever case it is stored.
+	// For Set-Cookie, Set always adds a line.
 	Set(key, val string)
 	setCanonical(key, val string)
+	// delOtherSpellings removes the lines that Set, which finds only key's own spelling, would leave beside its own under
+	// DisableHeaderNormalizing. The callers check that option, so the default pays no call. Set-Cookie is left alone, as
+	// Set adds to it, and so is Content-Length, which has one slot for all spellings and keeps its value when the new one
+	// is invalid.
+	delOtherSpellings(key string)
 	// StatusCode returns the status code set on the response, the read side of
 	// Status, and reports 200 until something sets another. After Next it is the
 	// status the chain settled on.

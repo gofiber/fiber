@@ -9,11 +9,11 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/fiber/v3/internal/contextvalue"
 	"github.com/gofiber/fiber/v3/internal/logtemplate"
 	"github.com/gofiber/utils/v2"
 	"github.com/gofiber/utils/v2/swar"
-	"github.com/valyala/bytebufferpool"
 )
 
 // TagContextValue reads a value from the bound context-like value using the tag parameter as the key.
@@ -201,7 +201,7 @@ func buildContextTemplate(format string, tags map[string]ContextTagFunc) (*compi
 }
 
 // Execute renders the format into buf, as logtemplate.Template.Execute does.
-func (c *compiledContext) Execute(buf *bytebufferpool.ByteBuffer, ctx any, data *ContextData) error {
+func (c *compiledContext) Execute(buf *bufpool.Buffer, ctx any, data *ContextData) error {
 	fixedParts, funcChain := c.tmpl.Chains()
 	if c.fields == nil {
 		return logtemplate.ExecuteChains(buf, ctx, data, fixedParts, funcChain)

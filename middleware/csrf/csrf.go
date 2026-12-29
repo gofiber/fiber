@@ -401,6 +401,12 @@ func parseTrustedOrigins(origins []string, mask func(string) string) originpkg.A
 	return trusted
 }
 
+// matchesRequest reports whether u has the scheme, host and port of the request.
+// A URI without a host is invalid (RFC 9110 Sections 4.2.1 and 4.2.2) and matches none.
+func matchesRequest(c fiber.Ctx, u *url.URL) bool {
+	return u.Hostname() != "" && schemehost.Match(u.Scheme, u.Host, c.Scheme(), c.Host())
+}
+
 // originMatchesHost checks that the origin header matches the host header
 // returns an error if the origin header is not present or is invalid
 // returns nil if the origin header is valid
@@ -423,7 +429,7 @@ func originMatchesHost(c fiber.Ctx, trusted originpkg.AllowList) error {
 
 	// Match compares case-insensitively, so the dominant same-origin case
 	// needs no lowered copy of the header.
-	if schemehost.Match(originURL.Scheme, originURL.Host, c.Scheme(), c.Host()) {
+	if matchesRequest(c, originURL) {
 		return nil
 	}
 
@@ -455,7 +461,7 @@ func refererMatchesHost(c fiber.Ctx, trusted originpkg.AllowList) error {
 	// Match compares case-insensitively, so the dominant same-origin case
 	// needs no lowered copy of the header (which would copy the whole URL,
 	// path and query included).
-	if schemehost.Match(refererURL.Scheme, refererURL.Host, c.Scheme(), c.Host()) {
+	if matchesRequest(c, refererURL) {
 		return nil
 	}
 

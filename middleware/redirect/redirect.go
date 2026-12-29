@@ -523,7 +523,15 @@ func keepSameOrigin(location string) string {
 	for n < len(location) && (location[n] == '/' || location[n] == '\\') {
 		n++
 	}
-	if n == 0 || (n == 1 && location[0] == '/') {
+	if n == 0 {
+		// A relative path whose first segment holds a colon is no URI reference:
+		// a "./" has to precede it (RFC 3986 Section 4.2).
+		if i := strings.IndexAny(location, ":/?#"); i >= 0 && location[i] == ':' {
+			return "./" + location
+		}
+		return location
+	}
+	if n == 1 && location[0] == '/' {
 		return location
 	}
 	// Collapse to the single slash the target asked for. Backslashes count as

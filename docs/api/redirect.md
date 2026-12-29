@@ -18,7 +18,7 @@ Redirects to a URL built from the given path. Optionally set an HTTP [status](#s
 If unspecified, status defaults to **303 See Other**.
 :::
 
-The `Location` header is written as [`c.Location`](./ctx.md#location) writes it: control characters, spaces, non-ASCII characters and `"<>` are percent-encoded, since a URI reference holds none of them ([RFC 3986 §2](https://www.rfc-editor.org/rfc/rfc3986#section-2)), and the escapes the location already has are kept. `c.Redirect().To("/über?q=a b")` sends `Location: /%C3%BCber?q=a%20b`.
+The `Location` header is written as [`c.Location`](./ctx.md#location) writes it: control characters, spaces, non-ASCII characters, ``"<>\^`{|}``, a `%` that starts no escape, and `[` and `]` outside an IP literal are percent-encoded, since a URI reference cannot hold them ([RFC 3986 §2](https://www.rfc-editor.org/rfc/rfc3986#section-2)), and the escapes the location already has are kept. `c.Redirect().To("/über?q=a b")` sends `Location: /%C3%BCber?q=a%20b`.
 
 ```go title="Signature"
 func (r *Redirect) To(location string) error
@@ -71,14 +71,14 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 
 app.Get("/with-queries", func(c fiber.Ctx) error {
-  // /user/fiber?data[0][name]=john&data[0][age]=10&test=doe
+  // /user/fiber?data%5B0%5D%5Bname%5D=john&data%5B0%5D%5Bid%5D=10&test=doe
   return c.Redirect().Route("user", fiber.RedirectConfig{
     Params: fiber.Map{
       "name": "fiber",
     },
     Queries: map[string]string{
       "data[0][name]": "john",
-      "data[0][age]":  "10",
+      "data[0][id]":   "10",
       "test":          "doe",
     },
   })
@@ -89,7 +89,7 @@ app.Get("/user/:name", func(c fiber.Ctx) error {
 }).Name("user")
 ```
 
-`Route` returns `fiber.ErrNotFound` when no route has the given name. Values in `Queries` are percent-encoded and keys are written as given. The order of the query parameters is not specified.
+`Route` returns `fiber.ErrNotFound` when no route has the given name. Values in `Queries` are percent-encoded. In a key, only what a `Location` cannot hold is, such as `[` and `]`; a `&`, `=` or `#` is written as given. The order of the query parameters is not specified.
 
 :::note
 Each `Params` value is automatically percent-encoded with URL path-segment

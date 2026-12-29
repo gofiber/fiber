@@ -13,7 +13,6 @@ import (
 
 	"github.com/gofiber/utils/v2"
 	"github.com/gofiber/utils/v2/simd"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -374,10 +373,10 @@ func (r *Redirect) OldInput(key string) OldInputData {
 }
 
 // To redirect to the URL derived from the specified path, with specified status.
-// The Location is sent as Res.Location sends it: a control, a space, a non-ASCII
-// byte and "<> are percent-encoded, and the escapes location already has are kept.
+// The Location is sent as Res.Location sends it: what cannot stand in a URI
+// reference is percent-encoded, and the escapes location already has are kept.
 func (r *Redirect) To(location string) error {
-	r.c.setCanonical(HeaderLocation, escapeLocation(location))
+	r.c.Location(location)
 	r.c.Status(r.status)
 
 	r.processFlashMessages()
@@ -403,27 +402,25 @@ func (r *Redirect) Route(name string, config ...RedirectConfig) error {
 
 	// Check queries
 	if len(cfg.Queries) > 0 {
-		queryText := bytebufferpool.Get()
-		defer bytebufferpool.Put(queryText)
-
+		queryText := make([]byte, 0, 128) // stays on the stack unless the query is longer
 		first := true
 		for k, v := range cfg.Queries {
 			if !first {
-				queryText.WriteByte('&')
+				queryText = append(queryText, '&')
 			}
 			first = false
-			queryText.WriteString(k)
-			queryText.WriteByte('=')
+			queryText = append(queryText, k...)
+			queryText = append(queryText, '=')
 			// Escape the value so characters like &, =, # or + don't break the
 			// query string. Keys are left as-is to preserve the nested-key
 			// convention (e.g. `data[0][name]`) used elsewhere.
-			queryText.B = utils.AppendQueryEscape(queryText.B, v)
+			queryText = utils.AppendQueryEscape(queryText, v)
 		}
 
 		// Concatenated here rather than in a helper: the result goes straight to
 		// To, so escape analysis can build it on the stack. Returning it from a
 		// function cost an allocation per redirect.
-		query := r.c.app.toString(queryText.Bytes())
+		query := utils.UnsafeString(queryText)
 		separator, fragment := queryMergePoint(location)
 		if fragment < 0 {
 			return r.To(location + separator + query)

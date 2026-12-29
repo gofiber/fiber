@@ -24,9 +24,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
@@ -85,13 +86,13 @@ func benchmarkSetupParallel(b *testing.B, app *fiber.App, path string) {
 // loggerTestBuf returns a new buffer for a logger to write to. It does not come
 // from the pool: a request that outlives its test, because app.Test timed out,
 // could still log into the buffer after it went back.
-func loggerTestBuf() *bytebufferpool.ByteBuffer { return &bytebufferpool.ByteBuffer{} }
+func loggerTestBuf() *bufpool.Buffer { return &bufpool.Buffer{} }
 
 // loggerTestApp returns an app whose first middleware is the logger configured
 // by cfg, plus the buffer it writes to: the copy of cfg the logger gets
 // has its Stream replaced by that buffer. appCfg, when given, configures the
 // app itself.
-func loggerTestApp(t *testing.T, cfg *Config, appCfg ...fiber.Config) (*fiber.App, *bytebufferpool.ByteBuffer) {
+func loggerTestApp(t *testing.T, cfg *Config, appCfg ...fiber.Config) (*fiber.App, *bufpool.Buffer) {
 	t.Helper()
 
 	buf := loggerTestBuf()
@@ -1013,7 +1014,7 @@ func Benchmark_Logger_Parallel(b *testing.B) {
 // successful calls, so the error paths of writeSanitizedColored can be reached
 // without a real failing sink.
 type failingBuffer struct {
-	*bytebufferpool.ByteBuffer
+	*bufpool.Buffer
 	failAfter int
 	calls     int
 }
@@ -1025,7 +1026,7 @@ func (b *failingBuffer) WriteString(s string) (int, error) {
 		return 0, errWriteFailed
 	}
 	b.calls++
-	n, err := b.ByteBuffer.WriteString(s)
+	n, err := b.Buffer.WriteString(s)
 	if err != nil {
 		return n, fmt.Errorf("failingBuffer write string: %w", err)
 	}
@@ -1040,7 +1041,7 @@ func (b *failingBuffer) WriteByte(c byte) error {
 		return errWriteFailed
 	}
 	b.calls++
-	if err := b.ByteBuffer.WriteByte(c); err != nil {
+	if err := b.Buffer.WriteByte(c); err != nil {
 		return fmt.Errorf("failingBuffer write byte: %w", err)
 	}
 	return nil
@@ -1051,7 +1052,7 @@ func (b *failingBuffer) Write(p []byte) (int, error) {
 		return 0, errWriteFailed
 	}
 	b.calls++
-	n, err := b.ByteBuffer.Write(p)
+	n, err := b.Buffer.Write(p)
 	if err != nil {
 		return n, fmt.Errorf("failingBuffer write: %w", err)
 	}
@@ -1088,7 +1089,7 @@ func loggerTestWriteErrors(t *testing.T, call func(t *testing.T, sink Buffer) (i
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			buf := &failingBuffer{ByteBuffer: loggerTestBuf(), failAfter: tc.failAfter}
+			buf := &failingBuffer{Buffer: loggerTestBuf(), failAfter: tc.failAfter}
 
 			n, err := call(t, buf)
 			if tc.succeeds {
@@ -1238,6 +1239,19 @@ func Test_writeColoredInt_PropagatesWriteErrors(t *testing.T) {
 			wantN: len(color) + 3 + len(reset), wantOut: color + "200" + reset,
 			note: "a status past the column width is written whole, with no padding",
 		},
+	})
+}
+
+// Test_writeJSONString_PropagatesWriteErrors covers a value split at a tab, which is written in parts.
+func Test_writeJSONString_PropagatesWriteErrors(t *testing.T) {
+	t.Parallel()
+	loggerTestWriteErrors(t, func(_ *testing.T, sink Buffer) (int, error) {
+		return writeJSONString(sink, "a\tb")
+	}, []loggerTestWriteCase{
+		{name: "value write fails", failAfter: 0},
+		{name: "tab write fails", failAfter: 1, wantN: 1, wantOut: "a"},
+		{name: "rest write fails", failAfter: 2, wantN: 3, wantOut: `a\t`},
+		{name: "all writes succeed", failAfter: loggerTestAllWrites, succeeds: true, wantN: 4, wantOut: `a\tb`},
 	})
 }
 
@@ -2019,6 +2033,47 @@ func Test_Logger_EscapesQuotesAndBackslashes(t *testing.T) {
 	var entry map[string]string
 	require.NoError(t, json.Unmarshal(logged.Bytes(), &entry))
 	require.Equal(t, map[string]string{"ua": ua, "referer": referer}, entry)
+}
+
+// JSONFormat and ECSFormat write JSON as RFC 8259 defines it, whatever the request holds.
+func Test_Logger_JSONFormatsWriteValidJSON(t *testing.T) {
+	t.Parallel()
+	proxied := fiber.Config{
+		ProxyHeader: fiber.HeaderXForwardedFor, TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
+	}
+	tests := []struct {
+		name string
+		want string
+		uri  string
+		ip   string
+		cfg  Config
+	}{
+		{name: "section 7 tab", ip: "a\tb", want: `"a\tb"`},
+		{name: "section 8.1 invalid UTF-8", uri: "/caf\xe9", want: "/caf\uFFFD"},
+		{name: "valid UTF-8", uri: "/café", want: "/café"},
+		{name: "section 10 colors", cfg: Config{ForceColors: true}, want: `:200,`},
+	}
+	for name, format := range map[string]string{"JSON": JSONFormat, "ECS": ECSFormat} {
+		for _, tc := range tests {
+			t.Run(name+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := tc.cfg
+				cfg.Format = format
+				app, logged := loggerTestApp(t, &cfg, proxied)
+				app.Get("/*", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf(fiber.HeaderXForwardedFor, tc.ip))
+				if tc.uri != "" {
+					req.URL.Opaque = tc.uri // written to the request line as is
+				}
+				apptest.Expect(t, app, req, fiber.StatusOK)
+				line := logged.String()
+				require.True(t, utf8.ValidString(line), "%q", line)
+				require.True(t, json.Valid([]byte(line)), "%q", line)
+				require.Contains(t, line, tc.want)
+			})
+		}
+	}
 }
 
 // A logger registered in several apps answers an error with the ErrorHandler of the app serving the request.

@@ -492,9 +492,14 @@ func Test_Proxy_RefusesRawBytes(t *testing.T) {
 				"/plain?x=\xc3\xbc|%":   "/plain?x=\xc3\xbc|%", // the query is forwarded as sent
 				"/keep!$&'()*+,=:@/end": "/keep!$&'()*+,=:@/end",
 			})
-			// The authority form of CONNECT is routed as the path "/[::1]:443" and judged as one.
+			// The authority form of CONNECT is routed as the path "/[::1]:443" and judged as one. Its host is "[::1]:443",
+			// which DomainForward does not serve.
+			want := fiber.StatusBadRequest
+			if strings.HasPrefix(h.name, "DomainForward") {
+				want = fiber.StatusNotFound
+			}
 			resp := serveParsed(t, app, proxyTestRequest(t), "CONNECT [::1]:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
-			require.Equal(t, fiber.StatusBadRequest, resp.StatusCode())
+			require.Equal(t, want, resp.StatusCode())
 		})
 		// A path a middleware set, as rewrite does, is judged as one that arrived.
 		t.Run(h.name+" with a path override", func(t *testing.T) {

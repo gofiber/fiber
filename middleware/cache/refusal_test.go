@@ -1992,3 +1992,31 @@ func Test_Cache_RefusalEndsAnEntryKeyedByAnySpellingOfTheCookie(t *testing.T) {
 		})
 	}
 }
+
+// A QUERY's body is part of what it asks for, so a refusal reaches the variants of that body and no other.
+func Test_Cache_RefusalOfAQueryReachesItsBodyAlone(t *testing.T) {
+	t.Parallel()
+	var ended atomic.Bool
+	app := fiber.New()
+	app.Use(New(Config{Methods: []string{fiber.MethodQuery}, KeyCredentialHeaders: []string{"X-Token"}}))
+	app.Query("/", func(c fiber.Ctx) error {
+		if ended.Load() {
+			return c.SendStatus(fiber.StatusUnauthorized)
+		}
+		return c.SendString("secret")
+	})
+	send := func(body, accept, cacheControl string) reply {
+		return doRequest(t, app, cacheTestQuery(body, apptest.WithHeader("X-Token", "t1"),
+			apptest.WithHeader(fiber.HeaderAccept, accept), apptest.WithHeaderIf(fiber.HeaderCacheControl, cacheControl)))
+	}
+
+	for _, body := range []string{"a", "b"} {
+		for _, accept := range []string{"text/html", "application/json"} {
+			require.Equal(t, cacheMiss, send(body, accept, "").cache)
+		}
+	}
+	ended.Store(true)
+	require.Equal(t, fiber.StatusUnauthorized, send("a", "text/html", "max-age=0").status)
+	require.Equal(t, fiber.StatusUnauthorized, send("a", "application/json", "").status)
+	require.Equal(t, cacheHit, send("b", "application/json", "").cache)
+}

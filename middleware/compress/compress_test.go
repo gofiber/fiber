@@ -23,6 +23,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/static"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -470,18 +471,17 @@ func Test_Compress_Head_SkipsAsGet(t *testing.T) {
 }
 
 // With the etag middleware in the chain, in either order, a GET and a HEAD are answered with the same tag, and that
-// tag revalidates both. In front of this middleware etag makes a strong tag of the encoded content. Behind it, its
-// tag of the unencoded content is made weak, so it still matches under the weak comparison of If-None-Match
-// (RFC 9110 Section 13.1.2), on the 304 as on the 200, and never under the strong one of If-Match (Section 13.1.1).
+// tag revalidates both. In front of this middleware etag makes its tag of the encoded content, behind it of the
+// unencoded content. The tag is weak, so it matches under the weak comparison of If-None-Match (RFC 9110 Section
+// 13.1.2), on the 304 as on the 200, and never under the strong one of If-Match (Section 13.1.1).
 func Test_Compress_ETagMiddleware_Conditions(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name        string
-		wantIfMatch int
 		etagOutside bool
 	}{
-		{name: "etag before compress", etagOutside: true, wantIfMatch: fiber.StatusOK},
-		{name: "compress before etag", wantIfMatch: fiber.StatusPreconditionFailed},
+		{name: "etag before compress", etagOutside: true},
+		{name: "compress before etag"},
 	} {
 		for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
 			t.Run(tc.name+", "+method, func(t *testing.T) {
@@ -500,7 +500,7 @@ func Test_Compress_ETagMiddleware_Conditions(t *testing.T) {
 				getResp := compressTestGet(t, app, "gzip")
 				tag := getResp.Header.Get(fiber.HeaderETag)
 				if tc.etagOutside {
-					require.Equal(t, string(etag.Generate(apptest.BodyBytes(t, getResp))), tag)
+					require.Equal(t, string(etag.GenerateWeak(apptest.BodyBytes(t, getResp))), tag)
 				} else {
 					require.Equal(t, string(etag.GenerateWeak(filedata)), tag)
 				}
@@ -513,7 +513,7 @@ func Test_Compress_ETagMiddleware_Conditions(t *testing.T) {
 				notModified := do(apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))
 				require.Equal(t, fiber.StatusNotModified, notModified.StatusCode)
 				require.Equal(t, tag, notModified.Header.Get(fiber.HeaderETag))
-				require.Equal(t, tc.wantIfMatch, do(apptest.WithHeader(fiber.HeaderIfMatch, tag)).StatusCode)
+				require.Equal(t, fiber.StatusPreconditionFailed, do(apptest.WithHeader(fiber.HeaderIfMatch, tag)).StatusCode)
 			})
 		}
 	}
@@ -581,9 +581,12 @@ func Test_Compress_NotModified_KeepsStrongETag(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New()
-			app.Use(New(), etag.New())
-			app.Get("/", compressTestSendReadme)
-			tag := string(etag.Generate(filedata))
+			const tag = `"v1"`
+			app.Use(New())
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderETag, tag)
+				return c.SendStatus(fiber.StatusNotModified)
+			})
 			req := apptest.Req(fiber.MethodGet, "/", append(tc.opts, apptest.WithHeader(fiber.HeaderIfNoneMatch, tag))...)
 			resp := apptest.Do(t, app, req, testConfig)
 			require.Equal(t, fiber.StatusNotModified, resp.StatusCode)
@@ -1170,6 +1173,52 @@ func Test_Compress_FlushedHandlerPanics(t *testing.T) {
 		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
 		require.NoError(t, err)
 		_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // the panic breaks the response off
+	}
+}
+
+// The response of a handler that is done after the deadline of a timeout.New in front is encoded, as cache and
+// idempotency store it. One that a handler may still write to is left alone.
+func Test_Compress_BehindTimeout(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 4000)
+	send := func(c fiber.Ctx) error { return c.SendString(body) }
+	stream := func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(body), len(body)) }
+	native := fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString(body) })
+	giveUp := func(c fiber.Ctx) error { c.RequestCtx().TimeoutError("late"); return send(c) }
+	for _, tc := range []struct {
+		handler        any
+		name, encoding string
+		noTimeout      bool // there is no timeout.New in front
+	}{
+		{name: "handler done", handler: send, encoding: "gzip"},
+		{name: "stream", handler: stream},           // encoded, it would have no length and not be stored
+		{name: "fasthttp handler", handler: native}, // it may have given up, as fasthttp.TimeoutHandler does
+		{name: "handler that gave up", handler: giveUp},
+		{name: "handler that gave up without a timeout in front", handler: giveUp, noTimeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			left := make(chan [2]string, 1)
+			app := fiber.New()
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				err := c.Next()
+				content, decodeErr := c.Response().BodyUncompressed()
+				require.NoError(t, decodeErr)
+				left <- [2]string{string(c.Response().Header.ContentEncoding()), string(content)}
+				return err
+			}, timeout.Config{
+				Timeout: time.Millisecond,
+				Next:    func(fiber.Ctx) bool { return tc.noTimeout },
+			}), New(), func(c fiber.Ctx) error {
+				for !tc.noTimeout && !c.IsAbandoned() { // until the timeout has answered
+					time.Sleep(time.Millisecond)
+				}
+				return c.Next()
+			}, tc.handler)
+
+			app.Handler()(benchRequest("gzip"))
+			require.Equal(t, [2]string{tc.encoding, body}, apptest.Recv(t, left, 5*time.Second))
+		})
 	}
 }
 

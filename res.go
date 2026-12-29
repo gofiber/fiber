@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/fiber/v3/internal/byterange"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -27,14 +28,14 @@ import (
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
-	"github.com/gofiber/utils/v2/swar"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
 
@@ -187,6 +188,9 @@ func (app *App) newSendFile(cfg SendFile, kept bool) *sendFileStore {
 	handler := filecompress.Handler(fasthttpFS, kept)
 	if cfg.ByteRange {
 		handler = byterange.Wrap(handler, !app.config.DisableHeaderNormalizing)
+		if cfg.Compress {
+			handler = byterange.IgnoreDate(handler, !app.config.DisableHeaderNormalizing)
+		}
 	}
 	sf := &sendFileStore{
 		config:  cfg,
@@ -280,6 +284,9 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	// the dedup check sees members added on later lines via Header.Add.
 	existing, multiLine := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, field)
 	updated := headerlist.AppendUnique(utils.UnsafeString(existing), values)
+	if utils.IndexControlExceptTab(updated) >= 0 {
+		updated = headerlist.AppendUnique(utils.UnsafeString(existing), listMembers(values))
+	}
 	if updated == "" {
 		return
 	}
@@ -289,12 +296,22 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	r.Set(field, updated)
 }
 
+// listMembers returns values as Set would write them, so that Append finds the ones already listed. A value left with
+// nothing but spaces becomes empty, which Append skips.
+func listMembers(values []string) []string {
+	members := make([]string, len(values))
+	for i, value := range values {
+		members[i] = utils.TrimSpace(fieldValue(value))
+	}
+	return members
+}
+
 // storedUnderOtherSpelling reports whether the field line Append or Vary read
 // for key (existing) is stored under a spelling other than the one Set writes,
-// as a lower-case name kept by DisableHeaderNormalizing is. Set only rewrites
-// the first line stored under key's own spelling, so such a line, like the
-// extra lines of a multi-line field, has to be removed with Del, which removes
-// every spelling.
+// as a lower-case name of a proxied response can be. Without
+// DisableHeaderNormalizing, Set only replaces the lines stored under key's own
+// spelling, so such a line has to be removed with Del, which removes every
+// spelling.
 func (r *DefaultRes) storedUnderOtherSpelling(key string, existing []byte) bool {
 	return len(existing) > 0 && len(r.c.fasthttp.Response.Header.Peek(key)) == 0
 }
@@ -379,10 +396,11 @@ func encodeExtValue(s string) string {
 // contentDispositionAttachment builds an RFC 6266 Content-Disposition value
 // for a sanitized filename: the filename parameter is a quoted-string with
 // RFC 9110 §5.6.4 escaping, and non-ASCII names additionally carry an
-// RFC 8187 filename* ext-value for interoperability.
+// RFC 8187 filename* ext-value for interoperability, unless they are no UTF-8,
+// the charset that value has to be in.
 func contentDispositionAttachment(fname string) string {
 	disp := `attachment; filename="` + quotedstring.Escape(fname) + `"`
-	if !utils.IsASCII(fname) {
+	if !utils.IsASCII(fname) && utf8.ValidString(fname) {
 		disp += `; filename*=UTF-8''` + encodeExtValue(fname)
 	}
 	return disp
@@ -396,13 +414,13 @@ func contentDispositionAttachment(fname string) string {
 // Config.DisableDefaultDate, and the current one in its place otherwise. Set-Cookie is
 // slotted too but does append, though Cookie builds that field value for you. Trailer
 // accumulates, extending the announced set.
-// A key that is not a token is logged and not added; see Set.
+// A key that is not a token is logged and not added, and a control character in val becomes a space; see Set.
 func (r *DefaultRes) Add(key, val string) {
 	if !fieldname.IsToken(utils.UnsafeBytes(key)) {
 		invalidFieldName(key)
 		return
 	}
-	r.c.fasthttp.Response.Header.Add(key, val)
+	r.c.fasthttp.Response.Header.Add(key, fieldValue(val))
 }
 
 // Attachment sets the HTTP response Content-Disposition header field to attachment.
@@ -528,9 +546,12 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 
 	// Validate before fasthttp's setters can silently replace CR/LF or semicolons;
 	// rejection, rather than mutation, is this API's existing contract.
+	// The value is checked apart: it can be long, and http.Cookie takes it a byte at a time.
+	if utils.IndexNotIn(value, cookieValueBytes) >= 0 {
+		return
+	}
 	hc := &http.Cookie{ //nolint:gosec // G124: http.Cookie missing or has insecure Secure, HttpOnly, or SameSite attribute
 		Name:        c.Name,
-		Value:       value,
 		Path:        c.Path,
 		Domain:      c.Domain,
 		Expires:     c.Expires,
@@ -551,7 +572,7 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 	fcookie.SetKey(hc.Name)
 	// net/http quotes a value with a space or comma, and so does this, although
 	// RFC 6265 §4.1.1 allows neither even in quotes. fasthttp drops the quotes on read.
-	wireValue := hc.Value
+	wireValue := value
 	if quoted || utils.IndexAny2(wireValue, ' ', ',') >= 0 {
 		wireValue = `"` + wireValue + `"`
 	}
@@ -579,6 +600,11 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 	header.SetCookie(fcookie)
 	fasthttp.ReleaseCookie(fcookie)
 }
+
+// cookieValueBytes holds the bytes http.Cookie.Valid allows in a value.
+var cookieValueBytes = simd.NewByteSet(func(c byte) bool {
+	return 0x20 <= c && c < 0x7f && c != '"' && c != ';' && c != '\\'
+})
 
 // unquoteCookieValue strips one pair of surrounding double quotes. A lone quote
 // is left for validation to reject.
@@ -1011,8 +1037,8 @@ func (r *DefaultRes) JSONP(data any, callback ...string) error {
 	}
 
 	// Build JSONP response: callback(data);
-	// Use bytebufferpool to avoid string concatenation allocations
-	buf := bytebufferpool.Get()
+	// Not in place: raw may be the current body, if a custom encoder returned what it was given
+	buf := bufpool.Pages.Get()
 	buf.WriteString(cb)
 	buf.WriteByte('(')
 	buf.Write(raw)
@@ -1022,7 +1048,7 @@ func (r *DefaultRes) JSONP(data any, callback ...string) error {
 	r.c.fasthttp.Response.Header.SetContentType(MIMETextJavaScriptCharsetUTF8)
 	// Use SetBody (not SetBodyRaw) to copy the bytes before returning buffer to pool
 	r.c.fasthttp.Response.SetBody(buf.Bytes())
-	bytebufferpool.Put(buf)
+	bufpool.Pages.Put(buf)
 	return nil
 }
 
@@ -1194,95 +1220,146 @@ func (r *DefaultRes) Links(link ...string) {
 	if len(link) == 0 {
 		return
 	}
-	bb := bytebufferpool.Get()
+	bb := make([]byte, 0, 512) // stays on the stack unless the value is longer; first, prev, next and last fit
 	existing, _ := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, HeaderLink)
 	if len(existing) > 0 {
-		bb.Write(existing)
-		bb.WriteByte(',')
+		bb = append(bb, existing...)
+		bb = append(bb, ',')
 		// The lines are copied into bb; remove them in every spelling so the
 		// folded value is not sent beside them.
 		r.Del(HeaderLink)
 	}
 	for i := range link {
 		if i%2 == 0 {
-			bb.WriteByte('<')
-			bb.WriteString(escapeLocation(link[i]))
-			bb.WriteByte('>')
+			bb = append(bb, '<')
+			bb = appendLocation(bb, link[i])
+			bb = append(bb, '>')
 		} else {
-			bb.WriteString(`; rel="`)
+			bb = append(bb, `; rel="`...)
 			// The rel value sits inside a quoted-string, so quotes and
 			// backslashes must be escaped (RFC 9110 Section 5.6.4).
-			bb.WriteString(quotedstring.Escape(link[i]))
-			bb.WriteString(`",`)
+			bb = append(bb, quotedstring.Escape(link[i])...)
+			bb = append(bb, `",`...)
 		}
 	}
-	r.setCanonical(HeaderLink, utils.TrimRight(r.c.app.toString(bb.Bytes()), ','))
-	bytebufferpool.Put(bb)
+	// The header copies the value.
+	r.setCanonical(HeaderLink, utils.TrimRight(utils.UnsafeString(bb), ','))
 }
 
 // Location sets the response Location HTTP header to the specified path parameter.
 //
-// The field value is a URI reference (RFC 9110 Section 10.2.2), which holds
-// neither a control, a space, a non-ASCII byte nor any of "<> (RFC 3986
-// Section 2). Those are percent-encoded, as a browser encodes them wherever
-// they stand in a URL; the escapes path already has are kept, so an encoded URL
-// is sent as it was given.
+// The field value is a URI reference (RFC 9110 Section 10.2.2), so every byte
+// that cannot stand in one (RFC 3986 Section 2) is percent-encoded: controls,
+// spaces, non-ASCII bytes, "<>\^`{|}, a "%" that starts no escape and a bracket
+// outside an IP literal. The escapes path already has are kept, so an encoded
+// URL is sent as it was given.
 func (r *DefaultRes) Location(path string) {
-	r.setCanonical(HeaderLocation, escapeLocation(path))
+	if locationSuspectIndex(path, 0) < 0 {
+		r.setCanonical(HeaderLocation, path)
+		return
+	}
+	// The header copies the value.
+	r.setCanonical(HeaderLocation, utils.UnsafeString(appendLocation(make([]byte, 0, 256), path)))
 }
 
-// escapeLocation percent-encodes the bytes of location that no part of a URI
-// reference holds and that a browser encodes in every part of a URL: the C0
-// controls, the space, '"', '<', '>', DEL and the bytes outside ASCII. It
-// returns location itself when it has none.
-//
-// The other bytes RFC 3986 leaves out, a "%" that starts no escape and
-// \^`{|}, stay as they are. A browser reads them differently from one part of a
-// URL to the next, a backslash in the path of an http URL as a slash, so encoding
-// them would send it somewhere else than the same Location did before.
-func escapeLocation(location string) string {
-	i := locationEscapeIndex(location, 0)
-	if i < 0 {
-		return location
-	}
-
+// appendLocation appends location to dst and percent-encodes the bytes that
+// cannot stand in a URI reference (RFC 3986 Section 2): the C0 controls, the
+// space, DEL, the bytes outside ASCII, "<>\^`{|}, a "%" that starts no escape,
+// and "[" and "]" but for the pair around an IP literal (Section 3.2.2).
+func appendLocation(dst []byte, location string) []byte {
 	const upperHex = "0123456789ABCDEF"
-	// Room for a few escapes; a location that needs more grows once.
-	escaped := make([]byte, 0, len(location)+16)
 	start := 0
-	for i >= 0 {
+	open, closing := -1, -1
+	bracketsRead := false
+	for i := locationSuspectIndex(location, 0); i >= 0; {
 		c := location[i]
-		escaped = append(escaped, location[start:i]...)
-		escaped = append(escaped, '%', upperHex[c>>4], upperHex[c&0x0F])
-		start = i + 1
-		i = locationEscapeIndex(location, start)
+		next := i + 1
+		keep := false
+		switch c {
+		case '%':
+			if i+2 < len(location) && unhex(location[i+1]) >= 0 && unhex(location[i+2]) >= 0 {
+				keep, next = true, i+3
+			}
+		case '[', ']':
+			if !bracketsRead {
+				open, closing = ipLiteralBrackets(location)
+				bracketsRead = true
+			}
+			keep = i == open || i == closing
+		default:
+			// Every other byte the scan stops at stands nowhere in a URI.
+		}
+		if !keep {
+			dst = append(dst, location[start:i]...)
+			dst = append(dst, '%', upperHex[c>>4], upperHex[c&0x0F])
+			start = next
+		}
+		i = locationSuspectIndex(location, next)
 	}
-	escaped = append(escaped, location[start:]...)
-	return utils.UnsafeString(escaped)
+	return append(dst, location[start:]...)
 }
 
-// locationEscapeIndex returns the index of the first byte of s, from i on, that
-// escapeLocation encodes, or -1. It scans eight bytes at a time: every redirect
-// and every link target passes through here, and nearly all of them hold none.
-func locationEscapeIndex(s string, i int) int {
-	n := len(s)
-	for ; i+swar.WordLen <= n; i += swar.WordLen {
-		w := swar.Load8(s, i)
-		// The lanes outside 0x21 to 0x7E, which are the controls, the space, DEL and the bytes
-		// outside ASCII, and the three bytes inside it.
-		m := swar.MatchRangeMask(w, 0x21, 0x7e) ^ swar.HighBits
-		m |= swar.MatchByteMask(w, '"') | swar.MatchByteMask(w, '<') | swar.MatchByteMask(w, '>')
-		if m != 0 {
-			return i + swar.FirstLane(m)
-		}
+// ipLiteralBrackets returns the indexes of the brackets around the IP literal
+// that is the host of location, as in "http://[::1]:8080/x" and "//[::1]/x", or
+// -1, -1 when its host is none.
+func ipLiteralBrackets(location string) (open, closing int) { //nolint:nonamedreturns // the pair is two indexes; names say which is which
+	start := 0
+	if i := strings.IndexAny(location, ":/?#"); i > 0 && location[i] == ':' {
+		start = i + 1 // behind the scheme
 	}
-	for ; i < n; i++ {
-		if c := s[i]; c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>' {
-			return i
+	if !strings.HasPrefix(location[start:], "//") {
+		return -1, -1
+	}
+	start += 2
+	end := len(location)
+	if i := strings.IndexAny(location[start:], "/?#"); i >= 0 {
+		end = start + i
+	}
+	// Behind the userinfo, if any.
+	open = start + strings.LastIndexByte(location[start:end], '@') + 1
+	closing = open + strings.IndexByte(location[open:end], ']')
+	if closing < open || location[open] != '[' || (closing+1 < end && location[closing+1] != ':') ||
+		!isIPLiteral(location[open+1:closing]) {
+		return -1, -1
+	}
+	return open, closing
+}
+
+// isIPLiteral reports whether s is what the brackets of an IP literal hold: an
+// IPv6 address, with a zone behind "%25" if it has one (RFC 6874 Section 2), or
+// the address of a future version, "v", hex digits, "." and the rest (RFC 3986
+// Section 3.2.2).
+func isIPLiteral(s string) bool {
+	const unreserved = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+	if s != "" && s[0]|0x20 == 'v' {
+		i := 1
+		for i < len(s) && unhex(s[i]) >= 0 {
+			i++
 		}
+		return i > 1 && i+1 < len(s) && s[i] == '.' && strings.Trim(s[i+1:], unreserved+"!$&'()*+,;=:") == ""
+	}
+	address, zone, hasZone := strings.Cut(s, "%25")
+	_, ok := ipv6host.Parse(address)
+	// A "%" of the zone starts an escape once appendLocation is done with it.
+	return ok && (!hasZone || (zone != "" && strings.Trim(zone, unreserved+"%") == ""))
+}
+
+// locationSuspectIndex returns the index of the first byte of s, from i on, that
+// appendLocation has to look at, or -1: one no URI holds, a "%" or a bracket.
+func locationSuspectIndex(s string, i int) int {
+	if i < len(s) && locationSuspects.Contains(s[i]) { // these often come in a row
+		return i
+	}
+	if n := utils.IndexIn(s[i:], locationSuspects); n >= 0 {
+		return i + n
 	}
 	return -1
 }
+
+// locationSuspects is scanned for in every redirect and every link target, and nearly all hold none.
+var locationSuspects = simd.NewByteSet(func(c byte) bool {
+	return c <= ' ' || c >= 0x7f || strings.IndexByte("\"%<>[\\]^`{|}", c) >= 0
+})
 
 // OriginalURL contains the original request URL.
 // Returned value is only valid within the handler. Do not store any references.
@@ -1325,8 +1402,8 @@ func (r *DefaultRes) GetRouteURL(routeName string, params Map) (string, error) {
 // Render does not modify bind, so a Map may be reused across requests.
 func (r *DefaultRes) Render(name string, bind any, layouts ...string) error {
 	// Get new buffer from pool
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := bufpool.Pages.Get()
+	defer bufpool.Pages.Put(buf)
 
 	// Initialize empty bind map if bind is nil
 	if bind == nil {
@@ -1598,12 +1675,8 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	// parameter carried into filepath.Join stays one segment instead of decoding,
 	// after the join was cleaned, into a step out of the caller's directory. Set
 	// as the request line instead, "public//x://secret.txt" lost "public//x:" to
-	// a scheme and an authority. SetPathBytes copies the escaped name, so a pooled
-	// buffer holds it only for the call.
-	uriBuf := bytebufferpool.Get()
-	uriBuf.B = utils.AppendPathSegmentsEscape(uriBuf.B[:0], file)
-	request.URI().SetPathBytes(uriBuf.B)
-	bytebufferpool.Put(uriBuf)
+	// a scheme and an authority. SetPathBytes copies the escaped name.
+	request.URI().SetPathBytes(utils.AppendPathSegmentsEscape(make([]byte, 0, 256), file))
 
 	// The path is the name that is opened, with its dot segments resolved. A copy left by a former version would give
 	// away a file that a check on its name in the handler refuses.
@@ -1669,6 +1742,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	// would (RFC 9110 §15.3.7). Without it a cache hands the answer to a client that asked for another one (§12.5.5).
 	if cfg.Compress && (fsStatus == StatusOK || fsStatus == StatusPartialContent || fsStatus == StatusNotModified) {
 		r.Vary(HeaderAcceptEncoding)
+		filecompress.WeakenETag(r.c.fasthttp)
 	}
 
 	// A status set before SendFile replaces the file server's 200; a 206, 304 or 416 describes the body sent.
@@ -1774,6 +1848,10 @@ func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 // as an empty key or one that holds a space, a colon or a non-ASCII byte, names
 // no field: the line fasthttp would write under it is malformed. Such a key is
 // logged and not set, as Add and Append leave it.
+// A field value holds no control character but the tab (RFC 9110 Section 5.5), so
+// Set, Add and Append write a space in place of any other.
+// Under Config.DisableHeaderNormalizing, Set replaces the field in whatever case it is stored.
+// For Set-Cookie, Set always adds a line.
 func (r *DefaultRes) Set(key, val string) {
 	// Content-Type, which every error response and most handlers set, goes
 	// straight to its dedicated slot. SetCanonical ends up in the same setter,
@@ -1783,7 +1861,7 @@ func (r *DefaultRes) Set(key, val string) {
 	// never be routed to the trailer section instead, and the slot ends up
 	// holding the same bytes either way; Test_Res_Set_MatchesHeaderSet checks it.
 	if key == HeaderContentType {
-		r.c.fasthttp.Response.Header.SetContentType(val)
+		r.c.fasthttp.Response.Header.SetContentType(fieldValue(val))
 		return
 	}
 	// A key already in canonical form skips the normalization fasthttp's Set
@@ -1799,11 +1877,42 @@ func (r *DefaultRes) Set(key, val string) {
 		invalidFieldName(key)
 		return
 	}
-	r.c.fasthttp.Response.Header.Set(key, val)
+	if r.c.app.config.DisableHeaderNormalizing {
+		r.delOtherSpellings(key)
+	}
+	r.c.fasthttp.Response.Header.Set(key, fieldValue(val))
 }
 
 func (r *DefaultRes) setCanonical(key, val string) {
-	r.c.fasthttp.Response.Header.SetCanonical(utils.UnsafeBytes(key), utils.UnsafeBytes(val))
+	if r.c.app.config.DisableHeaderNormalizing {
+		r.delOtherSpellings(key)
+	}
+	r.c.fasthttp.Response.Header.SetCanonical(utils.UnsafeBytes(key), utils.UnsafeBytes(fieldValue(val)))
+}
+
+// delOtherSpellings removes the lines that Set, which finds only key's own spelling, would leave beside its own under
+// DisableHeaderNormalizing. The callers check that option, so the default pays no call. Set-Cookie is left alone, as
+// Set adds to it, and so is Content-Length, which has one slot for all spellings and keeps its value when the new one
+// is invalid.
+func (r *DefaultRes) delOtherSpellings(key string) {
+	if !utils.EqualFold(key, HeaderSetCookie) && !utils.EqualFold(key, HeaderContentLength) {
+		fieldname.DelOthers(&r.c.fasthttp.Response.Header, key)
+	}
+}
+
+// fieldValue returns val with a space in place of each control character but the tab. fasthttp replaces only CR and LF.
+func fieldValue(val string) string {
+	i := utils.IndexControlExceptTab(val)
+	if i < 0 {
+		return val
+	}
+	b := []byte(val)
+	for ; i < len(b); i++ {
+		if c := b[i]; (c < ' ' && c != '\t') || c == 0x7f {
+			b[i] = ' '
+		}
+	}
+	return utils.UnsafeString(b)
 }
 
 // Status sets the HTTP status for the response.
@@ -1995,10 +2104,10 @@ func (r *DefaultRes) End() error {
 	if r.c.sentHead || ctx.Request.Header.IsHead() {
 		ctx.Response.SkipBody = true
 	}
-	// The request handler leaves a 205 without content, and a refusal without freshness, only after the handler
+	// The request handler leaves a 205 or a 2xx to CONNECT without content, and a refusal without freshness, only after the handler
 	// returns as well.
-	if finish.Needed(ctx.Response.StatusCode()) {
-		finish.Response(ctx)
+	if finish.Needed(ctx.Response.StatusCode(), r.c.sentConnect) {
+		finish.Response(ctx, r.c.sentConnect)
 	}
 	ctx.Response.SetConnectionClose()
 

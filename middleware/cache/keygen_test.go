@@ -70,19 +70,19 @@ func keygenCorpus() []keygenCase {
 		{name: "disable_query_target", uri: "/a/../?foo=bar#top", noQuery: true, want: "scheme=http|host=example.com|/|p=/a/../|f=top" + keyNoHeaders},
 		{name: "disable_query_empty_query", uri: "/?", noQuery: true, want: "scheme=http|host=example.com|/" + keyNoHeaders},
 		{name: "many_params", uri: "/?" + strings.Repeat("k=v&", 200) + "z=1", want: keyStart + "sha256:f8f7166c8aec35092b4c6f66a895ec9f302746c6310aa0dbfde45cbd30aa1829" + keyNoHeaders},
-		{name: "query_empty_body", uri: "/", method: fiber.MethodQuery, want: keyStart + keyNoHeaders + "|m=0|0|b="},
-		{name: "query_body", uri: "/", method: fiber.MethodQuery, body: "foo=bar", want: keyStart + keyNoHeaders + "|m=0|0|b=foo=bar"},
-		{name: "query_body_delims", uri: "/", method: fiber.MethodQuery, body: "a|b:c", want: keyStart + keyNoHeaders + "|m=0|0|b=a\\pb\\cc"},
-		{name: "query_with_querystring", uri: "/?x=1", method: fiber.MethodQuery, body: "foo=bar", want: keyStart + "x=1" + keyNoHeaders + "|m=0|0|b=foo=bar"},
-		{name: "query_body_metadata", uri: "/", method: fiber.MethodQuery, body: "foo=bar", headers: map[string]string{"Content-Type": "application/json", "Content-Encoding": "gzip"}, want: keyStart + keyNoHeaders + "|m=1|gzip|1|application/json|b=foo=bar"},
-		{name: "post_body", uri: "/", method: fiber.MethodPost, body: "foo=bar", want: keyStart + keyNoHeaders + "|m=0|0|b=foo=bar"},
-		{name: "post_body_metadata", uri: "/", method: fiber.MethodPost, body: "{}", headers: map[string]string{"Content-Type": "application/json"}, want: keyStart + keyNoHeaders + "|m=0|1|application/json|b={}"},
+		{name: "query_empty_body", uri: "/", method: fiber.MethodQuery, want: keyStart + keyNoHeaders + "|m=0|0|0|0|b="},
+		{name: "query_body", uri: "/", method: fiber.MethodQuery, body: "foo=bar", want: keyStart + keyNoHeaders + "|m=0|0|0|0|b=foo=bar"},
+		{name: "query_body_delims", uri: "/", method: fiber.MethodQuery, body: "a|b:c", want: keyStart + keyNoHeaders + "|m=0|0|0|0|b=a\\pb\\cc"},
+		{name: "query_with_querystring", uri: "/?x=1", method: fiber.MethodQuery, body: "foo=bar", want: keyStart + "x=1" + keyNoHeaders + "|m=0|0|0|0|b=foo=bar"},
+		{name: "query_body_metadata", uri: "/", method: fiber.MethodQuery, body: "foo=bar", headers: map[string]string{"Content-Type": "application/json", "Content-Encoding": "gzip"}, want: keyStart + keyNoHeaders + "|m=1|gzip|1|application/json|0|0|b=foo=bar"},
+		{name: "post_body", uri: "/", method: fiber.MethodPost, body: "foo=bar", want: keyStart + keyNoHeaders + "|m=0|0|0|0|b=foo=bar"},
+		{name: "post_body_metadata", uri: "/", method: fiber.MethodPost, body: "{}", headers: map[string]string{"Content-Type": "application/json"}, want: keyStart + keyNoHeaders + "|m=0|1|application/json|0|0|b={}"},
 		{name: "post_no_body", uri: "/", method: fiber.MethodPost, want: keyStart + keyNoHeaders},
-		{name: "get_body", uri: "/", body: "foo=bar", want: keyStart + keyNoHeaders + "|m=0|0|b=foo=bar"},
+		{name: "get_body", uri: "/", body: "foo=bar", want: keyStart + keyNoHeaders + "|m=0|0|0|0|b=foo=bar"},
 		// What a GET or HEAD with a coding and no body leaves is never stored, so its key does not hold the coding.
 		{name: "get_encoding_no_body", uri: "/", headers: map[string]string{"Content-Encoding": "gzip"}, want: keyStart + keyNoHeaders},
-		{name: "post_encoding_no_body", uri: "/", method: fiber.MethodPost, headers: map[string]string{"Content-Encoding": "gzip"}, want: keyStart + keyNoHeaders + "|m=1|gzip|0|b="},
-		{name: "post_encoding_empty_no_body", uri: "/", method: fiber.MethodPost, headers: map[string]string{"Content-Encoding": ""}, want: keyStart + keyNoHeaders + "|m=1||0|b="},
+		{name: "post_encoding_no_body", uri: "/", method: fiber.MethodPost, headers: map[string]string{"Content-Encoding": "gzip"}, want: keyStart + keyNoHeaders + "|m=1|gzip|0|0|0|b="},
+		{name: "post_encoding_empty_no_body", uri: "/", method: fiber.MethodPost, headers: map[string]string{"Content-Encoding": ""}, want: keyStart + keyNoHeaders + "|m=1||0|0|0|b="},
 		// The authority: the port is part of it, its delimiters are escaped like
 		// every other segment's, and past the bound it is hashed rather than
 		// allowed to grow the key.
@@ -123,6 +123,19 @@ func buildKeygenCtx(tb testing.TB, tc *keygenCase) (fiber.Ctx, *Config) {
 	}
 	cfg := configDefault(in)
 	return c, &cfg
+}
+
+// A field that describes the body is hashed when KeyCredentialHeaders names it, as it is among the key headers.
+func Test_defaultKeyGenerator_HashesCredentialsOfTheBody(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"Content-Encoding", "Content-Type", "Content-Language", "Content-Location"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c, _ := buildKeygenCtx(t, &keygenCase{uri: "/", method: fiber.MethodQuery, body: "foo=bar", headers: map[string]string{name: "sekret"}})
+			cfg := configDefault(Config{KeyCredentialHeaders: []string{name}})
+			require.NotContains(t, defaultKeyGenerator(c, &cfg), "sekret")
+		})
+	}
 }
 
 func Benchmark_defaultKeyGenerator(b *testing.B) {
@@ -221,13 +234,13 @@ func Test_Cache_KeyFormatIsStable(t *testing.T) {
 		want        []string
 		disableVary bool
 	}{
-		{name: "anonymous", want: []string{"v9|manifest|v9|GET|/demo", "v9|GET|/demo"}},
+		{name: "anonymous", want: []string{"v10|manifest|v10|GET|/demo", "v10|GET|/demo"}},
 		{
 			name: "authenticated",
 			auth: "Bearer token",
-			want: []string{"v9|manifest|v9|GET|/demo|auth=" + authHash, "v9|GET|/demo|auth=" + authHash},
+			want: []string{"v10|manifest|v10|GET|/demo|auth=" + authHash, "v10|GET|/demo|auth=" + authHash},
 		},
-		{name: "vary disabled", disableVary: true, want: []string{"v9|GET|/demo"}},
+		{name: "vary disabled", disableVary: true, want: []string{"v10|GET|/demo"}},
 	}
 
 	for _, tc := range tests {

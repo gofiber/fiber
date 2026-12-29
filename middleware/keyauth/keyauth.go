@@ -2,6 +2,7 @@ package keyauth
 
 import (
 	"errors"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -170,12 +171,12 @@ func bearerErrorParams(cfg *Config) string {
 	b = append(b, '"')
 	if cfg.ErrorDescription != "" {
 		b = append(b, `, error_description="`...)
-		b = append(b, quotedstring.Escape(cfg.ErrorDescription)...)
+		b = append(b, percentEncode(cfg.ErrorDescription, isErrorTextByte)...)
 		b = append(b, '"')
 	}
 	if cfg.ErrorURI != "" {
 		b = append(b, `, error_uri="`...)
-		b = append(b, quotedstring.Escape(cfg.ErrorURI)...)
+		b = append(b, percentEncode(cfg.ErrorURI, isErrorURIByte)...)
 		b = append(b, '"')
 	}
 	if cfg.Error == ErrorInsufficientScope {
@@ -184,6 +185,36 @@ func bearerErrorParams(cfg *Config) string {
 		b = append(b, '"')
 	}
 	return string(b)
+}
+
+// percentEncode encodes every byte of s that allowed refuses.
+func percentEncode(s string, allowed func(s string, i int) bool) string {
+	const hex = "0123456789ABCDEF"
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if allowed(s, i) {
+			b = append(b, s[i])
+			continue
+		}
+		b = append(b, '%', hex[s[i]>>4], hex[s[i]&0x0f])
+	}
+	return string(b)
+}
+
+// isErrorTextByte reports whether an error_description may hold s[i]: %x20-21 /
+// %x23-5B / %x5D-7E, so no quote or backslash, escaped or not (RFC 6750 section 3).
+func isErrorTextByte(s string, i int) bool {
+	return s[i] >= ' ' && s[i] <= '~' && s[i] != '"' && s[i] != '\\'
+}
+
+// isErrorURIByte reports whether an error_uri may hold s[i]: it must conform to the
+// URI-reference syntax (RFC 6750 section 3), where a "%" only starts an escape.
+func isErrorURIByte(s string, i int) bool {
+	if s[i] == '%' {
+		_, err := url.PathUnescape(s[i:min(i+3, len(s))])
+		return err == nil
+	}
+	return isErrorTextByte(s, i) && strings.IndexByte(" <>^`{|}", s[i]) < 0
 }
 
 // buildChallenge formats the WWW-Authenticate value for the configured auth
