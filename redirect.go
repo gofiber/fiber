@@ -179,7 +179,7 @@ func (r *Redirect) release() {
 	// array for as long as the pooled *Redirect lives.
 	clear(r.messages[:cap(r.messages)])
 	r.messages = r.messages[:0]
-	clear(r.seen)
+	clear(r.seen[:cap(r.seen)])
 	r.seen = r.seen[:0]
 	r.parsed = false
 	r.seenAt = chainPosition{}
