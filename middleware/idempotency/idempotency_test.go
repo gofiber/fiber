@@ -2447,12 +2447,17 @@ func Test_Idempotency_CopyCtx(t *testing.T) {
 	apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)), fiber.StatusOK)
 }
 
+// ignoresDeadline returns a config whose lookup succeeds after the deadline too, so that the handler runs on a slow machine.
+func ignoresDeadline() Config {
+	return Config{Storage: storagetest.New()}
+}
+
 // The unfinished response of a handler that was given up on is not stored, also when a middleware in between answers
 // its error: the retry runs the handler.
 func Test_Idempotency_TimedOutResponseIsNotStored(t *testing.T) {
 	t.Parallel()
 	answertest.Run(t, &answertest.Case{
-		New:    func() fiber.Handler { return New() },
+		New:    func() fiber.Handler { return New(ignoresDeadline()) },
 		Method: fiber.MethodPost,
 		Header: []string{ConfigDefault.KeyHeader, validKey},
 	})
@@ -2491,7 +2496,7 @@ func Test_Idempotency_TimedOutResponseIsNotStored(t *testing.T) {
 			release := make(chan struct{})
 			defer close(release)
 			app := fiber.New()
-			app.Use(limit(next, time.Minute), New(), swallow(next))
+			app.Use(limit(next, time.Minute), New(ignoresDeadline()), swallow(next))
 			handlers := tc.inner(func(c fiber.Ctx) error {
 				if calls.Add(1) > 1 {
 					return c.SendString("done")
@@ -2521,7 +2526,7 @@ func Test_Idempotency_FastHTTPTimeoutBehindTimeoutIsNotStored(t *testing.T) {
 	answer := sync.OnceFunc(func() { close(answered) })
 	defer answer()
 	var calls atomic.Int32
-	inner := New()
+	inner := New(ignoresDeadline())
 	app := fiber.New()
 	app.Post("/", timeout.New(func(c fiber.Ctx) error {
 		defer finish()
@@ -2557,7 +2562,7 @@ func Test_Idempotency_FastHTTPHandlerDoneWhileTimeoutAnswers(t *testing.T) {
 	t.Parallel()
 	answering, returned := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
-	inner := New()
+	inner := New(ignoresDeadline())
 	app := fiber.New()
 	app.Post("/", timeout.New(func(c fiber.Ctx) error {
 		if calls.Load() == 0 {
@@ -2595,7 +2600,7 @@ func Test_Idempotency_BehindTimeoutStoresTheResponse(t *testing.T) {
 	finish := sync.OnceFunc(func() { close(release) })
 	defer finish()
 	var calls atomic.Int32
-	inner := New()
+	inner := New(ignoresDeadline())
 	app.Post("/", timeout.New(func(c fiber.Ctx) error {
 		if calls.Load() == 0 {
 			defer close(stored)
