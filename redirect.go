@@ -125,8 +125,10 @@ type FlashMessage struct {
 // Redirect is a struct that holds the redirect data.
 type Redirect struct {
 	c        *DefaultCtx     // Embed ctx
+	seen     string          // Copy of the request's flash cookie as last decoded
 	messages redirectionMsgs // Flash messages and old input data
 	status   int             // Status code of redirection. Default: 303 StatusSeeOther
+	parsed   bool            // Whether the request's flash cookie was decoded, seen can be empty then
 }
 
 // RedirectConfig A config to use with Redirect().Route()
@@ -168,6 +170,8 @@ func (r *Redirect) release() {
 	// array for as long as the pooled *Redirect lives.
 	clear(r.messages[:cap(r.messages)])
 	r.messages = r.messages[:0]
+	r.seen = ""
+	r.parsed = false
 	r.c = nil
 }
 
@@ -265,6 +269,7 @@ func (r *Redirect) WithInput() *Redirect {
 
 // Messages Get flash messages.
 func (r *Redirect) Messages() []FlashMessage {
+	r.reparseFlashMessages()
 	if len(r.c.flashMessages) == 0 {
 		return nil
 	}
@@ -297,6 +302,7 @@ func (r *Redirect) Messages() []FlashMessage {
 
 // Message Get flash message by key.
 func (r *Redirect) Message(key string) FlashMessage {
+	r.reparseFlashMessages()
 	if len(r.c.flashMessages) == 0 {
 		return FlashMessage{}
 	}
@@ -331,6 +337,8 @@ func (r *Redirect) Message(key string) FlashMessage {
 
 // OldInputs Get old input data.
 func (r *Redirect) OldInputs() []OldInputData {
+	r.reparseFlashMessages()
+
 	// Count old inputs first to avoid allocation if none exist
 	count := 0
 	for _, msg := range r.c.flashMessages {
@@ -358,6 +366,7 @@ func (r *Redirect) OldInputs() []OldInputData {
 
 // OldInput Get old input data by key.
 func (r *Redirect) OldInput(key string) OldInputData {
+	r.reparseFlashMessages()
 	msgs := r.c.flashMessages
 
 	for _, msg := range msgs {
@@ -532,8 +541,8 @@ func (r *Redirect) sameOriginReferer(location string) (string, bool) {
 	return location, schemehost.Match(parsed.Scheme, parsed.Host, r.c.Scheme(), r.c.Host())
 }
 
-// parseAndClearFlashMessages is a method to get flash messages before they are getting removed
-func (r *Redirect) parseAndClearFlashMessages() {
+// parseFlashMessages decodes the flash cookie of the request; one that does not decode leaves no messages
+func (r *Redirect) parseFlashMessages() {
 	// UnmarshalMsg re-slices this capacity rather than allocating, and the
 	// generated decoder assigns only the fields the message carries — so an empty
 	// map keeps whatever the slot held, and the destination must arrive zeroed.
@@ -541,7 +550,8 @@ func (r *Redirect) parseAndClearFlashMessages() {
 	r.c.flashMessages = r.c.flashMessages[:0]
 
 	// parse flash messages
-	if cookieValue, err := hex.DecodeString(r.c.Cookies(FlashCookieName)); err == nil {
+	cookie := r.c.Cookies(FlashCookieName)
+	if cookieValue, err := hex.DecodeString(cookie); err == nil {
 		if _, err := r.c.flashMessages.UnmarshalMsg(cookieValue); err != nil {
 			// UnmarshalMsg re-slices to the length the payload declared before
 			// it decodes any element, so a failure partway leaves the slice
@@ -550,9 +560,25 @@ func (r *Redirect) parseAndClearFlashMessages() {
 		}
 	}
 
-	// Expire the cookie whatever the payload turned out to be, including the
-	// hex-decode failure above. A value this application cannot decode it never
-	// will, so leaving it means re-running hex and msgp on every later request.
+	r.seen = strings.Clone(cookie)
+	r.parsed = true
+}
+
+// reparseFlashMessages decodes the flash cookie again once middleware has rewritten or removed it, as encryptcookie
+// does: Fiber reads the cookie before any middleware runs, but not with Config.DisableFlashMessages.
+func (r *Redirect) reparseFlashMessages() {
+	if r.parsed && r.seen != r.c.Cookies(FlashCookieName) {
+		r.parseFlashMessages()
+	}
+}
+
+// parseAndClearFlashMessages is a method to get flash messages before they are getting removed
+func (r *Redirect) parseAndClearFlashMessages() {
+	r.parseFlashMessages()
+
+	// Expire the cookie whatever the payload turned out to be, including a
+	// hex-decode failure. It is for this request only, so leaving it means
+	// re-running hex and msgp on every later request.
 	r.expireFlashCookie()
 }
 

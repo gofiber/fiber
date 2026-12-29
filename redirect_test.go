@@ -677,11 +677,14 @@ func Test_Redirect_release_ZeroesMessages(t *testing.T) {
 	r := AcquireRedirect()
 	r.With("password", "hunter2")
 	r.With("token", "s3cr3t")
+	r.seen, r.parsed = "sealed", true
 	require.Len(t, r.messages, 2)
 
 	full := r.messages[:cap(r.messages)]
 	r.release()
 
+	require.Empty(t, r.seen)
+	require.False(t, r.parsed)
 	for i := range full {
 		require.Equal(t, redirectionMsg{}, full[i], "index %d survived release", i)
 	}
@@ -1355,10 +1358,10 @@ func Test_Redirect_parseAndClearFlashMessages_UndecodablePayload(t *testing.T) {
 		name   string
 		cookie string
 	}{
-		// The cookie is expired even though hex decoding failed. A value this
-		// application cannot decode is one it will never decode, so leaving it in
-		// place would mean re-running hex and msgp over attacker-controlled bytes
-		// on every subsequent request for as long as the browser kept sending it.
+		// The cookie is expired even though hex decoding failed. It is for this
+		// request only, so leaving it in place would mean re-running hex and msgp
+		// over attacker-controlled bytes on every subsequent request for as long
+		// as the browser kept sending it.
 		{name: "not hex", cookie: "not-a-valid-hex-string"},
 		// An array header claiming four elements, and then nothing.
 		{name: "truncated after the count", cookie: hex.EncodeToString([]byte{0x94})},
@@ -1385,6 +1388,87 @@ func Test_Redirect_parseAndClearFlashMessages_UndecodablePayload(t *testing.T) {
 			require.Empty(t, r.messages)
 			require.Empty(t, c.flashMessages, "a payload that failed to decode leaves nothing behind")
 			assertFlashCookieCleared(t, c.GetRespHeader(HeaderSetCookie))
+		})
+	}
+}
+
+// Test_Redirect_FlashMessages_DecodedByMiddleware covers a flash cookie that decodes only once middleware has
+// rewritten it, as encryptcookie does: Fiber reads the cookie before the chain runs.
+func Test_Redirect_FlashMessages_DecodedByMiddleware(t *testing.T) {
+	t.Parallel()
+	plain := strings.TrimPrefix(redirFlashCookie(t), FlashCookieName+"=")
+	// As long as plain, so that SetCookie rewrites the value in place.
+	sealed := "zz" + plain[2:]
+	tests := []struct {
+		read      func(r *Redirect) any
+		name      string
+		rewritten string
+		want      string
+	}{
+		{
+			name: "Messages", rewritten: plain,
+			// Read twice: the first read removes them.
+			read: func(r *Redirect) any { return append(r.Messages(), r.Messages()...) },
+			want: `[{"Key":"success","Value":"1","Level":0},{"Key":"message","Value":"test","Level":0}]`,
+		},
+		{
+			name: "Message", rewritten: plain,
+			read: func(r *Redirect) any { return r.Message("message") },
+			want: `{"Key":"message","Value":"test","Level":0}`,
+		},
+		{
+			name: "OldInputs", rewritten: plain,
+			read: func(r *Redirect) any { return r.OldInputs() },
+			want: `[{"Key":"name","Value":"tom"},{"Key":"id","Value":"1"}]`,
+		},
+		{
+			name: "OldInput", rewritten: plain,
+			read: func(r *Redirect) any { return r.OldInput("name") },
+			want: `{"Key":"name","Value":"tom"}`,
+		},
+		{
+			name: "still undecodable", rewritten: "94",
+			read: func(r *Redirect) any { return r.Messages() },
+			want: `null`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Use(func(c Ctx) error {
+				require.Empty(t, c.Redirect().Messages(), "read too early")
+				c.Request().Header.SetCookie(FlashCookieName, tc.rewritten)
+				return c.Next()
+			})
+			app.Get("/", func(c Ctx) error { return c.JSON(tc.read(c.Redirect())) })
+
+			resp := apptest.Do(t, app, apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderCookie, FlashCookieName+"="+sealed)))
+			assertFlashCookieCleared(t, resp.Header.Get(HeaderSetCookie))
+			require.JSONEq(t, tc.want, apptest.Body(t, resp))
+		})
+	}
+}
+
+// Test_Redirect_FlashMessages_CookieComesBack covers a flash cookie that reads as empty before middleware sets it.
+func Test_Redirect_FlashMessages_CookieComesBack(t *testing.T) {
+	t.Parallel()
+	plain := strings.TrimPrefix(redirFlashCookie(t), FlashCookieName+"=")
+	for name, cookie := range map[string]string{"removed": plain, "empty": ""} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Use(func(c Ctx) error {
+				c.Request().Header.DelCookie(FlashCookieName)
+				require.Empty(t, c.Redirect().OldInput("name").Value, "read without the cookie")
+				c.Request().Header.SetCookie(FlashCookieName, plain)
+				return c.Next()
+			})
+			app.Get("/", func(c Ctx) error { return c.SendString(c.Redirect().OldInput("name").Value) })
+
+			req := apptest.Req(MethodGet, "/", apptest.WithHeader(HeaderCookie, FlashCookieName+"="+cookie))
+			require.Equal(t, "tom", apptest.Body(t, apptest.Do(t, app, req)))
 		})
 	}
 }

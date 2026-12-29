@@ -253,6 +253,56 @@ func Test_EncryptCookie_Rejects_Swapped_Names(t *testing.T) {
 	require.ErrorContains(t, err, "failed to decrypt ciphertext")
 }
 
+// Flash messages and old input travel in a cookie Fiber reads before the handlers run, when it is still encrypted.
+func Test_Middleware_FlashMessages(t *testing.T) {
+	t.Parallel()
+	key := GenerateKey(32)
+	app := newApp(Config{Key: key}, func(c fiber.Ctx) error {
+		return c.JSON(fiber.Map{"messages": c.Redirect().Messages(), "input": c.Redirect().OldInputs()})
+	})
+	app.Post("/", func(c fiber.Ctx) error { return c.Redirect().With("status", "saved").WithInput().To("/") })
+
+	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/?name=tom"), fiber.StatusSeeOther)
+	require.Len(t, resp.Cookies(), 1)
+	encrypted := resp.Cookies()[0].Value
+	// The ErrorHandler runs after encryptcookie, so a message set there is sent like this.
+	plain, err := DecryptCookie(fiber.FlashCookieName, encrypted, key)
+	require.NoError(t, err)
+
+	want := `{"messages":[{"Key":"status","Value":"saved","Level":0}],"input":[{"Key":"name","Value":"tom"}]}`
+	h := app.Handler()
+	for cookie, body := range map[string]string{encrypted: want, plain: `{"messages":null,"input":null}`} {
+		ctx := serve(t, h, fiber.MethodGet, fiber.FlashCookieName, cookie)
+		require.JSONEq(t, body, string(ctx.Response.Body()))
+		require.Contains(t, string(ctx.Response.Header.Peek(fiber.HeaderSetCookie)), "max-age=0", "the cookie must be expired")
+	}
+}
+
+// With DisableFlashMessages on, a flash cookie is neither set, read nor expired, also once it has been decrypted.
+func Test_Middleware_FlashMessages_Disabled(t *testing.T) {
+	t.Parallel()
+	key := GenerateKey(32)
+	redirect := func(c fiber.Ctx) error { return c.Redirect().With("status", "saved").WithInput().To("/") }
+	sender := newApp(Config{Key: key}, redirect)
+	resp := apptest.Expect(t, sender, "/?name=tom", fiber.StatusSeeOther)
+	require.Len(t, resp.Cookies(), 1)
+	encrypted := resp.Cookies()[0].Value
+
+	app := fiber.New(fiber.Config{DisableFlashMessages: true})
+	app.Use(New(Config{Key: key}))
+	app.Get("/", func(c fiber.Ctx) error {
+		return c.JSON(fiber.Map{
+			"decrypted": c.Cookies(fiber.FlashCookieName) != "", "messages": c.Redirect().Messages(), "input": c.Redirect().OldInputs(),
+		})
+	})
+	app.Get("/redirect", redirect)
+
+	require.Empty(t, apptest.Expect(t, app, "/redirect?name=tom", fiber.StatusSeeOther).Cookies())
+	ctx := serve(t, app.Handler(), fiber.MethodGet, fiber.FlashCookieName, encrypted)
+	require.JSONEq(t, `{"decrypted":true,"messages":null,"input":null}`, string(ctx.Response.Body()))
+	require.Empty(t, ctx.Response.Header.Peek(fiber.HeaderSetCookie))
+}
+
 func Test_Encrypt_Cookie_Next(t *testing.T) {
 	t.Parallel()
 	app := newApp(Config{Key: GenerateKey(32), Next: func(_ fiber.Ctx) bool { return true }}, setTestCookie)
