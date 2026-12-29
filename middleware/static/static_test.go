@@ -2580,6 +2580,7 @@ func Test_Static_CompressWeakensETag(t *testing.T) {
 	gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
 	ranged := apptest.WithHeader(fiber.HeaderRange, "bytes=0-9")
 	held := apptest.WithHeader(fiber.HeaderIfNoneMatch, `W/"v1"`)
+	dated := apptest.WithHeader(fiber.HeaderIfRange, "Thu, 02 Jan 2020 03:04:05 GMT")
 
 	for _, tc := range []struct {
 		name   string
@@ -2598,6 +2599,7 @@ func Test_Static_CompressWeakensETag(t *testing.T) {
 		{name: "304 for the file as stored", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{held}, status: 304},
 		{name: "a part, as stored", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{gzipped, ranged}, status: 206},
 		{name: "304 for a part", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{gzipped, ranged, held}, status: 304},
+		{name: "304 for a part for a date", ahead: `"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped, ranged, dated, held}, status: 304},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

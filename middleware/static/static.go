@@ -572,7 +572,8 @@ func sentCompressed(fctx *fasthttp.RequestCtx) bool {
 		return len(fctx.Response.Header.ContentEncoding()) > 0
 	case fiber.StatusNotModified:
 		h := &fctx.Request.Header
-		return len(fieldname.First(h, fiber.HeaderRange, !h.NormalizingDisabled())) == 0 &&
+		canonical := !h.NormalizingDisabled()
+		return (len(fieldname.First(h, fiber.HeaderRange, canonical)) == 0 || holdsDate(h, canonical)) &&
 			(h.HasAcceptEncoding("br") || h.HasAcceptEncoding("zstd") || h.HasAcceptEncoding("gzip"))
 	default:
 		return false
@@ -604,13 +605,20 @@ func weakenETag(h *fasthttp.ResponseHeader) {
 func ignoreRangeForDate(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
 	return func(fctx *fasthttp.RequestCtx) {
 		header := &fctx.Request.Header
-		ifRange := fieldname.First(header, fiber.HeaderIfRange, canonical)
-		if len(ifRange) == 0 || ifRange[0] == '"' {
+		if !holdsDate(header, canonical) {
 			handler(fctx)
 			return
 		}
 		fieldname.Without(header, canonical, func() { handler(fctx) }, fiber.HeaderRange)
 	}
+}
+
+// holdsDate reports whether the If-Range of h, if any, is no strong entity tag.
+//
+//nolint:revive // flag-parameter: canonical is a property of the header store
+func holdsDate(h *fasthttp.RequestHeader, canonical bool) bool {
+	ifRange := fieldname.First(h, fiber.HeaderIfRange, canonical)
+	return len(ifRange) > 0 && ifRange[0] != '"'
 }
 
 // next passes c on to the next handler; off a route there is none, so it is a miss.
