@@ -321,7 +321,7 @@ func (b *specBuilder) requirementsOf(facts *routeFacts) []map[string][]string {
 }
 
 func (b *specBuilder) infersParameter(r *fiber.Route, in ParamLocation, name string) bool {
-	return b.cfg.InferParameter == nil || b.cfg.InferParameter(r, in, name)
+	return b.cfg.InferParameter == nil || b.cfg.InferParameter(b.policy.asRegistered(r), in, name)
 }
 
 // readPathSchema returns the schema of a path parameter that a handler parses, or nil. name is its name in the pattern

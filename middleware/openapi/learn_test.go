@@ -16,6 +16,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/fiber/v3/middleware/healthcheck"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
+	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -833,20 +834,27 @@ func Test_OpenAPI_ServeMux(t *testing.T) {
 	Learn(app)
 	app.Use("/orgs/{org}", func(c fiber.Ctx) error { var h tenantOnly; _ = c.Bind().Header(&h); return c.Next() }) //nolint:errcheck // learned, not checked
 	app.Get("/orgs/{name}/repos/{repo}", func(c fiber.Ctx) error { var h orderHeaders; return c.Bind().WithAutoHandling().Header(&h) })
-	for _, path := range []string{"/files/{path...}", "/{$}", "/images/", "/v1/name:verb"} {
+	for _, path := range []string{"/files/{path...}", "/files/{$}", "/{$}", "/images/", "/v1/name:verb"} {
 		app.Get(path, listUsers)
 	}
 	app.Group("/orgs/{org}").Get("/teams", listUsers)
-	app.Use(New(Config{Defaults: []Defaults{{PathPrefix: "/orgs/{name}/repos", Tags: []string{"repos"}}}}))
+	app.Use(New(Config{Defaults: []Defaults{
+		{PathPrefix: "/{$}", Tags: []string{"home"}},
+		{PathPrefix: "/files/{$}", Tags: []string{"index"}},
+		{PathPrefix: "/orgs/{name}/repos", Tags: []string{"repos"}},
+	}}))
 	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/orgs/acme/repos/fiber", apptest.WithHeader("X-Tenant", "a")), fiber.StatusOK)
 
 	spec := mountedSpec(t, app)
 	paths := slices.Sorted(maps.Keys(requireMap(t, spec["paths"])))
-	require.Equal(t, []string{"/", "/files/{path}", "/images/", "/orgs/{name}/repos/{repo}", "/orgs/{org}/teams", "/v1/name:verb"}, paths)
+	require.Equal(t, []string{"/", "/files/", "/files/{path}", "/images/", "/orgs/{name}/repos/{repo}", "/orgs/{org}/teams", "/v1/name:verb"}, paths)
 	repo := modelOperation(t, spec, "/orgs/{name}/repos/{repo}", "get")
 	require.Equal(t, []string{"header:X-Region", "header:X-Tenant", "path:name", "path:repo"}, paramKeys(t, repo))
 	require.Equal(t, []any{"repos"}, repo["tags"], "by the prefix of Defaults")
 	require.Equal(t, []any{"orgs"}, modelOperation(t, spec, "/orgs/{org}/teams", "get")["tags"], "by its group")
+	for path, tags := range map[string]any{"/": []any{"home"}, "/files/": []any{"index"}, "/files/{path}": []any{"files"}, "/images/": nil} {
+		require.Equal(t, tags, modelOperation(t, spec, path, "get")["tags"], "%s: {$} selects one path", path)
+	}
 	require.Equal(t, []string{"path:path"}, paramKeys(t, modelOperation(t, spec, "/files/{path}", "get")))
 
 	mounted := fiber.New(fiber.Config{Router: fiber.RouterServeMux})
@@ -854,4 +862,25 @@ func Test_OpenAPI_ServeMux(t *testing.T) {
 	for _, prefix := range []string{"/acme/docs", "/v1:beta", "/v1%3Abeta", "/caf%C3%A9"} {
 		apptest.Expect(t, mounted, prefix+"/openapi.json", fiber.StatusOK)
 	}
+}
+
+// Test_OpenAPI_ServeMux_Callbacks pins that the callbacks of the config get a route with the path it was registered with,
+// the one that Learn gives them for it.
+func Test_OpenAPI_ServeMux_Callbacks(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{Router: fiber.RouterServeMux})
+	Learn(app)
+	app.Get("/users/{id}", requestid.New(), func(c fiber.Ctx) error { return c.JSON(fiber.Map{"debug": c.Get("X-Debug")}) })
+	got := make(map[string]string)
+	see := func(callback string, route *fiber.Route) bool { got[callback] = route.Path; return true }
+	app.Use(New(Config{
+		Filter:          func(route *fiber.Route) bool { return see("Filter", route) },
+		InferMiddleware: func(route *fiber.Route, _ string) bool { return see("InferMiddleware", route) },
+		InferParameter:  func(route *fiber.Route, _ ParamLocation, _ string) bool { return see("InferParameter", route) },
+		InferKey:        func(route *fiber.Route, _ string) bool { return see("InferKey", route) },
+	}))
+	apptest.Expect(t, app, "/users/7", fiber.StatusOK)
+	mountedSpec(t, app)
+	const path = "/users/{id}"
+	require.Equal(t, map[string]string{"Filter": path, "InferMiddleware": path, "InferParameter": path, "InferKey": path}, got)
 }

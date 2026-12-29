@@ -243,7 +243,8 @@ func answeredSuccess(answered map[string][]learnedResponse) bool {
 // Location header.
 func (b *specBuilder) addAnswered(r *fiber.Route, responses map[string]response, doc *Operation, facts *routeFacts) {
 	if infer := b.cfg.InferKey; infer != nil {
-		b.reg.publishesKey = func(key string) bool { return infer(r, key) }
+		route := b.policy.asRegistered(r)
+		b.reg.publishesKey = func(key string) bool { return infer(route, key) }
 	}
 	for _, status := range sortedKeys(facts.answered) {
 		answers := facts.answered[status]

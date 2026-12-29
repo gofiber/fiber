@@ -85,6 +85,7 @@ func Test_OpenAPI_GroupTags(t *testing.T) {
 		{name: "route on the app has no tags", register: func(app *fiber.App) { app.Get("/users", listUsers) }, path: "/users"},
 		{name: "only version segments yield no tag", register: func(app *fiber.App) { app.Group("/v2").Get("/users", listUsers) }, path: "/v2/users"},
 		{name: "disabled", register: func(app *fiber.App) { app.Group("/users").Get("/", listUsers) }, path: "/users", cfg: Config{DisableGroupTags: true}},
+		{name: "braces are text", register: func(app *fiber.App) { app.Group("/api/{v}").Get("/x", listUsers) }, path: "/api/%7Bv%7D/x", want: []any{"{v}"}},
 	})
 }
 

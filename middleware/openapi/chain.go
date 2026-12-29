@@ -417,7 +417,7 @@ func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *rou
 	var left middlewareSet
 	set := setOf(links)
 	for kind := range middlewareKind(64) {
-		if name := policy.middlewareName(kind); set.has(kind) && name != "" && !policy.infer(route, name) {
+		if name := policy.middlewareName(kind); set.has(kind) && name != "" && !policy.infer(policy.asRegistered(route), name) {
 			left.add(kind)
 		}
 	}

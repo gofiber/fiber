@@ -438,7 +438,9 @@ type specEnv struct {
 	validator fiber.StructValidator
 	equal     segmentEqual
 	learned   map[learnedKey]learnedDocs // what Learn learned for the app's routes; nil for Generate
-	strict    bool
+	// registered has the paths the routes were registered with if respell gave them others: with http.ServeMux
+	registered map[*fiber.Route]string
+	strict     bool
 }
 
 type specBuilder struct {
@@ -487,7 +489,7 @@ func (b *specBuilder) countTags(routes []fiber.Route, documented []bool) map[str
 			continue
 		}
 		r := &routes[i]
-		tags := []string{cmp.Or(groupTag(r), pathTag(r.Path))}
+		tags := []string{cmp.Or(groupTag(r, &b.policy), pathTag(r.Path))}
 		if op := OperationOf(r); op != nil && len(op.Tags) > 0 {
 			tags = op.Tags
 		}
@@ -576,7 +578,7 @@ func (b *specBuilder) documents(r *fiber.Route) bool {
 		return false
 	}
 	if b.cfg.Filter != nil {
-		route := *r
+		route := *b.policy.asRegistered(r)
 		return b.cfg.Filter(&route)
 	}
 	return true

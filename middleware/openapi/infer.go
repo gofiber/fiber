@@ -14,7 +14,7 @@ import (
 )
 
 // groupTag derives a tag from the route's group: its name's last segment, else the last static prefix segment.
-func groupTag(route *fiber.Route) string {
+func groupTag(route *fiber.Route, policy *routePolicy) string {
 	name := utils.TrimRight(route.GroupName(), '.')
 	for name != "" {
 		segment := name
@@ -36,7 +36,8 @@ func groupTag(route *fiber.Route) string {
 		} else {
 			prefix = ""
 		}
-		if segment == "" || isParamSegment(segment) || isVersionSegment(segment) {
+		isWildcard := policy.registered != nil && strings.HasPrefix(segment, "{") // of http.ServeMux; Fiber's router takes it for text
+		if segment == "" || isWildcard || isParamSegment(segment) || isVersionSegment(segment) {
 			continue
 		}
 		return segment
@@ -63,7 +64,7 @@ func pathTag(path string) string {
 // suggests, provided that another operation shares it or Config.Tags describes it. Otherwise every path would get a
 // section of its own.
 func inferredTag(route *fiber.Route, policy *routePolicy) string {
-	if tag := groupTag(route); tag != "" {
+	if tag := groupTag(route, policy); tag != "" {
 		return tag
 	}
 	if tag := pathTag(route.Path); policy.pathTags && policy.tagUses[tag] > 1 {
@@ -74,7 +75,7 @@ func inferredTag(route *fiber.Route, policy *routePolicy) string {
 
 func isParamSegment(segment string) bool {
 	switch segment[0] {
-	case ':', '*', '+', '{': // a "{" with http.ServeMux
+	case ':', '*', '+':
 		return true
 	default:
 		return false
@@ -250,6 +251,7 @@ type routePolicy struct {
 	equal               segmentEqual
 	custom              map[codeSite]middlewareKind // by where the constructor of each Config.Middleware handler was written
 	learned             map[learnedKey]learnedDocs  // what Learn learned for the routes; nil for Generate
+	registered          map[*fiber.Route]string     // specEnv.registered
 	infer               func(route *fiber.Route, name string) bool
 	tagUses             map[string]int // the number of operations with each tag, set or suggested by the path, plus one if Config.Tags has it
 	defaultProduces     string
@@ -287,6 +289,31 @@ func (p *routePolicy) middlewareName(kind middlewareKind) string {
 	return ""
 }
 
+// asRegistered returns route with the path it was registered with, as the callbacks of the config get it.
+func (p *routePolicy) asRegistered(route *fiber.Route) *fiber.Route {
+	path, isRespelled := p.registered[route]
+	if !isRespelled {
+		return route
+	}
+	own := *route
+	own.Path = path
+	return &own
+}
+
+// selects reports whether a Defaults entry with the PathPrefix prefix documents route. No route lies below a "{$}" of
+// http.ServeMux, which is the end of a path, so a prefix that ends in one selects that path alone.
+func (p *routePolicy) selects(prefix string, route *fiber.Route) bool {
+	if path, isRespelled := p.registered[route]; isRespelled {
+		prefix = "/" + strings.TrimPrefix(prefix, "/")
+		isEnd := strings.HasSuffix(prefix, "/{$}")
+		if isEnd && (!strings.HasSuffix(path, "/{$}") || strings.Count(prefix, "/") != strings.Count(path, "/")) {
+			return false
+		}
+		prefix = fiberPath(prefix)
+	}
+	return coversRoute(prefix, route.Path, p.equal)
+}
+
 func newRoutePolicy(cfg *Config, env specEnv) routePolicy {
 	names := make([]string, len(cfg.Middleware))
 	var customAuth middlewareSet
@@ -300,6 +327,7 @@ func newRoutePolicy(cfg *Config, env specEnv) routePolicy {
 		customAuth:          customAuth,
 		custom:              customKinds(cfg.Middleware),
 		learned:             env.learned,
+		registered:          env.registered,
 		infer:               cfg.InferMiddleware,
 		names:               names,
 		equal:               env.equal,
@@ -411,7 +439,7 @@ func applyDefaults(facts *routeFacts, r *fiber.Route, policy *routePolicy) {
 	earlier := 0 // the parameters of the previous entries are facts.defaultParams[:earlier]
 	for i := range policy.defaults {
 		d := &policy.defaults[i]
-		if !coversRoute(d.PathPrefix, r.Path, policy.equal) {
+		if !policy.selects(d.PathPrefix, r) {
 			continue
 		}
 		if !tagged && len(facts.doc.Tags) == 0 && len(d.Tags) > 0 {

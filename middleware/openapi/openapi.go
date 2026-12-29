@@ -10,7 +10,6 @@ import (
 	htemplate "html/template"
 	"maps"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -431,15 +430,11 @@ func buildDocument(app *fiber.App, cfg *Config, learned map[learnedKey]learnedDo
 	appCfg := app.Config()
 	cfg = cfg.forApp(app)
 	routes := app.GetRoutes(false)
-	if appCfg.Router == fiber.RouterServeMux {
-		learned = respell(routes, learned)
-		cfg.Defaults = slices.Clone(cfg.Defaults)
-		for i := range cfg.Defaults {
-			cfg.Defaults[i].PathPrefix = fiberPath("/" + strings.TrimPrefix(cfg.Defaults[i].PathPrefix, "/"))
-		}
-	}
 	env := specEnv{
 		now: time.Now(), validator: appCfg.StructValidator, equal: segmentEqualFor(&appCfg), strict: appCfg.StrictRouting, learned: learned,
+	}
+	if appCfg.Router == fiber.RouterServeMux {
+		env.respell(routes)
 	}
 	spec := generateSpec(routes, cfg, env)
 	if data, err = appCfg.JSONEncoder(spec); err != nil {
@@ -464,17 +459,19 @@ func fiberPath(path string) string {
 }
 
 // respell gives the routes of an app that routes with http.ServeMux, and what was learned for them, the paths of
-// fiberPath.
-func respell(routes []fiber.Route, learned map[learnedKey]learnedDocs) map[learnedKey]learnedDocs {
+// fiberPath. It keeps the paths that the routes were registered with.
+func (env *specEnv) respell(routes []fiber.Route) {
+	env.registered = make(map[*fiber.Route]string, len(routes))
 	for i := range routes {
+		env.registered[&routes[i]] = routes[i].Path
 		routes[i].Path = fiberPath(routes[i].Path)
 	}
-	respelled := make(map[learnedKey]learnedDocs, len(learned))
-	for key, docs := range learned {
+	learned := make(map[learnedKey]learnedDocs, len(env.learned))
+	for key, docs := range env.learned {
 		key.path = fiberPath(key.path)
-		respelled[key] = docs
+		learned[key] = docs
 	}
-	return respelled
+	env.learned = learned
 }
 
 // transformed runs Config.Transform on a decoded copy of a document and encodes the result.
