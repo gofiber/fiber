@@ -25,7 +25,6 @@ import (
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
 
@@ -344,8 +343,7 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 		return urlnorm.RootedPath(route.Path), nil
 	}
 
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := make([]byte, 0, 128) // stays on the stack unless the path is longer
 	checkDotSegments := false
 	adjacentParams := false
 
@@ -357,7 +355,7 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 				if route.unescapePath {
 					// The router decodes the path before comparing it with the
 					// constant, so the constant is written as its escape.
-					buf.B = appendRouteConstEscape(buf.B, segment.Const)
+					buf = appendRouteConstEscape(buf, segment.Const)
 					continue
 				}
 				// The router keeps %3F and %23 encoded, so no request path holds
@@ -368,10 +366,7 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 					return "", ErrRouteNotRepresentable
 				}
 			}
-			_, err := buf.WriteString(segment.Const)
-			if err != nil {
-				return "", fmt.Errorf("failed to write string: %w", err)
-			}
+			buf = append(buf, segment.Const...)
 			continue
 		}
 
@@ -396,21 +391,21 @@ func buildRouteURL(route *Route, params Map) (string, error) {
 				checkDotSegments = true
 			}
 			if segment.IsGreedy {
-				buf.B = utils.AppendPathSegmentsEscape(buf.B, value)
+				buf = utils.AppendPathSegmentsEscape(buf, value)
 				continue
 			}
-			start := len(buf.B)
-			buf.B = utils.AppendPathEscape(buf.B, value)
-			if route.valueSplitsParam(segment, value, buf.B[start:]) {
+			start := len(buf)
+			buf = utils.AppendPathEscape(buf, value)
+			if route.valueSplitsParam(segment, value, buf[start:]) {
 				return "", ErrRouteNotRepresentable
 			}
 		}
 	}
 
-	if checkDotSegments && route.urlHasDotSegment(buf.B) {
+	if checkDotSegments && route.urlHasDotSegment(buf) {
 		return "", ErrRouteNotRepresentable
 	}
-	location := urlnorm.RootedPath(buf.String())
+	location := urlnorm.RootedPath(string(buf))
 	if adjacentParams && !route.paramsRoundTrip(location, params) {
 		return "", ErrRouteNotRepresentable
 	}

@@ -91,6 +91,7 @@ func Test_ParseParamSquareBrackets(t *testing.T) {
 		{err: nil, input: "", expected: ""},
 		{err: nil, input: "[]", expected: ""},
 		{err: nil, input: "foo[]", expected: "foo"},
+		{err: nil, input: strings.Repeat("long[key]", 20), expected: strings.Repeat("long.key", 20)}, // outgrows the stack
 	}
 
 	for _, tt := range tests {

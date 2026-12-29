@@ -50,7 +50,6 @@ import (
 	"github.com/shamaton/msgpack/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -368,25 +367,18 @@ func Test_Ctx_HasHeaderValue(t *testing.T) {
 	require.False(t, c.HasHeaderValue(HeaderCacheControl, "public"))
 }
 
-func Test_Ctx_FullURL_DoesNotAliasPooledBuffer(t *testing.T) {
+func Test_Ctx_FullURL_DoesNotAliasRequest(t *testing.T) {
 	t.Parallel()
-	const bufferPoolReuseAttempts = 128
-
 	c := apptest.Ctx(t, New())
-
 	c.Request().Header.SetHost("example.com")
 	c.Request().SetRequestURI("/search?q=fiber")
 
 	fullURL := c.FullURL()
 	require.Equal(t, "http://example.com/search?q=fiber", fullURL)
 
-	for range bufferPoolReuseAttempts {
-		buf := bytebufferpool.Get()
-		buf.Reset()
-		buf.WriteString("https://mutated.example/rewritten")
-		bytebufferpool.Put(buf)
-	}
-
+	// The next request on the connection is written over this one.
+	c.Request().Header.SetHost("mutated.org")
+	c.Request().SetRequestURI("/mutate?q=other")
 	require.Equal(t, "http://example.com/search?q=fiber", fullURL)
 }
 

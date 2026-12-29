@@ -20,7 +20,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
 
@@ -845,11 +844,9 @@ func (c *DefaultCtx) Hijacked() bool {
 //
 // The returned value may be useful for logging.
 func (c *DefaultCtx) String() string {
-	// Get buffer from pool
-	buf := bytebufferpool.Get()
+	buf := make([]byte, 0, 256) // stays on the stack unless the URI is long
 
 	// Start with the ID, converting it to a hex string without fmt.Sprintf
-	buf.WriteByte('#')
 	const hex = "0123456789abcdef"
 	var id [16]byte
 	ctxID := c.fasthttp.ID()
@@ -857,28 +854,22 @@ func (c *DefaultCtx) String() string {
 		id[i] = hex[ctxID&0xf]
 		ctxID >>= 4
 	}
-	buf.Write(id[:])
-	buf.WriteString(" - ")
+	buf = append(buf, '#')
+	buf = append(buf, id[:]...)
+	buf = append(buf, " - "...)
 
 	// Add local and remote addresses directly
-	buf.WriteString(c.fasthttp.LocalAddr().String())
-	buf.WriteString(" <-> ")
-	buf.WriteString(c.fasthttp.RemoteAddr().String())
-	buf.WriteString(" - ")
+	buf = append(buf, c.fasthttp.LocalAddr().String()...)
+	buf = append(buf, " <-> "...)
+	buf = append(buf, c.fasthttp.RemoteAddr().String()...)
+	buf = append(buf, " - "...)
 
 	// Add method and URI
-	buf.Write(c.fasthttp.Request.Header.Method())
-	buf.WriteByte(' ')
-	buf.Write(c.fasthttp.URI().FullURI())
+	buf = append(buf, c.fasthttp.Request.Header.Method()...)
+	buf = append(buf, ' ')
+	buf = append(buf, c.fasthttp.URI().FullURI()...)
 
-	// Allocate string
-	str := buf.String()
-
-	// Reset buffer
-	buf.Reset()
-	bytebufferpool.Put(buf)
-
-	return str
+	return string(buf)
 }
 
 // Value makes it possible to retrieve values (Locals) under keys scoped to the request
