@@ -843,7 +843,6 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 	t.Parallel()
 	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
 	const ownTag = `"v1"`
-	tag := string(etag.Generate([]byte("hello")))
 	for _, tc := range []struct {
 		name   string
 		body   string
@@ -861,11 +860,11 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 			name:   "another tag beside the stored date",
 			fields: []string{fiber.HeaderIfMatch, `"other"`, fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusPreconditionFailed,
 		},
-		{name: "the tag beside any tag", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfNoneMatch, "*"}, want: fiber.StatusNotModified},
-		{name: "the tag beside the stored date", fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified},
+		{name: "any tag beside any tag", fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfNoneMatch, "*"}, want: fiber.StatusNotModified},
+		{name: "any tag beside the stored date", fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified},
 		{
-			name:   "the tag beside an earlier date",
-			fields: []string{fiber.HeaderIfMatch, tag, fiber.HeaderIfModifiedSince, "Sun, 01 Jan 2006 15:04:05 GMT"}, want: fiber.StatusOK, body: "hello",
+			name:   "any tag beside an earlier date",
+			fields: []string{fiber.HeaderIfMatch, "*", fiber.HeaderIfModifiedSince, "Sun, 01 Jan 2006 15:04:05 GMT"}, want: fiber.StatusOK, body: "hello",
 		},
 		{name: "any tag", fields: []string{fiber.HeaderIfNoneMatch, "*"}, want: fiber.StatusNotModified},
 		{name: "the stored date", fields: []string{fiber.HeaderIfModifiedSince, modified}, want: fiber.StatusNotModified},
@@ -938,7 +937,50 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 				require.Equal(t, ownTag, got.header.Get(fiber.HeaderETag), "the tag of its own, left alone")
 			case tc.empty, tc.stream:
 				require.Empty(t, got.header.Get(fiber.HeaderETag), "no tag is made of it")
+			default:
+				require.Equal(t, string(etag.GenerateWeak([]byte("hello"))), got.header.Get(fiber.HeaderETag), "the tag of the 200")
 			}
+		})
+	}
+}
+
+// A handler between etag.New() and the cache may change the response the cache sent whole in place of its 304. The
+// request is then judged by the validators the response has in the end (RFC 9110 Section 13.2.2).
+func Test_Cache_HitLeftToETagAndChanged(t *testing.T) {
+	t.Parallel()
+	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
+	empty := func(c fiber.Ctx) { c.Response().ResetBody() }
+	tagged := func(c fiber.Ctx) { c.Set(fiber.HeaderETag, `"own"`) }
+	later := func(c fiber.Ctx) { c.Set(fiber.HeaderLastModified, "Tue, 03 Jan 2006 15:04:05 GMT") }
+	anyTag, date := [2]string{fiber.HeaderIfNoneMatch, "*"}, [2]string{fiber.HeaderIfModifiedSince, modified}
+	for _, tc := range []struct {
+		change func(c fiber.Ctx)
+		name   string
+		field  [2]string // the name and the value
+		body   string
+		want   int
+	}{
+		{name: "emptied, any tag", change: empty, field: anyTag, want: fiber.StatusNotModified},
+		{name: "emptied, the date", change: empty, field: date, want: fiber.StatusNotModified},
+		{name: "tagged, any tag", change: tagged, field: anyTag, want: fiber.StatusNotModified},
+		{name: "tagged, the date", change: tagged, field: date, want: fiber.StatusNotModified},
+		{name: "dated later", change: later, field: date, want: fiber.StatusOK, body: "hello"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(etag.New(), func(c fiber.Ctx) error {
+				err := c.Next()
+				tc.change(c)
+				return err
+			}, New(Config{StoreResponseHeaders: true}))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderLastModified, modified)
+				return c.SendString("hello")
+			})
+			cacheTestAExpect(t, app, apptest.Req(fiber.MethodGet, "/"), cacheMiss)
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(tc.field[0], tc.field[1]))
+			require.Equal(t, tc.body, apptest.Body(t, cacheTestAExpectStatus(t, app, req, cacheHit, tc.want)))
 		})
 	}
 }
@@ -971,7 +1013,7 @@ func Test_Cache_HitWithETagOnEitherSide(t *testing.T) {
 				}
 				tag := cacheTestAExpectStatus(t, app, "/", cacheMiss, fiber.StatusOK).Header.Get(fiber.HeaderETag)
 				require.NotEmpty(t, tag)
-				for _, noneMatch := range []string{tag, "W/" + tag} {
+				for _, noneMatch := range []string{tag, strings.TrimPrefix(tag, "W/")} {
 					resp := cacheTestAExpectStatus(t, app, holding(noneMatch), cacheHit, fiber.StatusNotModified)
 					require.Equal(t, tag, resp.Header.Get(fiber.HeaderETag))
 					require.Empty(t, resp.Header.Values(fiber.HeaderContentLength))

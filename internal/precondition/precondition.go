@@ -27,6 +27,8 @@ package precondition
 
 import (
 	"bytes"
+	"io"
+	"math"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -60,10 +62,8 @@ func Defer(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(deferKey{}, struct{}{})
 }
 
-// Deferred reports whether Defer was called for ctx. A handler that answers in place of the file server, as the cache
-// does with a stored response, then leaves the If-Match to the caller as well, and answers no 304 before it: the
-// condition is judged first (RFC 9110 Section 13.2.2).
-func Deferred(ctx *fasthttp.RequestCtx) bool {
+// deferred reports whether Defer was called for ctx.
+func deferred(ctx *fasthttp.RequestCtx) bool {
 	return ctx.UserValue(deferKey{}) != nil
 }
 
@@ -88,6 +88,60 @@ type headKey struct{}
 // file is opened, and read only by a caller that reads the stream.
 func SendForHead(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(headKey{}, struct{}{})
+}
+
+type (
+	// tagKey is the user value under which TagWith leaves the function that makes the entity tag of a file.
+	tagKey struct{}
+	// unmodifiedKey is the user value under which LeaveUnmodified records that a 200 was sent in place of a 304.
+	unmodifiedKey struct{}
+	// partKey is the user value under which the file server leaves the part of a file it sent, see TagPart.
+	partKey struct{}
+)
+
+// part is the body of a 206 and the entity tag of the file it is cut from.
+type part struct {
+	stream io.Reader
+	tag    []byte
+}
+
+// Tagger makes the entity tag of a file, see TagWith.
+type Tagger func(file io.Reader, size int) []byte
+
+// TagWith tells the file server that runs for ctx that the caller gives a 200 the entity tag that tag makes of its
+// body, as the etag middleware does. A 304 and a 206 have to carry it as well (RFC 9110 Sections 15.4.5 and 15.3.7),
+// and it is made of the whole file, which neither holds, see serveTagged for the 206 that goes out without. An ETag set ahead of the file server stays
+// the tag of the file. tag reads a file of size bytes, at most math.MaxUint32, and returns nil if it does not get them.
+func TagWith(ctx *fasthttp.RequestCtx, tag Tagger) {
+	ctx.SetUserValue(tagKey{}, tag)
+}
+
+// Tagged reports whether TagWith was called for ctx. A handler that answers in place of the file server, as the cache
+// does with a stored response, then sends its 200 in place of a 304 as well, see LeaveUnmodified.
+func Tagged(ctx *fasthttp.RequestCtx) bool {
+	return ctx.UserValue(tagKey{}) != nil
+}
+
+// LeaveUnmodified records that the 200 on ctx was sent in place of a 304, for the caller of TagWith to answer.
+func LeaveUnmodified(ctx *fasthttp.RequestCtx) {
+	ctx.SetUserValue(unmodifiedKey{}, struct{}{})
+}
+
+// Unmodified reports whether LeaveUnmodified was called for ctx: the validators of the request ask for a 304, and the
+// response is the 200, for the caller to make the tag of that the 304 has to carry, see TagWith.
+func Unmodified(ctx *fasthttp.RequestCtx) bool {
+	return ctx.UserValue(unmodifiedKey{}) != nil
+}
+
+// TagPart gives a 206 that a file server sent for ctx the entity tag of its file, see TagWith, unless the response has
+// one. A body that a handler read or replaced since, as ModifyResponse of the static middleware can, may be a part of
+// other content than the file, and is left without.
+func TagPart(ctx *fasthttp.RequestCtx) {
+	// Only a stream of the file server's is recorded, a pointer, so this compares without a panic.
+	p, ok := ctx.UserValue(partKey{}).(part)
+	if ok && p.stream != nil && ctx.Response.BodyStream() == p.stream && !fieldname.Has(&ctx.Response.Header, fasthttp.HeaderETag) {
+		ctx.Response.Header.SetCanonical(etagKey, p.tag)
+	}
 }
 
 // Wrap returns handler, a fasthttp file server, run under the preconditions of
@@ -116,7 +170,18 @@ func SendForHead(ctx *fasthttp.RequestCtx) {
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func Wrap(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
-		serveHead(ctx, handler, canonical)
+		tag, ok := ctx.UserValue(tagKey{}).(Tagger)
+		if ok {
+			// Left by a file sent before this one, whose pooled stream this one may come in.
+			ctx.RemoveUserValue(unmodifiedKey{})
+			ctx.RemoveUserValue(partKey{})
+		}
+		if ok && ctx.IsGet() &&
+			ctx.Response.StatusCode() == fasthttp.StatusOK && !fieldname.Has(&ctx.Response.Header, fasthttp.HeaderETag) {
+			serveTagged(ctx, handler, canonical, tag)
+		} else {
+			serveHead(ctx, handler, canonical)
+		}
 		capLastModified(&ctx.Response)
 	}
 }
@@ -131,12 +196,94 @@ func serveHead(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canoni
 	serve(ctx, handler, canonical)
 }
 
+// serveTagged runs serve for a GET whose 200 the caller tags, see TagWith, and has its 304 and its 206 carry that tag.
+//
+// In place of a 304 the whole file is sent, for the caller to tag and to answer the 304 itself: a middleware between
+// them, as one that compresses, may give the file another content, and with it another tag. So it is for a 206 whose
+// If-None-Match names the tag, which comes before the Range (§13.2.2). If it names another one, the 206 is cut from the
+// file as it is stored, so its tag is made here, of that file, which is read in blocks and not kept. Without that field
+// the 206 goes out untagged, against §15.3.7: a client that fetches a large file in parts would have all of it read for each.
+func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, tag Tagger) { //nolint:revive // flag-parameter: see Wrap
+	resp := &ctx.Response
+	ahead := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(ahead)
+	resp.Header.CopyTo(&ahead.Header)
+	serve(ctx, handler, canonical)
+
+	switch resp.StatusCode() {
+	case fasthttp.StatusNotModified:
+		serveAgain(ctx, handler, canonical, ahead, partial)
+		if int64(resp.Header.ContentLength()) > math.MaxUint32 {
+			ctx.NotModified() // the caller makes no tag of it
+			return
+		}
+		LeaveUnmodified(ctx)
+	case fasthttp.StatusPartialContent:
+		noneMatch := headerlist.Join(fieldname.Lines(&ctx.Request.Header, fasthttp.HeaderIfNoneMatch, canonical))
+		if len(noneMatch) == 0 {
+			return
+		}
+		size := rangeSize(resp)
+		if size < 0 || int64(size) > math.MaxUint32 {
+			return
+		}
+		date := string(resp.Header.PeekCanonical(lastModifiedKey))
+		serveAgain(ctx, handler, canonical, ahead, stored)
+		// A file replaced since goes out whole, here and below: the part is one of another file.
+		if resp.StatusCode() != fasthttp.StatusOK || resp.Header.ContentLength() != size ||
+			string(resp.Header.PeekCanonical(lastModifiedKey)) != date {
+			return
+		}
+		file := resp.BodyStream()
+		if file == nil {
+			file = bytes.NewReader(resp.Body())
+		}
+		value := tag(file, size)
+		if etag.AnyMatch(utils.UnsafeString(noneMatch), utils.UnsafeString(value)) {
+			serveAgain(ctx, handler, canonical, ahead, stored)
+			return
+		}
+
+		serveAgain(ctx, handler, canonical, ahead, nil)
+		if value == nil || resp.StatusCode() != fasthttp.StatusPartialContent {
+			return
+		}
+		if rangeSize(resp) != size || string(resp.Header.PeekCanonical(lastModifiedKey)) != date {
+			serveAgain(ctx, handler, canonical, ahead, stored)
+			return
+		}
+		ctx.SetUserValue(partKey{}, part{stream: resp.BodyStream(), tag: value})
+	default:
+	}
+}
+
+// serveAgain runs serve once more, without the request fields in names, on the response as it stood ahead of the file
+// server. The conditions left are judged again, as the file may have been replaced since.
+func serveAgain(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool, ahead *fasthttp.Response, names []string) { //nolint:revive // flag-parameter: see Wrap
+	// Dropping the body closes the file it streams.
+	ctx.Response.ResetBody()
+	ahead.Header.CopyTo(&ctx.Response.Header)
+	fieldname.Without(&ctx.Request.Header, canonical, func() { serve(ctx, handler, canonical) }, names...)
+}
+
+// rangeSize returns the size of the file a 206 is cut from, of the Content-Range the file server writes on it, "bytes
+// start-end/size", or -1.
+func rangeSize(resp *fasthttp.Response) int {
+	_, length, _ := bytes.Cut(resp.Header.Peek(fasthttp.HeaderContentRange), []byte("/"))
+	size, err := fasthttp.ParseUint(length)
+	if err != nil {
+		return -1
+	}
+	return size
+}
+
 // The names the wrapper reads on every request, spelled as fasthttp files them, so that a read skips normalizing
 // its key; shared and never written.
 var (
 	ifUnmodifiedSinceKey = []byte(fasthttp.HeaderIfUnmodifiedSince)
 	ifModifiedSinceKey   = []byte(fasthttp.HeaderIfModifiedSince)
 	lastModifiedKey      = []byte(fasthttp.HeaderLastModified)
+	etagKey              = []byte("Etag")
 )
 
 var (
@@ -144,6 +291,8 @@ var (
 	partial = []string{fasthttp.HeaderRange, fasthttp.HeaderIfRange, fasthttp.HeaderIfModifiedSince}
 	// selecting names those and the ones that make it refuse the request.
 	selecting = append([]string{fasthttp.HeaderIfMatch, fasthttp.HeaderIfUnmodifiedSince}, partial...)
+	// stored names those of partial and the one that gives the file a coding, which a part of it never has.
+	stored = append([]string{fasthttp.HeaderAcceptEncoding}, partial...)
 )
 
 // sendsCondition reports whether the request carries an If-Match or an If-Unmodified-Since. It runs for every
@@ -288,7 +437,7 @@ func serveIfMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, can
 			serveIfNoneMatch(ctx, handler, canonical)
 			return
 		}
-	case Deferred(ctx):
+	case deferred(ctx):
 		serveDeferred(ctx, handler, canonical)
 		// Any other answer is no representation the condition could be about: a miss stays a miss.
 		if ctx.Response.StatusCode() == fasthttp.StatusOK {

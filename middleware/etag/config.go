@@ -10,20 +10,15 @@ type Config struct {
 	//
 	// Optional. Default: nil
 	Next func(c fiber.Ctx) bool
-	// Weak indicates that a weak validator is used. Weak etags are easy
-	// to generate, but are far less useful for comparisons. Strong
-	// validators are ideal for comparisons but can be very difficult
-	// to generate efficiently. Weak ETag values of two representations
-	// of the same resources might be semantically equivalent, but not
-	// byte-for-byte identical. This means weak etags prevent caching
-	// when byte range requests are used, but strong etags mean range
-	// requests can still be cached.
+	// Weak has no effect: every tag the middleware makes is weak. The tag is the length and a CRC-32 of the body,
+	// which is no strong validator (RFC 9110 Section 8.8.1).
+	//
+	// Deprecated: set an ETag of your own in the handler for a strong one, which the middleware leaves alone.
 	Weak bool
 }
 
 // ConfigDefault is the default config
 var ConfigDefault = Config{
-	Weak: false,
 	Next: nil,
 }
 
