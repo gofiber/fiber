@@ -377,7 +377,7 @@ func (r *Redirect) OldInput(key string) OldInputData {
 // The Location is sent as Res.Location sends it: what cannot stand in a URI
 // reference is percent-encoded, and the escapes location already has are kept.
 func (r *Redirect) To(location string) error {
-	r.c.setCanonical(HeaderLocation, escapeLocation(location))
+	r.c.Location(location)
 	r.c.Status(r.status)
 
 	r.processFlashMessages()

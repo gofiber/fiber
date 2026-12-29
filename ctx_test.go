@@ -8819,15 +8819,15 @@ func Test_Ctx_Location_Escaped_EveryByte(t *testing.T) {
 				if c <= ' ' || c >= 0x7f || strings.IndexByte("\"%<>[\\]^`{|}", c) >= 0 {
 					want = string(location[:at]) + "%" + string([]byte{digits[c>>4], digits[c&0x0f]}) + string(location[at+1:])
 				}
-				if got := escapeLocation(string(location)); got != want {
-					t.Fatalf("escapeLocation(%q) = %q, want %q", location, got, want)
+				if got := string(appendLocation(nil, string(location))); got != want {
+					t.Fatalf("appendLocation(%q) = %q, want %q", location, got, want)
 				}
 			}
 		}
 	}
 	// Two escapes in one word, and one in each of two.
-	require.Equal(t, "a%20%20b", escapeLocation("a  b"))
-	require.Equal(t, "%20aaaaaaa%20aaaaaaa%20", escapeLocation(" aaaaaaa aaaaaaa "))
+	require.Equal(t, "a%20%20b", string(appendLocation(nil, "a  b")))
+	require.Equal(t, "%20aaaaaaa%20aaaaaaa%20", string(appendLocation(nil, " aaaaaaa aaaaaaa ")))
 }
 
 // What is sent parses as the URL a browser makes of the Location that was given.
