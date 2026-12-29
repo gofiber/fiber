@@ -1056,6 +1056,7 @@ type File struct {
 	path      string
 
 	isReaderClosed bool
+	cleanPath      bool
 }
 
 // SetName sets the file's name.
@@ -1071,6 +1072,7 @@ func (f *File) SetFieldName(n string) {
 // SetPath sets the file's path.
 func (f *File) SetPath(p string) {
 	f.path = p
+	f.cleanPath = false
 }
 
 // SetReader sets the file's reader, which the file owns from here on: it is closed once,
@@ -1098,6 +1100,7 @@ func (f *File) closeReader() {
 func (f *File) Reset() {
 	f.closeReader()
 	f.isReaderClosed = false
+	f.cleanPath = false
 	f.name = ""
 	f.fieldName = ""
 	f.path = ""
