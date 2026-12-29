@@ -4450,17 +4450,17 @@ func Test_App_Connect_EndsConnection(t *testing.T) {
 	for name, r := range map[string]struct {
 		handler Handler
 		rest    string
-		after   string // connClosed if empty
+		body    string
 	}{
 		"answered":       {handler: ok},
 		"another method": {handler: func(c Ctx) error { c.Method(MethodGet); return ok(c) }},
 		"unread upload":  {handler: ok, rest: "Content-Length: 10000\r\n\r\n" + strings.Repeat("a", 10000)},
-		"timed out": {handler: func(c Ctx) error {
+		"timed out": {body: "OK", handler: func(c Ctx) error {
 			c.Abandon()
 			c.RequestCtx().TimeoutErrorWithCode("OK", StatusOK)
 			return nil
 		}},
-		"hijacked": {after: connData, handler: func(c Ctx) error {
+		"hijacked": {body: "tunnel", handler: func(c Ctx) error {
 			c.RequestCtx().Hijack(func(conn net.Conn) { _, _ = io.WriteString(conn, "tunnel") }) //nolint:errcheck // the test checks it
 			return ok(c)
 		}},
@@ -4473,8 +4473,8 @@ func Test_App_Connect_EndsConnection(t *testing.T) {
 				raw := "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n" + cmp.Or(r.rest, "\r\n") +
 					"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
 				responses, after := rawExchange(t, startRawServer(t, app), raw, 1)
-				require.Equal(t, "OK", responses[0].body)
-				require.Equal(t, cmp.Or(r.after, connClosed), after)
+				require.Equal(t, r.body, responses[0].body)
+				require.Equal(t, connClosed, after)
 			})
 		}
 	}
