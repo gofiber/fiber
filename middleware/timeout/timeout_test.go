@@ -898,6 +898,7 @@ func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 		"which gives up first, on one that runs on":    {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, runsOn: true, status: 408, gaveUp: true},
 		"which gives up first, without a server":       {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, runsOn: true, status: 408, gaveUp: true, alone: true},
 		"which does not give up":                       {timeout: 20 * ms, limit: time.Hour, status: 503},
+		"which does not give up, behind a slow answer": {timeout: 20 * ms, limit: time.Hour, answer: 500 * ms, status: 503},
 		"which does not give up, in an app behind one": {timeout: 20 * ms, limit: time.Hour, answer: 200 * ms, wrapped: time.Hour, status: 503},
 		"in an app behind one that gives up first":     {timeout: 200 * ms, limit: time.Hour, after: 400 * ms, wrapped: 10 * ms, status: 408, gaveUp: true},
 		"whose handler calls TimeoutError first":       {timeout: 200 * ms, limit: 100 * ms, after: 200 * ms, retains: 10 * ms, status: 408, gaveUp: true},

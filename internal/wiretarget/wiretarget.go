@@ -122,9 +122,9 @@ func timeoutField[T any](name string) func(ctx *fasthttp.RequestCtx) *T {
 
 // TimeoutHandlerRuns reports whether a fasthttp.TimeoutHandler gave up on a handler that may still run on ctx, for a
 // handler that came back once Set had left its response. fasthttp's server lets go of ctx soon after the answer, as does
-// a TimeoutHandler around the app, so this waits a little for them.
+// a TimeoutHandler around the app, so this waits a little for them: only a handler that has timed out is held up by it.
 func TimeoutHandlerRuns(ctx *fasthttp.RequestCtx) bool {
-	return !timeoutHandlersDone(ctx, 128*time.Millisecond)
+	return !timeoutHandlersDone(ctx, 1024*time.Millisecond)
 }
 
 // awaitTimeoutHandlers waits until every handler on ctx that a fasthttp.TimeoutHandler runs is done, and fasthttp's
