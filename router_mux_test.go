@@ -328,6 +328,20 @@ func Test_ServeMux_RouteURL(t *testing.T) {
 			require.Equal(t, map[string]string{"file": "file a b c/d e", "home": "home  "}[name], plain)
 		}
 	}
+
+	for _, unescape := range []bool{false, true} { // the app a route is mounted on reads its paths
+		around, sub := New(Config{Router: RouterServeMux, UnescapePath: unescape}), New(Config{Router: RouterServeMux, UnescapePath: !unescape})
+		sub.Get("/{id}", func(c Ctx) error { return c.SendString(c.Params("id")) }).Name("mounted")
+		around.Use("/sub", sub)
+		around.Handler()
+		location, err := around.GetRoute("mounted").URL(Map{"id": "a/b"})
+		if unescape {
+			require.ErrorIs(t, err, ErrRouteNotRepresentable)
+			continue
+		}
+		require.NoError(t, err)
+		apptest.ExpectBody(t, around, location, StatusOK, "a%2Fb")
+	}
 }
 
 func Test_ServeMux_Refuses(t *testing.T) {
@@ -337,6 +351,7 @@ func Test_ServeMux_Refuses(t *testing.T) {
 		`route "/users/:id" for http.ServeMux: ":id" is a pattern of Fiber's own router`: func(app *App) { app.Get("/users/:id", h) },
 		`route "/admin/*" for http.ServeMux: "*" is a pattern of Fiber's own router`:     func(app *App) { app.Use("/admin/*", h) },
 		`route "/files/{path...}" for http.ServeMux: a Use route covers every path`:      func(app *App) { app.Use("/files/{path...}", h) },
+		"add: invalid http method " + methodsOfAll[0]:                                    func(app *App) { app.Add([]string{methodsOfAll[0]}, "/x", h) }, // the text alone is not All
 		`route "/api/v1/{id}/x/{id}" for http.ServeMux`:                                  func(app *App) { app.Group("/api").Group("/v1").Get("/{id}/x/{id}", h) },
 	} {
 		app := New(Config{Router: RouterServeMux})

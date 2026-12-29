@@ -1410,7 +1410,7 @@ func (app *App) Add(methods []string, path string, handler any, handlers ...any)
 
 // All will register the handler on all HTTP methods
 func (app *App) All(path string, handler any, handlers ...any) Router {
-	return app.Add([]string{methodAll}, path, handler, handlers...)
+	return app.Add(methodsOfAll, path, handler, handlers...)
 }
 
 // Group is used for Routes with common prefix to define a new sub-router with optional middleware.

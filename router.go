@@ -1351,6 +1351,7 @@ func (app *App) addPrefixToRoute(prefix string, route *Route, regexHandler any, 
 	if app.config.Router == RouterServeMux {
 		route.Path, route.path, route.routeParser = prefixedPath, cleanPath, parseMuxPath(prefixedPath)
 		route.Params = route.routeParser.params
+		route.unescapePath = app.config.UnescapePath
 		return
 	}
 	resolved := slices.Concat(prefixConstraints, route.routeParser.paramConstraints())
@@ -1634,6 +1635,10 @@ func (app *App) register(methods []string, pathRaw string, group *Group, handler
 	return app.registerChain(methods, pathRaw, group, nil, nil, handlers)
 }
 
+// methodsOfAll is what All registers a route for: every method of the app. It is known by its address, which no list that
+// a caller gives to Add can have, so the text in it stays the name of an invalid method there.
+var methodsOfAll = []string{"ALL"}
+
 // registerChain is register for a chain a domain router wrapped in its host check; inner is the chain as registered.
 func (app *App) registerChain(methods []string, pathRaw string, group *Group, hosts []domainMatcher, inner, handlers []Handler) uint64 {
 	// A regular route requires at least one ctx handler
@@ -1647,7 +1652,7 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 		}
 	}
 
-	isAll := slices.Contains(methods, methodAll)
+	isAll := len(methods) == 1 && &methods[0] == &methodsOfAll[0]
 	if isAll {
 		methods = app.config.RequestMethods
 	}
