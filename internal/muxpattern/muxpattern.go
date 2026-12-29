@@ -1,0 +1,173 @@
+// Package muxpattern reads the paths of net/http's ServeMux patterns for what Fiber does itself in an app that routes
+// with ServeMux: covering the paths below a Use route, reading the parameters of the route ServeMux picked, and
+// spelling a pattern for code that knows those of Fiber's own router.
+package muxpattern
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+type kind uint8
+
+const (
+	literal kind = iota
+	param        // {name}
+	rest         // {name...}, nameless for a path that ends in a slash
+	end          // {$}
+)
+
+// segment is one segment of a pattern.
+type segment struct {
+	text string // the literal text, decoded as ServeMux decodes it
+	name string // of a wildcard
+	kind kind
+}
+
+// Pattern is the path of a ServeMux pattern.
+type Pattern []segment
+
+// Check returns why path cannot be the path of a route, or nil. It is no net/http pattern, or holds text that means
+// something to Fiber's own router: ServeMux takes that literally, so the route would never match and a guard on it
+// never run.
+func Check(path string) error {
+	if path == "" || path[0] != '/' {
+		return errors.New("the path does not start with a slash")
+	}
+	for seg := range strings.SplitSeq(path, "/") {
+		if seg == "+" || strings.HasPrefix(seg, ":") || strings.ContainsAny(seg, `*\`) {
+			return fmt.Errorf("%q is a pattern of Fiber's own router: write {name} or {name...}, or %%3A, %%2A, %%2B or %%5C for the character itself", seg)
+		}
+	}
+	return refusal(path)
+}
+
+// refusal returns the error ServeMux panics with when it is given path, or nil.
+func refusal(path string) (err error) { //nolint:nonamedreturns // set once ServeMux panicked
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("%v", rec)
+		}
+	}()
+	http.NewServeMux().Handle(http.MethodGet+" "+path, http.NotFoundHandler())
+	return nil
+}
+
+// CheckPrefix is Check for the path of a Use route.
+func CheckPrefix(path string) error {
+	if strings.HasSuffix(path, "...}") || strings.HasSuffix(path, "/{$}") {
+		return errors.New("a Use route covers every path below its own, which takes no {name...} or {$}")
+	}
+	return Check(path)
+}
+
+// Parse reads a path that passed Check.
+func Parse(path string) Pattern {
+	if path == "" {
+		return nil
+	}
+	var p Pattern
+	for text := range strings.SplitSeq(path[1:], "/") {
+		name, isWildcard := strings.CutPrefix(text, "{")
+		name = strings.TrimSuffix(name, "}")
+		switch stem, isRest := strings.CutSuffix(name, "..."); {
+		case text == "":
+			p = append(p, segment{kind: rest})
+		case !isWildcard:
+			if plain, err := url.PathUnescape(text); err == nil {
+				text = plain
+			}
+			p = append(p, segment{text: text})
+		case name == "$":
+			p = append(p, segment{kind: end})
+		case isRest:
+			p = append(p, segment{name: stem, kind: rest})
+		default:
+			p = append(p, segment{name: name, kind: param})
+		}
+	}
+	return p
+}
+
+// ParsePrefix reads the path of a Use route, which passed CheckPrefix. A slash at its end changes nothing.
+func ParsePrefix(path string) Pattern {
+	return Parse(strings.TrimRight(path, "/"))
+}
+
+// Names returns the names of the wildcards, in the order Match gives their values.
+func (p Pattern) Names() []string {
+	var names []string
+	for _, seg := range p {
+		if seg.name != "" {
+			names = append(names, seg.name)
+		}
+	}
+	return names
+}
+
+// Match reports whether path, which starts with a slash, is one p stands for or lies below such a path, and where the
+// part p stands for ends. It compares the segments as ServeMux does, decoded, so it agrees with ServeMux on every
+// spelling of a path. unescaped says that path is decoded already (Config.UnescapePath). The text of the wildcards is
+// put into values as path spells it, unless values is nil.
+func (p Pattern) Match(path string, unescaped bool, values []string) (int, bool) { //nolint:revive // flag-parameter: mirrors UnescapePath
+	at, n := 0, 0
+	for _, seg := range p {
+		if at == len(path) {
+			return 0, false
+		}
+		text := path[at+1:]
+		if seg.kind == end {
+			return len(path), text == ""
+		}
+		if i := strings.IndexByte(text, '/'); i >= 0 && seg.kind != rest {
+			text = text[:i]
+		}
+		if seg.kind == param && text == "" || seg.kind == literal && !seg.is(text, unescaped) {
+			return 0, false
+		}
+		if seg.name != "" && values != nil {
+			values[n] = text
+			n++
+		}
+		at += 1 + len(text)
+	}
+	return at, true
+}
+
+// is reports whether text, a segment of a path, is the literal text of seg.
+func (seg segment) is(text string, unescaped bool) bool { //nolint:revive // flag-parameter: mirrors UnescapePath
+	if !unescaped && strings.IndexByte(text, '%') >= 0 {
+		if plain, err := url.PathUnescape(text); err == nil {
+			text = plain
+		}
+	}
+	return text == seg.text
+}
+
+// fiberLiteral escapes what Fiber's parser reads in literal text; url.PathEscape has encoded the other signs.
+var fiberLiteral = strings.NewReplacer(":", `\:`, "+", `\+`)
+
+// Fiber spells p as the pattern of Fiber's own router that has the same segments. A {name...} becomes "*", which has
+// no name of its own.
+func (p Pattern) Fiber() string {
+	if len(p) == 0 {
+		return "/"
+	}
+	var spelled []byte
+	for _, seg := range p {
+		spelled = append(spelled, '/')
+		switch {
+		case seg.kind == literal:
+			spelled = append(spelled, fiberLiteral.Replace(url.PathEscape(seg.text))...)
+		case seg.kind == param:
+			spelled = append(append(spelled, ':'), seg.name...)
+		case seg.name != "":
+			spelled = append(spelled, '*')
+		default: // the slash is all there is of "{$}" and of a slash at the end
+		}
+	}
+	return string(spelled)
+}
