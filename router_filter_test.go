@@ -24,9 +24,15 @@ import (
 func Test_RouteTree_LeadsToEveryMatch(t *testing.T) {
 	t.Parallel()
 	plain := []string{"users", "Users", "teams", "v1", "v2", "x.json", "a-segment-of-over-16-bytes", ":a", ":b"}
-	other := []string{":c?", "*", "+", ":d.json", ":e-:f", ":g:h", "pre-:i", "pre-:k?", ":j<int>", "", strings.Repeat("z", 60) + ":l"}
-	values := []string{"users", "TEAMS", "v1", "v2", "x.json", "a-segment-of-over-16-bytes", "7", "a-b", "pre-1", "", strings.Repeat("z", 60)}
-	matched, listed, guessed := 0, 0, 0
+	other := []string{
+		":c?", "*", "+", ":d.json", ":e-:f", ":g:h", "pre-:i", "pre-:k?", ":j<int>", "",
+		"pre-x-:m", "prelude:n", "tea:o", "v:p", strings.Repeat("z", 60) + ":l",
+	}
+	values := []string{
+		"users", "TEAMS", "v1", "v2", "x.json", "a-segment-of-over-16-bytes", "7", "a-b", "pre-1", "pre-x-1", "preludes", "",
+		strings.Repeat("z", 60),
+	}
+	matched, listed, byLead, guessed := 0, 0, 0, 0
 	for seed := range 400 {
 		dice := rand.New(rand.NewPCG(uint64(seed), 0))
 		pick := func(from []string) string { return from[dice.IntN(len(from))] }
@@ -77,6 +83,9 @@ func Test_RouteTree_LeadsToEveryMatch(t *testing.T) {
 			stops := bucket.routes
 			if bucket.filter != nil {
 				listed++
+				if bucket.filter.lead != 0 {
+					byLead++
+				}
 				// Where a scan goes on does not depend on where it has been: Endpoint and the lookahead go ahead of Next.
 				filter := *bucket.filter
 				filter.first.notCounts = [2]uint16{math.MaxUint16, math.MaxUint16} // a scan from the start
@@ -122,6 +131,7 @@ func Test_RouteTree_LeadsToEveryMatch(t *testing.T) {
 	}
 	require.Greater(t, matched, 20000, "the corpus must match")
 	require.Greater(t, listed, 5000, "the corpus must go through lists")
+	require.Greater(t, byLead, 5000, "the corpus must go through lists by a lead")
 	require.Greater(t, guessed, 500, "the corpus must do without a scan at times")
 }
 
@@ -166,9 +176,68 @@ func Test_SegPart(t *testing.T) {
 	}
 }
 
+// The lead of a route is the first constant of three bytes or more that a parameter follows in its segment.
+func Test_RouteParser_Lead(t *testing.T) {
+	t.Parallel()
+	for pattern, want := range map[string]string{
+		"/api/img-:id":           "/img-",
+		"/api/v:version/img-:id": "/img-",
+		"/api/tea:a/img-:id":     "/tea",
+		"/api/img/:id/doc-*":     "/doc-",
+	} {
+		app := New()
+		app.Get(pattern, testEmptyHandler)
+		app.startupProcess()
+		parser := app.stack[app.methodInt(MethodGet)][0].routeParser
+		require.Equal(t, want, parser.lead(), pattern)
+		require.Equal(t, partOf([]byte(want[1:])), parser.keys.part, pattern)
+	}
+}
+
+// The lists go by as many bytes of the leads as leave a scan the fewest routes to go through.
+func Test_LeadLength(t *testing.T) {
+	t.Parallel()
+	numbered := func(lead string, n int, more ...string) []string {
+		for i := range n {
+			more = append(more, lead+strconv.Itoa(i)+"-")
+		}
+		return more
+	}
+	for _, tc := range []struct {
+		name  string
+		leads []string
+		want  int
+	}{
+		{name: "One", leads: []string{"/img-"}, want: len("/img-")},
+		{name: "ShortestTellsApart", leads: []string{"/img-", "/video-", "/document-"}, want: len("/img-")},
+		{name: "ShortestLeavesFew", leads: numbered("/res", 200), want: len("/res0-")},
+		{name: "OneTooShort", leads: numbered("/res", 200, "/res"), want: len("/res0-")},
+		{name: "LongStartInCommon", leads: numbered("/report-2024-q", 20), want: len("/report-2024-q0-")},
+		{name: "OverAByte", leads: numbered("/"+strings.Repeat("a", 300), 20), want: math.MaxUint8},
+	} {
+		got, _ := leadLength(tc.leads, int64(len(tc.leads)))
+		require.Equal(t, tc.want, int(got), tc.name)
+	}
+}
+
+// A route is still reached when its lead is too short for the lists.
+func Test_BucketFilter_ShortLead(t *testing.T) {
+	t.Parallel()
+	app := New()
+	for i := range 100 {
+		app.Get("/api/v1/res"+strconv.Itoa(i)+"-:id", func(c Ctx) error { return c.SendString(c.Route().Path) })
+	}
+	app.Get("/api/v1/res:x", func(c Ctx) error { return c.SendString(c.Route().Path) })
+	app.startupProcess()
+	_, filter := routerTestBucket(app, MethodGet, "/ap")
+	require.Equal(t, len("/res0-"), int(filter.lead))
+	apptest.ExpectBody(t, app, "/api/v1/resort", StatusOK, "/api/v1/res:x")
+	apptest.ExpectBody(t, app, "/api/v1/res42-7", StatusOK, "/api/v1/res42-:id")
+}
+
 // Test_BucketFilter_Narrows pins what the filter is for: the routes a request loads stay few as a bucket grows,
-// wherever its routes differ, and it goes through those it reads on the way once. Which segments it goes by is up to
-// them.
+// wherever its routes differ, and it goes through those it reads on the way once. Hardly more are on the way than it
+// lets through. Which segments it goes by is up to them.
 func Test_BucketFilter_Narrows(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -179,13 +248,20 @@ func Test_BucketFilter_Narrows(t *testing.T) {
 		through  int      // the number of routes the filter lets through for a path at most, the middleware included
 		listSeg  uint8
 		sigSeg   uint8
+		leadSeg  uint8
+		lead     uint8
 	}{
 		{name: "FirstSegments", path: "/api/v1/#/42", patterns: []string{"/api/v1/#", "/api/v1/#/:id"}, n: 50, through: 2, listSeg: 2, sigSeg: noSegment},
 		{name: "BehindParameters", path: "/orgs/x/7/#/42", patterns: []string{"/orgs/:org/:id/#", "/orgs/:org/:id/#/:sub"}, n: 50, through: 2, listSeg: 3, sigSeg: noSegment},
 		{name: "SomeDeeper", path: "/api/x/#/y", patterns: []string{"/api/:x", "/api/:x/#/:y", "/api/:x/#/:y/:z"}, n: 25, through: 2, listSeg: 2, sigSeg: noSegment},
 		{name: "TwoSegments", path: "/api/x/#/b", patterns: []string{"/api/:x/#/a", "/api/:x/#/b", "/api/:x/#/c"}, n: 25, through: 2, listSeg: 2, sigSeg: 3},
 		{name: "OptionalParameter", path: "/api/#/7", patterns: []string{"/api/#/:x?"}, n: 25, through: 2, listSeg: 1, sigSeg: noSegment},
-		{name: "PartOfASegment", path: "/api/x/#-42", patterns: []string{"/api/:x/#-:id/y", "/api/:x/#-:id", "/api/:x/#"}, n: 50, through: 2, listSeg: 2, sigSeg: noSegment},
+		{name: "Lead", path: "/api/x/#-42", patterns: []string{"/api/:x/#-:id/y", "/api/:x/#-:id", "/api/:x/#-:id?"}, n: 150, through: 3, sigSeg: noSegment, leadSeg: 2, lead: 6},
+		{name: "LeadAmongConstants", path: "/api/v1/#-42", patterns: []string{"/api/v1/#", "/api/v1/#/:id", "/api/v1/#-:id"}, n: 50, through: 2, listSeg: 2, sigSeg: noSegment, leadSeg: 2, lead: 6},
+		{name: "LeadOfTwo", path: "/api/x/#-42", patterns: []string{"/api/:x/#-:id/y", "/api/:x/#-:id", "/api/:x/#"}, n: 50, through: 2, listSeg: 2, sigSeg: noSegment, leadSeg: 2, lead: 6},
+		{name: "LeadBesideDeeper", path: "/api/v1/#-42", patterns: []string{"/api/v1/#-:id", "/api/v1/x/#"}, n: 50, through: 2, listSeg: 3, sigSeg: noSegment, leadSeg: 2, lead: 6},
+		{name: "DeeperBesideLead", path: "/api/v1/x/#", patterns: []string{"/api/v1/#-:id", "/api/v1/x/#"}, n: 50, through: 2, listSeg: 3, sigSeg: noSegment, leadSeg: 2, lead: 6},
+		{name: "BehindALead", path: "/api/v1/img-7/#", patterns: []string{"/api/v1/img-:id/#"}, n: 50, through: 2, listSeg: 3, sigSeg: noSegment},
 		{name: "AheadOfAPart", path: "/api/#/res-42", patterns: []string{"/api/#/res-:id"}, n: 50, through: 2, listSeg: 1, sigSeg: noSegment},
 		{name: "ManyInAList", path: "/api/x/users", patterns: []string{"/api/:x/users", "/api/:x/#"}, n: 50, through: 51, listSeg: 2, sigSeg: noSegment},
 		{name: "BehindTheBitmap", path: "/api/" + strings.Repeat("x", slashBits) + "/#", patterns: []string{"/api/:x/#"}, n: 50, through: 2, listSeg: 2, sigSeg: noSegment},
@@ -201,8 +277,17 @@ func Test_BucketFilter_Narrows(t *testing.T) {
 			}
 			app.startupProcess()
 			routes, filter := routerTestBucket(app, MethodGet, tc.path[:3])
-			require.Equal(t, tc.listSeg, filter.listSeg)
-			require.Equal(t, tc.sigSeg, filter.sigSeg)
+			require.Equal(t, []uint8{tc.listSeg, tc.sigSeg, tc.leadSeg, tc.lead}, []uint8{filter.listSeg, filter.sigSeg, filter.leadSeg, filter.lead})
+
+			run, longest := 0, 0
+			for _, slot := range filter.slots {
+				run++
+				if slot.key == segOpen {
+					run = 0
+				}
+				longest = max(longest, run)
+			}
+			require.Less(t, longest, 20, "the keys spread over the slots")
 
 			most := 0
 			for i := range tc.n {
@@ -216,6 +301,19 @@ func Test_BucketFilter_Narrows(t *testing.T) {
 					copy(once.routes[:i], slices.Repeat(once.routes[len(routes):], i))
 				}
 				most = max(most, through)
+
+				onTheWay := 0
+				_, at := c.askFilter(filter)
+				for ; int(at) < len(routes); at = filter.routes[at].next {
+					onTheWay++
+				}
+				for at := c.scan.byLead; filter.lead != 0 && int(at) < len(routes); at = filter.routes[at].next {
+					onTheWay++
+				}
+				for at := filter.routes[0].open; int(at) < len(routes); at = filter.routes[at+1].open {
+					onTheWay++
+				}
+				require.LessOrEqual(t, onTheWay, tc.through+tc.n/4, path)
 				app.ReleaseCtx(c)
 			}
 			require.Equal(t, tc.through, most)
@@ -305,17 +403,26 @@ func Test_BucketFilter_NotStale(t *testing.T) {
 	check("with a route of its own for HEAD", false)
 }
 
-// Two methods with the same patterns do not share a filter if a route of the one is a middleware of the other.
+// Two methods with the same patterns do not share a filter if a route of the one is a middleware of the other, nor do
+// two whose leads differ only ahead of the end.
 func Test_BucketFilter_NotSharedAcrossKinds(t *testing.T) {
 	t.Parallel()
 	app := New()
+	for i := range filterMinBucket {
+		app.Get("/api/a"+strconv.Itoa(i)+"res-:id", testEmptyHandler)
+		app.Post("/api/b"+strconv.Itoa(i)+"res-:id", testEmptyHandler)
+	}
+	resp := apptest.Do(t, app, apptest.Req(MethodPost, "/api/b1res-7"))
+	require.Equal(t, StatusOK, resp.StatusCode)
+
+	app = New()
 	for i := range filterMinBucket {
 		app.Add([]string{MethodGet, MethodPost}, "/api/r"+strconv.Itoa(i), testEmptyHandler)
 	}
 	app.Get("/api/x/*", testEmptyHandler)
 	app.Use("/api/x/*", func(c Ctx) error { return c.Next() })
 	app.Post("/api/x/*", testEmptyHandler)
-	resp := apptest.Do(t, app, apptest.Req(MethodPatch, "/api/x/1"))
+	resp = apptest.Do(t, app, apptest.Req(MethodPatch, "/api/x/1"))
 	require.Equal(t, "GET, HEAD, POST", resp.Header.Get(HeaderAllow))
 }
 
