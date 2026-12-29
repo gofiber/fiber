@@ -131,9 +131,9 @@ func New(config ...Config) fiber.Handler {
 			precondition.Defer(c.RequestCtx())
 		}
 
-		// A file server among the handlers answers a date with 304 and a Range with 206. Both have to carry the tag that
-		// the 200 would (RFC 9110 Sections 15.4.5 and 15.3.7), which is made of the whole file.
-		if c.Method() == fiber.MethodGet && selectsFile(c) {
+		// A file server or a cache among the handlers answers a validator with 304, and a Range with 206. Both have to
+		// carry the tag that the 200 would (RFC 9110 Sections 15.4.5 and 15.3.7), which is made of the whole content.
+		if isConditional(c.Method()) && selects(c) {
 			precondition.TagWith(c.RequestCtx(), tagFile)
 		}
 
@@ -226,8 +226,8 @@ func New(config ...Config) fiber.Handler {
 	}
 }
 
-// answerDate answers 304 for a file that a file server among the handlers sent whole in place of its own 304, to have
-// the tag made of it, see precondition.TagWith. The response may hold another date by now, so the date is judged again.
+// answerDate answers 304 for a response that a file server or a cache among the handlers sent whole in place of its own
+// 304, to have the tag made of it, see precondition.TagWith. The response may hold another date by now, so the date is judged again.
 func answerDate(c fiber.Ctx) error {
 	if !precondition.Unmodified(c.RequestCtx()) || !notModifiedSince(c) {
 		return nil
@@ -291,17 +291,20 @@ func isConditional(method string) bool {
 var (
 	ifMatchKey         = []byte(fiber.HeaderIfMatch)
 	ifModifiedSinceKey = []byte(fiber.HeaderIfModifiedSince)
+	ifNoneMatchKey     = []byte(fiber.HeaderIfNoneMatch)
 	rangeKey           = []byte(fiber.HeaderRange)
 )
 
-// selectsFile reports whether the request carries a field that a file server answers with 304 or 206. It reads them as
-// sendsIfMatch reads its own.
-func selectsFile(c fiber.Ctx) bool {
+// selects reports whether the request carries a field that a file server or a cache answers with 304 or 206. It reads
+// them as sendsIfMatch reads its own.
+func selects(c fiber.Ctx) bool {
 	h := &c.Request().Header
 	if headerlookup.Canonical(c) {
-		return len(h.PeekCanonical(ifModifiedSinceKey)) > 0 || len(h.PeekCanonical(rangeKey)) > 0
+		return len(h.PeekCanonical(ifNoneMatchKey)) > 0 || len(h.PeekCanonical(ifModifiedSinceKey)) > 0 ||
+			len(h.PeekCanonical(rangeKey)) > 0
 	}
-	return len(fieldname.First(h, fiber.HeaderIfModifiedSince, false)) > 0 || len(fieldname.First(h, fiber.HeaderRange, false)) > 0
+	return len(fieldname.First(h, fiber.HeaderIfNoneMatch, false)) > 0 ||
+		len(fieldname.First(h, fiber.HeaderIfModifiedSince, false)) > 0 || len(fieldname.First(h, fiber.HeaderRange, false)) > 0
 }
 
 // sendsIfMatch reports whether the request carries an If-Match. It runs for every GET and HEAD, so a header that

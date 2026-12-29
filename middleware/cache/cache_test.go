@@ -937,6 +937,8 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 				require.Equal(t, ownTag, got.header.Get(fiber.HeaderETag), "the tag of its own, left alone")
 			case tc.empty, tc.stream:
 				require.Empty(t, got.header.Get(fiber.HeaderETag), "no tag is made of it")
+			default:
+				require.Equal(t, string(etag.GenerateWeak([]byte("hello"))), got.header.Get(fiber.HeaderETag), "the tag of the 200")
 			}
 		})
 	}

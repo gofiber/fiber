@@ -62,10 +62,8 @@ func Defer(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(deferKey{}, struct{}{})
 }
 
-// Deferred reports whether Defer was called for ctx. A handler that answers in place of the file server, as the cache
-// does with a stored response, then leaves the If-Match to the caller as well, and answers no 304 before it: the
-// condition is judged first (RFC 9110 Section 13.2.2).
-func Deferred(ctx *fasthttp.RequestCtx) bool {
+// deferred reports whether Defer was called for ctx.
+func deferred(ctx *fasthttp.RequestCtx) bool {
 	return ctx.UserValue(deferKey{}) != nil
 }
 
@@ -95,7 +93,7 @@ func SendForHead(ctx *fasthttp.RequestCtx) {
 type (
 	// tagKey is the user value under which TagWith leaves the function that makes the entity tag of a file.
 	tagKey struct{}
-	// unmodifiedKey is the user value under which the file server records that it sent a file in place of a 304.
+	// unmodifiedKey is the user value under which LeaveUnmodified records that a 200 was sent in place of a 304.
 	unmodifiedKey struct{}
 )
 
@@ -110,8 +108,19 @@ func TagWith(ctx *fasthttp.RequestCtx, tag Tagger) {
 	ctx.SetUserValue(tagKey{}, tag)
 }
 
-// Unmodified reports whether a file server that ran for ctx sent the whole file where the If-Modified-Since of the
-// request asks for a 304, see TagWith. The caller answers the 304, with the tag it made.
+// Tagged reports whether TagWith was called for ctx. A handler that answers in place of the file server, as the cache
+// does with a stored response, then sends its 200 in place of a 304 as well, see LeaveUnmodified.
+func Tagged(ctx *fasthttp.RequestCtx) bool {
+	return ctx.UserValue(tagKey{}) != nil
+}
+
+// LeaveUnmodified records that the 200 on ctx was sent in place of a 304, for the caller of TagWith to answer.
+func LeaveUnmodified(ctx *fasthttp.RequestCtx) {
+	ctx.SetUserValue(unmodifiedKey{}, struct{}{})
+}
+
+// Unmodified reports whether LeaveUnmodified was called for ctx: the validators of the request ask for a 304, and the
+// response is the 200, for the caller to make the tag of that the 304 has to carry, see TagWith.
 func Unmodified(ctx *fasthttp.RequestCtx) bool {
 	return ctx.UserValue(unmodifiedKey{}) != nil
 }
@@ -182,7 +191,7 @@ func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, cano
 			ctx.NotModified() // the caller makes no tag of it
 			return
 		}
-		ctx.SetUserValue(unmodifiedKey{}, struct{}{})
+		LeaveUnmodified(ctx)
 	case fasthttp.StatusPartialContent:
 		size := rangeSize(resp)
 		if size < 0 || int64(size) > math.MaxUint32 {
@@ -380,7 +389,7 @@ func serveIfMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, can
 			serveIfNoneMatch(ctx, handler, canonical)
 			return
 		}
-	case Deferred(ctx):
+	case deferred(ctx):
 		serveDeferred(ctx, handler, canonical)
 		// Any other answer is no representation the condition could be about: a miss stays a miss.
 		if ctx.Response.StatusCode() == fasthttp.StatusOK {
