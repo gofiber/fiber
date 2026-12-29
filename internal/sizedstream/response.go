@@ -52,15 +52,35 @@ func finish(resp *fasthttp.Response, limit int) (bool, error) {
 	return err != nil && !errors.Is(err, fasthttp.ErrBodyTooLarge), err
 }
 
-// ReadLimitBody is resp.ReadLimitBody for a response to be buffered, with the memory Transport takes.
-func ReadLimitBody(resp *fasthttp.Response, br *bufio.Reader, limit int) error {
+// ReadLimitBody is resp.ReadLimitBody for the response to req that is to be buffered, with the memory Transport takes.
+//
+// A 2xx to CONNECT ends at its header, whatever length that names: the connection is a tunnel from there on (RFC 9110
+// Section 9.3.6). fasthttp's transport knows the method and stops there, but resp.ReadLimitBody does not and would wait
+// for content for as long as the server keeps the tunnel open.
+func ReadLimitBody(req *fasthttp.Request, resp *fasthttp.Response, br *bufio.Reader, limit int) error {
+	connect := req.Header.IsConnect()
 	choose := streamAnnounced(resp)
+	if connect {
+		resp.StreamBodyIf = opensTunnelOrAnnounces
+	}
 	err := resp.ReadLimitBody(br, limit)
 	resp.StreamBody, resp.StreamBodyIf = false, choose
 	if err != nil {
 		return err
 	}
+	if connect && opensTunnel(resp.StatusCode()) {
+		resp.CloseBodyStream() //nolint:errcheck // it reports nothing, and reads nothing
+		return nil
+	}
 	return receiveResponse(resp, limit)
+}
+
+// opensTunnel reports whether a response of status to a CONNECT request makes the connection a tunnel.
+func opensTunnel(status int) bool { return status >= 200 && status < 300 }
+
+// opensTunnelOrAnnounces is announces for the response to a CONNECT request: fasthttp reads nothing of a body it streams.
+func opensTunnelOrAnnounces(header *fasthttp.ResponseHeader) bool {
+	return opensTunnel(header.StatusCode()) || announces(header)
 }
 
 // streamAnnounced has fasthttp stream the body of resp into it where it would reserve a large buffer, and returns the

@@ -1549,7 +1549,7 @@ Use [`App.GetString`](./app.md#getstring) or [`App.GetBytes`](./app.md#getbytes)
 
 ### FormFile
 
-MultipartForm files can be retrieved by name, the **first** file from the given key is returned. The form is parsed within the app [BodyLimit](./fiber.md#bodylimit).
+MultipartForm files can be retrieved by name, the **first** file from the given key is returned. The form is parsed within the app [BodyLimit](./fiber.md#bodylimit), and a larger one fails as for [`MultipartForm`](#multipartform).
 
 ```go title="Signature"
 func (c fiber.Ctx) FormFile(key string) (*multipart.FileHeader, error)
@@ -1772,6 +1772,8 @@ app.Get("/", func(c fiber.Ctx) error {
 ### Host
 
 Returns the host derived from the [Host](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host) HTTP header. When the request comes from a trusted proxy (see [`TrustProxy`](fiber.md#trustproxy)), the first non-empty value of the `X-Forwarded-Host` header is used instead, reading repeated lines in the order received; when it has none, the `Host` header is used.
+
+For a `CONNECT` request, the authority of the request target (`example.com:443` in `CONNECT example.com:443 HTTP/1.1`) stands in for the `Host` header ([RFC 9112 §3.3](https://www.rfc-editor.org/rfc/rfc9112#section-3.3)). When the target is a path, the `Host` header is used.
 
 [`Host`](#host) is the hostname combined with the port number used for connecting, if there is one, while [`Hostname`](#hostname) is only the name assigned to a device on a network, without any port.
 
@@ -2234,7 +2236,7 @@ app.Post("/override", func(c fiber.Ctx) error {
 
 ### MultipartForm
 
-To access multipart form entries, you can parse the binary with `MultipartForm()`. This returns a `*multipart.Form`, which holds the form values and files. Parsing is bounded by the app [BodyLimit](./fiber.md#bodylimit). A form under a `Content-Encoding` other than a single `gzip` (or `x-gzip`) is refused with `fiber.ErrUnsupportedMediaType`, see [FormValue](#formvalue). Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body that failed to parse, because it is malformed or larger than the limit, is not read again: `MultipartForm`, [`FormFile`](#formfile) and [`Bind().Form`](./bind.md#form) return the same error on every later call, [`FormValue`](#formvalue) finds no value in it, and [`Body`](#body) holds the error message.
+To access multipart form entries, you can parse the binary with `MultipartForm()`. This returns a `*multipart.Form`, which holds the form values and files. Parsing is bounded by the app [BodyLimit](./fiber.md#bodylimit), and a larger form fails with an error that wraps `fiber.ErrRequestEntityTooLarge` (413) and `fasthttp.ErrBodyTooLarge`. A form under a `Content-Encoding` other than a single `gzip` (or `x-gzip`) is refused with `fiber.ErrUnsupportedMediaType`, see [FormValue](#formvalue). Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body that failed to parse, because it is malformed or larger than the limit, is not read again: `MultipartForm`, [`FormFile`](#formfile) and [`Bind().Form`](./bind.md#form) return the same error on every later call, [`FormValue`](#formvalue) finds no value in it, and [`Body`](#body) holds the error message.
 
 :::caution
 
@@ -4266,7 +4268,11 @@ Sets the response's HTTP header field to the specified `key`, `value`.
 
 :::caution
 A field name is a token ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)): letters, digits and ``!#$%&'*+-.^_`|~``. A `key` that is not one, such as an empty key or one with a space, a colon or a non-ASCII character, names no field, and a line written under it would make the response malformed. `Set` logs such a key and leaves the header unset, and so do [`Add`](#add) and [`Append`](#append).
+
+A field value holds no control character but the tab ([RFC 9110 §5.5](https://www.rfc-editor.org/rfc/rfc9110#section-5.5)). `Set`, `Add` and `Append` write a space in place of any other, such as a NUL or a line break.
 :::
+
+Under [`DisableHeaderNormalizing`](./fiber.md#disableheadernormalizing), `Set` replaces the field in whatever case it is stored: `c.Set("x-request-id", "b")` replaces an `X-Request-ID`. For `Set-Cookie`, `Set` always adds a line; use [`Cookie`](#cookie) to set one.
 
 ```go title="Signature"
 func (c fiber.Ctx) Set(key, val string)

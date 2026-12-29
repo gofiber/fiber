@@ -82,7 +82,7 @@ func appendDefaultKey(dst []byte, c fiber.Ctx, cfg *Config) []byte {
 	dst = appendFieldsKey(dst, c, cfg, normalized)
 	// The body: for a QUERY (RFC 10008), any request with one, and a Content-Encoding c.Body() may answer with 501.
 	if body, held := bodySegment(c, normalized); held {
-		dst = appendBodyKey(dst, &c.Request().Header, body, normalized)
+		dst = appendBodyKey(dst, &c.Request().Header, body, cfg.credentialKeyHeaders, normalized)
 	}
 	return dst
 }
@@ -96,7 +96,7 @@ func appendRecordKey(dst []byte, c fiber.Ctx, cfg *Config) []byte {
 	dst = appendFieldsKey(dst, c, cfg, normalized)
 	if c.Method() == fiber.MethodQuery {
 		body, _ := bodySegment(c, normalized)
-		dst = appendBodyKey(dst, &c.Request().Header, body, normalized)
+		dst = appendBodyKey(dst, &c.Request().Header, body, cfg.credentialKeyHeaders, normalized)
 	}
 	return dst
 }
@@ -140,12 +140,16 @@ func appendFieldsKey(dst []byte, c fiber.Ctx, cfg *Config, normalized bool) []by
 	return dst
 }
 
-// appendBodyKey appends the body and the fields that say how it is decoded, unnamed as their order is fixed.
-func appendBodyKey(dst []byte, header *fasthttp.RequestHeader, body []byte, normalized bool) []byte { //nolint:revive // flag-parameter: normalized is a property of the header store
+// appendBodyKey appends the body and the fields that describe it (RFC 10008 Section 2.7), unnamed as their order is fixed.
+func appendBodyKey(dst []byte, header *fasthttp.RequestHeader, body []byte, credentials []string, normalized bool) []byte { //nolint:revive // flag-parameter: normalized is a property of the header store
 	dst = append(dst, '|', 'm', '=')
-	dst = appendKeyFieldLines(dst, header, "content-encoding", nil, normalized)
+	dst = appendKeyFieldLines(dst, header, "content-encoding", credentials, normalized)
 	dst = append(dst, '|')
-	dst = appendKeyFieldLines(dst, header, "content-type", nil, normalized)
+	dst = appendKeyFieldLines(dst, header, "content-type", credentials, normalized)
+	dst = append(dst, '|')
+	dst = appendKeyFieldLines(dst, header, "content-language", credentials, normalized)
+	dst = append(dst, '|')
+	dst = appendKeyFieldLines(dst, header, "content-location", credentials, normalized)
 	dst = append(dst, '|', 'b', '=')
 	return appendQueryBodySegment(dst, body)
 }

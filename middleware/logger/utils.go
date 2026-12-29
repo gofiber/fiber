@@ -3,6 +3,7 @@ package logger
 import (
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
@@ -144,6 +145,32 @@ func writeEscaped(output Buffer, s string, idx int) (int, error) {
 		}
 	}
 	return output.Write(b.B)
+}
+
+// isJSONFormat reports whether format is one of the predefined formats that write JSON.
+func isJSONFormat(format string) bool {
+	return format == JSONFormat || format == ECSFormat
+}
+
+// writeJSONString is writeSanitizedString for the predefined JSON formats: RFC 8259 also wants a tab escaped
+// (section 7) and the text in UTF-8 (section 8.1).
+func writeJSONString(output Buffer, s string) (int, error) {
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	written := 0
+	for {
+		value, rest, hasTab := strings.Cut(s, "\t")
+		n, err := writeSanitizedString(output, value)
+		written += n
+		if err != nil || !hasTab {
+			return written, err
+		}
+		n, err = output.WriteString(`\t`)
+		written += n
+		if err != nil {
+			return written, err
+		}
+		s = rest
+	}
 }
 
 // writeColored writes value between the two color escapes. Both the sequences

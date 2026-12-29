@@ -33,8 +33,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
-	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/fasthttp"
 )
 
@@ -280,6 +280,9 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	// the dedup check sees members added on later lines via Header.Add.
 	existing, multiLine := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, field)
 	updated := headerlist.AppendUnique(utils.UnsafeString(existing), values)
+	if utils.IndexControlExceptTab(updated) >= 0 {
+		updated = headerlist.AppendUnique(utils.UnsafeString(existing), listMembers(values))
+	}
 	if updated == "" {
 		return
 	}
@@ -289,12 +292,22 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	r.Set(field, updated)
 }
 
+// listMembers returns values as Set would write them, so that Append finds the ones already listed. A value left with
+// nothing but spaces becomes empty, which Append skips.
+func listMembers(values []string) []string {
+	members := make([]string, len(values))
+	for i, value := range values {
+		members[i] = utils.TrimSpace(fieldValue(value))
+	}
+	return members
+}
+
 // storedUnderOtherSpelling reports whether the field line Append or Vary read
 // for key (existing) is stored under a spelling other than the one Set writes,
-// as a lower-case name kept by DisableHeaderNormalizing is. Set only rewrites
-// the first line stored under key's own spelling, so such a line, like the
-// extra lines of a multi-line field, has to be removed with Del, which removes
-// every spelling.
+// as a lower-case name of a proxied response can be. Without
+// DisableHeaderNormalizing, Set only replaces the lines stored under key's own
+// spelling, so such a line has to be removed with Del, which removes every
+// spelling.
 func (r *DefaultRes) storedUnderOtherSpelling(key string, existing []byte) bool {
 	return len(existing) > 0 && len(r.c.fasthttp.Response.Header.Peek(key)) == 0
 }
@@ -396,13 +409,13 @@ func contentDispositionAttachment(fname string) string {
 // Config.DisableDefaultDate, and the current one in its place otherwise. Set-Cookie is
 // slotted too but does append, though Cookie builds that field value for you. Trailer
 // accumulates, extending the announced set.
-// A key that is not a token is logged and not added; see Set.
+// A key that is not a token is logged and not added, and a control character in val becomes a space; see Set.
 func (r *DefaultRes) Add(key, val string) {
 	if !fieldname.IsToken(utils.UnsafeBytes(key)) {
 		invalidFieldName(key)
 		return
 	}
-	r.c.fasthttp.Response.Header.Add(key, val)
+	r.c.fasthttp.Response.Header.Add(key, fieldValue(val))
 }
 
 // Attachment sets the HTTP response Content-Disposition header field to attachment.
@@ -528,9 +541,12 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 
 	// Validate before fasthttp's setters can silently replace CR/LF or semicolons;
 	// rejection, rather than mutation, is this API's existing contract.
+	// The value is checked apart: it can be long, and http.Cookie takes it a byte at a time.
+	if utils.IndexNotIn(value, cookieValueBytes) >= 0 {
+		return
+	}
 	hc := &http.Cookie{ //nolint:gosec // G124: http.Cookie missing or has insecure Secure, HttpOnly, or SameSite attribute
 		Name:        c.Name,
-		Value:       value,
 		Path:        c.Path,
 		Domain:      c.Domain,
 		Expires:     c.Expires,
@@ -551,7 +567,7 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 	fcookie.SetKey(hc.Name)
 	// net/http quotes a value with a space or comma, and so does this, although
 	// RFC 6265 §4.1.1 allows neither even in quotes. fasthttp drops the quotes on read.
-	wireValue := hc.Value
+	wireValue := value
 	if quoted || utils.IndexAny2(wireValue, ' ', ',') >= 0 {
 		wireValue = `"` + wireValue + `"`
 	}
@@ -579,6 +595,11 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 	header.SetCookie(fcookie)
 	fasthttp.ReleaseCookie(fcookie)
 }
+
+// cookieValueBytes holds the bytes http.Cookie.Valid allows in a value.
+var cookieValueBytes = simd.NewByteSet(func(c byte) bool {
+	return 0x20 <= c && c < 0x7f && c != '"' && c != ';' && c != '\\'
+})
 
 // unquoteCookieValue strips one pair of surrounding double quotes. A lone quote
 // is left for validation to reject.
@@ -1241,7 +1262,7 @@ func (r *DefaultRes) Location(path string) {
 // URL to the next, a backslash in the path of an http URL as a slash, so encoding
 // them would send it somewhere else than the same Location did before.
 func escapeLocation(location string) string {
-	i := locationEscapeIndex(location, 0)
+	i := utils.IndexIn(location, locationEscapes)
 	if i < 0 {
 		return location
 	}
@@ -1249,40 +1270,24 @@ func escapeLocation(location string) string {
 	const upperHex = "0123456789ABCDEF"
 	// Room for a few escapes; a location that needs more grows once.
 	escaped := make([]byte, 0, len(location)+16)
-	start := 0
 	for i >= 0 {
-		c := location[i]
-		escaped = append(escaped, location[start:i]...)
-		escaped = append(escaped, '%', upperHex[c>>4], upperHex[c&0x0F])
-		start = i + 1
-		i = locationEscapeIndex(location, start)
+		escaped = append(escaped, location[:i]...)
+		// These bytes often come in a row, as in a non-ASCII word, which a scan for each would make slow.
+		for ; i < len(location) && locationEscapes.Contains(location[i]); i++ {
+			escaped = append(escaped, '%', upperHex[location[i]>>4], upperHex[location[i]&0x0F])
+		}
+		location = location[i:]
+		i = utils.IndexIn(location, locationEscapes)
 	}
-	escaped = append(escaped, location[start:]...)
+	escaped = append(escaped, location...)
 	return utils.UnsafeString(escaped)
 }
 
-// locationEscapeIndex returns the index of the first byte of s, from i on, that
-// escapeLocation encodes, or -1. It scans eight bytes at a time: every redirect
-// and every link target passes through here, and nearly all of them hold none.
-func locationEscapeIndex(s string, i int) int {
-	n := len(s)
-	for ; i+swar.WordLen <= n; i += swar.WordLen {
-		w := swar.Load8(s, i)
-		// The lanes outside 0x21 to 0x7E, which are the controls, the space, DEL and the bytes
-		// outside ASCII, and the three bytes inside it.
-		m := swar.MatchRangeMask(w, 0x21, 0x7e) ^ swar.HighBits
-		m |= swar.MatchByteMask(w, '"') | swar.MatchByteMask(w, '<') | swar.MatchByteMask(w, '>')
-		if m != 0 {
-			return i + swar.FirstLane(m)
-		}
-	}
-	for ; i < n; i++ {
-		if c := s[i]; c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>' {
-			return i
-		}
-	}
-	return -1
-}
+// locationEscapes holds the bytes escapeLocation encodes. Every redirect and every link target is scanned for them,
+// and nearly all hold none.
+var locationEscapes = simd.NewByteSet(func(c byte) bool {
+	return c <= ' ' || c >= 0x7f || c == '"' || c == '<' || c == '>'
+})
 
 // OriginalURL contains the original request URL.
 // Returned value is only valid within the handler. Do not store any references.
@@ -1770,6 +1775,10 @@ func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 // as an empty key or one that holds a space, a colon or a non-ASCII byte, names
 // no field: the line fasthttp would write under it is malformed. Such a key is
 // logged and not set, as Add and Append leave it.
+// A field value holds no control character but the tab (RFC 9110 Section 5.5), so
+// Set, Add and Append write a space in place of any other.
+// Under Config.DisableHeaderNormalizing, Set replaces the field in whatever case it is stored.
+// For Set-Cookie, Set always adds a line.
 func (r *DefaultRes) Set(key, val string) {
 	// Content-Type, which every error response and most handlers set, goes
 	// straight to its dedicated slot. SetCanonical ends up in the same setter,
@@ -1779,7 +1788,7 @@ func (r *DefaultRes) Set(key, val string) {
 	// never be routed to the trailer section instead, and the slot ends up
 	// holding the same bytes either way; Test_Res_Set_MatchesHeaderSet checks it.
 	if key == HeaderContentType {
-		r.c.fasthttp.Response.Header.SetContentType(val)
+		r.c.fasthttp.Response.Header.SetContentType(fieldValue(val))
 		return
 	}
 	// A key already in canonical form skips the normalization fasthttp's Set
@@ -1795,11 +1804,42 @@ func (r *DefaultRes) Set(key, val string) {
 		invalidFieldName(key)
 		return
 	}
-	r.c.fasthttp.Response.Header.Set(key, val)
+	if r.c.app.config.DisableHeaderNormalizing {
+		r.delOtherSpellings(key)
+	}
+	r.c.fasthttp.Response.Header.Set(key, fieldValue(val))
 }
 
 func (r *DefaultRes) setCanonical(key, val string) {
-	r.c.fasthttp.Response.Header.SetCanonical(utils.UnsafeBytes(key), utils.UnsafeBytes(val))
+	if r.c.app.config.DisableHeaderNormalizing {
+		r.delOtherSpellings(key)
+	}
+	r.c.fasthttp.Response.Header.SetCanonical(utils.UnsafeBytes(key), utils.UnsafeBytes(fieldValue(val)))
+}
+
+// delOtherSpellings removes the lines that Set, which finds only key's own spelling, would leave beside its own under
+// DisableHeaderNormalizing. The callers check that option, so the default pays no call. Set-Cookie is left alone, as
+// Set adds to it, and so is Content-Length, which has one slot for all spellings and keeps its value when the new one
+// is invalid.
+func (r *DefaultRes) delOtherSpellings(key string) {
+	if !utils.EqualFold(key, HeaderSetCookie) && !utils.EqualFold(key, HeaderContentLength) {
+		fieldname.DelOthers(&r.c.fasthttp.Response.Header, key)
+	}
+}
+
+// fieldValue returns val with a space in place of each control character but the tab. fasthttp replaces only CR and LF.
+func fieldValue(val string) string {
+	i := utils.IndexControlExceptTab(val)
+	if i < 0 {
+		return val
+	}
+	b := []byte(val)
+	for ; i < len(b); i++ {
+		if c := b[i]; (c < ' ' && c != '\t') || c == 0x7f {
+			b[i] = ' '
+		}
+	}
+	return utils.UnsafeString(b)
 }
 
 // Status sets the HTTP status for the response.
@@ -1991,10 +2031,10 @@ func (r *DefaultRes) End() error {
 	if r.c.sentHead || ctx.Request.Header.IsHead() {
 		ctx.Response.SkipBody = true
 	}
-	// The request handler leaves a 205 without content, and a refusal without freshness, only after the handler
+	// The request handler leaves a 205 or a 2xx to CONNECT without content, and a refusal without freshness, only after the handler
 	// returns as well.
-	if finish.Needed(ctx.Response.StatusCode()) {
-		finish.Response(ctx)
+	if finish.Needed(ctx.Response.StatusCode(), r.c.sentConnect) {
+		finish.Response(ctx, r.c.sentConnect)
 	}
 	ctx.Response.SetConnectionClose()
 

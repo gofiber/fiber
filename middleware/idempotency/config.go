@@ -97,6 +97,9 @@ type Config struct {
 	ReplayHeader string
 
 	// KeepResponseHeaders is a list of headers that should be kept from the original response.
+	// The headers RFC 9110 requires with the stored body or status are kept with any list:
+	// Content-Encoding, Content-Range, WWW-Authenticate, Proxy-Authenticate, Allow, Upgrade
+	// and Connection.
 	// Unchanged header lines already present before the downstream handler runs are not
 	// stored, even when named here: earlier middleware sets them again for each request.
 	// A header of which the handler replaced or deleted such a line is replayed as the

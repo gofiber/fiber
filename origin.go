@@ -22,8 +22,8 @@ var ErrInvalidOrigin = errors.New("fiber: invalid origin")
 // request a page of the app itself sent from one a page of another site sent.
 // The scheme and the host are those c.Scheme and c.Host report, so behind a
 // proxy the app has to trust it (Config.TrustProxy) for them to be the ones the
-// browser used. No origin, "null" and a value that is no URL are not the same
-// origin. It is no defense against DNS rebinding, where the attacker's host
+// browser used. No origin, "null", a value that is no URL and one without a host
+// are not the same origin. It is no defense against DNS rebinding, where the attacker's host
 // name is in both headers: check the host as well, as hostauthorization does.
 func IsSameOrigin(c Ctx, origin string) bool {
 	if origin == "" {
@@ -34,7 +34,8 @@ func IsSameOrigin(c Ctx, origin string) bool {
 		return false
 	}
 	// "null", the origin of a page that has none to name, has no scheme, which no request was sent over.
-	return schemehost.Match(u.Scheme, u.Host, c.Scheme(), c.Host())
+	// A URI without a host is invalid (RFC 9110 Sections 4.2.1 and 4.2.2), even if the request names none either.
+	return u.Hostname() != "" && schemehost.Match(u.Scheme, u.Host, c.Scheme(), c.Host())
 }
 
 // OriginList is a list of origins, such as those whose pages a handler takes

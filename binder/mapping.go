@@ -38,22 +38,32 @@ type ParserType struct {
 	ConverterE func(string) (reflect.Value, error)
 }
 
-// tags is used to classify parser's pool; a tag's position is its index in
-// decoderPoolSet
+// tags is used to classify the decoders; a tag's position is its index in
+// decoderSet
 var tags = [...]string{bindingHeader, bindingRespHeader, bindingCookie, bindingQuery, bindingForm, bindingURI}
 
-// decoderPoolSet holds the decoder pool of each tag, at the tag's index in
-// tags. A set is never written once published: SetParserDecoder publishes a
-// new one, so a bind finds its pool with one atomic load instead of the
-// read lock every bind used to take, whose shared reader count every core
-// contended on.
-type decoderPoolSet [len(tags)]*sync.Pool
+// decoderSet holds the decoders of each tag, at the tag's index in tags. A set
+// is never replaced in part once published: SetParserDecoder publishes a new
+// one, so a bind finds its decoders with one atomic load instead of the read
+// lock every bind used to take, whose shared reader count every core contended
+// on.
+type decoderSet [len(tags)]tagDecoders
+
+// tagDecoders decodes the keys of one tag.
+type tagDecoders struct {
+	// flat decodes every bind without a key that has a dot. Decoders can be
+	// shared, and what one keeps for such keys is bounded by the types it
+	// decodes into, whatever keys a client sends.
+	flat *schema.Decoder
+	// nested has a pooledDecoder for each of the other binds.
+	nested sync.Pool
+}
 
 var (
-	// decoderPools is the published decoderPoolSet
-	decoderPools atomic.Pointer[decoderPoolSet]
-	// decoderPoolsMu serializes SetParserDecoder
-	decoderPoolsMu sync.Mutex
+	// decoders is the published decoderSet
+	decoders atomic.Pointer[decoderSet]
+	// decodersMu serializes SetParserDecoder
+	decodersMu sync.Mutex
 )
 
 // tagIndex returns the index of tag in tags, or -1.
@@ -75,37 +85,35 @@ func tagIndex(tag string) int {
 	return -1
 }
 
-func getDecoderPool(tag string) *sync.Pool {
+func getDecoders(tag string) *tagDecoders {
 	if i := tagIndex(tag); i >= 0 {
-		return decoderPools.Load()[i]
+		return &decoders.Load()[i]
 	}
-	panic(fmt.Sprintf("decoder pool not initialized for tag %q", tag))
+	panic(fmt.Sprintf("decoders not initialized for tag %q", tag))
 }
 
-// newDecoderPools returns a decoderPoolSet whose decoders are built with
-// parserConfig.
-func newDecoderPools(parserConfig ParserConfig) *decoderPoolSet {
-	var pools decoderPoolSet
+// newDecoderSet returns a decoderSet whose decoders are built with parserConfig.
+func newDecoderSet(parserConfig ParserConfig) *decoderSet {
+	set := new(decoderSet)
 	for i, tag := range tags {
-		pools[i] = &sync.Pool{New: func() any {
-			return decoderBuilder(tag, parserConfig)
-		}}
+		set[i].flat = newDecoder(tag, parserConfig)
+		set[i].nested.New = func() any { return newPooledDecoder(tag, parserConfig) }
 	}
-	return &pools
+	return set
 }
 
-// SetParserDecoder allow globally change the option of form decoder, update decoderPool
+// SetParserDecoder allow globally change the option of form decoder, update decoders
 func SetParserDecoder(parserConfig ParserConfig) {
-	decoderPoolsMu.Lock()
-	defer decoderPoolsMu.Unlock()
+	decodersMu.Lock()
+	defer decodersMu.Unlock()
 
-	decoderPools.Store(newDecoderPools(parserConfig))
+	decoders.Store(newDecoderSet(parserConfig))
 }
 
-func decoderBuilder(aliasTag string, parserConfig ParserConfig) any {
+func newDecoder(aliasTag string, parserConfig ParserConfig) *schema.Decoder {
 	decoder := schema.NewDecoder()
 	decoder.IgnoreUnknownKeys(parserConfig.IgnoreUnknownKeys)
-	// Bake the per-source tag once (pools are keyed per tag); doing it per
+	// Bake the per-source tag once (a set has decoders for each tag); doing it per
 	// request reset the decoder's type cache. ParserConfig.SetAliasTag is not
 	// honored here: one global tag is incompatible with per-source binding.
 	decoder.SetAliasTag(aliasTag)
@@ -120,7 +128,11 @@ func decoderBuilder(aliasTag string, parserConfig ParserConfig) any {
 		}
 	}
 	decoder.ZeroEmpty(parserConfig.ZeroEmpty)
-	return &pooledDecoder{Decoder: decoder, types: make(map[reflect.Type]*boundType)}
+	return decoder
+}
+
+func newPooledDecoder(aliasTag string, parserConfig ParserConfig) *pooledDecoder {
+	return &pooledDecoder{Decoder: newDecoder(aliasTag, parserConfig), types: make(map[reflect.Type]*boundType)}
 }
 
 // pooledDecoder is a pooled schema.Decoder and the nested keys it was given: schema
@@ -369,7 +381,7 @@ func structElem(t reflect.Type) (reflect.Type, uintptr, bool) {
 }
 
 func init() {
-	decoderPools.Store(newDecoderPools(ParserConfig{
+	decoders.Store(newDecoderSet(ParserConfig{
 		IgnoreUnknownKeys: true,
 		ZeroEmpty:         true,
 	}))
@@ -416,7 +428,7 @@ func parseToStruct(aliasTag string, out any, data map[string][]string, files ...
 	}
 
 	// Get decoder from pool
-	pool := getDecoderPool(aliasTag)
+	pool := &getDecoders(aliasTag).nested
 	schemaDecoder := pool.Get().(*pooledDecoder) //nolint:errcheck,forcetypeassert // not needed
 	defer putDecoder(pool, schemaDecoder)
 
@@ -429,7 +441,7 @@ func parseToStruct(aliasTag string, out any, data map[string][]string, files ...
 		return err
 	}
 
-	// Alias tag is baked in at build time (see decoderBuilder); setting it here
+	// Alias tag is baked in at build time (see newDecoder); setting it here
 	// would reset the decoder's type cache on every request.
 	if err := schemaDecoder.Decode(out, data, files...); err != nil {
 		return err //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
@@ -468,9 +480,13 @@ func parseValuesToStruct(aliasTag string, out any, keys, values []string, files 
 		defer g.restore(out)
 	}
 
-	pool := getDecoderPool(aliasTag)
-	schemaDecoder := pool.Get().(*pooledDecoder) //nolint:errcheck,forcetypeassert // not needed
-	defer putDecoder(pool, schemaDecoder)
+	d := getDecoders(aliasTag)
+	if !anyNested(keys, files) {
+		return d.flat.DecodeValues(out, keys, values, files...) //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
+	}
+
+	schemaDecoder := d.nested.Get().(*pooledDecoder) //nolint:errcheck,forcetypeassert // not needed
+	defer putDecoder(&d.nested, schemaDecoder)
 
 	for _, key := range keys {
 		if err := schemaDecoder.admit(out, key); err != nil {
@@ -493,6 +509,24 @@ func parseValuesToStruct(aliasTag string, out any, keys, values []string, files 
 	}
 
 	return nil
+}
+
+// anyNested reports whether one of keys, or of those of files, has a dot, as each does that
+// leads below a field.
+func anyNested(keys []string, files []map[string][]*multipart.FileHeader) bool {
+	for _, key := range keys {
+		if strings.IndexByte(key, '.') >= 0 {
+			return true
+		}
+	}
+	for _, f := range files {
+		for key := range f {
+			if strings.IndexByte(key, '.') >= 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // parseLast is parse for a map[string]string destination, from the last value

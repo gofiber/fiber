@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/stretchr/testify/require"
@@ -1241,6 +1242,19 @@ func Test_writeColoredInt_PropagatesWriteErrors(t *testing.T) {
 	})
 }
 
+// Test_writeJSONString_PropagatesWriteErrors covers a value split at a tab, which is written in parts.
+func Test_writeJSONString_PropagatesWriteErrors(t *testing.T) {
+	t.Parallel()
+	loggerTestWriteErrors(t, func(_ *testing.T, sink Buffer) (int, error) {
+		return writeJSONString(sink, "a\tb")
+	}, []loggerTestWriteCase{
+		{name: "value write fails", failAfter: 0},
+		{name: "tab write fails", failAfter: 1, wantN: 1, wantOut: "a"},
+		{name: "rest write fails", failAfter: 2, wantN: 3, wantOut: `a\t`},
+		{name: "all writes succeed", failAfter: loggerTestAllWrites, succeeds: true, wantN: 4, wantOut: `a\tb`},
+	})
+}
+
 // Test_Logger_SanitizesControlBytes ensures user-controlled values cannot
 // inject CR/LF (or other C0/DEL bytes) into a log line and forge log entries.
 // See https://github.com/gofiber/fiber/issues/4341.
@@ -2019,6 +2033,47 @@ func Test_Logger_EscapesQuotesAndBackslashes(t *testing.T) {
 	var entry map[string]string
 	require.NoError(t, json.Unmarshal(logged.Bytes(), &entry))
 	require.Equal(t, map[string]string{"ua": ua, "referer": referer}, entry)
+}
+
+// JSONFormat and ECSFormat write JSON as RFC 8259 defines it, whatever the request holds.
+func Test_Logger_JSONFormatsWriteValidJSON(t *testing.T) {
+	t.Parallel()
+	proxied := fiber.Config{
+		ProxyHeader: fiber.HeaderXForwardedFor, TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
+	}
+	tests := []struct {
+		name string
+		want string
+		uri  string
+		ip   string
+		cfg  Config
+	}{
+		{name: "section 7 tab", ip: "a\tb", want: `"a\tb"`},
+		{name: "section 8.1 invalid UTF-8", uri: "/caf\xe9", want: "/caf\uFFFD"},
+		{name: "valid UTF-8", uri: "/café", want: "/café"},
+		{name: "section 10 colors", cfg: Config{ForceColors: true}, want: `:200,`},
+	}
+	for name, format := range map[string]string{"JSON": JSONFormat, "ECS": ECSFormat} {
+		for _, tc := range tests {
+			t.Run(name+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := tc.cfg
+				cfg.Format = format
+				app, logged := loggerTestApp(t, &cfg, proxied)
+				app.Get("/*", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf(fiber.HeaderXForwardedFor, tc.ip))
+				if tc.uri != "" {
+					req.URL.Opaque = tc.uri // written to the request line as is
+				}
+				apptest.Expect(t, app, req, fiber.StatusOK)
+				line := logged.String()
+				require.True(t, utf8.ValidString(line), "%q", line)
+				require.True(t, json.Valid([]byte(line)), "%q", line)
+				require.Contains(t, line, tc.want)
+			})
+		}
+	}
 }
 
 // A logger registered in several apps answers an error with the ErrorHandler of the app serving the request.

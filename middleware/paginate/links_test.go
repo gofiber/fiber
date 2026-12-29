@@ -414,6 +414,7 @@ func Test_PaginateLinkHeaderRequestTarget(t *testing.T) {
 		{"percent sign that starts no escape", "/files/a%?page=2", "/files/a%25", Config{}},
 		// A browser reads a backslash in an http URL as a slash, so /\evil.example would lead to that host.
 		{"backslash after the first slash", "/\\evil.example/items?page=2", "/%5Cevil.example/items", Config{}},
+		{"characters no path may hold", "/[a]^`{b|c}?page=2", "/%5Ba%5D%5E%60%7Bb%7Cc%7D", Config{}},
 		{"prefix", "/items?page=2", "https://api.example.com/items", prefix("https://api.example.com")},
 		{"prefix with a path", "/items?page=2", "https://example.com/api/items", prefix("https://example.com/api/")},
 		{

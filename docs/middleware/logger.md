@@ -306,7 +306,7 @@ Writing to `os.File` is goroutine-safe, but custom streams may require locking t
 | DisableColors | `bool`                                            | DisableColors defines if the logs output should be colorized.                                                                                 | `false`                                                               |
 | ForceColors   | `bool`                                            | ForceColors defines if the logs output should be colorized even when the output is not a terminal.                                             | `false`                                                               |
 
-Colors are on when logs go to the default `os.Stdout` and `DisableColors` is off, or when `ForceColors` is set. On `os.Stdout`, Fiber strips the escape sequences when stdout is not a terminal, `TERM` is `dumb` or `NO_COLOR` is `1`, unless `ForceColors` is set.
+Colors are on when logs go to the default `os.Stdout` and `DisableColors` is off, or when `ForceColors` is set. On `os.Stdout`, Fiber strips the escape sequences when stdout is not a terminal, `TERM` is `dumb` or `NO_COLOR` is `1`, unless `ForceColors` is set. `JSONFormat` and `ECSFormat` are never colorized, since an escape sequence is not valid JSON.
 
 ## Default Config
 
@@ -400,7 +400,9 @@ Tags whose values the framework controls (`${status}`, `${method}`, `${protocol}
 
 The scrubbed tags, except `${body}`, `${resBody}` and `${respHeader:}`, also escape `"` and `\` with a backslash, so a value cannot end a quoted field of the format, as in `CombinedFormat` or `JSONFormat`. The default format writes them unchanged.
 
-Only ASCII controls are replaced. Bytes at or above `0x80` pass through untouched, so C1 controls (U+0080 to U+009F, including NEL U+0085, which some log pipelines treat as a line break) survive scrubbing. Handle those yourself if your values can carry them.
+`JSONFormat` and `ECSFormat` write valid JSON ([RFC 8259](https://www.rfc-editor.org/rfc/rfc8259.html)): in their values a tab is logged as `\t`, and bytes that are not valid UTF-8 are replaced with U+FFFD. A JSON format you write yourself does not get this.
+
+In all other formats, only ASCII controls are replaced. Bytes at or above `0x80` pass through untouched, so C1 controls (U+0080 to U+009F, including NEL U+0085, which some log pipelines treat as a line break) survive scrubbing. Handle those yourself if your values can carry them.
 
 :::caution
 Three paths bypass the built-in scrubbing, because each one replaces the renderer rather than wrapping it:

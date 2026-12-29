@@ -292,7 +292,10 @@ Refer to the [Extractors Guide](../guide/extractors) for details, security notes
 When the extractor reads the `Authorization` header with `extractors.FromAuthHeader` and a non-empty scheme, alone or inside a `Chain`, the challenge is generated as `<scheme> realm="<Realm>"` for each scheme, for example `Bearer realm="Restricted"`, and `Challenge` is not used. `FromAuthHeader("")` names no scheme, so `Challenge` applies, which is `ApiKey realm="<Realm>"` unless you set it.
 
 Generated challenge parameter values are escaped as RFC 9110 HTTP quoted
-strings. A custom `Challenge` value is emitted verbatim.
+strings. In `ErrorDescription` and `ErrorURI`, the characters
+[RFC 6750 section 3](https://www.rfc-editor.org/rfc/rfc6750#section-3) does not
+allow, such as `"`, `\` and non-ASCII ones, are percent-encoded instead. A custom
+`Challenge` value is emitted verbatim.
 
 ### Error codes and statuses
 

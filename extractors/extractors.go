@@ -409,9 +409,8 @@ func (e Extractor) Contains(pred func(Extractor) bool) bool {
 //
 // RFC Compliance:
 //   - Follows RFC 9110 Section 11.6.2 for Authorization header format
-//   - Requires exactly one SP between auth-scheme and credentials. RFC 9110
-//     permits 1*SP, but a single space is what clients send in practice and
-//     the stricter rule keeps the parse unambiguous.
+//   - Accepts one or more SP between auth-scheme and credentials, the 1*SP of
+//     RFC 9110 Section 11.4, and no tab.
 //   - Implements RFC 7235 token68 character validation for extracted tokens
 //   - Case-insensitive auth scheme matching per HTTP standards
 //
@@ -467,8 +466,8 @@ func FromAuthHeader(authScheme string) Extractor {
 				return "", ErrNotFound
 			}
 
-			// Extract token after the required space
-			token := rest[1:]
+			// Extract token after the required space, or spaces (1*SP)
+			token := utils.TrimLeft(rest, ' ')
 			if token == "" {
 				return "", ErrNotFound
 			}

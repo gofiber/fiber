@@ -80,6 +80,11 @@ func decodeCursor(
 		}
 	}
 
+	// DecodeString skips line breaks, but a decoder must reject characters
+	// outside the base64url alphabet (RFC 4648 Section 3.3).
+	if strings.ContainsAny(payload, "\r\n") {
+		return nil, errInvalidCursor
+	}
 	data, err := base64.RawURLEncoding.DecodeString(payload)
 	if err != nil {
 		return nil, errInvalidCursor

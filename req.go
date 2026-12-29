@@ -884,6 +884,7 @@ func (r *DefaultReq) GetHeaders() map[string][]string {
 // Make copies or use the Immutable setting instead.
 // Please use Config.TrustProxy to prevent header spoofing if your app is behind a proxy.
 // Behind a trusted proxy it is the first non-empty X-Forwarded-Host element when there is one, trimmed but neither validated nor case-folded.
+// For a CONNECT request it is otherwise the authority of the request target (RFC 9112 Section 3.3), unless that is a path.
 func (r *DefaultReq) Host() string {
 	if r.IsProxyTrusted() {
 		// Received order, as for X-Forwarded-For: fasthttp reorders repeated lines when it deletes a header.
@@ -1129,21 +1130,18 @@ func (r *DefaultReq) IsWebSocket() bool {
 	// field line, not just the first.
 	hdr := &r.c.fasthttp.Request.Header
 	canonical := !r.c.app.config.DisableHeaderNormalizing
-	if !headerListContainsToken(fieldname.Lines(hdr, HeaderConnection, canonical), "upgrade") {
-		return false
-	}
 	// Upgrade is a list of protocols, each optionally carrying a "/version"
 	// suffix (RFC 9110 Section 7.8), e.g. "Upgrade: websocket, h2c".
-	return headerListContainsToken(fieldname.Lines(hdr, HeaderUpgrade, canonical), "websocket")
+	return fieldname.AnyLine(hdr, HeaderConnection, canonical, func(line []byte) bool { return lineContainsToken(line, "upgrade") }) &&
+		fieldname.AnyLine(hdr, HeaderUpgrade, canonical, func(line []byte) bool { return lineContainsToken(line, "websocket") })
 }
 
-// headerListContainsToken reports whether any comma-separated element across
-// the given field lines equals token case-insensitively. An optional
-// "/version" suffix (Upgrade protocol syntax, RFC 9110 Section 7.8) is
-// ignored when comparing; valid Connection members never contain "/", so
-// this is safe for both headers.
-func headerListContainsToken(lines [][]byte, token string) bool {
-	for element := range headerlist.AllLines(lines) {
+// lineContainsToken reports whether any comma-separated element of the given
+// field line equals token case-insensitively. An optional "/version" suffix
+// (Upgrade protocol syntax, RFC 9110 Section 7.8) is ignored when comparing;
+// valid Connection members never contain "/", so this is safe for both headers.
+func lineContainsToken(line []byte, token string) bool {
+	for element := range headerlist.All(utils.UnsafeString(line)) {
 		// Connection and Upgrade carry protocol names, which may name a version
 		// after a slash ("HTTP/2.0"). Match on the name alone.
 		if i := strings.IndexByte(element, '/'); i >= 0 {
@@ -1338,6 +1336,7 @@ func (r *DefaultReq) IsIdempotent() bool {
 
 // MultipartForm parse form entries from binary.
 // This returns a map[string][]string, so given a key, the value will be a string slice.
+// A form past BodyLimit fails with an error that wraps ErrRequestEntityTooLarge.
 //
 // On a form request this lowercases the case-insensitive parts of the request's
 // own Content-Type, so a value obtained earlier from Get(HeaderContentType) —
@@ -1354,7 +1353,8 @@ func (r *DefaultReq) MultipartForm() (*multipart.Form, error) {
 		return nil, ErrUnsupportedMediaType
 	}
 
-	return bodystream.MultipartForm(&r.c.fasthttp.Request, r.c.app.config.BodyLimit)
+	form, err := bodystream.MultipartForm(&r.c.fasthttp.Request, r.c.app.config.BodyLimit)
+	return form, formError(err)
 }
 
 // OriginalURL contains the original request URL.

@@ -511,7 +511,7 @@ app.Get("/pages/:n<range(1,10)>", getPage)           // {"type": "integer", "min
 | `float` | `{"type": "number"}` |
 | `alpha` | `{"type": "string"}` |
 | `guid` | `{"type": "string", "format": "uuid"}` |
-| `datetime(layout)` | `{"type": "string"}`, plus `format` for the `date`, `time` and `date-time` layouts |
+| `datetime(layout)` | `{"type": "string"}`, plus `format` for the `date` (`2006-01-02`) and `date-time` (RFC 3339) layouts. `15:04:05` gets none, as the `time` format requires an offset |
 | `regex(p)` | `{"type": "string", "pattern": "p"}`, published as written; clients check it against one path segment. A pattern containing `/` is left out, as no segment can match it, and so is one with Go-only syntax that has no ECMA-262 equivalent (inline flags such as `(?i)`, `(?P<name>…)`, `\A`, `\z`, `\Q…\E`, `\pL`, script names such as `\p{Greek}`, POSIX classes) |
 | `minLen(n)` / `maxLen(n)` / `len(n)` / `betweenLen(a,b)` | `{"type": "string"}` with `minLength` / `maxLength`; a negative lower bound restricts nothing and is left out, and a negative upper bound, which no value meets, becomes `"not": {}` |
 | `min(n)` / `max(n)` / `range(a,b)` | `{"type": "integer"}` with `minimum` / `maximum` |
@@ -1999,7 +1999,9 @@ on a prefix that covers its path, documents itself:
 - The middleware answers only `GET` and `HEAD`. The document is built on the
   first request, cached, and rebuilt when the route table changes.
 - The document and the UI page carry an `ETag` and `Cache-Control: no-cache`, so
-  clients revalidate and refetch only after a change.
+  clients revalidate and refetch only after a change. An `If-Match` that does not
+  name that `ETag` is answered with `412 Precondition Failed`
+  ([RFC 9110, Section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1)).
 - Generating the document while routes are being registered is safe.
 - `New` validates its config at startup and panics on:
   - an `OpenAPIVersion` that is not a 3.0.x, 3.1.x or 3.2.x release;
