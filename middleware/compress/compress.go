@@ -181,7 +181,7 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		holdsValue := requestwatch.HoldsValue(c)
-		compressWith(c, before, compressor, encoding)
+		compressWith(c, compressor, encoding)
 		if holdsValue {
 			requestwatch.Recoded(c)
 		}
@@ -362,7 +362,7 @@ func appendAcceptEncoding(dst []headerLine, h *fasthttp.RequestHeader) []headerL
 // compressWith runs fasthttp's compressor for the negotiated encoding, handing
 // it the bare token in place of the client's Accept-Encoding, and restores the
 // handler's Vary afterwards.
-func compressWith(c fiber.Ctx, before answer.Pending, compressor fasthttp.RequestHandler, encoding string) {
+func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding string) {
 	// The compressor merges Accept-Encoding into the first Vary line byte for
 	// byte; the handler's lines go back as one list.
 	respHeader := &c.Response().Header
@@ -376,7 +376,7 @@ func compressWith(c fiber.Ctx, before answer.Pending, compressor fasthttp.Reques
 	for _, line := range saved {
 		header.Set(line.name, encoding)
 	}
-	compressBody(c, before, compressor, encoding)
+	compressBody(c.RequestCtx(), compressor, encoding)
 
 	for i, line := range saved {
 		if slices.ContainsFunc(saved[:i], func(l headerLine) bool { return l.name == line.name }) {
@@ -426,8 +426,7 @@ func encodesBuffer(resp *fasthttp.Response) bool {
 // Once the request has timed out, the compressor does nothing, as the handler may still run. If the handler is done,
 // the body is encoded on a fresh RequestCtx instead, for a middleware in front to store. A stream is left as it is: an
 // encoded one has no length, so it would not be stored.
-func compressBody(c fiber.Ctx, before answer.Pending, compressor fasthttp.RequestHandler, encoding string) {
-	ctx := c.RequestCtx()
+func compressBody(ctx *fasthttp.RequestCtx, compressor fasthttp.RequestHandler, encoding string) {
 	resp := &ctx.Response
 	encodes := encodesBuffer(resp)
 	var old *spare
@@ -435,7 +434,7 @@ func compressBody(c fiber.Ctx, before answer.Pending, compressor fasthttp.Reques
 		old = moveBody(resp)
 	}
 	compressor(ctx)
-	if encodes && len(resp.Header.ContentEncoding()) == 0 && finishedLate(c, before) {
+	if encodes && len(resp.Header.ContentEncoding()) == 0 && finishedLate(ctx) {
 		fresh := new(fasthttp.RequestCtx)
 		fresh.Request.Header.Set(fiber.HeaderAcceptEncoding, encoding)
 		fresh.Response.SetBodyRaw(resp.Body())
@@ -450,13 +449,9 @@ func compressBody(c fiber.Ctx, before answer.Pending, compressor fasthttp.Reques
 	}
 }
 
-// finishedLate reports whether the request has timed out but its response is finished: a timeout.New in front answered,
-// and no handler behind the middleware was given up on, or may have been.
-func finishedLate(c fiber.Ctx, before answer.Pending) bool {
-	ctx := c.RequestCtx()
-	if before.After(c.IsAbandoned()).MaybeUnfinished() {
-		return false
-	}
+// finishedLate reports whether the request has timed out but its response is finished: a timeout.New in front answered.
+// No handler behind the middleware was given up on, which the caller has asked.
+func finishedLate(ctx *fasthttp.RequestCtx) bool {
 	// Not UserValue, which reads without a lock.
 	inFront, ok := ctx.Value(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
 	return ok && inFront.Sent() && !inFront.Foreign(ctx)

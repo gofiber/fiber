@@ -88,13 +88,12 @@ func Test_Answer(t *testing.T) {
 func Test_Result_BehindTimeout(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		inner                       func(*answer.Run)
-		name                        string
-		unfinished, maybeUnfinished bool
+		inner      func(*answer.Run)
+		name       string
+		unfinished bool
 	}{
 		{name: "handlers done", inner: func(*answer.Run) {}},
-		{name: "given up on", inner: (*answer.Run).GiveUp, unfinished: true, maybeUnfinished: true},
-		{name: "in doubt", inner: (*answer.Run).Doubt, maybeUnfinished: true},
+		{name: "given up on", inner: (*answer.Run).GiveUp, unfinished: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -102,12 +101,11 @@ func Test_Result_BehindTimeout(t *testing.T) {
 			ctx.SetUserValue(answer.RunKey, new(answer.Run))
 			before := answer.Before(ctx)
 			tc.inner(inner)
-			answer.RunOf(ctx).Inherit(inner)
+			require.Equal(t, tc.unfinished, answer.RunOf(ctx).Inherit(inner))
 			ctx.TimeoutError("late")
 			after := before.After(true)
 			require.True(t, after.TimedOut())
 			require.Equal(t, tc.unfinished, after.Unfinished())
-			require.Equal(t, tc.maybeUnfinished, after.MaybeUnfinished())
 		})
 	}
 }

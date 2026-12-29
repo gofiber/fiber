@@ -57,8 +57,8 @@ var (
 // Binder errors
 var ErrCustomBinderNotFound = errors.New("binder: custom binder not found, please be sure to enter the right name")
 
-// formTooLargeError is the error of a form past BodyLimit: ErrRequestEntityTooLarge, as for any other body, and still
-// fasthttp.ErrBodyTooLarge.
+// formTooLargeError is the error of a form past its size limit: ErrRequestEntityTooLarge, as for any other body, and
+// still fasthttp.ErrBodyTooLarge.
 type formTooLargeError struct{}
 
 func (formTooLargeError) Error() string { return ErrRequestEntityTooLarge.Error() }
@@ -67,7 +67,7 @@ func (formTooLargeError) Unwrap() []error {
 	return []error{ErrRequestEntityTooLarge, fasthttp.ErrBodyTooLarge}
 }
 
-// formError returns err, the failure to read a form, or a formTooLargeError if the form is past BodyLimit.
+// formError returns err, the failure to read a form, or a formTooLargeError if the form is past its size limit.
 func formError(err error) error {
 	if errors.Is(err, fasthttp.ErrBodyTooLarge) {
 		return formTooLargeError{}

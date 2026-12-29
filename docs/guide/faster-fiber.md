@@ -137,9 +137,12 @@ func main() {
   connection, so an idle connection costs little more than the goroutine
   fasthttp runs for every connection.
   A connection over TLS, and any on Windows, does keep them once it has served a
-  request, about 10 KB with the default `ReadBufferSize`: fasthttp could free
-  them only if it read request bodies itself, for which it reserves the length a
-  client declares before any of the body has arrived.
+  request, about 10 KB with the default `ReadBufferSize`. After one with many
+  query parameters, cookies or header fields it is more, up to about 300 KB,
+  since the lists they were read into are kept as well. fasthttp could free all
+  of it only if it read request bodies itself, for which it reserves the length a
+  client declares before any of the body has arrived. A shorter `IdleTimeout`
+  closes such connections sooner.
 - After each response, the write buffer goes back to its pool as well, and the
   request and response body buffers are not kept for the next request.
 

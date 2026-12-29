@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"mime/multipart"
 	"net"
 	"sync"
@@ -91,6 +92,7 @@ type DefaultCtx struct {
 	pathSwapped            bool                         // A Path override took pathSpare in this request
 	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
 	isNextOK               bool                         // Next has returned without an error, or found no route
+	isChainOver            bool                         // An ErrorHandler runs, for which Next finds no handler
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -372,8 +374,12 @@ func (c *DefaultCtx) ClientHelloInfo() *tls.ClientHelloInfo {
 	return nil
 }
 
-// Next executes the next method in the stack that matches the current route.
+// Next executes the next method in the stack that matches the current route. An ErrorHandler finds none: it gets
+// ErrNotFound.
 func (c *DefaultCtx) Next() error {
+	if c.isChainOver {
+		return ErrNotFound
+	}
 	if c.watched != nil && c.watched.entersNext() {
 		return c.watchedNext()
 	}
@@ -443,6 +449,9 @@ func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
 		return ErrNotImplemented
+	}
+	if c.isChainOver {
+		defer c.setChainOver(c.setChainOver(false))
 	}
 	if c.watched != nil {
 		defer c.watchNextDone(c.watchNext())
@@ -746,7 +755,7 @@ func (c *DefaultCtx) SaveFileToStorage(fileheader *multipart.FileHeader, path st
 	}
 	defer file.Close() //nolint:errcheck // not needed
 
-	maxUploadSize := c.app.config.BodyLimit
+	maxUploadSize := max(c.app.config.BodyLimit, c.app.config.DecompressedBodyLimit) // the form may have come compressed
 	if maxUploadSize <= 0 {
 		maxUploadSize = DefaultBodyLimit
 	}
@@ -760,7 +769,7 @@ func (c *DefaultCtx) SaveFileToStorage(fileheader *multipart.FileHeader, path st
 	size := min(max(fileheader.Size, 0), int64(maxUploadSize))
 	buf := bytes.NewBuffer(make([]byte, 0, size+bytes.MinRead))
 
-	limitedReader := io.LimitReader(file, int64(maxUploadSize)+1)
+	limitedReader := io.LimitReader(file, int64(min(maxUploadSize, math.MaxInt-1)+1)) // one more, to see that there is more
 	if _, err = buf.ReadFrom(limitedReader); err != nil {
 		return fmt.Errorf("%w: %q: %w", ErrFileRead, fileheader.Filename, err)
 	}
@@ -998,7 +1007,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
-	c.isNextDone, c.isNextOK = false, false
+	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
 	c.sentHead = false
 	c.pathSwapped = false
 	c.timeouts = wiretarget.WatchTimeouts(fctx, c.timeouts)
@@ -1047,10 +1056,16 @@ func (c *DefaultCtx) release() {
 		}
 		c.isUserContextSet = false
 	}
+	c.route = nil
+	if c.fasthttp != nil && (c.fasthttp.LastTimeoutErrorResponse() != nil || requesthold.Held(c.fasthttp)) {
+		// The handler that still runs may have what c.Path and c.Params returned, in a local say: views of these. One
+		// that was given up on after a timeout may write the locals, which Held reads.
+		c.path, c.pathSpare = nil, nil
+	}
+	// The last use of the request: it may be closed on another goroutine from here on.
 	if c.timeouts != nil && !c.timeouts.Leave(c.fasthttp) {
 		c.timeouts = nil
 	}
-	c.route = nil
 	c.fasthttp = nil
 	if c.bind != nil {
 		ReleaseBind(c.bind)
@@ -1083,10 +1098,10 @@ func (c *DefaultCtx) release() {
 // the timeout middleware) and stays nil on the common request path, so requests
 // that are not abandoned pay no additional cost.
 type reclaimLatch struct {
-	releasedCh chan struct{}      // closed once the request handler has released the ctx (event b)
-	answer     *fasthttp.Response // the timeout response fasthttp held when the reclaim was armed
-	once       sync.Once          // guards the close-exactly-once of releasedCh
-	owners     atomic.Int32       // reclaimers still waiting; the last one releases the ctx
+	releasedCh chan struct{}            // closed once the request handler has released the ctx (event b)
+	timeouts   *wiretarget.TimeoutWatch // tells when nothing uses the request any more
+	once       sync.Once                // guards the close-exactly-once of releasedCh
+	owners     atomic.Int32             // reclaimers still waiting; the last one is done with the ctx
 }
 
 // Abandon marks this context as abandoned. An abandoned context will not be
@@ -1132,6 +1147,9 @@ func (c *DefaultCtx) releaseAbandoned() {
 		c.timeouts.Leave(nil)
 		c.timeouts = nil
 	}
+	// The request may be over and its RequestCtx serve another one, so nothing asks it whether a handler still runs: the
+	// path is left to one in any case, as in release.
+	c.fasthttp, c.path, c.pathSpare = nil, nil, nil
 	// Promoted to a custom ctx, c is only its embedded DefaultCtx: pool the ctx the app built.
 	if c.handlerCtx != nil {
 		c.app.ReleaseCtx(c.handlerCtx)
@@ -1152,7 +1170,8 @@ func (c *DefaultCtx) releaseAbandoned() {
 // handler has released the context (signaled from ReleaseCtx/releaseDefaultCtx),
 // which makes the reclamation race-free. If handlerDone never closes — a handler
 // that never returns — the context is intentionally never reclaimed, because the
-// handler still owns it.
+// handler still owns it. A handler can call another app on its request: then both
+// have to be true for the contexts of all these apps, which share the request.
 //
 // It may be called more than once per request, also concurrently, as nested
 // timeout middlewares do: the context is then reclaimed once every handlerDone is
@@ -1161,16 +1180,7 @@ func (c *DefaultCtx) releaseAbandoned() {
 // This method calls Abandon internally, so callers do not need to call Abandon
 // separately. Calling Abandon before ScheduleReclaim is still safe (idempotent).
 func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context.CancelFunc) {
-	// Calls for one request share the latch, so the release signal reaches every
-	// reclaimer and only the last one to finish pools the ctx.
-	latch := c.reclaim.Load()
-	if latch == nil {
-		latch = &reclaimLatch{releasedCh: make(chan struct{}), answer: c.fasthttp.LastTimeoutErrorResponse()}
-		if !c.reclaim.CompareAndSwap(nil, latch) {
-			latch = c.reclaim.Load()
-		}
-	}
-	latch.owners.Add(1)
+	latch := joinReclaim(c)
 	// Only once armed: a ForceRelease that sees the ctx abandoned must see the reclaim too.
 	c.Abandon()
 
@@ -1181,26 +1191,59 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 		}
 		<-latch.releasedCh
 		if latch.owners.Add(-1) == 0 {
-			fctx := c.fasthttp
-			if fctx != nil && fctx.LastTimeoutErrorResponse() != latch.answer {
-				// A fasthttp handler gave up on the request since and still runs on it: leave both to the GC.
-				return
-			}
-			// Before pooling: the Close of the body stream may still use the ctx, as an sse stream's OnDiscard does.
-			// A Close that blocks keeps the ctx out of the pool until it returns.
-			closeTimedOutResponse(fctx)
-			c.isAbandoned.Store(false)
-			c.releaseAbandoned()
-			// After pooling: a value's Close may wait for a goroutine the handler left behind.
-			closeTimedOutRequest(fctx)
+			latch.timeouts.Done(func() {
+				c.isAbandoned.Store(false)
+				c.releaseAbandoned()
+			})
 		}
 	}()
+}
+
+// joinReclaim adds a reclaimer to the latch that the calls for one request share, so the release signal reaches every
+// reclaimer and only the last one to finish pools the ctx. The first call makes the latch, and counts before another
+// one can find it: that one's reclaimer would finish without the first, whose hold is not there yet.
+func joinReclaim(c *DefaultCtx) *reclaimLatch {
+	for {
+		if latch := c.reclaim.Load(); latch != nil {
+			latch.owners.Add(1)
+			return latch
+		}
+		latch := &reclaimLatch{releasedCh: make(chan struct{}), timeouts: c.timeouts}
+		if latch.timeouts == nil {
+			// Neither timeout.New nor this was called when the request came in. The ones after it are watched.
+			wiretarget.UseTimeouts()
+			latch.timeouts = new(wiretarget.TimeoutWatch)
+		}
+		latch.owners.Store(1)
+		if c.reclaim.CompareAndSwap(nil, latch) {
+			fctx, answer := c.fasthttp, c.fasthttp.LastTimeoutErrorResponse()
+			latch.timeouts.Hold(fctx, func(pool []func()) { closeTimedOut(fctx, answer, pool) })
+			return latch
+		}
+	}
+}
+
+// closeTimedOut closes what the request on fctx left open, whose timeout response is answer, and runs pool, which puts
+// the contexts that were abandoned for it back into their pools. Nothing may use the request any more.
+func closeTimedOut(fctx *fasthttp.RequestCtx, answer *fasthttp.Response, pool []func()) {
+	if fctx.LastTimeoutErrorResponse() != answer {
+		// A fasthttp handler called ctx.TimeoutError since and may have left anything running: leave all of it to the GC.
+		return
+	}
+	// Before pooling: the Close of the body stream may still use a ctx, as an sse stream's OnDiscard does.
+	// A Close that blocks keeps the ctx out of the pool until it returns.
+	closeTimedOutResponse(fctx)
+	for _, release := range pool {
+		release()
+	}
+	// After pooling: a value's Close may wait for a goroutine the handler left behind.
+	closeTimedOutRequest(fctx)
 }
 
 // closeTimedOutResponse closes the body stream of a response fasthttp never sends, as it answered the request with
 // a timeout response, which the reset fasthttp never runs on such a request would close.
 func closeTimedOutResponse(fctx *fasthttp.RequestCtx) {
-	if fctx == nil || fctx.LastTimeoutErrorResponse() == nil {
+	if fctx.LastTimeoutErrorResponse() == nil {
 		return
 	}
 	_ = fctx.Response.CloseBodyStream() //nolint:errcheck // the response is never sent
@@ -1209,7 +1252,7 @@ func closeTimedOutResponse(fctx *fasthttp.RequestCtx) {
 // closeTimedOutRequest closes what else such a request left open, as that reset would: io.Closer user values and
 // multipart temp files.
 func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
-	if fctx == nil || fctx.LastTimeoutErrorResponse() == nil {
+	if fctx.LastTimeoutErrorResponse() == nil {
 		return
 	}
 	if isCopied(fctx) {
@@ -1224,8 +1267,8 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 }
 
 // signalReleased records that the request handler is done touching an abandoned,
-// reclaim-armed context (event b). It is a no-op when reclamation was not armed
-// and is safe to call multiple times.
+// reclaim-armed context (event b). Without an armed reclamation it only tells the
+// contexts that share the request with c. It is safe to call multiple times.
 func (c *DefaultCtx) signalReleased() {
 	if c.watched != nil {
 		c.watched.isReleased.Store(true)
@@ -1234,6 +1277,8 @@ func (c *DefaultCtx) signalReleased() {
 		latch.once.Do(func() {
 			close(latch.releasedCh)
 		})
+	} else if c.timeouts != nil {
+		c.timeouts.Leave(nil)
 	}
 }
 
@@ -1329,6 +1374,17 @@ func (c *DefaultCtx) nextOK() {
 	if !c.isAbandoned.Load() {
 		c.isNextOK = true
 	}
+}
+
+// setChainOver says whether the chain of handlers has ended, as it has with the error that an ErrorHandler runs for. It
+// returns what was said before.
+func (c *DefaultCtx) setChainOver(over bool) bool {
+	if c.isAbandoned.Load() { // the handler a timeout gave up on may still call Next
+		return false
+	}
+	before := c.isChainOver
+	c.isChainOver = over
+	return before
 }
 
 // timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).

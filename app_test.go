@@ -1016,6 +1016,63 @@ func Test_App_GETOnly_RestartRoutingSkipsRoutes(t *testing.T) {
 	require.Empty(t, ran)
 }
 
+// The chain of handlers has ended with the error, so Next finds none for the ErrorHandler, nor for a middleware that it
+// calls, such as static for a file that is not there.
+func Test_App_ErrorHandler_NextFindsNoHandler(t *testing.T) {
+	t.Parallel()
+	fail := func(Ctx) error { return ErrConflict }
+	behind := func(c Ctx) error { return c.SendString("behind") }
+	for name, register := range map[string]func(app *App){
+		"behind a middleware":              func(app *App) { app.Use("/docs", fail); app.Get("/docs/:page", behind) },
+		"in the same route":                func(app *App) { app.Get("/docs/:page", fail, behind) },
+		"behind a middleware of a sub-app": func(app *App) { app.Use("/docs", New().Use(fail).Get("/:page", behind)) },
+		"for a request without a route":    func(*App) {},
+	} {
+		for _, custom := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, custom ctx %t", name, custom), func(t *testing.T) {
+				t.Parallel()
+				cfg := Config{ErrorHandler: func(c Ctx, _ error) error {
+					for range 2 {
+						if err := c.Next(); !errors.Is(err, ErrNotFound) {
+							return c.SendString(fmt.Sprintf("Next returned %v, body %q", err, c.Response().Body()))
+						}
+					}
+					return c.SendStatus(StatusTeapot)
+				}}
+				app := New(cfg)
+				if custom {
+					app = NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} }, cfg)
+				}
+				register(app)
+				apptest.ExpectBody(t, app, "/docs/intro", StatusTeapot, "I'm a teapot")
+			})
+		}
+	}
+}
+
+// An ErrorHandler can restart the routing, which runs all handlers again, and Next finds none once that is over. A
+// middleware in front that has an error handled, as logger does, goes on where it was.
+func Test_App_ErrorHandler_ChainGoesOn(t *testing.T) {
+	t.Parallel()
+	app := New(Config{ErrorHandler: func(c Ctx, err error) error {
+		if c.Path() != "/old" {
+			return DefaultErrorHandler(c, err)
+		}
+		c.Path("/new")
+		return errors.Join(c.RestartRouting(), c.SendString(fmt.Sprintf("%s, then %v", c.Response().Body(), c.Next())))
+	}})
+	app.Use(func(c Ctx) error { return c.Next() })
+	app.Get("/old", func(Ctx) error { return ErrGone })
+	app.Get("/new", func(c Ctx) error { return c.Next() }, func(c Ctx) error { return c.SendString("new") })
+	app.Get("/new", func(c Ctx) error { return c.SendString("behind") })
+	app.Use("/twice", func(c Ctx) error { return errors.Join(c.App().ErrorHandler(c, c.Next()), c.Next()) })
+	app.Get("/twice", func(Ctx) error { return ErrGone })
+	app.Get("/twice", func(c Ctx) error { return c.SendString("went on") })
+
+	apptest.ExpectBody(t, app, "/old", StatusOK, "new, then Not Found")
+	apptest.ExpectBody(t, app, "/twice", StatusGone, "went on")
+}
+
 // The replay skips a guard registered as a route, and SendStatus keeps a body already written.
 func Test_App_RefusedRequest_ChainBodyIsNotSent(t *testing.T) {
 	t.Parallel()
@@ -4404,6 +4461,59 @@ func Test_App_serverErrorHandler_RestartRoutingUnregisteredMethod(t *testing.T) 
 			require.Equal(t, utils.StatusMessage(StatusNotImplemented), resp.body)
 		})
 	}
+}
+
+// RFC 9110 §9.3.6: a 2xx answer to CONNECT has every proxy in front take the connection for a tunnel, so no other request
+// is read from it. A handler that hijacks it serves the tunnel itself.
+func Test_App_Connect_EndsConnection(t *testing.T) {
+	t.Parallel()
+	ok := func(c Ctx) error { return c.SendStatus(StatusOK) }
+	refuse := func(c Ctx) error { return c.SendStatus(StatusForbidden) }
+	for name, r := range map[string]struct {
+		handler Handler
+		rest    string
+		body    string
+	}{
+		"answered":       {handler: ok},
+		"refused":        {handler: refuse, body: "Forbidden"},
+		"another method": {handler: func(c Ctx) error { c.Method(MethodGet); return refuse(c) }, body: "Forbidden"},
+		"unread upload":  {handler: refuse, rest: "Content-Length: 10000\r\n\r\n" + strings.Repeat("a", 10000), body: "Forbidden"},
+		"timed out": {body: "OK", handler: func(c Ctx) error {
+			c.Abandon()
+			c.RequestCtx().TimeoutErrorWithCode("OK", StatusOK)
+			return nil
+		}},
+		"hijacked": {body: "tunnel", handler: func(c Ctx) error {
+			c.RequestCtx().Hijack(func(conn net.Conn) { _, _ = io.WriteString(conn, "tunnel") }) //nolint:errcheck // the test checks it
+			return ok(c)
+		}},
+	} {
+		for ctx, newApp := range map[string]func(config ...Config) *App{"default": New, "custom": ctxTestACustomApp, "changing": func(config ...Config) *App {
+			return NewWithCustomCtx(func(app *App) CustomCtx { return &getCtx{DefaultCtx: *NewDefaultCtx(app)} }, config...)
+		}} {
+			t.Run(name+" with a "+ctx+" ctx", func(t *testing.T) {
+				t.Parallel()
+				app := newApp(Config{StreamRequestBody: true})
+				app.Use(r.handler)
+				raw := "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n" + cmp.Or(r.rest, "\r\n") +
+					"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+				responses, after := rawExchange(t, startRawServer(t, app), raw, 1)
+				require.Equal(t, r.body, responses[0].body)
+				require.Equal(t, connClosed, after)
+			})
+		}
+	}
+
+	// One that the app has no method for is refused, so it opens no tunnel and the connection goes on.
+	t.Run("not one of RequestMethods", func(t *testing.T) {
+		t.Parallel()
+		app := New(Config{RequestMethods: []string{MethodGet}})
+		app.Use(ok)
+		const raw = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+		responses, _ := rawExchange(t, startRawServer(t, app), raw, 2)
+		require.Equal(t, StatusNotImplemented, responses[0].status)
+		require.Equal(t, StatusOK, responses[1].status)
+	})
 }
 
 // RFC 9112 §6.1: a request with both Content-Length and Transfer-Encoding is

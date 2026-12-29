@@ -97,13 +97,10 @@ type Result struct {
 // Unfinished reports whether a handler behind the caller was given up on: it may still write the response.
 func (r Result) Unfinished() bool {
 	if r.run != nil {
-		return r.run.gaveUp
+		return r.run.gaveUp.Load()
 	}
 	return r.timeout != nil
 }
-
-// MaybeUnfinished is Unfinished, but also true if nothing tells whether a fasthttp handler still runs (see Run.Doubt).
-func (r Result) MaybeUnfinished() bool { return r.Unfinished() || r.run != nil && r.run.doubt }
 
 type (
 	dropKey   struct{}

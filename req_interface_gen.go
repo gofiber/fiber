@@ -39,7 +39,7 @@ type Req interface {
 	BodyRaw() []byte
 	// tryDecodeBodyInOrder undoes the codings last-applied first and never replaces the request body.
 	tryDecodeBodyInOrder(encodings []string) ([]byte, error)
-	// decodeContentCoding undoes one content coding of src's body within BodyLimit.
+	// decodeContentCoding undoes one content coding of src's body within DecompressedBodyLimit.
 	decodeContentCoding(src *fasthttp.Request, encoding string) ([]byte, error)
 	// Body contains the raw body submitted in a POST request.
 	// This method will decompress the body if the 'Content-Encoding' header is provided.
@@ -309,7 +309,7 @@ type Req interface {
 	IsIdempotent() bool
 	// MultipartForm parse form entries from binary.
 	// This returns a map[string][]string, so given a key, the value will be a string slice.
-	// A form past BodyLimit fails with an error that wraps ErrRequestEntityTooLarge.
+	// A form past BodyLimit, or past DecompressedBodyLimit if it is sent compressed, fails with an error that wraps ErrRequestEntityTooLarge.
 	//
 	// On a form request this lowercases the case-insensitive parts of the request's
 	// own Content-Type, so a value obtained earlier from Get(HeaderContentType) —

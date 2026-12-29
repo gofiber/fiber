@@ -297,12 +297,17 @@ func Test_OpenAPI_ValidationErrorsNameBodyFieldsByTheRequestsEncoding(t *testing
 func Test_OpenAPI_ValidationErrorKeepsTheDefaultErrorHandlerAnswer(t *testing.T) {
 	t.Parallel()
 	errs := fakeValidationErrors{fakeFieldError{namespace: "searchRequest.Q", field: "Q", tag: "required"}}
-	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}})
-	Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
-	apptest.ExpectBody(t, app, "/", fiber.StatusBadRequest, "Bad request: Key: 'searchRequest.Q' failed on 'required'")
+	for answer, err := range map[string]error{
+		"Bad request: Key: 'searchRequest.Q' failed on 'required'": errs,
+		"check the query": errors.Join(fiber.NewError(fiber.StatusBadRequest, "check the query"), errs),
+	} {
+		app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: err}})
+		Typed(app, fiber.MethodGet, "/", func(_ fiber.Ctx, _ *searchRequest) (*Empty, error) { return &Empty{}, nil })
+		apptest.ExpectBody(t, app, "/", fiber.StatusBadRequest, answer)
+	}
 
 	var captured error
-	app = fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: func(c fiber.Ctx, err error) error {
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: func(c fiber.Ctx, err error) error {
 		captured = err
 		return fiber.DefaultErrorHandler(c, err)
 	}})
@@ -316,6 +321,37 @@ func Test_OpenAPI_ValidationErrorKeepsTheDefaultErrorHandlerAnswer(t *testing.T)
 	fe, ok := errors.AsType[*fiber.Error](captured)
 	require.True(t, ok)
 	require.Equal(t, fiber.StatusBadRequest, fe.Code)
+}
+
+// A request can fail validation in any number of fields, such as one per item of a list. Its answer lists the first ones,
+// and so does its text.
+func Test_OpenAPI_ValidationErrorListsTheFirstFields(t *testing.T) {
+	t.Parallel()
+	errs := make(fakeValidationErrors, 5*maxFieldErrors)
+	for i := range errs {
+		errs[i] = fakeFieldError{namespace: fmt.Sprintf("validatedUser.Items[%d].SKU", i), field: "SKU", tag: "required"}
+	}
+	var text string
+	app := fiber.New(fiber.Config{StructValidator: fixedValidator{err: errs}, ErrorHandler: func(c fiber.Ctx, err error) error {
+		text = err.Error()
+		return ProblemErrorHandler(c, err)
+	}})
+	Typed(app, fiber.MethodPost, "/typed/:id", func(_ fiber.Ctx, _ *validatedUser) (*Empty, error) { return &Empty{}, nil })
+	app.Post("/plain", func(fiber.Ctx) error { return errs })
+
+	for path, last := range map[string]string{"/typed/1": "items[99].sku", "/plain": "SKU"} {
+		var problem struct {
+			Errors []FieldError `json:"errors"`
+		}
+		body := apptest.BodyBytes(t, apptest.Expect(t, app, rfJSONPost(path, `{}`), fiber.StatusBadRequest))
+		require.NoError(t, json.Unmarshal(body, &problem))
+		require.Len(t, problem.Errors, maxFieldErrors, path)
+		require.Equal(t, last, problem.Errors[maxFieldErrors-1].Field)
+		if path == "/typed/1" {
+			require.True(t, strings.HasPrefix(text, "Bad request: items[0].sku is required\nitems[1].sku is required\n"), text)
+			require.Equal(t, maxFieldErrors-1, strings.Count(text, "\n"))
+		}
+	}
 }
 
 func Test_OpenAPI_ValidatorErrorsWithoutFieldsStayAPlainBadRequest(t *testing.T) {

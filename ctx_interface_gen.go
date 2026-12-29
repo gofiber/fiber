@@ -96,7 +96,8 @@ type Ctx interface {
 	GetRespHeaders() map[string][]string
 	// ClientHelloInfo returns the TLS ClientHelloInfo of the connection this request arrived on, or nil.
 	ClientHelloInfo() *tls.ClientHelloInfo
-	// Next executes the next method in the stack that matches the current route.
+	// Next executes the next method in the stack that matches the current route. An ErrorHandler finds none: it gets
+	// ErrNotFound.
 	Next() error
 	// nextRoute runs the next route that matches the request, and reports whether there is one.
 	nextRoute() (matched bool, err error)
@@ -258,7 +259,8 @@ type Ctx interface {
 	// handler has released the context (signaled from ReleaseCtx/releaseDefaultCtx),
 	// which makes the reclamation race-free. If handlerDone never closes — a handler
 	// that never returns — the context is intentionally never reclaimed, because the
-	// handler still owns it.
+	// handler still owns it. A handler can call another app on its request: then both
+	// have to be true for the contexts of all these apps, which share the request.
 	//
 	// It may be called more than once per request, also concurrently, as nested
 	// timeout middlewares do: the context is then reclaimed once every handlerDone is
@@ -268,8 +270,8 @@ type Ctx interface {
 	// separately. Calling Abandon before ScheduleReclaim is still safe (idempotent).
 	ScheduleReclaim(handlerDone <-chan struct{}, cancel context.CancelFunc)
 	// signalReleased records that the request handler is done touching an abandoned,
-	// reclaim-armed context (event b). It is a no-op when reclamation was not armed
-	// and is safe to call multiple times.
+	// reclaim-armed context (event b). Without an armed reclamation it only tells the
+	// contexts that share the request with c. It is safe to call multiple times.
 	signalReleased()
 	renderExtensions(bind any)
 	// Bind You can bind body, cookie, headers etc. into the map, map slice, struct easily by using Binding method.
@@ -297,6 +299,9 @@ type Ctx interface {
 	nextDone()
 	// nextOK notes that an error from now on is not one of the last route.
 	nextOK()
+	// setChainOver says whether the chain of handlers has ended, as it has with the error that an ErrorHandler runs for. It
+	// returns what was said before.
+	setChainOver(over bool) bool
 	// timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
 	timeoutWatch() *wiretarget.TimeoutWatch
 	// leaveTimedOut abandons c if a handler that one of c's called on the request, such as the one of a nested app, was given
@@ -339,7 +344,7 @@ type Ctx interface {
 	BodyRaw() []byte
 	// tryDecodeBodyInOrder undoes the codings last-applied first and never replaces the request body.
 	tryDecodeBodyInOrder(encodings []string) ([]byte, error)
-	// decodeContentCoding undoes one content coding of src's body within BodyLimit.
+	// decodeContentCoding undoes one content coding of src's body within DecompressedBodyLimit.
 	decodeContentCoding(src *fasthttp.Request, encoding string) ([]byte, error)
 	// decodeBody returns the body with the codings its Content-Encoding names undone, as Body returns it, or the error
 	// that kept it from being read or decoded. It answers nothing.
@@ -573,7 +578,7 @@ type Ctx interface {
 	IsIdempotent() bool
 	// MultipartForm parse form entries from binary.
 	// This returns a map[string][]string, so given a key, the value will be a string slice.
-	// A form past BodyLimit fails with an error that wraps ErrRequestEntityTooLarge.
+	// A form past BodyLimit, or past DecompressedBodyLimit if it is sent compressed, fails with an error that wraps ErrRequestEntityTooLarge.
 	//
 	// On a form request this lowercases the case-insensitive parts of the request's
 	// own Content-Type, so a value obtained earlier from Get(HeaderContentType) —

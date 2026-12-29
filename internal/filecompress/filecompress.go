@@ -6,7 +6,7 @@
 // one it is named after. Here the file server sends the files as they are stored, and they are compressed in memory: a
 // copy has no name, and only a request that the file server answers with the file gets it. Nothing is written to a
 // directory that is served, and nothing is deleted there. All copies in the process share a limit on the memory they
-// take, and so do the files that are being compressed.
+// take, and so do the files that are being compressed. A file whose copy has no room goes out as it is stored.
 //
 // A copy that the app put next to a file itself, under a suffix it configured for that, is still sent, see siblings.
 // Listings are compressed by fasthttp, which writes no copy of those.
@@ -41,7 +41,8 @@ const (
 	maxRatio   = 0.8
 )
 
-// errBusy is the reason why a file is not compressed while the ones that are read already take too much memory.
+// errBusy is the reason why a file is not compressed while others are, or their copies are sent, that take too much
+// memory already.
 var errBusy = errors.New("filecompress: too many files at once")
 
 // encoding is a coding that files are sent in.
@@ -236,14 +237,23 @@ func (s *server) answer(ctx *fasthttp.RequestCtx) {
 	case v == nil && s.siblings != nil:
 		s.serveSibling(ctx, date) // a listing
 	case v != nil && v.body != nil:
-		send(ctx, v, encodings[to].name, date)
+		s.send(ctx, v, encodings[to].name, date)
 	}
 }
 
 // send replaces the body of the response with the compressed copy in v, and the date with the one of the file that the
 // copy is of: the file server may still have the file open that this one replaced. The copy is read, not handed over:
-// it is sent again.
-func send(ctx *fasthttp.RequestCtx, v *version, name, appDate string) {
+// it is sent again. Without room for it, the file goes out as it is stored.
+func (s *server) send(ctx *fasthttp.RequestCtx, v *version, name, appDate string) {
+	if ctx.LastTimeoutErrorResponse() != nil {
+		return // this response is not sent, and may never be closed, which would give the room of the copy back
+	}
+	var body *sending
+	if !ctx.IsHead() {
+		if body = s.copies.send(v.body); body == nil {
+			return
+		}
+	}
 	header := &ctx.Response.Header
 	header.SetContentEncoding(name)
 	resetDate(header, appDate)
@@ -251,11 +261,11 @@ func send(ctx *fasthttp.RequestCtx, v *version, name, appDate string) {
 	if date := v.info.ModTime(); !date.IsZero() && !date.Equal(time.Unix(0, 0)) {
 		header.SetLastModified(date)
 	}
-	if ctx.IsHead() {
-		header.SetContentLength(len(v.body))
+	if body == nil {
+		header.SetContentLength(len(v.body.data))
 		return
 	}
-	ctx.Response.SetBodyStream(bytes.NewReader(v.body), len(v.body))
+	ctx.Response.SetBodyStream(body, len(v.body.data))
 }
 
 // resetDate takes off the date that the file server gave, which can be the one of a file that was replaced, and puts back
@@ -371,14 +381,14 @@ func (s *server) read(file io.ReaderAt, v, last *version, to *encoding) error {
 		return nil
 	}
 
-	defer s.copies.reading.Add(-length)
-	if s.copies.reading.Add(length) > int64(s.copies.limit) {
+	defer s.copies.busy.Add(-length)
+	if s.copies.busy.Add(length) > int64(s.copies.limit) {
 		return errBusy
 	}
 	content := make([]byte, length)
 	if err := readStart(file, content); err != nil {
 		return err
 	}
-	v.body, v.sum = bytes.Clone(to.compress(nil, content, to.level)), maphash.Bytes(contentSeed, content)
+	v.body, v.sum = &body{data: bytes.Clone(to.compress(nil, content, to.level))}, maphash.Bytes(contentSeed, content)
 	return nil
 }

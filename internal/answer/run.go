@@ -1,6 +1,8 @@
 package answer
 
 import (
+	"sync/atomic"
+
 	"github.com/valyala/fasthttp"
 )
 
@@ -12,9 +14,8 @@ var RunKey any = runKey{}
 // Run is the handlers one timeout.New runs on a goroutine of its own. When that timeout.New answers, c.Next still
 // returns there only once the handlers behind are done, so their response is finished and the caller's to use.
 type Run struct {
-	// Only the goroutine of the run uses these.
-	gaveUp bool
-	doubt  bool
+	gaveUp atomic.Bool // a handler that a fasthttp.TimeoutHandler gave up on may still set it
+	left   atomic.Bool // the timeout.New does not wait for the handlers any more
 }
 
 // RunOf returns the run c.Next is about to be called in, or nil if no timeout.New is in front.
@@ -32,23 +33,21 @@ func (*Run) CtxCopyOmits() bool { return true }
 // GiveUp records that a handler behind the caller was given up on and may still run.
 func (r *Run) GiveUp() {
 	if r != nil {
-		r.gaveUp = true
+		r.gaveUp.Store(true)
 	}
 }
 
-// Doubt records that a fasthttp handler behind the caller may have been given up on, which nothing tells.
-func (r *Run) Doubt() {
-	if r != nil {
-		r.doubt = true
-	}
-}
+// Leave records that the timeout.New of r timed out and does not wait for its handlers any more.
+func (r *Run) Leave() { r.left.Store(true) }
 
-// Inherit records what inner, a run the caller waited for, did.
-func (r *Run) Inherit(inner *Run) {
-	if inner.gaveUp {
+// Left reports whether Leave was called.
+func (r *Run) Left() bool { return r != nil && r.left.Load() }
+
+// Inherit records what inner, a run the caller waited for, did. It reports whether a handler behind inner was given up on.
+func (r *Run) Inherit(inner *Run) bool {
+	gaveUp := inner.gaveUp.Load()
+	if gaveUp {
 		r.GiveUp()
 	}
-	if inner.doubt {
-		r.Doubt()
-	}
+	return gaveUp
 }

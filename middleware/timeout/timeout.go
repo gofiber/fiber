@@ -32,6 +32,7 @@ type request struct {
 	held     *fasthttp.Response       // the timeout response a fasthttp route handler answered with first, under answer
 	answer   wiretarget.TimeoutAnswer // locked while one of them answers, so only one writes the timeout response
 	answered atomic.Bool              // set once one has started to answer
+	adopted  bool                     // whether answer adopted held, under answer
 }
 
 // CtxCopyOmits leaves it out of a copy of the request (see fiber.CopyCtx): a timeout.New that runs on the copy answers
@@ -154,9 +155,9 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		case err := <-done:
 			// Handler finished or panicked - cleanup and return
 			cancel()
-			outer.Inherit(run) // also of a fasthttp.TimeoutHandler, which answers without req
-			if req.answered.Load() {
-				// An inner timeout.New answered, and the handler it gave up on may still read the context.
+			if outer.Inherit(run) || req.answered.Load() {
+				// An inner timeout.New answered, or a fasthttp.TimeoutHandler. The handler it gave up on may still read
+				// the context and the locals.
 				return err
 			}
 			_ = ctxlocal.Set(ctx, answer.RunKey, outer)
@@ -167,9 +168,14 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			// Timeout occurred - abandon context and return immediately.
 			// Reclamation is scheduled so the abandoned fiber.Ctx is returned to
 			// the pool once the handler goroutine finishes, instead of leaking.
+			run.Leave()
 			outer.GiveUp()
 			err := handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
-			watch.GiveUp(ctx.RequestCtx().LastTimeoutErrorResponse().StatusCode())
+			fctx := ctx.RequestCtx()
+			if req.answer.Foreign(fctx) {
+				watch.Keep(fctx) // a handler called ctx.TimeoutError, so nothing tells when the request is over
+			}
+			watch.GiveUp(fctx.LastTimeoutErrorResponse().StatusCode())
 			return err
 		}
 	}, &handlerinfo.Info{MediaType: fiber.MIMETextPlainCharsetUTF8}) // an error that OnTimeout returns is sent as text too
@@ -306,11 +312,17 @@ func handleTimeout(
 		}
 	}
 	if held != nil {
-		// That handler still runs on the request: leave the context to the garbage collector, as abandonTimedOut does.
-		req.held = held
-		ctx.Abandon()
-		cancel()
-		return fiber.NewError(held.StatusCode())
+		// That handler still runs on the request, and those in front of it still run here.
+		timeoutErr = fiber.NewError(held.StatusCode())
+		if req.held == nil {
+			req.held, req.adopted = held, req.answer.Adopt(ctx.RequestCtx(), held)
+		}
+		if !req.adopted {
+			// Leave the context to the garbage collector, as abandonTimedOut does.
+			ctx.Abandon()
+			cancel()
+			return timeoutErr
+		}
 	}
 
 	// Schedule race-free reclamation of the abandoned context. The context is

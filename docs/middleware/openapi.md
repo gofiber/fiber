@@ -1091,6 +1091,10 @@ before, so fiber's default error handler still writes `Bad request: …` as text
 and the validator's error, for `errors.As`. Its `Fields` hold the `openapi.FieldError`
 entries (`Field`, `In`, `Rule`, `Param`, `Detail`).
 
+Only the first 100 fields that failed are listed, in the order the validator
+reported them. For a request with that many, the text names these fields too,
+instead of the validator's message.
+
 A plain handler returning what `c.Bind()` returned gets the same `400`, with
 fields named by the validator's `Field` (the struct field name, or what a tag
 name function gives) and no `in`. The `Problem` schema documents `errors`.

@@ -6,10 +6,15 @@ package wiretarget
 import (
 	"bytes"
 	"errors"
+	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
+	"unsafe"
 
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/utils/v2"
@@ -51,8 +56,8 @@ func (a *TimeoutAnswer) Set(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) {
 }
 
 // Foreign reports whether ctx holds a timeout response that Set did not leave there: a fasthttp handler, such as
-// fasthttp.TimeoutHandler, answered with it and may still run. A TimeoutHandler that gives up after Set is missed:
-// fasthttp keeps the first response.
+// fasthttp.TimeoutHandler, answered with it and may still run. A TimeoutHandler that gives up after Set is missed, as
+// fasthttp keeps the first response: see TimeoutHandlerRuns.
 func (a *TimeoutAnswer) Foreign(ctx *fasthttp.RequestCtx) bool {
 	a.set.Lock()
 	defer a.set.Unlock()
@@ -67,14 +72,106 @@ func (a *TimeoutAnswer) Sent() bool {
 	return a.response != nil
 }
 
+// Adopt makes resp, the timeout response that a fasthttp handler left on ctx, the one of a, as if Set had left it. It
+// reports whether that handler is one that a fasthttp.TimeoutHandler gave up on. The caller then sees to it that the
+// request is closed (see Hold): fasthttp would close it as soon as that handler is done, whatever else still runs on it.
+// Otherwise the handler called ctx.TimeoutError, and nothing ever tells when what it left running on ctx is done: the
+// request is then never closed, neither by fasthttp nor by the caller.
+func (a *TimeoutAnswer) Adopt(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) bool {
+	retained := timeoutRetained(ctx)
+	if retained == nil || timeoutHandlers(ctx) == nil || requestServer(ctx) == nil {
+		ctx.TimeoutErrorWithResponse(resp)
+		return false
+	}
+	if retained.Swap(true) {
+		return false
+	}
+	a.set.Lock()
+	defer a.set.Unlock()
+	a.response = resp
+	return true
+}
+
+// What fasthttp keeps in a RequestCtx to tell when to close a request that timed out. Bridge until it has accessors.
+var (
+	// timeoutHandlers is the number of handlers that a fasthttp.TimeoutHandler runs, less one once fasthttp's server has
+	// let go of the request.
+	timeoutHandlers = timeoutField[atomic.Int32]("timeoutHandlers")
+	// timeoutRetained is set by ctx.TimeoutError, whose caller may go on using the request for any time.
+	timeoutRetained = timeoutField[atomic.Bool]("timeoutRetained")
+	// requestServer is the server of the request. A custom one, which sets the RequestCtx up itself, never lets go of the
+	// request in that count, whatever ConnRequestNum says.
+	requestServer = timeoutField[*fasthttp.Server]("s")
+	customServer  = sync.OnceValue(func() *fasthttp.Server {
+		ctx := new(fasthttp.RequestCtx)
+		ctx.Init2(nil, nil, false)
+		return *requestServer(ctx)
+	})
+)
+
+// timeoutField returns the function that finds the unexported field name of a RequestCtx. It returns nil if there is no
+// such field of type T.
+func timeoutField[T any](name string) func(ctx *fasthttp.RequestCtx) *T {
+	field, ok := reflect.TypeFor[fasthttp.RequestCtx]().FieldByName(name)
+	if !ok || field.Type != reflect.TypeFor[T]() {
+		return func(*fasthttp.RequestCtx) *T { return nil }
+	}
+	return func(ctx *fasthttp.RequestCtx) *T {
+		return (*T)(unsafe.Add(unsafe.Pointer(ctx), field.Offset)) //nolint:gosec // G103: the field has this type
+	}
+}
+
+// TimeoutHandlerRuns reports whether a fasthttp.TimeoutHandler gave up on a handler that may still run on ctx, for a
+// handler that came back once Set had left its response. fasthttp's server lets go of ctx soon after the answer, as does
+// a TimeoutHandler around the app, so this waits a little for them. left tells that the timeout.New in front does not
+// wait for the caller any more: the server lets go only after that, and waiting for it would hold up the answer.
+//
+//nolint:revive // flag-parameter: left is a state of the request
+func TimeoutHandlerRuns(ctx *fasthttp.RequestCtx, left bool) bool {
+	if !left && servedByFasthttp(ctx) {
+		return true
+	}
+	return !timeoutHandlersDone(ctx, 1024*time.Millisecond)
+}
+
+// servedByFasthttp reports whether fasthttp's server serves ctx, and so lets go of it once it has timed out.
+func servedByFasthttp(ctx *fasthttp.RequestCtx) bool {
+	server := requestServer(ctx)
+	return server != nil && *server != nil && *server != customServer()
+}
+
+// awaitTimeoutHandlers waits until every handler on ctx that a fasthttp.TimeoutHandler runs is done, and fasthttp's
+// server has let go of ctx, which it does only once ctx has a timeout response.
+func awaitTimeoutHandlers(ctx *fasthttp.RequestCtx) { timeoutHandlersDone(ctx, math.MaxInt64) }
+
+// timeoutHandlersDone waits for that for at most limit, and reports whether it came true. fasthttp tells nobody, so this
+// asks again and again, less often as time goes by.
+func timeoutHandlersDone(ctx *fasthttp.RequestCtx, limit time.Duration) bool {
+	count, server := timeoutHandlers(ctx), requestServer(ctx)
+	if count == nil || server == nil {
+		return false
+	}
+	var done int32 // the count when all are done
+	if servedByFasthttp(ctx) {
+		done = -1
+	}
+	for wait := time.Millisecond; count.Load() > done; wait = min(2*wait, time.Second) {
+		if limit -= wait; limit < 0 {
+			return false
+		}
+		time.Sleep(wait)
+	}
+	return true
+}
+
 // SetBeforeAnswer sets a user value of ctx, unless timeout.New has answered the request: it does so on another goroutine
 // than the handlers behind it run on, and the middleware in front may then read the user values.
 func SetBeforeAnswer(ctx *fasthttp.RequestCtx, key, value any) {
-	if answer, ok := ctx.Value(TimeoutAnswerKey).(*TimeoutAnswer); ok { // UserValue would read without a lock
-		if !answer.Mu.TryLock() {
+	if inFront, ok := ctx.Value(TimeoutAnswerKey).(*TimeoutAnswer); ok { // UserValue would read without a lock
+		if !inFront.Mu.TryLock() {
 			return
 		}
-		defer answer.Mu.Unlock()
+		defer inFront.Mu.Unlock()
 		if ctx.LastTimeoutErrorResponse() != nil {
 			return
 		}
@@ -85,30 +182,61 @@ func SetBeforeAnswer(ctx *fasthttp.RequestCtx, key, value any) {
 // CtxCopyOmits keeps the answer out of a CtxCopy, whose own timeout.New answers for it.
 func (*TimeoutAnswer) CtxCopyOmits() bool { return true }
 
+// TimeoutInFront is what the innermost timeout.New in front of a handler goes by, or nil for both without one.
+type TimeoutInFront struct {
+	Answer *TimeoutAnswer
+	Run    *answer.Run
+}
+
+// TimeoutInFrontOf returns that for a handler that is about to run on ctx. Ask before it does: one that was given up on
+// may write the locals this reads, and a timeout.New of an app it calls leaves its own there.
+func TimeoutInFrontOf(ctx *fasthttp.RequestCtx) TimeoutInFront {
+	inFront, ok := ctx.UserValue(TimeoutAnswerKey).(*TimeoutAnswer)
+	if !ok {
+		return TimeoutInFront{}
+	}
+	return TimeoutInFront{Answer: inFront, Run: answer.RunOf(ctx)}
+}
+
 type timeoutWatchKey struct{}
 
 // TimeoutWatch is how a Fiber context learns that a handler which one of its own called on the request, such as the one
 // of a nested app, was given up on after a timeout and may still use the request. Whoever gives a handler up tells the
 // contexts in front of it. LastTimeoutErrorResponse cannot be asked for that: a fasthttp.TimeoutHandler around the app
 // writes it on another goroutine.
+//
+// The first watch of a request, the one with none in front, also tells when nothing uses the request any more: once its
+// own context is done with it, whose handlers called all others, and so are the handlers that were given up on (see Hold).
 type TimeoutWatch struct {
-	front  *TimeoutWatch // of the context whose handler called the app of this one, or nil
-	status atomic.Int32  // of the timeout response, 0 while there is none
-	left   atomic.Bool   // the context is done with the request
-	shared atomic.Bool   // the watch is in front of another one
+	front  *TimeoutWatch              // of the context whose handler called the app of this one, or nil
+	end    atomic.Pointer[requestEnd] // of the first watch, once Hold was called
+	status atomic.Int32               // of the timeout response, 0 while there is none
+	left   atomic.Bool                // the context is done with the request
+	shared atomic.Bool                // the watch is in front of another one
+}
+
+// requestEnd waits until nothing uses a request any more.
+type requestEnd struct {
+	ctx   *fasthttp.RequestCtx // nil for one that did not time out, which fasthttp's server uses again
+	run   func(done []func())
+	done  []func() // under mu
+	mu    sync.Mutex
+	users atomic.Int32 // the first context, and each one that called Hold and not Done
+	left  atomic.Bool  // the first context is no user any more
+	over  bool         // run is called, under mu
 }
 
 // CtxCopyOmits leaves the watch out of a copy of the request (see fiber.CopyCtx): the request does not wait for a
 // handler that runs on the copy.
 func (*TimeoutWatch) CtxCopyOmits() bool { return true }
 
-// usesTimeouts is set once timeout.New was called. Any other process is spared the watches.
+// usesTimeouts is set once the process uses timeouts. Any other one is spared the watches.
 var usesTimeouts atomic.Bool
 
-// UseTimeouts has WatchTimeouts watch. timeout.New calls it.
+// UseTimeouts has WatchTimeouts watch. timeout.New calls it, and ScheduleReclaim, for a timeout of the caller's own.
 func UseTimeouts() { usesTimeouts.Store(true) }
 
-// WatchTimeouts returns a watch for a context that starts to serve ctx, or nil in a process without a timeout.New. It is
+// WatchTimeouts returns a watch for a context that starts to serve ctx, or nil in a process without timeouts. It is
 // last, the one the context has kept of a request before (see Leave), if that is not nil.
 func WatchTimeouts(ctx *fasthttp.RequestCtx, last *TimeoutWatch) *TimeoutWatch {
 	if !usesTimeouts.Load() {
@@ -159,10 +287,86 @@ func (w *TimeoutWatch) GiveUp(status int) {
 func (w *TimeoutWatch) Leave(ctx *fasthttp.RequestCtx) bool {
 	if ctx == nil || w.front != nil || w.shared.Load() || w.status.Load() != 0 {
 		w.left.Store(true)
+		if end := w.end.Load(); end != nil {
+			end.leave()
+		}
 		return false
 	}
 	ctx.RemoveUserValue(timeoutWatchKey{})
 	return true
+}
+
+// Hold records that handlers of the context of w were given up on and still use the request, ctx, until Done is called.
+// Once nothing uses the request any more, run gets what the contexts gave Done: the one of the first Hold, for all.
+func (w *TimeoutWatch) Hold(ctx *fasthttp.RequestCtx, run func(done []func())) {
+	first := w.first()
+	for {
+		if end := first.end.Load(); end != nil {
+			end.users.Add(1)
+			break
+		}
+		end := &requestEnd{run: run}
+		if ctx.LastTimeoutErrorResponse() != nil {
+			end.ctx = ctx
+		}
+		end.users.Store(2) // the first context, which can leave as soon as it finds the end, and that of w
+		if first.end.CompareAndSwap(nil, end) {
+			break
+		}
+	}
+	if first.left.Load() { // possibly before there was an end to tell, if a fasthttp.TimeoutHandler gave up on the app of w
+		first.end.Load().leave()
+	}
+}
+
+// leave takes the first context off, once.
+func (e *requestEnd) leave() {
+	if !e.left.Swap(true) && e.users.Add(-1) == 0 {
+		go e.finish() // it may take its time, and the timeout response goes out next
+	}
+}
+
+// finish calls run, once, after the last user is gone. The handler of a fasthttp.TimeoutHandler that gave up on it after
+// the first context left is no user, but the apps it calls can still get one, whose timeout.New gives up in turn. So this
+// waits for that handler, and leaves run to the last of the users that came in the meantime.
+func (e *requestEnd) finish() {
+	if e.ctx != nil {
+		awaitTimeoutHandlers(e.ctx)
+	}
+	e.mu.Lock()
+	last := !e.over && e.users.Load() == 0
+	e.over = e.over || last
+	e.mu.Unlock()
+	if last {
+		e.run(e.done)
+	}
+}
+
+// Keep has the request, ctx, never end: a handler that nothing tells the end of may still run on it.
+func (w *TimeoutWatch) Keep(ctx *fasthttp.RequestCtx) {
+	if w != nil {
+		w.Hold(ctx, func([]func()) {})
+	}
+}
+
+// Done records that the context of w, which called Hold, is done with the request.
+func (w *TimeoutWatch) Done(done func()) {
+	end := w.first().end.Load()
+	end.mu.Lock()
+	end.done = append(end.done, done)
+	end.mu.Unlock()
+	w.Leave(nil)
+	if end.users.Add(-1) == 0 {
+		end.finish()
+	}
+}
+
+// first returns the watch of the first context that served the request.
+func (w *TimeoutWatch) first() *TimeoutWatch {
+	for w.front != nil {
+		w = w.front
+	}
+	return w
 }
 
 // Status returns the status of the timeout response of a handler that was given up on, or 0.
@@ -325,8 +529,10 @@ func Serve[App any](c Ctx[App], handler fasthttp.RequestHandler) Outcome {
 // timed out (fasthttp.TimeoutHandler, the timeout middleware), which leaves it running on the request. A "%" that
 // begins no escape is handed on, as "%25": fasthttp decodes "/100%" and "/100%25" into one path for the handler, as
 // it does without Fiber, so a second spelling is not what it gets (see HasStrayPercent).
-func ServeNative[App any](c Ctx[App], handler fasthttp.RequestHandler) bool {
-	return serveWith(c, handler, func(original string, saved *fasthttp.URI) { restoreNative(c, original, saved) }, nil) == Served
+func ServeNative[App any](c Ctx[App], handler fasthttp.RequestHandler, front TimeoutInFront) bool {
+	return serveWith(c, handler, func(original string, saved *fasthttp.URI) {
+		restoreNative(c, front.Answer, original, saved)
+	}, nil) == Served
 }
 
 // serveWith runs handler on the routed request line and has putBack set the original and the saved URI back
@@ -407,8 +613,9 @@ func isAuthority(target string) bool {
 }
 
 // restoreNative puts original and saved back as the request line and the URI of a request whose fasthttp handler
-// returned, unless a timeout answered for the request and left the handler running on it.
-func restoreNative[App any](c Ctx[App], original string, saved *fasthttp.URI) {
+// returned, unless a timeout answered for the request and left the handler running on it. inFront is the answer of a
+// timeout.New in front, or nil.
+func restoreNative[App any](c Ctx[App], inFront *TimeoutAnswer, original string, saved *fasthttp.URI) {
 	// IsAbandoned goes first, as in the limiter: its atomic load orders the read of the timeout response
 	// after the write of a timeout.New that gave up on the request on another goroutine.
 	if c.IsAbandoned() {
@@ -417,11 +624,11 @@ func restoreNative[App any](c Ctx[App], original string, saved *fasthttp.URI) {
 	// timeout.New writes the timeout response on another goroutine while it holds this mutex, so the read and
 	// the write of the line below are ordered with its answer by the lock. A lock it holds means it is
 	// answering for the request now.
-	if answer, ok := c.Locals(TimeoutAnswerKey).(*TimeoutAnswer); ok {
-		if !answer.Mu.TryLock() {
+	if inFront != nil {
+		if !inFront.Mu.TryLock() {
 			return
 		}
-		defer answer.Mu.Unlock()
+		defer inFront.Mu.Unlock()
 	}
 	// fasthttp.TimeoutHandler answers on this goroutine, so there is nothing to order with.
 	rctx := c.RequestCtx()
