@@ -270,4 +270,4 @@ var ConfigDefault = Config{
 
 ## Request Context and Storage
 
-The lookup before the handler passes the cancellation and deadline of `c.Context()` with the Fiber values to the storage. When the request context ends, a context-aware storage can return the context error instead of waiting; a request whose context was already canceled can fail the lookup this way. The stored response write after the handler keeps the mainline Fiber context behavior.
+The lookup before the handler passes the cancellation and deadline of `c.Context()` with the Fiber values to the storage. When the request context ends, a context-aware storage can return the context error instead of waiting; a request whose context was already canceled can fail the lookup this way. The write of the response after the handler is not canceled with the request.
