@@ -236,6 +236,44 @@ func Test_RoundTripCancelable_ClosesTunnel(t *testing.T) {
 	}
 }
 
+// Test_RoundTripCancelable_ConnectEndsAtHeader checks that a 2xx to CONNECT is complete with its header, while the
+// server keeps the tunnel open: it has no content, and a Content-Length or Transfer-Encoding in it is ignored (RFC 9110
+// Section 9.3.6). The content of a refusal is read.
+func Test_RoundTripCancelable_ConnectEndsAtHeader(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		reply, body string
+		status      int
+	}{
+		"no length":         {reply: "HTTP/1.1 200 OK\r\n\r\n", status: fiber.StatusOK},
+		"content length":    {reply: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", status: fiber.StatusOK},
+		"transfer encoding": {reply: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", status: fiber.StatusOK},
+		"refused":           {reply: "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno", body: "no", status: fiber.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := New().SetDial(func(string) (net.Conn, error) {
+				conn, server := net.Pipe()
+				t.Cleanup(func() { require.NoError(t, server.Close()) })
+				go func() {
+					if _, err := http.ReadRequest(bufio.NewReader(server)); err == nil {
+						_, _ = io.WriteString(server, tc.reply) //nolint:errcheck // the client reports what it does not get
+					}
+				}()
+				return conn, nil
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			resp, err := client.R().SetContext(ctx).Custom("http://example.com/", fiber.MethodConnect)
+			require.NoError(t, err)
+			defer resp.Close()
+			require.Equal(t, tc.status, resp.StatusCode())
+			require.Equal(t, tc.body, resp.String())
+		})
+	}
+}
+
 // Test_RoundTripCancelable_ClosesOnSurplus checks that a connection the server sent more than the response on is not
 // used again, as under fasthttp's transport: what is left would be read as the answer to the next request.
 func Test_RoundTripCancelable_ClosesOnSurplus(t *testing.T) {

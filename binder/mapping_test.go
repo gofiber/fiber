@@ -263,7 +263,7 @@ func Test_parseToStruct_MismatchedData(t *testing.T) {
 	require.EqualError(t, parseToStruct("query", &User{}, data), "schema: error converting value for \"age\"")
 }
 
-func Test_decoderBuilder(t *testing.T) {
+func Test_newDecoder(t *testing.T) {
 	t.Parallel()
 	type customInt int
 	conv := func(s string) reflect.Value {
@@ -279,24 +279,23 @@ func Test_decoderBuilder(t *testing.T) {
 		IgnoreUnknownKeys: false,
 		ZeroEmpty:         false,
 	}
-	decAny := decoderBuilder(bindingForm, parserConfig)
-	dec, ok := decAny.(*pooledDecoder)
-	require.True(t, ok)
 	var out struct {
 		X customInt `custom:"x"`
 	}
-	require.NoError(t, dec.Decode(&out, map[string][]string{"x": {"7"}}))
+	require.NoError(t, newDecoder(bindingForm, parserConfig).Decode(&out, map[string][]string{"x": {"7"}}))
 	require.Equal(t, customInt(7), out.X)
 }
 
-func Test_decoderPoolMapInit(t *testing.T) {
+func Test_decoderSetInit(t *testing.T) {
 	t.Parallel()
 	for _, tag := range tags {
-		decAny := getDecoderPool(tag).Get()
+		d := getDecoders(tag)
+		require.NotNil(t, d.flat)
+		decAny := d.nested.Get()
 		dec, ok := decAny.(*pooledDecoder)
 		require.True(t, ok)
 		require.NotNil(t, dec)
-		getDecoderPool(tag).Put(decAny)
+		d.nested.Put(decAny)
 	}
 }
 
@@ -1022,15 +1021,15 @@ func Test_Bind_StringMap_Destinations(t *testing.T) {
 }
 
 // Test_tagIndex_MatchesTags pins tagIndex's switch to the order of tags, which
-// is how getDecoderPool finds a tag's pool in a decoderPoolSet.
+// is how getDecoders finds a tag's decoders in a decoderSet.
 func Test_tagIndex_MatchesTags(t *testing.T) {
 	t.Parallel()
 	for i, tag := range tags {
 		require.Equal(t, i, tagIndex(tag), tag)
-		require.NotNil(t, getDecoderPool(tag), tag)
+		require.NotNil(t, getDecoders(tag).flat, tag)
 	}
 	require.Equal(t, -1, tagIndex("unknown"))
-	require.Panics(t, func() { getDecoderPool("unknown") })
+	require.Panics(t, func() { getDecoders("unknown") })
 }
 
 func Test_CheckKeyDepth(t *testing.T) {
@@ -1183,12 +1182,8 @@ func Test_Binders_KeyDepthLimit(t *testing.T) {
 }
 
 // newFormDecoder returns a form decoder as the binders pool it, to admit keys to directly.
-func newFormDecoder(t *testing.T, cfg ParserConfig) *pooledDecoder {
-	t.Helper()
-
-	d, ok := decoderBuilder(bindingForm, cfg).(*pooledDecoder)
-	require.True(t, ok)
-	return d
+func newFormDecoder(cfg ParserConfig) *pooledDecoder {
+	return newPooledDecoder(bindingForm, cfg)
 }
 
 func Test_PooledDecoder_KeyBudget(t *testing.T) {
@@ -1205,7 +1200,7 @@ func Test_PooledDecoder_KeyBudget(t *testing.T) {
 
 	t.Run("repeated keys", func(t *testing.T) {
 		t.Parallel()
-		d := newFormDecoder(t, ParserConfig{})
+		d := newFormDecoder(ParserConfig{})
 		for range 10_000 {
 			require.NoError(t, d.admit(new(order), "items.0.sku"))
 			require.NoError(t, d.admit(new(order), "name"))
@@ -1215,7 +1210,7 @@ func Test_PooledDecoder_KeyBudget(t *testing.T) {
 
 	t.Run("per destination type", func(t *testing.T) {
 		t.Parallel()
-		d := newFormDecoder(t, ParserConfig{})
+		d := newFormDecoder(ParserConfig{})
 		for _, out := range []any{new(order), new(cart), new(order)} {
 			require.NoError(t, d.admit(out, "items.0.sku"))
 			putDecoder(&sync.Pool{}, d)
@@ -1225,7 +1220,7 @@ func Test_PooledDecoder_KeyBudget(t *testing.T) {
 
 	t.Run("table form stays pooled", func(t *testing.T) {
 		t.Parallel()
-		d := newFormDecoder(t, ParserConfig{})
+		d := newFormDecoder(ParserConfig{})
 		out := new(order)
 		for row := range 400 {
 			for field := range 10 {
@@ -1256,7 +1251,7 @@ func Test_PooledDecoder_KeyBudget(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			pool := getDecoderPool(bindingForm)
+			pool := &getDecoders(bindingForm).nested
 			// Under the race detector a sync.Pool drops some of what it is given.
 			for range 8 {
 				out := new(order)
@@ -1320,7 +1315,7 @@ func Test_CachedKeyBytes_CoversSchemaCache(t *testing.T) {
 			key: func(n int) string { return respell(strings.Repeat("parent.", maxKeySegments-1)+"text", n) },
 		},
 	} {
-		d := newFormDecoder(t, ParserConfig{IgnoreUnknownKeys: true})
+		d := newFormDecoder(ParserConfig{IgnoreUnknownKeys: true})
 		// One pool: a fresh one per Put leaves a per-P array behind for each, heap the decoder never charged.
 		pool := &sync.Pool{}
 		decode := func(key string) {
@@ -1411,7 +1406,7 @@ func Test_PooledDecoder_ElementBudget(t *testing.T) {
 		keys = append(keys, "children."+strconv.Itoa(i)+".children.1000.name")
 	}
 	out := new(depthTree)
-	d := newFormDecoder(t, ParserConfig{})
+	d := newFormDecoder(ParserConfig{})
 	for _, key := range keys[:fit] {
 		require.NoError(t, d.admit(out, key))
 	}

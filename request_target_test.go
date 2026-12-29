@@ -1,12 +1,15 @@
 package fiber
 
 import (
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // serveRaw runs app on the request raw, read off the wire, and returns the answer's body.
@@ -143,7 +146,7 @@ func Test_Ctx_RequestTarget_OriginForm_InvalidHost(t *testing.T) {
 func Test_Ctx_FullURL_RequestTargetForms(t *testing.T) {
 	t.Parallel()
 	app := New()
-	app.Use(func(c Ctx) error { return c.SendString(c.FullURL()) })
+	app.Use(func(c Ctx) error { return c.Status(StatusTeapot).SendString(c.FullURL()) })
 
 	for _, tc := range []struct{ name, line, host, want string }{
 		{"origin-form", "GET /a/../search?q=fiber", "example.com", "http://example.com/a/../search?q=fiber"},
@@ -174,7 +177,7 @@ func Test_Ctx_FullURL_RequestTargetForms(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			status, body := serveRaw(t, app, tc.line+" HTTP/1.1\r\nHost: "+tc.host+"\r\n\r\n")
-			require.Equal(t, StatusOK, status)
+			require.Equal(t, StatusTeapot, status) // a 2xx to CONNECT has no content
 			require.Equal(t, tc.want, body)
 		})
 	}
@@ -184,4 +187,183 @@ func Test_Ctx_FullURL_RequestTargetForms(t *testing.T) {
 	c.Request().Header.SetHost("example.com")
 	c.Request().SetRequestURI("example.org/a://b/search")
 	require.Equal(t, "http://example.com", c.FullURL())
+}
+
+// Test_InvalidHost pins that a Host field value no URI can hold is answered 400 (RFC 9112 Section 3.2) by either
+// request handler, and that everything RFC 3986 Section 3.2.2 allows is served.
+func Test_InvalidHost(t *testing.T) {
+	t.Parallel()
+	handler := func(c Ctx) error { return c.SendString(c.Host()) }
+	app, custom := New(), NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} })
+	app.Use(handler)
+	custom.Use(handler)
+
+	for host, status := range map[string]int{
+		"m\u00fcnchen.example": StatusBadRequest, "a\"b.example": StatusBadRequest, "a<b.example": StatusBadRequest,
+		"a>b.example": StatusBadRequest, "[fe80::1%25eth0]": StatusBadRequest, "[fe80::1%25eth0]:80": StatusBadRequest,
+		"example.com": StatusOK, "EXAMPLE.com.:8080": StatusOK, "example.com:": StatusOK, "my_svc~1.example": StatusOK,
+		"a!$&'()*+,;=b": StatusOK, "m%C3%BCnchen.example": StatusOK, "[2001:DB8::1]:443": StatusOK, "127.0.0.1": StatusOK,
+	} {
+		t.Run(host, func(t *testing.T) {
+			t.Parallel()
+			raw := "GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n"
+			got, _ := serveRaw(t, app, raw)
+			require.Equal(t, status, got)
+			got, _ = serveRaw(t, custom, raw)
+			require.Equal(t, status, got)
+		})
+	}
+
+	status, body := serveRaw(t, app, "GET http://example.com/ HTTP/1.1\r\nHost: a<b\r\n\r\n")
+	require.Equal(t, StatusOK, status, "the Host of an absolute-form request is ignored (RFC 9112 Section 3.2.2)")
+	require.Equal(t, "example.com", body)
+}
+
+// Test_Connect_Host pins that the authority a CONNECT request names is its host, whatever the Host header says
+// (RFC 9112 Section 3.3), and that a target that is no authority leaves the Host header in place.
+func Test_Connect_Host(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Use(func(c Ctx) error { return c.Status(StatusTeapot).SendString(c.Host() + "|" + c.Hostname()) })
+
+	for target, want := range map[string]string{
+		"Evil.example:443":  "evil.example:443|evil.example",
+		"[2001:db8::1]:443": "[2001:db8::1]:443|[2001:db8::1]",
+		"/rpc":              "example.com|example.com",
+	} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			_, body := serveRaw(t, app, "CONNECT "+target+" HTTP/1.1\r\nHost: example.com\r\n\r\n")
+			require.Equal(t, want, body)
+		})
+	}
+}
+
+// Test_Connect_Port pins that a CONNECT to an authority without a port from 1 to 65535 is answered 400 (RFC 9110
+// Section 9.3.6), and that a target that is no authority is routed as a path.
+func Test_Connect_Port(t *testing.T) {
+	t.Parallel()
+	handler := func(c Ctx) error { return c.SendStatus(StatusTeapot) }
+	app, custom := New(), NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} })
+	app.Use(handler)
+	custom.Use(handler)
+
+	for target, status := range map[string]int{
+		"example.com": StatusBadRequest, "example.com:": StatusBadRequest, "example.com:0": StatusBadRequest,
+		"example.com:65536": StatusBadRequest, "example.com:abc": StatusBadRequest, "example.com:80:80": StatusBadRequest,
+		"[::1]": StatusBadRequest, "[::1]:": StatusBadRequest, "[::1]:0": StatusBadRequest, "[::1]:abc": StatusBadRequest,
+		"[::1]443": StatusBadRequest, "example.com:1": StatusTeapot, "example.com:65535": StatusTeapot,
+		"example.com:0443": StatusTeapot, "[::1]:443": StatusTeapot, "/rpc": StatusTeapot, "]:0": StatusTeapot, "/": StatusTeapot,
+	} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			raw := "CONNECT " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"
+			got, _ := serveRaw(t, app, raw)
+			require.Equal(t, status, got)
+			got, _ = serveRaw(t, custom, raw)
+			require.Equal(t, status, got)
+		})
+	}
+}
+
+// getCtx is a custom context whose Reset makes a GET of every request.
+type getCtx struct{ DefaultCtx }
+
+func (c *getCtx) Reset(fctx *fasthttp.RequestCtx) {
+	c.DefaultCtx.Reset(fctx)
+	c.Method(MethodGet)
+}
+
+// Test_Connect_MethodChangedByReset pins that the method the client sent decides, not one the Reset of a custom context
+// made of it, on every path that ends a request.
+func Test_Connect_MethodChangedByReset(t *testing.T) {
+	t.Parallel()
+	send := func(c Ctx) error { return c.SendString("content") }
+	for name, handler := range map[string]Handler{
+		"served":                    send,
+		"answered by SkipUnmatched": func(c Ctx) error { return c.Next() }, // no route matches, so the ErrorHandler answers
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := NewWithCustomCtx(func(app *App) CustomCtx { return &getCtx{DefaultCtx: *NewDefaultCtx(app)} }, Config{
+				SkipUnmatchedRoutes: name != "served",
+				ErrorHandler:        func(c Ctx, _ error) error { return send(c.Status(StatusOK)) },
+			})
+			app.Use(handler)
+
+			status, _ := serveRaw(t, app, "CONNECT example.com HTTP/1.1\r\nHost: example.com\r\n\r\n")
+			require.Equal(t, StatusBadRequest, status)
+
+			fctx := wireRequestCtx(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", nil)
+			app.Handler()(fctx)
+			require.Equal(t, StatusOK, fctx.Response.StatusCode())
+			require.NotContains(t, fctx.Response.String(), HeaderContentLength)
+			require.NotContains(t, fctx.Response.String(), "content")
+		})
+	}
+}
+
+// Test_Connect_SuccessHasNoContent pins that a 2xx to CONNECT goes out without Content-Length, Transfer-Encoding or
+// content (RFC 9110 Section 9.3.6). The method the client sent decides, not one a handler made of it.
+func Test_Connect_SuccessHasNoContent(t *testing.T) {
+	t.Parallel()
+	send := func(c Ctx) error { return c.SendString("content") }
+	for _, tc := range []struct {
+		handler        Handler
+		name, method   string
+		status         int
+		framed, custom bool
+	}{
+		{name: "200", method: MethodConnect, status: StatusOK, handler: send},
+		{name: "200, custom context", method: MethodConnect, status: StatusOK, handler: send, custom: true},
+		{name: "205", method: MethodConnect, status: StatusResetContent, handler: send},
+		{name: "stream", method: MethodConnect, status: StatusOK, handler: func(c Ctx) error { return c.SendStream(strings.NewReader("content")) }},
+		{name: "overridden", method: MethodConnect, status: StatusOK, handler: func(c Ctx) error { c.Method(MethodGet); return send(c) }},
+		{name: "403", method: MethodConnect, status: StatusForbidden, handler: send, framed: true},
+		{name: "GET", method: MethodGet, status: StatusOK, handler: send, framed: true},
+		{name: "overridden to CONNECT", method: MethodPost, status: StatusOK, handler: func(c Ctx) error { c.Method(MethodConnect); return send(c) }, framed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			if tc.custom {
+				app = NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} })
+			}
+			app.Use(func(c Ctx) error { return tc.handler(c.Status(tc.status)) })
+			target := "example.com:443"
+			if tc.method != MethodConnect {
+				target = "/"
+			}
+			fctx := wireRequestCtx(t, tc.method+" "+target+" HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: 0\r\n\r\n", nil)
+			app.Handler()(fctx)
+			wire := fctx.Response.String()
+			require.Equal(t, tc.status, fctx.Response.StatusCode())
+			require.Equal(t, tc.framed, strings.Contains(wire, "Content-Length: 7\r\n"), wire)
+			require.Equal(t, tc.framed, strings.HasSuffix(wire, "\r\n\r\ncontent"), wire)
+			if !tc.framed {
+				require.True(t, fctx.Response.ConnectionClose(), "nothing serves the tunnel")
+				require.NotContains(t, wire, HeaderContentLength)
+				require.NotContains(t, wire, HeaderTransferEncoding)
+			}
+		})
+	}
+
+	t.Run("hijacked", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Use(func(c Ctx) error { c.RequestCtx().Hijack(func(net.Conn) {}); return send(c) })
+		fctx := wireRequestCtx(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", nil)
+		app.Handler()(fctx)
+		require.False(t, fctx.Response.ConnectionClose(), "fasthttp hands over no connection the response closes")
+		require.NotContains(t, fctx.Response.String(), HeaderContentLength)
+	})
+
+	t.Run("End", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Use(func(c Ctx) error { require.NoError(t, send(c)); return c.End() })
+		resp := apptest.Do(t, app, apptest.Req(MethodConnect, "/"))
+		require.Empty(t, resp.Header.Get(HeaderContentLength))
+		require.Empty(t, apptest.Body(t, resp))
+	})
 }

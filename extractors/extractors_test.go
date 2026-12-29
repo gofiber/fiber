@@ -621,7 +621,8 @@ func Test_Extractor_FromAuthHeader_RFC_Compliance(t *testing.T) {
 		{
 			name:        "multiple_spaces_after_scheme",
 			header:      "Bearer  token",
-			description: "multiple spaces after scheme rejected for simplicity - single space is standard",
+			want:        "token",
+			description: "multiple spaces after scheme should be accepted - RFC specifies 1*SP",
 		},
 		{
 			name:        "mixed_whitespace_after_scheme",
@@ -659,7 +660,7 @@ func Test_Extractor_FromAuthHeader_Token68_Validation(t *testing.T) {
 	extractorsTestRunAuth(t, "Bearer", []extractorsTestAuthCase{
 		{name: "all_token68_characters", header: "Bearer " + allToken68Chars, want: allToken68Chars, description: "valid token68 characters"},
 		{name: "space_in_token", header: "Bearer abc def", description: "space in token"},
-		{name: "space_after_scheme", header: "Bearer  abc", description: "multiple spaces after scheme"},
+		{name: "space_after_scheme", header: "Bearer   abc", want: "abc", description: "multiple spaces after scheme"},
 		{name: "only_scheme", header: "Bearer", description: "only scheme, too short for scheme + space + token"},
 		{name: "tab_after_scheme", header: "Bearer\ttoken", description: "tab after scheme, RFC specifies 1*SP"},
 		{name: "tab_in_token", header: "Bearer abc\tdef", description: "tab in token"},

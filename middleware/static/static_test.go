@@ -60,6 +60,17 @@ func staticTestRoot(tb testing.TB, files map[string]string) string {
 	return root
 }
 
+// staticTestAge dates the files below root an hour back. One asked for within a second or so after it was written is
+// dated later than the Date of the response, which goes out as its Last-Modified: the next request gets it again.
+func staticTestAge(t *testing.T, root string, names ...string) {
+	t.Helper()
+
+	modified := time.Now().Add(-time.Hour)
+	for _, name := range names {
+		require.NoError(t, os.Chtimes(filepath.Join(root, filepath.FromSlash(name)), modified, modified))
+	}
+}
+
 // staticTestRead returns the content of the file at path.
 func staticTestRead(t *testing.T, path string) string {
 	t.Helper()
@@ -945,7 +956,9 @@ func Test_Static_Compress_Head(t *testing.T) {
 			t.Run(order[0]+" "+target, func(t *testing.T) {
 				t.Parallel()
 				app := fiber.New(fiber.Config{CompressedFileSuffixes: map[string]string{"gzip": ".gz"}})
-				app.Get("/*", New(staticTestRoot(t, files), Config{Compress: true, CacheDuration: -1}))
+				root := staticTestRoot(t, files)
+				staticTestAge(t, root, "page.html", "small.css", "app.js", "app.js.gz")
+				app.Get("/*", New(root, Config{Compress: true, CacheDuration: -1}))
 
 				sent := map[string]http.Header{}
 				for _, method := range order {
@@ -2509,6 +2522,8 @@ func Test_Static_FutureModificationTime(t *testing.T) {
 		require.NoError(t, os.Chtimes(path, time.Time{}, modified))
 	}
 	start := time.Now().Truncate(time.Second)
+	// the Date of a response, which bounds its Last-Modified, is behind the clock by a second or so
+	dated := start.Add(-2 * time.Second)
 	write("first", start.Add(48*time.Hour))
 	app := fiber.New()
 	app.Use(New(root, Config{CacheDuration: -1}))
@@ -2516,7 +2531,7 @@ func Test_Static_FutureModificationTime(t *testing.T) {
 	sent := apptest.ExpectBody(t, app, "/f.txt", fiber.StatusOK, "first").Header.Get(fiber.HeaderLastModified)
 	at, err := http.ParseTime(sent)
 	require.NoError(t, err)
-	require.False(t, at.Before(start), "%s is before the response", sent)
+	require.False(t, at.Before(dated), "%s is before the response", sent)
 	require.False(t, at.After(time.Now()), "%s is later than now", sent)
 
 	// A version written since, dated ahead as well, is not the one the client holds.
@@ -2570,6 +2585,57 @@ func Test_Static_CompressVaries(t *testing.T) {
 	}
 }
 
+// Test_Static_CompressWeakensETag pins that a strong ETag set ahead of a file goes out weak with the compressed file:
+// it names the file as stored, which a part is cut from, so a client that resumed the compressed one under it would join
+// bytes of both (RFC 9110 Sections 8.8.1 and 8.8.3).
+func Test_Static_CompressWeakensETag(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "app.js"), []byte(strings.Repeat("compressible ", 1000)), 0o600))
+	gzipped := apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip")
+	ranged := apptest.WithHeader(fiber.HeaderRange, "bytes=0-9")
+	held := apptest.WithHeader(fiber.HeaderIfNoneMatch, `W/"v1"`)
+	dated := apptest.WithHeader(fiber.HeaderIfRange, "Thu, 02 Jan 2020 03:04:05 GMT")
+
+	for _, tc := range []struct {
+		name   string
+		ahead  string
+		want   string
+		method string
+		opts   []apptest.Option
+		status int
+	}{
+		{name: "compressed", ahead: `"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped}, status: 200},
+		{name: "compressed, HEAD", ahead: `"v1"`, want: `W/"v1"`, method: fiber.MethodHead, opts: []apptest.Option{gzipped}, status: 200},
+		{name: "compressed, weak ahead", ahead: `W/"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped}, status: 200},
+		{name: "compressed, none ahead", opts: []apptest.Option{gzipped}, status: 200},
+		{name: "304 for the compressed file", ahead: `"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped, held}, status: 304},
+		{name: "as stored", ahead: `"v1"`, want: `"v1"`, status: 200},
+		{name: "304 for the file as stored", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{held}, status: 304},
+		{name: "a part, as stored", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{gzipped, ranged}, status: 206},
+		{name: "304 for a part", ahead: `"v1"`, want: `"v1"`, opts: []apptest.Option{gzipped, ranged, held}, status: 304},
+		{name: "304 for a part for a date", ahead: `"v1"`, want: `W/"v1"`, opts: []apptest.Option{gzipped, ranged, dated, held}, status: 304},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				if tc.ahead != "" {
+					c.Set(fiber.HeaderETag, tc.ahead)
+				}
+				return c.Next()
+			}, New(root, Config{Compress: true, ByteRange: true}))
+
+			method := fiber.MethodGet
+			if tc.method != "" {
+				method = tc.method
+			}
+			resp := apptest.Expect(t, app, apptest.Req(method, "/app.js", tc.opts...), tc.status)
+			require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderETag))
+		})
+	}
+}
+
 func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
 	t.Parallel()
 	const private = "private, no-store"
@@ -2577,6 +2643,7 @@ func Test_Static_NotModifiedKeepsHeaders(t *testing.T) {
 	root := staticTestRoot(t, map[string]string{
 		"logo.txt": "LOGO", "page.html": page, "private/report.txt": "REPORT", "private/page.html": page,
 	})
+	staticTestAge(t, root, "logo.txt", "page.html", "private/report.txt", "private/page.html")
 
 	for _, tc := range []struct {
 		name, target, cacheControl string
@@ -2635,6 +2702,7 @@ func Test_Static_NotModifiedDropsEarlierBody(t *testing.T) {
 	root := staticTestRoot(t, map[string]string{
 		"after/report.txt": "twenty bytes of text", "banner.txt": strings.Repeat("banner ", 300),
 	})
+	staticTestAge(t, root, "after/report.txt")
 	banner := filepath.Join(root, "banner.txt")
 	newer := time.Now().Add(time.Hour) // than the date the client asks about, so the banner itself is sent whole
 	require.NoError(t, os.Chtimes(banner, newer, newer))
@@ -3014,6 +3082,50 @@ func Test_Static_ByteRange_StaleIfRangeIsCompressed(t *testing.T) {
 				require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding), ifRange)
 				require.Empty(t, resp.Header.Get(fiber.HeaderContentRange), ifRange)
 			}
+		})
+	}
+}
+
+// Test_Static_ByteRange_CompressIgnoresIfRangeDate pins that no range is served for a date in If-Range under Compress:
+// the compressed file and the one as stored share the date, so it is no strong validator, and a client that resumed the
+// one would be sent bytes of the other (RFC 9110 Sections 8.8.1 and 13.1.5). An ETag set ahead still resumes the latter.
+func Test_Static_ByteRange_CompressIgnoresIfRangeDate(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	path := filepath.Join(root, "app.js")
+	content := strings.Repeat("compressible ", 1000)
+	modified := time.Now().Add(-time.Hour)
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+	require.NoError(t, os.Chtimes(path, modified, modified))
+	date := modified.UTC().Format(http.TimeFormat)
+
+	for _, tc := range []struct {
+		name     string
+		ifRange  string
+		accept   string
+		encoding string
+		compress bool
+		status   int
+	}{
+		{name: "date, gzip accepted", compress: true, ifRange: date, accept: "gzip", status: 200, encoding: "gzip"},
+		{name: "date, no coding accepted", compress: true, ifRange: date, status: 200},
+		{name: "date, never compressed", ifRange: date, accept: "gzip", status: 206},
+		{name: "tag", compress: true, ifRange: `"v1"`, accept: "gzip", status: 206},
+		{name: "no condition", compress: true, accept: "gzip", status: 206},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderETag, `"v1"`)
+				return c.Next()
+			}, New(root, Config{Compress: tc.compress, ByteRange: true}))
+
+			resp := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/app.js",
+				apptest.WithHeader(fiber.HeaderRange, "bytes=30-"),
+				apptest.WithHeaderIf(fiber.HeaderIfRange, tc.ifRange),
+				apptest.WithHeaderIf(fiber.HeaderAcceptEncoding, tc.accept)), tc.status)
+			require.Equal(t, tc.encoding, resp.Header.Get(fiber.HeaderContentEncoding))
 		})
 	}
 }

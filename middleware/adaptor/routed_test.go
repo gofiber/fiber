@@ -484,7 +484,7 @@ func Test_requestTarget(t *testing.T) {
 // neither authority nor path behind it, is answered 400 as on Fiber's own server instead of routed as URL.Opaque.
 func Test_FiberHandler_RefusesOpaqueTarget(t *testing.T) {
 	t.Parallel()
-	h := func(c fiber.Ctx) error { return c.SendString(c.Path()) }
+	h := func(c fiber.Ctx) error { return c.Status(fiber.StatusTeapot).SendString(c.Path()) } // a 2xx to CONNECT has no content
 	app := fiber.New()
 	app.All("/*", h)
 
@@ -516,7 +516,7 @@ func Test_FiberHandler_RefusesOpaqueTarget(t *testing.T) {
 					require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 					return
 				}
-				require.Equal(t, http.StatusOK, rec.Code)
+				require.Equal(t, http.StatusTeapot, rec.Code)
 				require.Equal(t, tc.wantPath, "/"+strings.TrimPrefix(rec.Body.String(), "/"))
 				if tc.method != fiber.MethodConnect {
 					require.Equal(t, tc.wantPath, "/"+strings.TrimPrefix(seen, "/"))
@@ -827,7 +827,7 @@ func Test_FiberHandler_RoutesAHashAsNetHTTPReadsIt(t *testing.T) {
 func Test_FiberHandler_DotSegments(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	app.Use(func(c fiber.Ctx) error { return c.SendString(c.Path()) })
+	app.Use(func(c fiber.Ctx) error { return c.Status(fiber.StatusTeapot).SendString(c.Path()) }) // a 2xx to CONNECT has no content
 	h := FiberApp(app)
 	for _, tc := range []struct {
 		method, target, routed string // routed is empty for a request answered with 400
@@ -867,7 +867,7 @@ func Test_FiberHandler_DotSegments(t *testing.T) {
 				require.Equal(t, http.StatusBadRequest, rec.Code)
 				return
 			}
-			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, http.StatusTeapot, rec.Code)
 			require.Equal(t, tc.routed, rec.Body.String())
 		})
 	}
@@ -1125,14 +1125,17 @@ func Test_ConvertRequest_StrayPercent(t *testing.T) {
 func Test_HTTPHandler_ConnectAuthorityForm(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	app.Use(HTTPHandler(http.HandlerFunc(describeURL)))
+	app.Use(HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot) // a 2xx to CONNECT has no content
+		describeURL(w, r)
+	})))
 
 	for _, tc := range []struct {
 		name, target, want string
 		status             int
 	}{
-		{"host and port", "example.com:443", "/example.com:443||/example.com:443", fiber.StatusOK},
-		{"IPv6 literal", "[::1]:443", "/[::1]:443||/%5B::1%5D:443", fiber.StatusOK},
+		{"host and port", "example.com:443", "/example.com:443||/example.com:443", fiber.StatusTeapot},
+		{"IPv6 literal", "[::1]:443", "/[::1]:443||/%5B::1%5D:443", fiber.StatusTeapot},
 		{"with a path", "[::1]:443/x", "", fiber.StatusNotFound},
 		{"no authority, a byte of UTF-8", "\u00fcber", "", fiber.StatusNotFound},
 		{"no authority, brackets", "a[1]", "", fiber.StatusNotFound},
@@ -1141,7 +1144,7 @@ func Test_HTTPHandler_ConnectAuthorityForm(t *testing.T) {
 			t.Parallel()
 			fctx := rawLine(t, app, fiber.MethodConnect+" "+tc.target+" HTTP/1.1\r\nHost: example.com\r\n\r\n")
 			require.Equal(t, tc.status, fctx.Response.StatusCode())
-			if tc.status == fiber.StatusOK {
+			if tc.status == fiber.StatusTeapot {
 				require.Equal(t, tc.want, string(fctx.Response.Body()))
 			}
 		})

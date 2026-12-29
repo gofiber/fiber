@@ -1549,7 +1549,7 @@ Use [`App.GetString`](./app.md#getstring) or [`App.GetBytes`](./app.md#getbytes)
 
 ### FormFile
 
-MultipartForm files can be retrieved by name, the **first** file from the given key is returned. The form is parsed within the app [BodyLimit](./fiber.md#bodylimit).
+MultipartForm files can be retrieved by name, the **first** file from the given key is returned. The form is parsed within the app [BodyLimit](./fiber.md#bodylimit), and a larger one fails as for [`MultipartForm`](#multipartform).
 
 ```go title="Signature"
 func (c fiber.Ctx) FormFile(key string) (*multipart.FileHeader, error)
@@ -1772,6 +1772,8 @@ app.Get("/", func(c fiber.Ctx) error {
 ### Host
 
 Returns the host derived from the [Host](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host) HTTP header. When the request comes from a trusted proxy (see [`TrustProxy`](fiber.md#trustproxy)), the first non-empty value of the `X-Forwarded-Host` header is used instead, reading repeated lines in the order received; when it has none, the `Host` header is used.
+
+For a `CONNECT` request, the authority of the request target (`example.com:443` in `CONNECT example.com:443 HTTP/1.1`) stands in for the `Host` header ([RFC 9112 §3.3](https://www.rfc-editor.org/rfc/rfc9112#section-3.3)). When the target is a path, the `Host` header is used.
 
 [`Host`](#host) is the hostname combined with the port number used for connecting, if there is one, while [`Hostname`](#hostname) is only the name assigned to a device on a network, without any port.
 
@@ -2234,7 +2236,7 @@ app.Post("/override", func(c fiber.Ctx) error {
 
 ### MultipartForm
 
-To access multipart form entries, you can parse the binary with `MultipartForm()`. This returns a `*multipart.Form`, which holds the form values and files. Parsing is bounded by the app [BodyLimit](./fiber.md#bodylimit). A form under a `Content-Encoding` other than a single `gzip` (or `x-gzip`) is refused with `fiber.ErrUnsupportedMediaType`, see [FormValue](#formvalue). Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body that failed to parse, because it is malformed or larger than the limit, is not read again: `MultipartForm`, [`FormFile`](#formfile) and [`Bind().Form`](./bind.md#form) return the same error on every later call, [`FormValue`](#formvalue) finds no value in it, and [`Body`](#body) holds the error message.
+To access multipart form entries, you can parse the binary with `MultipartForm()`. This returns a `*multipart.Form`, which holds the form values and files. Parsing is bounded by the app [BodyLimit](./fiber.md#bodylimit), and a larger form fails with an error that wraps `fiber.ErrRequestEntityTooLarge` (413) and `fasthttp.ErrBodyTooLarge`. A form under a `Content-Encoding` other than a single `gzip` (or `x-gzip`) is refused with `fiber.ErrUnsupportedMediaType`, see [FormValue](#formvalue). Under [`StreamRequestBody`](./fiber.md#streamrequestbody), a body that failed to parse, because it is malformed or larger than the limit, is not read again: `MultipartForm`, [`FormFile`](#formfile) and [`Bind().Form`](./bind.md#form) return the same error on every later call, [`FormValue`](#formvalue) finds no value in it, and [`Body`](#body) holds the error message.
 
 :::caution
 
@@ -2602,6 +2604,9 @@ Only the `bytes` unit is recognized (its name is case-insensitive) and any optio
 whitespace around range specifiers will be ignored, as specified
 in RFC 9110. Empty list elements (e.g. `bytes=,0-5`) are ignored, though they
 still count toward [`Config.MaxRanges`](./fiber.md#maxranges).
+A number too large for an `int64` is valid
+([RFC 9110 §14.1.2](https://www.rfc-editor.org/rfc/rfc9110#section-14.1.2)): as the last position it stands for the end
+of the content, as a suffix length for all of it, and a first position that large cannot be satisfied.
 A range with a non-numeric bound or a last position smaller than the first
 position invalidates the whole header and `ErrRangeMalformed` (carrying a
 **400 Bad Request** status) is returned, per RFC 9110. So is a request
@@ -4036,7 +4041,7 @@ With `ByteRange` on, the file server answers one range of a `GET` request: `Rang
 - A request for **several ranges** (`bytes=0-499,1000-1499`), with a **unit the server does not know**, or with a method other than `GET` (`HEAD` included) is answered with the whole file, as if it carried no `Range`. Several ranges used to be refused with `416`, a status that is for ranges that cannot be satisfied.
 - **`If-Range`** makes the range conditional on the file being the one the client holds. The range is served only when the date it carries is exactly the file's `Last-Modified`, and that time is at least two seconds old (the header has whole-second resolution, and a younger file may still change within the second it names); when the file has changed, the whole file is sent instead of a piece that would be spliced onto the client's stale copy. An entity-tag matches only an `ETag` your handler set before calling `SendFile`: the file server sends none. A date cannot tell apart two versions written within the same second, so a file that is replaced in place while clients resume it should carry a strong `ETag`.
 - A range that cannot be satisfied is answered with `416 Range Not Satisfiable` and `Content-Range: bytes */<size>`.
-- With `Compress` on as well, a range is cut from the file as it is stored, while the whole file goes out compressed to a client that accepts it. Every answer for the file therefore carries `Vary: Accept-Encoding`, the `206` and the file sent as stored included, as a `206` has to carry the `Vary` of the `200` to the same request ([RFC 9110 §15.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7)).
+- With `Compress` on as well, a range is cut from the file as it is stored, while the whole file goes out compressed to a client that accepts it. The compressed file has the same `Last-Modified`, so a date in `If-Range` never matches then, whether or not the client accepts a coding: the whole file is sent, and not a part that the client would join to a compressed one. A strong `ETag` set before the call goes out weak (`W/`) with a compressed file, and with a `304` that stands for one ([RFC 9110 §8.8.3](https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3)); `If-None-Match` still matches it, `If-Match` and `If-Range` do not. With the file as stored it stays strong, so such a client can resume by it. Every answer for the file therefore carries `Vary: Accept-Encoding`, the `206` and the file sent as stored included, as a `206` has to carry the `Vary` of the `200` to the same request ([RFC 9110 §15.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7)).
 :::
 
 Headers set before `SendFile` stay on an error it answers with, such as `403 Forbidden` for a directory named with a trailing slash that holds no `index.html` or `416 Range Not Satisfiable`; only the fields that would describe the file are removed. A `412 Precondition Failed` and a `416` answer the `If-Match`, `If-Unmodified-Since` or `Range` of one request, which no cache keys on, so they also go out without the freshness set for the file, before the call or once it returned: an `Expires` that lies in the future is removed, as is an `X-Accel-Expires` other than zero, and a `Cache-Control`, a `Cache-Control` for one class of caches such as `CDN-Cache-Control`, or a `Surrogate-Control` unless it holds `no-store`, `no-cache` or `private`, or gives shared caches no freshness (`s-maxage=0`, or `max-age=0` without `s-maxage`). Under a `public, max-age` a shared cache would store the refusal and hand it to every client that asks for the file. What keeps a cache from storing or reusing the refusal stays, as nginx stores a response of any status under `proxy_cache_valid any` unless a field says not to. A response that no longer refuses the request when it goes out, such as one a handler turns into a fallback page, keeps all of them. A `412` or `416` set with `Status` before the call, which `SendFile` answers with the file as its body, is the handler's own answer and keeps its header fields.
@@ -4266,7 +4271,11 @@ Sets the response's HTTP header field to the specified `key`, `value`.
 
 :::caution
 A field name is a token ([RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)): letters, digits and ``!#$%&'*+-.^_`|~``. A `key` that is not one, such as an empty key or one with a space, a colon or a non-ASCII character, names no field, and a line written under it would make the response malformed. `Set` logs such a key and leaves the header unset, and so do [`Add`](#add) and [`Append`](#append).
+
+A field value holds no control character but the tab ([RFC 9110 §5.5](https://www.rfc-editor.org/rfc/rfc9110#section-5.5)). `Set`, `Add` and `Append` write a space in place of any other, such as a NUL or a line break.
 :::
+
+Under [`DisableHeaderNormalizing`](./fiber.md#disableheadernormalizing), `Set` replaces the field in whatever case it is stored: `c.Set("x-request-id", "b")` replaces an `X-Request-ID`. For `Set-Cookie`, `Set` always adds a line; use [`Cookie`](#cookie) to set one.
 
 ```go title="Signature"
 func (c fiber.Ctx) Set(key, val string)

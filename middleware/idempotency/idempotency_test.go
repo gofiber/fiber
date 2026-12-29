@@ -965,6 +965,49 @@ func Test_New_StoreRetrieve_FilterHeaders(t *testing.T) {
 	}
 }
 
+// Test_New_KeepResponseHeaders_RequiredHeaders pins that a replay carries the headers RFC 9110 requires of the stored
+// status or body, whatever KeepResponseHeaders names: a gzip body without Content-Encoding cannot be read.
+func Test_New_KeepResponseHeaders_RequiredHeaders(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		headers map[string]string
+		name    string
+		status  int
+	}{
+		{name: "encoded body", status: fiber.StatusOK, headers: map[string]string{fiber.HeaderContentEncoding: "gzip"}},
+		{name: "206", status: fiber.StatusPartialContent, headers: map[string]string{fiber.HeaderContentRange: "bytes 0-3/9"}},
+		{name: "401", status: fiber.StatusUnauthorized, headers: map[string]string{fiber.HeaderWWWAuthenticate: "Bearer"}},
+		{name: "405", status: fiber.StatusMethodNotAllowed, headers: map[string]string{fiber.HeaderAllow: "GET"}},
+		{name: "407", status: fiber.StatusProxyAuthRequired, headers: map[string]string{fiber.HeaderProxyAuthenticate: "Basic"}},
+		{name: "426", status: fiber.StatusUpgradeRequired, headers: map[string]string{fiber.HeaderUpgrade: "foo", fiber.HeaderConnection: "Upgrade"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(Config{KeepResponseHeaders: []string{fiber.HeaderContentType}}))
+			var count int
+			app.Post("/", func(c fiber.Ctx) error {
+				count++
+				c.Set("Bar", "bar")
+				for name, value := range tc.headers {
+					c.Set(name, value)
+				}
+				return c.Status(tc.status).SendString("body")
+			})
+
+			idempotencyTestPost(t, app, "/", validKey)
+			resp, body := idempotencyTestPost(t, app, "/", validKey)
+			require.Equal(t, 1, count)
+			require.Equal(t, tc.status, resp.StatusCode)
+			require.Equal(t, "body", body)
+			require.Empty(t, resp.Header.Get("Bar"))
+			for name, value := range tc.headers {
+				require.Equal(t, value, resp.Header.Get(name), name)
+			}
+		})
+	}
+}
+
 // Test_New_StoreRetrieve_HeadersWithCommas pins that a replayed response
 // carries each header value exactly as the handler set it, even when the app
 // enables EnableSplittingOnParsers, which only concerns request parsing. The

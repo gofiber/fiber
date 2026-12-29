@@ -337,6 +337,9 @@ func New(root string, cfg ...Config) fiber.Handler {
 		handler := filecompress.Handler(files, true)
 		if config.ByteRange {
 			handler = byterange.Wrap(handler, !cfg.DisableHeaderNormalizing)
+			if config.Compress {
+				handler = byterange.IgnoreDate(handler, !cfg.DisableHeaderNormalizing)
+			}
 		}
 		handler = precondition.Wrap(handler, !cfg.DisableHeaderNormalizing)
 
@@ -502,6 +505,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 			// asked for another one (§12.5.5).
 			if config.Compress && (status == fiber.StatusOK || status == fiber.StatusPartialContent || status == fiber.StatusNotModified) {
 				c.Vary(fiber.HeaderAcceptEncoding)
+				filecompress.WeakenETag(fctx)
 			}
 
 			// Only a served file is an attachment; the header must not leak onto a

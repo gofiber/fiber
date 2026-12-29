@@ -90,10 +90,10 @@ func checkCrossOrigin(c fiber.Ctx, trusted originpkg.AllowList) error {
 		}
 		// Host carries no scheme, so http to https on one host passes, as in net/http.
 		// The header as sent, not c.Host(), which would also honor X-Forwarded-Host.
-		if host := c.Request().Header.Host(); len(host) > 0 {
-			if originURL, err := url.Parse(origin); err == nil && originURL.Host == string(host) {
-				return nil
-			}
+		// Unlike there, an Origin without a host, which is no valid URI (RFC 9110 Section 4.2.1), matches none.
+		if originURL, err := url.Parse(origin); err == nil && originURL.Hostname() != "" &&
+			originURL.Host == string(c.Request().Header.Host()) {
+			return nil
 		}
 	}
 
