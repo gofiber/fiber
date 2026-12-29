@@ -571,6 +571,8 @@ func Test_TagWith(t *testing.T) {
 	t.Parallel()
 	tooLarge := int64(math.MaxUint32) + 1
 	const date, later = "Mon, 02 Jan 2006 15:04:05 GMT", "Tue, 03 Jan 2006 15:04:05 GMT"
+	const ims, rng = fasthttp.HeaderIfModifiedSince, fasthttp.HeaderRange
+	notModified := (*fasthttp.RequestCtx).NotModified
 	for _, tc := range []struct {
 		first, second                 func(ctx *fasthttp.RequestCtx)
 		name, field, ahead, body, tag string
@@ -578,23 +580,55 @@ func Test_TagWith(t *testing.T) {
 		status                        int
 		unmodified                    bool
 	}{
-		{name: "a 304", field: fasthttp.HeaderIfModifiedSince, first: (*fasthttp.RequestCtx).NotModified, second: tagTestWhole(date), status: 200, body: "0123456789", unmodified: true},
-		{name: "a 304 with a tag set ahead", field: fasthttp.HeaderIfModifiedSince, ahead: `"set"`, first: (*fasthttp.RequestCtx).NotModified, status: 304, tag: `"set"`},
-		{name: "a 304 for a file too large to tag", field: fasthttp.HeaderIfModifiedSince, first: (*fasthttp.RequestCtx).NotModified, second: func(ctx *fasthttp.RequestCtx) {
-			ctx.Response.SetBodyStream(strings.NewReader(""), int(tooLarge))
-		}, status: 304},
-		{name: "a 206", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 206, body: "234", tag: `"10"`},
-		{name: "a 206 whose tag the client holds", field: fasthttp.HeaderRange, noneMatch: `"10"`, first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 200, body: "0123456789"},
-		{name: "a 206 of a file that fails to be read", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/10"), second: func(ctx *fasthttp.RequestCtx) {
-			tagTestWhole(date)(ctx)
-			ctx.Response.SetBodyStream(strings.NewReader("01234"), 10)
-		}, status: 206, body: "234"},
-		{name: "a 206 of a file replaced once it was read", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/10", "bytes 2-4/11"), second: tagTestWhole(date), status: 200, body: "0123456789"},
-		{name: "a 206 of a file replaced past the date of the request", field: fasthttp.HeaderRange, unmodifiedSince: date, first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date, later), status: 412},
-		{name: "a 206 with a tag set ahead", field: fasthttp.HeaderRange, ahead: `"set"`, first: tagTestPart("bytes 2-4/10"), status: 206, body: "234", tag: `"set"`},
-		{name: "a 206 of a file too large to tag", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/4294967296"), status: 206, body: "234"},
-		{name: "a 206 without a range to read", field: fasthttp.HeaderRange, first: tagTestPart("bytes"), status: 206, body: "234"},
-		{name: "a 206 of a file replaced since", field: fasthttp.HeaderRange, first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(later), status: 200, body: "0123456789"},
+		{
+			name: "a 304", field: ims,
+			first: notModified, second: tagTestWhole(date), status: 200, body: "0123456789", unmodified: true,
+		},
+		{name: "a 304 with a tag set ahead", field: ims, ahead: `"set"`, first: notModified, status: 304, tag: `"set"`},
+		{
+			name: "a 304 for a file too large to tag", field: ims, first: notModified, status: 304,
+			second: func(ctx *fasthttp.RequestCtx) {
+				ctx.Response.SetBodyStream(strings.NewReader(""), int(tooLarge))
+			},
+		},
+		{
+			name: "a 206", field: rng,
+			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 206, body: "234", tag: `"10"`,
+		},
+		{
+			name: "a 206 whose tag the client holds", field: rng, noneMatch: `"10"`,
+			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date), status: 200, body: "0123456789",
+		},
+		{
+			name: "a 206 of a file that fails to be read", field: rng,
+			first: tagTestPart("bytes 2-4/10"), status: 206, body: "234",
+			second: func(ctx *fasthttp.RequestCtx) {
+				tagTestWhole(date)(ctx)
+				ctx.Response.SetBodyStream(strings.NewReader("01234"), 10)
+			},
+		},
+		{
+			name: "a 206 of a file replaced once it was read", field: rng,
+			first: tagTestPart("bytes 2-4/10", "bytes 2-4/11"), second: tagTestWhole(date),
+			status: 200, body: "0123456789",
+		},
+		{
+			name: "a 206 of a file replaced past the date of the request", field: rng, unmodifiedSince: date,
+			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(date, later), status: 412,
+		},
+		{
+			name: "a 206 with a tag set ahead", field: rng, ahead: `"set"`,
+			first: tagTestPart("bytes 2-4/10"), status: 206, body: "234", tag: `"set"`,
+		},
+		{
+			name: "a 206 of a file too large to tag", field: rng,
+			first: tagTestPart("bytes 2-4/4294967296"), status: 206, body: "234",
+		},
+		{name: "a 206 without a range to read", field: rng, first: tagTestPart("bytes"), status: 206, body: "234"},
+		{
+			name: "a 206 of a file replaced since", field: rng,
+			first: tagTestPart("bytes 2-4/10"), second: tagTestWhole(later), status: 200, body: "0123456789",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

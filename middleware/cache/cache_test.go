@@ -951,19 +951,20 @@ func Test_Cache_HitLeftToETagAndChanged(t *testing.T) {
 	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
 	empty := func(c fiber.Ctx) { c.Response().ResetBody() }
 	tagged := func(c fiber.Ctx) { c.Set(fiber.HeaderETag, `"own"`) }
+	later := func(c fiber.Ctx) { c.Set(fiber.HeaderLastModified, "Tue, 03 Jan 2006 15:04:05 GMT") }
+	anyTag, date := [2]string{fiber.HeaderIfNoneMatch, "*"}, [2]string{fiber.HeaderIfModifiedSince, modified}
 	for _, tc := range []struct {
 		change func(c fiber.Ctx)
 		name   string
-		field  string
-		value  string
+		field  [2]string // the name and the value
 		body   string
 		want   int
 	}{
-		{name: "emptied, any tag", change: empty, field: fiber.HeaderIfNoneMatch, value: "*", want: fiber.StatusNotModified},
-		{name: "emptied, the date", change: empty, field: fiber.HeaderIfModifiedSince, value: modified, want: fiber.StatusNotModified},
-		{name: "tagged, any tag", change: tagged, field: fiber.HeaderIfNoneMatch, value: "*", want: fiber.StatusNotModified},
-		{name: "tagged, the date", change: tagged, field: fiber.HeaderIfModifiedSince, value: modified, want: fiber.StatusNotModified},
-		{name: "dated later", field: fiber.HeaderIfModifiedSince, value: modified, change: func(c fiber.Ctx) { c.Set(fiber.HeaderLastModified, "Tue, 03 Jan 2006 15:04:05 GMT") }, want: fiber.StatusOK, body: "hello"},
+		{name: "emptied, any tag", change: empty, field: anyTag, want: fiber.StatusNotModified},
+		{name: "emptied, the date", change: empty, field: date, want: fiber.StatusNotModified},
+		{name: "tagged, any tag", change: tagged, field: anyTag, want: fiber.StatusNotModified},
+		{name: "tagged, the date", change: tagged, field: date, want: fiber.StatusNotModified},
+		{name: "dated later", change: later, field: date, want: fiber.StatusOK, body: "hello"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -978,7 +979,8 @@ func Test_Cache_HitLeftToETagAndChanged(t *testing.T) {
 				return c.SendString("hello")
 			})
 			cacheTestAExpect(t, app, apptest.Req(fiber.MethodGet, "/"), cacheMiss)
-			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(tc.field, tc.value)), tc.want, tc.body)
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(tc.field[0], tc.field[1]))
+			require.Equal(t, tc.body, apptest.Body(t, cacheTestAExpectStatus(t, app, req, cacheHit, tc.want)))
 		})
 	}
 }
