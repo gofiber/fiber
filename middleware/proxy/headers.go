@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/byterange"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -295,19 +296,44 @@ func lastHop(c fiber.Ctx, req *fasthttp.Request, normalized bool) (last bool, re
 		case n == 0:
 			return true, nil, fiber.ErrNotImplemented
 		}
-		received := receivedLines(&req.Header, fiber.HeaderMaxForwards)
+		restore = restoreLines(&req.Header, normalized, fiber.HeaderMaxForwards)
 		if fieldname.DelWithin(&req.Header, fiber.HeaderMaxForwards, normalized, maxConnectionOptions) < 0 {
 			return true, nil, fiber.ErrRequestHeaderFieldsTooLarge
 		}
 		req.Header.Set(fiber.HeaderMaxForwards, strconv.Itoa(n-1))
-		return false, func() {
-			fieldname.Del(&req.Header, fiber.HeaderMaxForwards, normalized)
-			for _, line := range received {
-				req.Header.Add(line[0], line[1])
-			}
-		}, nil
+		return false, restore, nil
 	}
 	return false, nil, nil
+}
+
+// dropDatedRange keeps a Range that goes by a date from the upstream when a middleware in front of the proxy encodes
+// what the upstream sends, as compress does: the date is that of both forms of a file then, and a client that holds a
+// part of the encoded one would be sent the rest of the other (RFC 9110 Section 13.1.5). It returns the func that puts
+// the fields back, for the caller to run once the exchange is over, as lastHop does, or nil.
+func dropDatedRange(c fiber.Ctx, req *fasthttp.Request, normalized bool) (restore func()) { //nolint:revive,nonamedreturns // flag-parameter: normalized is a property of the header store; the name tells what the func does
+	if !byterange.DateIsWeak(c.RequestCtx()) {
+		return nil
+	}
+	restore = restoreLines(&req.Header, normalized, fiber.HeaderRange, fiber.HeaderIfRange)
+	fieldname.Del(&req.Header, fiber.HeaderRange, normalized)
+	fieldname.Del(&req.Header, fiber.HeaderIfRange, normalized)
+	return restore
+}
+
+// restoreLines returns the func that puts the lines of h under names, in any spelling, back as they are now.
+func restoreLines(h *fasthttp.RequestHeader, normalized bool, names ...string) func() { //nolint:revive // flag-parameter: normalized is a property of the header store
+	var received [][2]string
+	for _, name := range names {
+		received = append(received, receivedLines(h, name)...)
+	}
+	return func() {
+		for _, name := range names {
+			fieldname.Del(h, name, normalized)
+		}
+		for _, line := range received {
+			h.Add(line[0], line[1])
+		}
+	}
 }
 
 // hasContent reports whether req carries content. A chunked body the server streams counts as content, since only

@@ -7,6 +7,7 @@ package byterange
 
 import (
 	"bytes"
+	"context"
 	"strconv"
 	"time"
 
@@ -132,6 +133,11 @@ type weakDateKey struct{}
 func WeakenDate(ctx *fasthttp.RequestCtx, encodes func(contentType []byte) bool) {
 	ctx.SetUserValue(weakDateKey{}, encodes)
 }
+
+// DateIsWeak reports whether WeakenDate was called for the request of ctx, its RequestCtx or a context that answers with
+// its user values. A server that does not tell the types of its files ahead, such as a net/http handler or an upstream,
+// is to be handed the request without its Range then, and so without its If-Range.
+func DateIsWeak(ctx context.Context) bool { return ctx.Value(weakDateKey{}) != nil }
 
 // Wrap returns handler, a fasthttp file server with byte ranges enabled, with the
 // Range field handled as RFC 9110 asks. The field is ignored, and the whole file

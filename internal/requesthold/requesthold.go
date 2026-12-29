@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/byterange"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/valyala/fasthttp"
@@ -160,6 +161,19 @@ func first(ctx *fasthttp.RequestCtx, hd *hold) {
 		ctx.RemoveUserValue(key)
 		ctx.SetUserValue(key, value)
 	}
+}
+
+// NewEndpointHandler is NewFastHTTPHandler for an h that answers the request itself, unlike a middleware, which may hand
+// it on to a file server of Fiber's: h gets no Range that goes by a date which is no strong validator, see
+// byterange.DateIsWeak.
+func NewEndpointHandler(h http.Handler) fasthttp.RequestHandler {
+	return NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if byterange.DateIsWeak(r.Context()) {
+			r.Header.Del("Range")
+			r.Header.Del("If-Range")
+		}
+		h.ServeHTTP(w, r)
+	}))
 }
 
 // NewFastHTTPHandler is fasthttpadaptor.NewFastHTTPHandler(h) that does not let the RequestCtx be reused while h

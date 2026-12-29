@@ -326,6 +326,9 @@ func doActionBy(
 	if restore != nil {
 		defer restore()
 	}
+	if restoreRange := dropDatedRange(c, req, normalized); restoreRange != nil {
+		defer restoreRange()
+	}
 	if !policy.KeepHopByHopHeaders && !stripHopByHopRequestHeaders(req, normalized) {
 		return fiber.ErrRequestHeaderFieldsTooLarge
 	}

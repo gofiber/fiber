@@ -312,7 +312,7 @@ func wrapHTTPHandler(handler http.Handler) Handler {
 		return nil
 	}
 
-	adapted := requesthold.NewFastHTTPHandler(handler)
+	adapted := requesthold.NewEndpointHandler(handler)
 
 	// Same routed-path handling as adaptor.HTTPHandler: net/http decodes and cleans the raw line its own way.
 	return func(c Ctx) error {
