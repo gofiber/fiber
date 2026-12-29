@@ -30,7 +30,9 @@ const (
 // answers a request, and the Use routes run around it.
 type muxRouter struct {
 	mux      *http.ServeMux
+	paths    *http.ServeMux       // the routes by their paths alone, see muxPaths
 	routes   map[string]*muxRoute // by the pattern the mux knows them by
+	methods  []string             // those that routes name, in the order of an Allow header
 	chains   []muxChain           // the Use routes of each method
 	hasHosts bool                 // a route is registered through Domain
 }
@@ -54,13 +56,18 @@ type muxRoute struct {
 
 // names reports whether r names the method m for the host and the paths of all, a route of All.
 func (r *muxRoute) names(m int, all *muxRoute) bool {
-	return !r.all && r.copies[m] != nil && r.host == all.host && r.pattern.Equal(all.pattern)
+	return !r.all && r.copies[m] != nil && r.hasPathOf(all)
+}
+
+// hasPathOf reports whether r and other are for the same host and the same paths.
+func (r *muxRoute) hasPathOf(other *muxRoute) bool {
+	return r.host == other.host && r.pattern.Equal(other.pattern)
 }
 
 // ServeHTTP lets the mux hold a muxRoute, which it only has to find.
 func (*muxRoute) ServeHTTP(http.ResponseWriter, *http.Request) {}
 
-// muxAnswer takes the answer the mux gives itself: a 404, a 405 or a redirect.
+// muxAnswer takes the redirect the mux answers with itself.
 type muxAnswer struct {
 	header http.Header
 	status int
@@ -76,9 +83,8 @@ type muxState struct {
 	route      *muxRoute           // the route that answers, or that a redirect leads to
 	passed     map[string]struct{} // the places of the Use routes that lie behind a request that changed chains
 	location   string              // of a redirect
-	allow      string              // of a 405
 	url        url.URL
-	status     int // of the mux's own answer
+	status     int // of a redirect, or 400
 	method     int // the method the mux was asked about
 	chain      int // the method whose Use routes the route index of the context counts
 	isResolved bool
@@ -105,7 +111,7 @@ func (s *muxState) resolve(app *App, c CustomCtx) {
 		return
 	}
 	s.isResolved, s.method = true, method
-	s.route, s.location, s.allow, s.status = nil, "", "", 0
+	s.route, s.location, s.status = nil, "", 0
 
 	// The path the Use routes are matched against, so that they and the mux agree about it. UnescapePath leaves nothing
 	// to decode; otherwise the mux gets the path with its escapes, which it reads segment by segment.
@@ -124,11 +130,11 @@ func (s *muxState) resolve(app *App, c CustomCtx) {
 		s.req.Host = utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.'))
 	}
 	handler, pattern := app.mux.mux.Handler(&s.req)
-	route, ok := handler.(*muxRoute)
+	route, ok := handler.(*muxRoute) // nil if there is none, see addRest
 	if !ok {
 		answer := muxAnswer{header: http.Header{}}
 		handler.ServeHTTP(&answer, &s.req)
-		s.status, s.allow, s.location = answer.status, answer.header.Get(HeaderAllow), answer.header.Get(HeaderLocation)
+		s.status, s.location = answer.status, answer.header.Get(HeaderLocation)
 		route = app.mux.routes[pattern]
 	}
 	s.route = route
@@ -193,16 +199,31 @@ func (s *muxState) answer(app *App, c CustomCtx) error {
 		return c.Redirect().Status(s.status).To(s.location)
 	case s.status == StatusBadRequest:
 		return ErrBadRequest
-	case s.status == StatusMethodNotAllowed:
-		for method := range strings.SplitSeq(s.allow, ", ") {
-			if app.methodInt(method) >= 0 { // the mux adds HEAD to GET
-				c.Append(HeaderAllow, method)
-			}
-		}
+	case s.route == nil && s.allow(app.mux, c):
 		return ErrMethodNotAllowed
 	default:
 		return ErrNotFound
 	}
+}
+
+// allow puts the methods that have a route for the path into the Allow header, and reports whether there are any, which
+// tells a 405 from a 404. For a 404 it is mostly enough to ask for the path alone.
+func (s *muxState) allow(router *muxRouter, c CustomCtx) bool {
+	if router.paths != nil {
+		handler, _ := router.paths.Handler(&s.req)
+		if route, ok := handler.(*muxRoute); ok && route == nil {
+			return false
+		}
+	}
+	isAllowed := false
+	for _, method := range router.methods {
+		s.req.Method = method
+		if _, pattern := router.mux.Handler(&s.req); router.routes[pattern] != nil {
+			c.Append(HeaderAllow, method)
+			isAllowed = true
+		}
+	}
+	return isAllowed
 }
 
 // nextMux stands in for App.next and App.nextCustom in an app that routes with http.ServeMux. It runs the next Use
@@ -294,6 +315,7 @@ func (app *App) buildMux() {
 	}
 
 	alls := &muxRouter{mux: http.NewServeMux(), routes: make(map[string]*muxRoute)} // refuses two of All that others hide
+	isNamed := make([]bool, len(methods))
 	for _, r := range order {
 		router.hasHosts = router.hasHosts || r.host != ""
 		if r.all && !slices.Contains(r.copies, nil) { // which net/http says with no method
@@ -312,10 +334,46 @@ func (app *App) buildMux() {
 				}
 			}
 			router.add(pattern, r)
+			isNamed[m] = true
 		}
 	}
+	for m, method := range methods {
+		if isNamed[m] || m == head && get >= 0 && isNamed[get] {
+			router.methods = append(router.methods, method)
+		}
+	}
+	slices.Sort(router.methods)
+	addRest(router.mux)
+	router.paths = muxPaths(order)
 	app.skip = skipRouteIndex{hasUse: slices.ContainsFunc(router.chains, func(chain muxChain) bool { return len(chain.routes) > 0 })}
 	app.mux = router
+}
+
+// addRest has mux pick a nil muxRoute for the requests without a route, if any are left. ServeMux would look for the path
+// among the routes of every other method first, in case it is a 405, and that doubles what a 404 costs.
+func addRest(mux *http.ServeMux) { tryAdd(mux, "/", nil) }
+
+// tryAdd registers route with mux, and reports false if mux refuses pattern, as it does beside one that matches a
+// request alike.
+func tryAdd(mux *http.ServeMux, pattern string, route *muxRoute) (isAdded bool) { //nolint:nonamedreturns // set once mux panicked
+	defer func() { isAdded = recover() == nil }()
+	mux.Handle(pattern, route)
+	return true
+}
+
+// muxPaths returns a mux that finds the routes by their paths, whatever their methods are. It is nil if there cannot be
+// one: ServeMux takes two routes that match a path alike only if they name different methods.
+func muxPaths(routes []*muxRoute) *http.ServeMux {
+	mux, isKnown := http.NewServeMux(), make(map[string]bool, len(routes))
+	for i, r := range routes {
+		pattern := r.host + r.path
+		if !isKnown[pattern] && !tryAdd(mux, pattern, r) && !slices.ContainsFunc(routes[:i], r.hasPathOf) {
+			return nil
+		}
+		isKnown[pattern] = true
+	}
+	addRest(mux)
+	return mux
 }
 
 // placedRoute is a route with its place.
