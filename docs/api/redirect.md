@@ -71,14 +71,14 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 
 app.Get("/with-queries", func(c fiber.Ctx) error {
-  // /user/fiber?data%5B0%5D%5Bname%5D=john&data%5B0%5D%5Bage%5D=10&test=doe
+  // /user/fiber?data%5B0%5D%5Bname%5D=john&data%5B0%5D%5Bid%5D=10&test=doe
   return c.Redirect().Route("user", fiber.RedirectConfig{
     Params: fiber.Map{
       "name": "fiber",
     },
     Queries: map[string]string{
       "data[0][name]": "john",
-      "data[0][age]":  "10",
+      "data[0][id]":   "10",
       "test":          "doe",
     },
   })
