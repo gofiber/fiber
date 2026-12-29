@@ -10,11 +10,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/fiber/v3/internal/logtemplate"
 	"github.com/gofiber/utils/v2"
 	"github.com/mattn/go-colorable"
 	"github.com/mattn/go-isatty"
-	"github.com/valyala/bytebufferpool"
 )
 
 // default logger for fiber
@@ -33,7 +33,7 @@ func defaultLoggerInstance(c fiber.Ctx, data *Data, cfg *Config) error {
 	}
 
 	// Get new buffer
-	buf := bytebufferpool.Get()
+	buf := bufpool.Logs.Get()
 
 	// Default output when no custom Format or io.Writer is given
 	if cfg.Format == DefaultFormat {
@@ -152,7 +152,7 @@ func defaultLoggerInstance(c fiber.Ctx, data *Data, cfg *Config) error {
 		}
 
 		// Put buffer back to pool
-		bytebufferpool.Put(buf)
+		bufpool.Logs.Put(buf)
 
 		// End chain
 		return nil
@@ -171,7 +171,7 @@ func defaultLoggerInstance(c fiber.Ctx, data *Data, cfg *Config) error {
 	}
 
 	// Put buffer back to pool
-	bytebufferpool.Put(buf)
+	bufpool.Logs.Put(buf)
 
 	return nil
 }
@@ -183,8 +183,8 @@ type plainLogWriter struct {
 func (w plainLogWriter) Write(line []byte) (int, error) {
 	output := line
 	if bytes.IndexByte(line, 0x1b) >= 0 {
-		buf := bytebufferpool.Get()
-		defer bytebufferpool.Put(buf)
+		buf := bufpool.Logs.Get()
+		defer bufpool.Logs.Put(buf)
 		if _, err := colorable.NewNonColorable(buf).Write(line); err != nil {
 			return 0, fmt.Errorf("strip log colors: %w", err)
 		}
@@ -272,7 +272,7 @@ func appendIntTag(output Buffer, v, width int) (int, error) {
 
 // appendIntPadded appends the decimal form of v to buf, right-aligned to
 // width with spaces, without allocating an intermediate string.
-func appendIntPadded(buf *bytebufferpool.ByteBuffer, v, width int) {
+func appendIntPadded(buf *bufpool.Buffer, v, width int) {
 	var scratch [maxIntLen]byte
 	s := utils.AppendInt(scratch[:0], int64(v))
 	for i := len(s); i < width; i++ {
@@ -291,7 +291,7 @@ const maxDurationLen = 25
 // bytes straight into a stack scratch instead of building the intermediate
 // string Duration.String returns, which measured ~17% faster on this column.
 // Padding counts bytes, as the string form this replaced did.
-func appendDurationPadded(buf *bytebufferpool.ByteBuffer, d time.Duration, width int) {
+func appendDurationPadded(buf *bufpool.Buffer, d time.Duration, width int) {
 	var scratch [maxDurationLen]byte
 	s := utils.AppendDuration(scratch[:0], d)
 	for i := len(s); i < width; i++ {
@@ -304,7 +304,7 @@ func appendDurationPadded(buf *bytebufferpool.ByteBuffer, d time.Duration, width
 // columns rather than bytes, the width "%13v" produced for the colored default
 // format: a sub-millisecond latency renders "µs", whose 'µ' is two bytes but
 // one column.
-func appendDurationColumns(buf *bytebufferpool.ByteBuffer, d time.Duration, width int) {
+func appendDurationColumns(buf *bufpool.Buffer, d time.Duration, width int) {
 	var scratch [maxDurationLen]byte
 	s := utils.AppendDuration(scratch[:0], d)
 	for i := utf8.RuneCount(s); i < width; i++ {
@@ -316,7 +316,7 @@ func appendDurationColumns(buf *bytebufferpool.ByteBuffer, d time.Duration, widt
 // writeColumnRight appends s to buf right-aligned in width columns, the shape
 // fmt's "%15s" produced for the colored default format. Columns are runes, as
 // fmt counted them, so a multi-byte rune takes the one column it displays as.
-func writeColumnRight(buf *bytebufferpool.ByteBuffer, s string, width int) {
+func writeColumnRight(buf *bufpool.Buffer, s string, width int) {
 	for pad := width - utf8.RuneCountInString(s); pad > 0; pad-- {
 		buf.WriteByte(' ')
 	}
@@ -325,7 +325,7 @@ func writeColumnRight(buf *bytebufferpool.ByteBuffer, s string, width int) {
 
 // writeColumnLeft is writeColumnRight with the padding after s, the shape
 // fmt's "%-7s" produced.
-func writeColumnLeft(buf *bytebufferpool.ByteBuffer, s string, width int) {
+func writeColumnLeft(buf *bufpool.Buffer, s string, width int) {
 	buf.WriteString(s)
 	for pad := width - utf8.RuneCountInString(s); pad > 0; pad-- {
 		buf.WriteByte(' ')

@@ -44,6 +44,7 @@ import (
 	"weak"
 
 	"github.com/fxamacker/cbor/v2"
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/shamaton/msgpack/v3"
@@ -8966,9 +8967,9 @@ func Test_Ctx_Render_Variants(t *testing.T) {
 			require.NoError(t, c.Render(tc.template, tc.bind))
 
 			// The body must not alias the pooled buffer the template was rendered into.
-			buf := bytebufferpool.Get()
+			buf := bufpool.Pages.Get()
 			buf.WriteString("overwrite")
-			defer bytebufferpool.Put(buf)
+			defer bufpool.Pages.Put(buf)
 
 			require.Equal(t, tc.want, string(c.Response().Body()))
 		})

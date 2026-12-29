@@ -25,8 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/stretchr/testify/require"
-	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
@@ -85,13 +85,13 @@ func benchmarkSetupParallel(b *testing.B, app *fiber.App, path string) {
 // loggerTestBuf returns a new buffer for a logger to write to. It does not come
 // from the pool: a request that outlives its test, because app.Test timed out,
 // could still log into the buffer after it went back.
-func loggerTestBuf() *bytebufferpool.ByteBuffer { return &bytebufferpool.ByteBuffer{} }
+func loggerTestBuf() *bufpool.Buffer { return &bufpool.Buffer{} }
 
 // loggerTestApp returns an app whose first middleware is the logger configured
 // by cfg, plus the buffer it writes to: the copy of cfg the logger gets
 // has its Stream replaced by that buffer. appCfg, when given, configures the
 // app itself.
-func loggerTestApp(t *testing.T, cfg *Config, appCfg ...fiber.Config) (*fiber.App, *bytebufferpool.ByteBuffer) {
+func loggerTestApp(t *testing.T, cfg *Config, appCfg ...fiber.Config) (*fiber.App, *bufpool.Buffer) {
 	t.Helper()
 
 	buf := loggerTestBuf()
@@ -1013,7 +1013,7 @@ func Benchmark_Logger_Parallel(b *testing.B) {
 // successful calls, so the error paths of writeSanitizedColored can be reached
 // without a real failing sink.
 type failingBuffer struct {
-	*bytebufferpool.ByteBuffer
+	*bufpool.Buffer
 	failAfter int
 	calls     int
 }
@@ -1025,7 +1025,7 @@ func (b *failingBuffer) WriteString(s string) (int, error) {
 		return 0, errWriteFailed
 	}
 	b.calls++
-	n, err := b.ByteBuffer.WriteString(s)
+	n, err := b.Buffer.WriteString(s)
 	if err != nil {
 		return n, fmt.Errorf("failingBuffer write string: %w", err)
 	}
@@ -1040,7 +1040,7 @@ func (b *failingBuffer) WriteByte(c byte) error {
 		return errWriteFailed
 	}
 	b.calls++
-	if err := b.ByteBuffer.WriteByte(c); err != nil {
+	if err := b.Buffer.WriteByte(c); err != nil {
 		return fmt.Errorf("failingBuffer write byte: %w", err)
 	}
 	return nil
@@ -1051,7 +1051,7 @@ func (b *failingBuffer) Write(p []byte) (int, error) {
 		return 0, errWriteFailed
 	}
 	b.calls++
-	n, err := b.ByteBuffer.Write(p)
+	n, err := b.Buffer.Write(p)
 	if err != nil {
 		return n, fmt.Errorf("failingBuffer write: %w", err)
 	}
@@ -1088,7 +1088,7 @@ func loggerTestWriteErrors(t *testing.T, call func(t *testing.T, sink Buffer) (i
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			buf := &failingBuffer{ByteBuffer: loggerTestBuf(), failAfter: tc.failAfter}
+			buf := &failingBuffer{Buffer: loggerTestBuf(), failAfter: tc.failAfter}
 
 			n, err := call(t, buf)
 			if tc.succeeds {

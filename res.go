@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/fiber/v3/internal/byterange"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -1325,8 +1326,8 @@ func (r *DefaultRes) GetRouteURL(routeName string, params Map) (string, error) {
 // Render does not modify bind, so a Map may be reused across requests.
 func (r *DefaultRes) Render(name string, bind any, layouts ...string) error {
 	// Get new buffer from pool
-	buf := bytebufferpool.Get()
-	defer bytebufferpool.Put(buf)
+	buf := bufpool.Pages.Get()
+	defer bufpool.Pages.Put(buf)
 
 	// Initialize empty bind map if bind is nil
 	if bind == nil {
