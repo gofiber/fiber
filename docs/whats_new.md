@@ -1021,11 +1021,12 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
 - **Range()**: A number too large for an `int64` is no longer reported as `ErrRangeMalformed`. As the last position it
   stands for the end of the content, as a suffix length for all of it, and a first position that large cannot be
   satisfied ([RFC 9110, Section 14.1.2](https://www.rfc-editor.org/rfc/rfc9110#section-14.1.2)).
-- **SendFile(), with `Compress` and `ByteRange`**: No range is served for a date in `If-Range`: the compressed file
-  has the same one, so a client that resumed it was sent bytes of the uncompressed file. For the same reason a strong
-  `ETag` set before the call goes out weak (`W/`) with a compressed file
+- **SendFile() and the static middleware, `Compress` and resumed downloads**: The compressed and the uncompressed file
+  have the same `Last-Modified`, and had the same `ETag` if one was set ahead, so a client that resumed the compressed
+  file was sent bytes of the other one. With `Compress`, no range is served for a date in `If-Range` any more, and a
+  strong `ETag` goes out weak (`W/`) with a compressed file
   ([RFC 9110, Section 8.8.3](https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3)), so a client that sends it in
-  `If-Match` is answered `412 Precondition Failed`. A strong `ETag` lets clients resume a file that goes out
+  `If-Match` is answered `412 Precondition Failed`. Set a strong `ETag` to let clients resume a file that goes out
   uncompressed.
 - **SendFile() and the static middleware, with `MaxAge`**: The header is now `Cache-Control: max-age=<MaxAge>`, without
   `public`, and it is set only when the response has no `Cache-Control` yet, so a guard's `private, no-store` is kept.
