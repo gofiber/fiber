@@ -7,7 +7,6 @@ package byterange
 
 import (
 	"bytes"
-	"errors"
 	"strconv"
 	"time"
 
@@ -98,8 +97,13 @@ func overflowsInt(number []byte) bool {
 	if len(number) < 10 { // of nine digits, none does
 		return false
 	}
+	for _, c := range number {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
 	_, err := strconv.Atoi(utils.UnsafeString(number))
-	return errors.Is(err, strconv.ErrRange) && number[0] != '-' && number[0] != '+'
+	return err != nil
 }
 
 // IgnoreDate returns handler, one that Wrap returned for a file server that also sends files compressed, without the

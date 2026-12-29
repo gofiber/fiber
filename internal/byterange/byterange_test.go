@@ -43,7 +43,8 @@ func Test_classify(t *testing.T) {
 		{name: "end past int, unit in upper case", field: "BYTES=5-99999999999999999999", canonical: "bytes=5-", verdict: rewrite},
 		{name: "long end with leading zeros", field: "bytes=5-0000000000000000000000000009", verdict: pass},
 		{name: "start past int", field: "bytes=99999999999999999999-", verdict: pass},
-		{name: "long end that is no number", field: "bytes=5-9999999999999999999x", verdict: pass},
+		{name: "long end that is no number", field: "bytes=5-99999999999999999999x", verdict: pass},
+		{name: "long signed end", field: "bytes=5-+99999999999999999999", verdict: pass},
 
 		// Unknown units are ignored.
 		{name: "unknown unit", field: "items=0-4", verdict: ignore},

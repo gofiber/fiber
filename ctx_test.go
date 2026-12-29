@@ -11,6 +11,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"embed"
 	"encoding/hex"
@@ -11526,14 +11527,22 @@ func Test_Ctx_SendFile_FreshConfigPerCallDoesNotGrowHandlerCache(t *testing.T) {
 // gets the whole file. A client that resumed the compressed file by either would be sent bytes of the other one.
 func Test_Ctx_SendFile_CompressedValidators(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "app.js")
+	dir := t.TempDir()
+	content := strings.Repeat("compressible ", 1000)
+	random := make([]byte, 1000)
+	_, err := rand.Read(random)
+	require.NoError(t, err)
 	modified := time.Now().Add(-time.Hour)
-	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("compressible ", 1000)), 0o600))
-	require.NoError(t, os.Chtimes(path, modified, modified))
+	for name, data := range map[string]string{"app.js": content, "photo.jpg": string(random)} {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		require.NoError(t, os.Chtimes(path, modified, modified))
+	}
 	date := modified.UTC().Format(http.TimeFormat)
 
 	for _, tc := range []struct {
 		name     string
+		file     string // app.js if empty
 		accept   string
 		ifRange  string
 		held     string
@@ -11544,20 +11553,25 @@ func Test_Ctx_SendFile_CompressedValidators(t *testing.T) {
 	}{
 		{name: "compressed", compress: true, accept: "gzip", status: 200, tag: `W/"v1"`},
 		{name: "304 for the compressed file", compress: true, accept: "gzip", held: `W/"v1"`, status: 304, tag: `W/"v1"`},
+		{name: "not worth compressing", file: "photo.jpg", compress: true, accept: "gzip", status: 200, tag: `"v1"`},
+		{name: "304 for a file not worth compressing", file: "photo.jpg", compress: true, accept: "gzip", held: `"v1"`, status: 304, tag: `"v1"`},
 		{name: "as stored", compress: true, status: 200, tag: `"v1"`},
 		{name: "304 for the file as stored", compress: true, held: `"v1"`, status: 304, tag: `"v1"`},
 		{name: "a part", compress: true, accept: "gzip", ranged: true, status: 206, tag: `"v1"`},
 		{name: "a part for a tag", compress: true, accept: "gzip", ranged: true, ifRange: `"v1"`, status: 206, tag: `"v1"`},
 		{name: "a part for a date", compress: true, accept: "gzip", ranged: true, ifRange: date, status: 200, tag: `W/"v1"`},
+		{name: "304 for a part", compress: true, accept: "gzip", ranged: true, held: `"v1"`, status: 304, tag: `"v1"`},
+		{name: "304 for a part for a date", compress: true, accept: "gzip", ranged: true, ifRange: date, held: `W/"v1"`, status: 304, tag: `W/"v1"`},
 		{name: "a part for a date, no coding accepted", compress: true, ranged: true, ifRange: date, status: 200, tag: `"v1"`},
 		{name: "a part for a date, never compressed", accept: "gzip", ranged: true, ifRange: date, status: 206, tag: `"v1"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			file := cmp.Or(tc.file, "app.js")
 			app := New()
 			app.Get("/", func(c Ctx) error {
 				c.Set(HeaderETag, `"v1"`)
-				return c.SendFile(path, SendFile{Compress: tc.compress, ByteRange: true})
+				return c.SendFile(filepath.Join(dir, file), SendFile{Compress: tc.compress, ByteRange: true})
 			})
 			part := ""
 			if tc.ranged {
@@ -11569,6 +11583,20 @@ func Test_Ctx_SendFile_CompressedValidators(t *testing.T) {
 				apptest.WithHeaderIf(HeaderIfRange, tc.ifRange),
 				apptest.WithHeaderIf(HeaderIfNoneMatch, tc.held)), tc.status)
 			require.Equal(t, tc.tag, resp.Header.Get(HeaderETag))
+			if file != "app.js" || tc.status == StatusNotModified {
+				return
+			}
+			want := content
+			if tc.status == StatusPartialContent {
+				want = content[30:]
+			}
+			body := []byte(apptest.Body(t, resp))
+			if resp.Header.Get(HeaderContentEncoding) == "gzip" {
+				var err error
+				body, err = fasthttp.AppendGunzipBytes(nil, body)
+				require.NoError(t, err)
+			}
+			require.Equal(t, want, string(body))
 		})
 	}
 }

@@ -165,25 +165,16 @@ func accepted(ctx *fasthttp.RequestCtx) int {
 	return -1
 }
 
-// WeakenETag marks a strong ETag that was set ahead of the file server as weak on a response with a compressed file, and
-// on a 304 to a request whose 200 may be one: whether a file is worth compressing is not known without reading it. The
-// tag names the file as stored, from which a Range is served, so it is no strong validator of the compressed one
-// (RFC 9110 Sections 8.8.1 and 8.8.3): a client that resumed that one under it would join bytes of both.
+// codedKey is the user value under which serve records that the answer stands for a compressed file, see WeakenETag.
+type codedKey struct{}
+
+// WeakenETag marks a strong ETag that was set ahead of the file server as weak if the file went out compressed or, for a
+// 304 to a date, if it may have: whether a file is worth compressing is not known without reading it. The tag names the
+// file as stored, from which a Range is served, so it is no strong validator of the compressed one (RFC 9110 Sections
+// 8.8.1 and 8.8.3): a client that resumed that one under it would join bytes of both.
 func WeakenETag(ctx *fasthttp.RequestCtx) {
 	header := &ctx.Response.Header
-	switch ctx.Response.StatusCode() {
-	case fasthttp.StatusOK:
-		if len(header.ContentEncoding()) == 0 {
-			return
-		}
-	case fasthttp.StatusNotModified:
-		if accepted(ctx) < 0 {
-			return
-		}
-	default:
-		return
-	}
-	if !fieldname.Has(header, fasthttp.HeaderETag) {
+	if ctx.UserValue(codedKey{}) == nil || !fieldname.Has(header, fasthttp.HeaderETag) {
 		return
 	}
 	tag := fieldname.First(header, fasthttp.HeaderETag, false)
@@ -195,9 +186,26 @@ func WeakenETag(ctx *fasthttp.RequestCtx) {
 	header.Set(fasthttp.HeaderETag, weak)
 }
 
-// serve is the handler of the file server. The file as it is stored is asked for first, which says whether there is
-// one for this request. That answer goes out if there is no compressed copy to replace its body with.
+// serve is the handler of the file server. For a tag set ahead it records what it sent, for WeakenETag: a caller that
+// answers 304 in place of a file, or that hid a Range it ignores, has another response and request by then.
 func (s *server) serve(ctx *fasthttp.RequestCtx) {
+	tagged := fieldname.Has(&ctx.Response.Header, fasthttp.HeaderETag)
+	s.answer(ctx)
+	if !tagged {
+		return
+	}
+	status := ctx.Response.StatusCode()
+	if (status == fasthttp.StatusOK && len(ctx.Response.Header.ContentEncoding()) > 0) ||
+		(status == fasthttp.StatusNotModified && accepted(ctx) >= 0) {
+		ctx.SetUserValue(codedKey{}, struct{}{})
+	} else {
+		ctx.RemoveUserValue(codedKey{})
+	}
+}
+
+// answer sends the file. The file as it is stored is asked for first, which says whether there is
+// one for this request. That answer goes out if there is no compressed copy to replace its body with.
+func (s *server) answer(ctx *fasthttp.RequestCtx) {
 	header := &ctx.Response.Header
 	date := string(header.PeekCanonical(lastModifiedKey)) // set by the app, before the file server writes its own
 	s.stored(ctx)
