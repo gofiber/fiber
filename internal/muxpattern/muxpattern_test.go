@@ -70,6 +70,35 @@ func Test_ParsePrefix_CoversAsServeMux(t *testing.T) {
 	}
 }
 
+// Test_Tree_FindsAsServeMux puts patterns into one Tree that a ServeMux takes only for different methods, and expects it to
+// find those that a ServeMux with that pattern alone picks for the path, or redirects to.
+func Test_Tree_FindsAsServeMux(t *testing.T) {
+	t.Parallel()
+	patterns := []string{
+		"/{$}", "/a", "/a/", "/a/{$}", "/a/{x}", "/{x}/b", "/a/b", "/{x}/{y}/c", "/{x}/b/{rest...}", "/{x}", "/caf%C3%A9/{x}", "/a%2Fb",
+	}
+	var tree Tree
+	for i, pattern := range patterns {
+		tree.Add(Parse(pattern), 1<<i)
+	}
+	for _, path := range []string{
+		"/", "/a", "/a/", "/a/b", "/a/b/", "/a/b/c", "/a/z/", "/z", "/z/", "/z/b", "/z/b/c", "/z/b/c/d", "/z/y/c", "/z/y/c/",
+		"/caf%c3%a9/1", "/caf%C3%A9", "/a%2Fb", "/a%2fb/", "/z/y/x",
+	} {
+		want := uint64(0)
+		for i, pattern := range patterns {
+			mux := http.NewServeMux()
+			mux.Handle(pattern, http.NotFoundHandler())
+			if _, found := mux.Handler(httptest.NewRequest(http.MethodGet, path, http.NoBody)); found != "" {
+				want |= 1 << i
+			}
+		}
+		require.Equal(t, want, tree.Find(path, false), path)
+	}
+	require.Equal(t, tree.Find("/a%2541", false), tree.Find("/a%41", true)) // the second one is decoded already
+	require.NotEqual(t, tree.Find("/a%2Fb", false), tree.Find("/a%2Fb", true))
+}
+
 func Test_Pattern_Match(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

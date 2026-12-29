@@ -1,6 +1,6 @@
 // Package muxpattern reads the paths of net/http's ServeMux patterns for what Fiber does itself in an app that routes
-// with ServeMux: covering the paths below a Use route, reading the parameters of the route ServeMux picked, and
-// spelling a pattern for code that knows those of Fiber's own router.
+// with ServeMux: covering the paths below a Use route, reading the parameters of the route ServeMux picked, finding out
+// which methods can have a path, and spelling a pattern for code that knows those of Fiber's own router.
 package muxpattern
 
 import (
@@ -158,13 +158,78 @@ func (p Pattern) Match(path string, unescaped bool, values []string) (int, bool)
 }
 
 // is reports whether text, a segment of a path, is the literal text of seg.
-func (seg segment) is(text string, unescaped bool) bool { //nolint:revive // flag-parameter: mirrors UnescapePath
+func (seg segment) is(text string, unescaped bool) bool { return decoded(text, unescaped) == seg.text }
+
+// decoded returns text, a segment of a path, as ServeMux compares it.
+func decoded(text string, unescaped bool) string { //nolint:revive // flag-parameter: mirrors UnescapePath
 	if !unescaped && strings.IndexByte(text, '%') >= 0 {
 		if plain, err := url.PathUnescape(text); err == nil {
-			text = plain
+			return plain
 		}
 	}
-	return text == seg.text
+	return text
+}
+
+// Tree finds the patterns that match a path among many, also among those that a ServeMux would not take side by side.
+type Tree struct {
+	texts map[string]*Tree // what follows a literal segment
+	param *Tree            // what follows a {name}
+	here  uint64           // the bits of the patterns that end here
+	slash uint64           // of those that go on with {$}
+	below uint64           // of those that go on with {name...} or a slash
+}
+
+// Add has Find return bits for the paths p matches.
+func (t *Tree) Add(p Pattern, bits uint64) {
+	for _, seg := range p {
+		var next *Tree
+		switch seg.kind {
+		case rest:
+			t.below |= bits
+			return
+		case end:
+			t.slash |= bits
+			return
+		case param:
+			if t.param == nil {
+				t.param = &Tree{}
+			}
+			next = t.param
+		default:
+			if next = t.texts[seg.text]; next == nil {
+				if t.texts == nil {
+					t.texts = make(map[string]*Tree)
+				}
+				next = &Tree{}
+				t.texts[seg.text] = next
+			}
+		}
+		t = next
+	}
+	t.here |= bits
+}
+
+// Find returns the bits of all patterns that match path, or that ServeMux would redirect it to with a slash at its end.
+// unescaped is that of Match.
+func (t *Tree) Find(path string, unescaped bool) uint64 { //nolint:revive // flag-parameter: mirrors UnescapePath
+	switch path {
+	case "":
+		return t.here | t.slash | t.below
+	case "/":
+		return t.slash | t.below
+	}
+	text, found := path[1:], t.below
+	path = ""
+	if i := strings.IndexByte(text, '/'); i >= 0 {
+		text, path = text[:i], text[i:]
+	}
+	if next := t.texts[decoded(text, unescaped)]; next != nil {
+		found |= next.Find(path, unescaped)
+	}
+	if t.param != nil {
+		found |= t.param.Find(path, unescaped)
+	}
+	return found
 }
 
 // fiberLiteral escapes what Fiber's parser reads in literal text; url.PathEscape has encoded the other signs.

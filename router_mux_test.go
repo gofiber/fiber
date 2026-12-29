@@ -22,70 +22,63 @@ import (
 // expects the same route, path values, 404, 405 and redirect from both.
 func Test_ServeMux_AnswersAsNetHTTP(t *testing.T) {
 	t.Parallel()
-	type registration struct{ method, path string }
-	for name, more := range map[string][]registration{
-		"apart": nil,
-		// Without their methods these two match "/x/a/b" alike, so the app has to ask for each method.
-		"overlapping": {{MethodGet, "/x/a/{id}"}, {MethodPost, "/x/{org}/b"}, {MethodHead, "/users/new"}},
+	mux, app := http.NewServeMux(), New(Config{Router: RouterServeMux})
+	for _, route := range []struct{ method, path string }{
+		{MethodGet, "/{$}"},
+		{MethodGet, "/users/{id}"},
+		{MethodPost, "/users/{id}"},
+		{MethodGet, "/users/new"},
+		{MethodHead, "/users/new"},
+		{MethodGet, "/files/{path...}"},
+		{MethodGet, "/images/"},
+		{"", "/any/{id}"},
+		{MethodPut, "/any/special"},
+		{MethodGet, "/orgs/{org}/repos/{id}"},
+		{MethodGet, "/café/{id}"},
+		{MethodGet, "/a%2Fb"},
+		{MethodGet, "/v1/name:verb"},
+		{MethodDelete, "/only/delete"},
+		{MethodGet, "/x/a/{id}"}, // it and the next one match "/x/a/b" alike, which ServeMux takes for two methods only
+		{MethodPost, "/x/{org}/b"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			mux, app := http.NewServeMux(), New(Config{Router: RouterServeMux})
-			for _, route := range append([]registration{
-				{MethodGet, "/{$}"},
-				{MethodGet, "/users/{id}"},
-				{MethodPost, "/users/{user}"},
-				{MethodGet, "/users/new"},
-				{MethodGet, "/files/{path...}"},
-				{MethodGet, "/images/"},
-				{"", "/any/{id}"},
-				{MethodPut, "/any/special"},
-				{MethodGet, "/orgs/{org}/repos/{id}"},
-				{MethodGet, "/café/{id}"},
-				{MethodGet, "/a%2Fb"},
-				{MethodGet, "/v1/name:verb"},
-				{MethodDelete, "/only/delete"},
-			}, more...) {
-				body := func(value func(name string) string) string {
-					return fmt.Sprintf("%s %s %q %q %q", route.method, route.path, value("id"), value("org"), value("path"))
-				}
-				mux.HandleFunc(strings.TrimSpace(route.method+" "+route.path), func(w http.ResponseWriter, r *http.Request) {
-					_, err := w.Write([]byte(body(r.PathValue)))
-					assert.NoError(t, err)
-				})
-				handler := func(c Ctx) error {
-					return c.SendString(body(func(name string) string {
-						value, err := url.PathUnescape(c.Params(name))
-						assert.NoError(t, err)
-						return value
-					}))
-				}
-				if route.method == "" {
-					app.All(route.path, handler)
-					continue
-				}
-				app.Add([]string{route.method}, route.path, handler)
-			}
-			for _, target := range []string{
-				"/", "/users/7", "/users/new", "/users", "/users/", "/users/7/", "/Users/7", "/users/a%2Fb", "/users/a%20b",
-				"//users/7", "/users//7?q=1", "/files", "/files/", "/files/a/b%2Fc", "/images", "/images?q=1", "/images/a/b",
-				"/any/1", "/any/special", "/orgs/acme/repos/7", "/caf%C3%A9/7", "/caf%c3%a9/7", "/a%2Fb", "/a%2fb", "/a/b",
-				"/v1/name:verb", "/v1/name%3Averb", "/only/delete", "/nope", "//nope", "/x/a/b", "/x/a/c", "/x/c/b", "/x/c/c",
-			} {
-				for _, method := range []string{MethodGet, MethodHead, MethodPost, MethodPut, MethodDelete, MethodOptions} {
-					want := httptest.NewRecorder()
-					mux.ServeHTTP(want, apptest.Req(method, target))
-					got := apptest.Do(t, app, apptest.Req(method, target))
-					require.Equal(t, want.Code, got.StatusCode, "%s %s", method, target)
-					for _, name := range []string{HeaderAllow, HeaderLocation} {
-						require.Equal(t, want.Header().Get(name), got.Header.Get(name), "%s of %s %s", name, method, target)
-					}
-					if want.Code == StatusOK && method != MethodHead {
-						require.Equal(t, want.Body.String(), apptest.Body(t, got), "%s %s", method, target)
-					}
-				}
-			}
+		body := func(value func(name string) string) string {
+			return fmt.Sprintf("%s %s %q %q %q", route.method, route.path, value("id"), value("org"), value("path"))
+		}
+		mux.HandleFunc(strings.TrimSpace(route.method+" "+route.path), func(w http.ResponseWriter, r *http.Request) {
+			_, err := w.Write([]byte(body(r.PathValue)))
+			assert.NoError(t, err)
 		})
+		handler := func(c Ctx) error {
+			return c.SendString(body(func(name string) string {
+				value, err := url.PathUnescape(c.Params(name))
+				assert.NoError(t, err)
+				return value
+			}))
+		}
+		if route.method == "" {
+			app.All(route.path, handler)
+			continue
+		}
+		app.Add([]string{route.method}, route.path, handler)
+	}
+	for _, target := range []string{
+		"/", "/users/7", "/users/new", "/users", "/users/", "/users/7/", "/Users/7", "/users/a%2Fb", "/users/a%20b",
+		"//users/7", "/users//7?q=1", "/files", "/files/", "/files/a/b%2Fc", "/images", "/images?q=1", "/images/a/b",
+		"/any/1", "/any/special", "/orgs/acme/repos/7", "/caf%C3%A9/7", "/caf%c3%a9/7", "/a%2Fb", "/a%2fb", "/a/b",
+		"/v1/name:verb", "/v1/name%3Averb", "/only/delete", "/nope", "//nope", "/x/a/b", "/x/a/c", "/x/c/b", "/x/c/c",
+	} {
+		for _, method := range []string{MethodGet, MethodHead, MethodPost, MethodPut, MethodDelete, MethodOptions} {
+			want := httptest.NewRecorder()
+			mux.ServeHTTP(want, apptest.Req(method, target))
+			got := apptest.Do(t, app, apptest.Req(method, target))
+			require.Equal(t, want.Code, got.StatusCode, "%s %s", method, target)
+			for _, name := range []string{HeaderAllow, HeaderLocation} {
+				require.Equal(t, want.Header().Get(name), got.Header.Get(name), "%s of %s %s", name, method, target)
+			}
+			if want.Code == StatusOK && method != MethodHead {
+				require.Equal(t, want.Body.String(), apptest.Body(t, got), "%s %s", method, target)
+			}
+		}
 	}
 }
 
@@ -704,6 +697,41 @@ func Test_ServeMux_RoutePatternMatch(t *testing.T) {
 	}
 }
 
+// Test_ServeMux_MethodNotAllowed pins what decides between a 404 and a 405 besides the path: the host, the decoding of
+// UnescapePath, and any number of methods.
+func Test_ServeMux_MethodNotAllowed(t *testing.T) {
+	t.Parallel()
+	methods := append([]string{}, DefaultMethods...)
+	for i := range 64 {
+		methods = append(methods, fmt.Sprintf("X%d", i))
+	}
+	app := New(Config{Router: RouterServeMux, UnescapePath: true, RequestMethods: methods})
+	ok := func(c Ctx) error { return c.SendString("ok") }
+	app.Domain("api.example.com").Post("/host", ok)
+	app.Post("/a%2541", ok)
+	app.Add([]string{"X63"}, "/many", ok)
+	for _, tc := range []struct{ target, host, allow string }{
+		{target: "/host", host: "example.com"},
+		{target: "/host", host: "api.example.com", allow: MethodPost},
+		{target: "/a%2541", host: "example.com", allow: MethodPost},
+		{target: "/many", host: "example.com", allow: "X63"},
+	} {
+		status := StatusMethodNotAllowed
+		if tc.allow == "" {
+			status = StatusNotFound
+		}
+		resp := apptest.Expect(t, app, apptest.Req(MethodGet, tc.target, apptest.WithHost(tc.host)), status)
+		require.Equal(t, tc.allow, resp.Header.Get(HeaderAllow), "%s of %s", tc.target, tc.host)
+	}
+
+	for _, path := range []string{"/", "/{path...}"} { // a route for all the rest leaves neither a 404 nor a 405
+		app = New(Config{Router: RouterServeMux})
+		app.Post("/users", ok)
+		app.All(path, ok)
+		apptest.Expect(t, app, "/users", StatusOK)
+	}
+}
+
 // GODEBUG=httpmuxgo121=1 brings back the ServeMux that reads no patterns, and every route would answer 404. net/http reads
 // the setting when the process starts, so the test runs in one of its own.
 func Test_ServeMux_NeedsPatterns(t *testing.T) {
@@ -728,9 +756,9 @@ func Test_ServeMux_NeedsPatterns(t *testing.T) {
 // testing.AllocsPerRun panics in a parallel test.
 func Test_ServeMux_NotFoundAllocations(t *testing.T) {
 	app, mux := New(Config{Router: RouterServeMux}), http.NewServeMux()
-	for method, path := range map[string]string{MethodGet: "/users/{id}", MethodPost: "/users/{name}"} {
-		app.Add([]string{method}, path, func(Ctx) error { return nil })
-		mux.Handle(method+" "+path, http.NotFoundHandler())
+	for _, method := range []string{MethodGet, MethodPost} {
+		app.Add([]string{method}, "/users/{id}", func(Ctx) error { return nil })
+		mux.Handle(method+" /users/{id}", http.NotFoundHandler())
 	}
 	handler, c := routerBenchHandler(app, MethodGet, "/nothing/here")
 	req := apptest.Req(MethodGet, "/nothing/here")

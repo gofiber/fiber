@@ -40,10 +40,10 @@ var muxReadsPatterns = sync.OnceValue(func() bool {
 // answers a request, and the Use routes run around it.
 type muxRouter struct {
 	mux      *http.ServeMux
-	paths    *http.ServeMux       // the routes by their paths alone, see muxPaths
 	routes   map[string]*muxRoute // by the pattern the mux knows them by
-	methods  []string             // those that routes name, in the order of an Allow header
+	methods  []string             // in the order of an Allow header
 	chains   []muxChain           // the Use routes of each method
+	paths    muxpattern.Tree      // of the routes that name a method, with the methodBit of each
 	hasHosts bool                 // a route is registered through Domain
 }
 
@@ -66,12 +66,7 @@ type muxRoute struct {
 
 // names reports whether r names the method m for the host and the paths of all, a route of All.
 func (r *muxRoute) names(m int, all *muxRoute) bool {
-	return !r.all && r.copies[m] != nil && r.hasPathOf(all)
-}
-
-// hasPathOf reports whether r and other are for the same host and the same paths.
-func (r *muxRoute) hasPathOf(other *muxRoute) bool {
-	return r.host == other.host && r.pattern.Equal(other.pattern)
+	return !r.all && r.copies[m] != nil && r.host == all.host && r.pattern.Equal(all.pattern)
 }
 
 // ServeHTTP lets the mux hold a muxRoute, which it only has to find.
@@ -140,7 +135,7 @@ func (s *muxState) resolve(app *App, c CustomCtx) {
 		s.req.Host = utilsstrings.ToLower(utils.TrimRight(c.Hostname(), '.'))
 	}
 	handler, pattern := app.mux.mux.Handler(&s.req)
-	route, ok := handler.(*muxRoute) // nil if there is none, see addRest
+	route, ok := handler.(*muxRoute) // nil if there is none, see buildMux
 	if !ok {
 		answer := muxAnswer{header: http.Header{}}
 		handler.ServeHTTP(&answer, &s.req)
@@ -209,7 +204,7 @@ func (s *muxState) answer(app *App, c CustomCtx) error {
 		return c.Redirect().Status(s.status).To(s.location)
 	case s.status == StatusBadRequest:
 		return ErrBadRequest
-	case s.route == nil && s.allow(app.mux, c):
+	case s.route == nil && s.allow(app, c):
 		return ErrMethodNotAllowed
 	default:
 		return ErrNotFound
@@ -217,24 +212,27 @@ func (s *muxState) answer(app *App, c CustomCtx) error {
 }
 
 // allow puts the methods that have a route for the path into the Allow header, and reports whether there are any, which
-// tells a 405 from a 404. For a 404 it is mostly enough to ask for the path alone.
-func (s *muxState) allow(router *muxRouter, c CustomCtx) bool {
-	if router.paths != nil {
-		handler, _ := router.paths.Handler(&s.req)
-		if route, ok := handler.(*muxRoute); ok && route == nil {
-			return false
-		}
+// tells a 405 from a 404. The mux is asked only about methods that can have one.
+func (s *muxState) allow(app *App, c CustomCtx) bool {
+	found, isAllowed := app.mux.paths.Find(c.getPath(), app.config.UnescapePath), false
+	if found == 0 {
+		return false
 	}
-	isAllowed := false
-	for _, method := range router.methods {
+	for _, method := range app.mux.methods {
+		if found&methodBit(app.methodInt(method)) == 0 {
+			continue
+		}
 		s.req.Method = method
-		if _, pattern := router.mux.Handler(&s.req); router.routes[pattern] != nil {
+		if _, pattern := app.mux.mux.Handler(&s.req); app.mux.routes[pattern] != nil {
 			c.Append(HeaderAllow, method)
 			isAllowed = true
 		}
 	}
 	return isAllowed
 }
+
+// methodBit returns the bit of the method m in muxRouter.paths. An app with more than 64 methods has some share one.
+func methodBit(m int) uint64 { return 1 << (m % 64) }
 
 // nextMux stands in for App.next and App.nextCustom in an app that routes with http.ServeMux. It runs the next Use
 // route that covers the path, or the route the mux picked once the Use routes registered before that one had their turn.
@@ -294,7 +292,10 @@ var muxCallSites = regexp.MustCompile(` \(registered at [^)]*\)`)
 // alike, and the app then keeps the router it had. The caller holds app.mutex.
 func (app *App) buildMux() {
 	methods, get, head := app.config.RequestMethods, app.methodInt(MethodGet), app.methodInt(MethodHead)
-	router := &muxRouter{mux: http.NewServeMux(), routes: make(map[string]*muxRoute), chains: make([]muxChain, len(methods))}
+	router := &muxRouter{
+		mux: http.NewServeMux(), routes: make(map[string]*muxRoute), chains: make([]muxChain, len(methods)),
+		methods: slices.Sorted(slices.Values(methods)),
+	}
 	byPlace := make(map[string]*muxRoute)
 	var order []*muxRoute
 	for m := range methods {
@@ -325,11 +326,12 @@ func (app *App) buildMux() {
 	}
 
 	alls := &muxRouter{mux: http.NewServeMux(), routes: make(map[string]*muxRoute)} // refuses two of All that others hide
-	isNamed := make([]bool, len(methods))
+	rest, hasRest := muxpattern.Parse("/"), false
 	for _, r := range order {
 		router.hasHosts = router.hasHosts || r.host != ""
 		if r.all && !slices.Contains(r.copies, nil) { // which net/http says with no method
 			router.add(r.host+r.path, r)
+			hasRest = hasRest || r.host == "" && r.pattern.Equal(rest)
 			continue
 		}
 		for m := range methods {
@@ -344,46 +346,17 @@ func (app *App) buildMux() {
 				}
 			}
 			router.add(pattern, r)
-			isNamed[m] = true
+			router.paths.Add(r.pattern, methodBit(m))
+			if m == get && head >= 0 {
+				router.paths.Add(r.pattern, methodBit(head))
+			}
 		}
 	}
-	for m, method := range methods {
-		if isNamed[m] || m == head && get >= 0 && isNamed[get] {
-			router.methods = append(router.methods, method)
-		}
+	if !hasRest { // or the mux looks for a path that no route has among those of every other method, in case it is a 405
+		router.mux.Handle("/", (*muxRoute)(nil))
 	}
-	slices.Sort(router.methods)
-	addRest(router.mux)
-	router.paths = muxPaths(order)
 	app.skip = skipRouteIndex{hasUse: slices.ContainsFunc(router.chains, func(chain muxChain) bool { return len(chain.routes) > 0 })}
 	app.mux = router
-}
-
-// addRest has mux pick a nil muxRoute for the requests without a route, if any are left. ServeMux would look for the path
-// among the routes of every other method first, in case it is a 405, and that doubles what a 404 costs.
-func addRest(mux *http.ServeMux) { tryAdd(mux, "/", nil) }
-
-// tryAdd registers route with mux, and reports false if mux refuses pattern, as it does beside one that matches a
-// request alike.
-func tryAdd(mux *http.ServeMux, pattern string, route *muxRoute) (isAdded bool) { //nolint:nonamedreturns // set once mux panicked
-	defer func() { isAdded = recover() == nil }()
-	mux.Handle(pattern, route)
-	return true
-}
-
-// muxPaths returns a mux that finds the routes by their paths, whatever their methods are. It is nil if there cannot be
-// one: ServeMux takes two routes that match a path alike only if they name different methods.
-func muxPaths(routes []*muxRoute) *http.ServeMux {
-	mux, isKnown := http.NewServeMux(), make(map[string]bool, len(routes))
-	for i, r := range routes {
-		pattern := r.host + r.path
-		if !isKnown[pattern] && !tryAdd(mux, pattern, r) && !slices.ContainsFunc(routes[:i], r.hasPathOf) {
-			return nil
-		}
-		isKnown[pattern] = true
-	}
-	addRest(mux)
-	return mux
 }
 
 // placedRoute is a route with its place.
