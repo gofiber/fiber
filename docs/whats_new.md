@@ -2249,6 +2249,8 @@ For a request the timeout middleware gave up on, `${status}`, `${bytesSent}`, `$
 
 Tags that log a request-derived value, such as `${ua}`, `${referer}`, `${path}`, `${reqHeader:}` or `${error}`, now escape `"` and `\` with a backslash, so a value cannot end a quoted field of formats like `CombinedFormat` or `JSONFormat`. A logged `\` now appears as `\\`. `${body}`, `${resBody}`, `${respHeader:}` and the default format are unchanged.
 
+`JSONFormat` and `ECSFormat` write valid JSON: a tab in a value is logged as `\t`, bytes that are not valid UTF-8 are replaced with U+FFFD, and the lines are never colorized, not even with `ForceColors`.
+
 `LoggerToWriter` hands the logger a copy of each line, so a logger that keeps the message no longer sees it overwritten by the next request. A logger shared by several apps answers an error with the `ErrorHandler` of the app that serves the request, not the one that served the first request.
 
 :::note
