@@ -238,6 +238,11 @@ func reachableName(name, tagKey string) bool {
 	return !strings.Contains(name, ".")
 }
 
+// readsEmbedded reports whether the binder of tagKey reads the fields of an embedded struct under its name as well.
+func readsEmbedded(tagKey string) bool {
+	return tagKey != fiber.BindSourceCookie && tagKey != fiber.BindSourceHeader
+}
+
 // bindKey is the key the binder of tagKey finds a field by: the name in its tag, else its Go name. Binders match a key
 // in any case, so it is in lower case, except for a cookie's tag name, which matches as written. It is "" for a field
 // tagged "-", which the binder does not see.
@@ -296,8 +301,8 @@ func (reg *schemaRegistry) boundFields(t reflect.Type, tagKey string) map[string
 
 // binderFieldsOf returns the fields of struct t to document that the binder of tagKey fills. The fields of an embedded
 // struct are among them, unless its tag names it: it is then documented under that name, which the binder reads too.
-// When no key can spell the name, or the binder is the one of cookies, which does not read it, its fields are. The
-// fields are remembered, so a caller must not change them.
+// When no key can spell the name, or the binder is the one of cookies or headers, which does not read it, its fields
+// are. The fields are remembered, so a caller must not change them.
 func (reg *schemaRegistry) binderFieldsOf(t reflect.Type, tagKey string) []reflect.StructField {
 	return remember(reg.bound, schemaKey{t: t, tag: tagKey}, func() []reflect.StructField { return reg.findBinderFields(t, tagKey) })
 }
@@ -306,7 +311,7 @@ func (reg *schemaRegistry) findBinderFields(t reflect.Type, tagKey string) []ref
 	expands := func(holder reflect.Type, field *reflect.StructField) bool {
 		name, _, _ := utils.CutByte(field.Tag.Get(tagKey), ',')
 		return reg.promotesFields(holder, field, tagKey) &&
-			(name == "" || !reachableName(name, tagKey) || (tagKey == fiber.BindSourceCookie && name != "-"))
+			(name == "" || !reachableName(name, tagKey) || (!readsEmbedded(tagKey) && name != "-"))
 	}
 	return slices.DeleteFunc(reg.filledFields(t, tagKey, reg.boundFields(t, tagKey)), func(field reflect.StructField) bool {
 		holder := t

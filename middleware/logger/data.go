@@ -3,7 +3,7 @@ package logger
 import (
 	"time"
 
-	"github.com/valyala/fasthttp"
+	"github.com/gofiber/fiber/v3/internal/answer"
 )
 
 // Data is a struct to define some variables to use in custom logger function.
@@ -14,8 +14,8 @@ type Data struct {
 	Start         time.Time
 	Stop          time.Time
 	ChainErr      error
-	timeoutResp   *fasthttp.Response // what fasthttp sends for a request timeout.New gave up on, or nil
-	req           requestLine        // the request line as it reached the logger, logged once timeoutResp is set
+	answer        answer.Answer // what the client gets
+	req           requestLine   // the request line as it reached the logger, logged for a timed-out request
 	Timestamp     string
 	Pid           string
 	ErrPaddingStr string

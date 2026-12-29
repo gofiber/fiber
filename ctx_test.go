@@ -40,11 +40,14 @@ import (
 	"testing/fstest"
 	"text/template"
 	"time"
+	"unsafe"
+	"weak"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/shamaton/msgpack/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
@@ -1200,6 +1203,33 @@ func Test_Ctx_Body_StreamedBodyLimit(t *testing.T) {
 					}
 				})
 			}
+		})
+	}
+}
+
+// Goroutines of a handler may read a streamed body at once, whatever has put it, or another one, into the request.
+func Test_Ctx_BodyRaw_StreamedBodyReadAtOnce(t *testing.T) {
+	t.Parallel()
+	for name, put := range map[string]func(c Ctx) error{
+		"by Bind":                      func(c Ctx) error { return c.Bind().Form(&struct{}{}) },
+		"by fasthttp":                  func(c Ctx) error { c.Request().SetBodyString("a=b"); return nil },
+		"by the goroutines themselves": func(Ctx) error { return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetContentType(MIMEApplicationForm)
+			fctx.Request.SetBodyStream(strings.NewReader("a=b"), 3)
+			c := apptest.CtxFor(t, New(), fctx)
+			require.NoError(t, put(c))
+
+			var wg sync.WaitGroup
+			var read [2]string
+			for i := range read {
+				wg.Go(func() { read[i] = string(c.BodyRaw()) })
+			}
+			wg.Wait()
+			require.Equal(t, [2]string{"a=b", "a=b"}, read)
 		})
 	}
 }
@@ -4236,6 +4266,9 @@ func Test_Ctx_Is(t *testing.T) {
 		{name: "plain text", contentType: MIMETextPlain, is: []string{"txt", ".txt"}, isNot: []string{"html"}},
 		{name: "case-insensitive and trimmed", contentType: "APPLICATION/JSON; charset=utf-8", is: []string{"json", ".json"}},
 		{name: "mismatched subtype should not match", contentType: "application/json+xml", isNot: []string{"json", ".json"}},
+		{name: "media type", contentType: MIMEApplicationJSONCharsetUTF8, is: []string{MIMEApplicationJSON, "APPLICATION/JSON", "application/json; charset=utf-8", " application/json "}, isNot: []string{MIMETextHTML, MIMEApplicationXML, "application/", "/json", "/"}},
+		{name: "media type that is not the request's", contentType: MIMEOctetStream, is: []string{MIMEOctetStream, "bin"}, isNot: []string{MIMEApplicationJSON, MIMETextHTML, "image/png"}},
+		{name: "media type without a content type", contentType: "", isNot: []string{MIMEApplicationJSON, MIMEOctetStream, "/"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -5781,6 +5814,20 @@ func Benchmark_Ctx_Endpoint(b *testing.B) {
 	require.NotNil(b, route)
 }
 
+// Benchmark_Ctx_Endpoint_SharedPrefix looks ahead in a bucket of 100 resources.
+func Benchmark_Ctx_Endpoint_SharedPrefix(b *testing.B) {
+	app := sharedPrefixApp()
+	app.startupProcess()
+	c := acquireDefaultCtxForRouterBenchmark(b, app, routerBenchCtx(MethodGet, "/api/v1/res99/42"))
+
+	var route *Route
+	b.ReportAllocs()
+	for b.Loop() {
+		route = c.Endpoint()
+	}
+	require.NotNil(b, route)
+}
+
 // serverErrorHandler replays the chain for protocol-level errors with
 // shouldSkipNonUseRoutes set, and next() then runs no endpoint at all.
 func Test_Ctx_Endpoint_NilWhenNoEndpointCanRun(t *testing.T) {
@@ -5825,6 +5872,12 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 	// and the sweep has to notice if it ever stops doing so.
 	app.Use("/repos", func(c Ctx) error { return c.Next() })
 	registerDummyRoutes(app)
+	// An indexed bucket, in which a Domain route declines ahead of each route that runs.
+	for i := range segIndexMinBucket {
+		path := "/api/v1/res" + strconv.Itoa(i) + "/:id"
+		app.Domain("www.example.com").Get(path, testEmptyHandler)
+		app.Get(path, testEmptyHandler)
+	}
 	// Record what really ran, from inside the endpoint's own chain position.
 	for _, r := range app.stack {
 		for _, route := range r {
@@ -5839,8 +5892,11 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 		}
 	}
 
-	for i := range routesFixture.TestRoutes {
-		tr := routesFixture.TestRoutes[i]
+	requests := slices.Clone(routesFixture.TestRoutes)
+	for _, i := range []int{0, 1, segIndexMinBucket - 1, segIndexMinBucket} {
+		requests = append(requests, testRoute{Method: MethodGet, Path: "/api/v1/res" + strconv.Itoa(i) + "/42"})
+	}
+	for _, tr := range requests {
 		predicted, actual = nil, nil
 
 		req := httptest.NewRequest(tr.Method, tr.Path, http.NoBody)
@@ -5852,6 +5908,8 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 			"%s %s: look-ahead named %v but %v ran", tr.Method, tr.Path,
 			routeName(predicted), routeName(actual))
 	}
+	_, filter := routerTestBucket(app, MethodGet, "/ap")
+	require.NotNil(t, filter.index, "the look-ahead must have gone through a segIndex")
 }
 
 func routeName(r *Route) any {
@@ -7093,6 +7151,7 @@ func Test_Ctx_SendFile_ErrorKeepsHeaders(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("0123456789"), 0o600))
 	app := New()
 	app.Get("/*", func(c Ctx) error {
+		c.Set(HeaderETag, `"v1"`)
 		c.Set(HeaderCacheControl, "private")
 		c.Cookie(&Cookie{Name: "session", Value: "s1"})
 		return c.SendFile(dir+"/"+c.Params("*"), SendFile{ByteRange: true})
@@ -7105,6 +7164,11 @@ func Test_Ctx_SendFile_ErrorKeepsHeaders(t *testing.T) {
 		{req: apptest.Req(MethodGet, "/"), status: StatusForbidden},
 		{
 			req:    apptest.Req(MethodGet, "/a.txt", apptest.WithHeader(HeaderRange, "bytes=20-30")),
+			status: StatusRequestedRangeNotSatisfiable,
+		},
+		{
+			req: apptest.Req(MethodGet, "/a.txt",
+				apptest.WithHeader(HeaderRange, "bytes=20-30"), apptest.WithHeader(HeaderIfRange, `"v1"`)),
 			status: StatusRequestedRangeNotSatisfiable,
 		},
 	} {
@@ -7613,12 +7677,15 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 	since := time.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC).Format(http.TimeFormat)
 
 	for _, tc := range []struct {
-		name   string
-		config Config
-		tag    string // the If-None-Match field name as the client spells it
+		name      string
+		config    Config
+		tag, date string // the names of If-None-Match and If-Modified-Since as the client spells them
 	}{
-		{name: "canonical names", tag: HeaderIfNoneMatch},
-		{name: "names as the peer spelled them", config: Config{DisableHeaderNormalizing: true}, tag: "if-none-match"},
+		{name: "canonical names", tag: HeaderIfNoneMatch, date: HeaderIfModifiedSince},
+		{
+			name: "names as the peer spelled them", config: Config{DisableHeaderNormalizing: true},
+			tag: "if-none-match", date: "if-modified-since",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -7626,12 +7693,14 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			var after string
 			serve := func(c Ctx) error {
 				c.Set(HeaderETag, `"v2"`)
+				c.Set(HeaderCacheControl, "private, no-store")
 				err := c.SendFile(fixture)
-				after = c.Get(HeaderIfModifiedSince)
+				after = c.Get(tc.date)
 				return err
 			}
 			app.Get("/file", serve)
 			app.Post("/file", serve)
+			app.Get("/error", func(c Ctx) error { return serve(c.Status(StatusNotFound)) })
 			request := func(pairs ...string) *http.Request {
 				req := apptest.Req(MethodGet, "/file")
 				for i := 0; i < len(pairs); i += 2 {
@@ -7641,21 +7710,30 @@ func Test_SendFile_IfNoneMatchBeforeIfModifiedSince(t *testing.T) {
 			}
 
 			// The date alone is judged as before.
-			apptest.Expect(t, app, request(HeaderIfModifiedSince, since), StatusNotModified)
+			resp := apptest.Expect(t, app, request(tc.date, since), StatusNotModified)
+			require.Equal(t, "private, no-store", resp.Header.Get(HeaderCacheControl))
 
-			resp := apptest.ExpectBody(t, app, request(tc.tag, `"v1"`, HeaderIfModifiedSince, since), StatusOK, byteRangeContent)
+			resp = apptest.ExpectBody(t, app, request(tc.tag, `"v1"`, tc.date, since), StatusOK, byteRangeContent)
 			require.Equal(t, `"v2"`, resp.Header.Get(HeaderETag))
 			require.Equal(t, since, after, "the handler reads the request as it arrived")
 
-			// The tag set ahead is judged in place of the date.
+			// The tag set ahead is judged in place of the date, and without one.
 			for _, method := range []string{MethodGet, MethodHead} {
-				req := request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
-				req.Method = method
-				require.Equal(t, `"v2"`, apptest.Expect(t, app, req, StatusNotModified).Header.Get(HeaderETag), method)
+				for _, fields := range [][]string{{tc.tag, `"v2"`, tc.date, since}, {tc.tag, `"v2"`}} {
+					req := request(fields...)
+					req.Method = method
+					header := apptest.Expect(t, app, req, StatusNotModified).Header
+					require.Equal(t, `"v2"`, header.Get(HeaderETag), method)
+					require.Equal(t, "private, no-store", header.Get(HeaderCacheControl), method)
+				}
 			}
+			// An error page goes out whole (RFC 9110 Section 13.2.1).
+			req := request(tc.tag, `"v2"`, tc.date, since)
+			req.URL.Path = "/error"
+			apptest.ExpectBody(t, app, req, StatusNotFound, byteRangeContent)
 			// A 304 answers a GET or a HEAD only (RFC 9110 Section 13.1.2): a POST has acted by the time its
 			// file is sent, so the file goes out.
-			req := request(tc.tag, `"v2"`, HeaderIfModifiedSince, since)
+			req = request(tc.tag, `"v2"`, tc.date, since)
 			req.Method = MethodPost
 			apptest.ExpectBody(t, app, req, StatusOK, byteRangeContent)
 		})
@@ -7688,6 +7766,11 @@ func Test_SendFile_IfMatchAndIfUnmodifiedSince(t *testing.T) {
 		{
 			name: "an earlier tag as the peer spelled the name", config: Config{DisableHeaderNormalizing: true},
 			fields: []string{"if-match", `"v1"`}, status: 412, tag: `"v2"`,
+		},
+		// Only a GET has ranges (RFC 9110 Section 14.2).
+		{
+			name: "a range on a HEAD as the peer spelled the name", config: Config{DisableHeaderNormalizing: true}, method: MethodHead,
+			fields: []string{"range", "bytes=10-"}, status: 200, tag: `"v2"`,
 		},
 		// The conditions are about a GET or HEAD that would succeed.
 		{name: "an error page", path: "/page", fields: []string{HeaderIfMatch, `"v1"`, HeaderIfUnmodifiedSince, byteRangeStale}, status: 404, body: byteRangeContent, tag: `"v2"`},
@@ -9827,6 +9910,18 @@ func Test_Ctx_Type(t *testing.T) {
 		{extension: "pdf", want: "application/pdf"},
 		// Test custom charset override
 		{extension: "html", charset: []string{"iso-8859-1"}, want: "text/html; charset=iso-8859-1"},
+		// Test media types follow the same charset rule
+		{extension: "application/json", want: "application/json; charset=utf-8"},
+		{extension: "TEXT/HTML", want: "TEXT/HTML; charset=utf-8"},
+		{extension: "image/png", want: "image/png"},
+		{extension: "text/html", charset: []string{"iso-8859-1"}, want: "text/html; charset=iso-8859-1"},
+		// Test a media type keeps its parameters and never gets a second charset
+		{extension: "text/csv; header=present", want: "text/csv; header=present; charset=utf-8"},
+		{extension: "application/json; charset=utf-8", want: "application/json; charset=utf-8"},
+		{extension: "text/html; Charset=iso-8859-1", want: "text/html; charset=iso-8859-1"},
+		{extension: `text/csv; charset=utf-8; note="a;b"`, charset: []string{"iso-8859-1"}, want: `text/csv; note="a;b"; charset=iso-8859-1`},
+		// Test a line break cannot add a header
+		{extension: "image/png\r\nX-Injected: 1", want: "image/png  X-Injected: 1"},
 	} {
 		c.Type(tc.extension, tc.charset...)
 		require.Equal(t, tc.want, string(c.Response().Header.Peek("Content-Type")), "Type(%q, %v)", tc.extension, tc.charset)
@@ -10673,6 +10768,44 @@ func Test_Ctx_GetReqHeaders(t *testing.T) {
 	require.Equal(t, want, c.GetHeaders())
 }
 
+// A repeated name must not overwrite its neighbor's slot, and names past the last slot get a slice of their own.
+func Test_Ctx_GetHeaders_SharedSlots(t *testing.T) {
+	t.Parallel()
+	headers, slots := map[string][]string{}, make([]string, 2)
+	for name, value := range apptest.Pairs([]string{"B", "b", "A", "a1", "A", "a2", "C", "c"}) {
+		appendSharedHeader(headers, slots, name, value)
+	}
+	require.Equal(t, map[string][]string{"A": {"a1", "a2"}, "B": {"b"}, "C": {"c"}}, headers)
+	require.Equal(t, 1, cap(headers["B"]))
+}
+
+// With Immutable a slice can be kept past the handler and must not keep the values of the other headers in memory.
+func Test_Ctx_GetHeaders_ImmutableRetention(t *testing.T) {
+	t.Parallel()
+	for name, get := range map[string]func(c Ctx) map[string][]string{
+		"request":  Ctx.GetReqHeaders,
+		"response": Ctx.GetRespHeaders,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New(Config{Immutable: true}))
+			for _, header := range []interface{ Set(key, value string) }{&c.Request().Header, &c.Response().Header} {
+				header.Set("X-Id", "1")
+				header.Set("X-Token", strings.Repeat("s", 64))
+			}
+			kept, other := func() ([]string, weak.Pointer[byte]) {
+				headers := get(c)
+				return headers["X-Id"], weak.Make(unsafe.StringData(headers["X-Token"][0]))
+			}()
+			require.Eventually(t, func() bool {
+				runtime.GC()
+				return other.Value() == nil
+			}, 5*time.Second, 10*time.Millisecond, "the slice of X-Id kept the value of X-Token")
+			require.Equal(t, []string{"1"}, kept)
+		})
+	}
+}
+
 func Test_Ctx_GetReqHeaders_TrailerSection(t *testing.T) {
 	t.Parallel()
 	for _, normalize := range []bool{true, false} {
@@ -11313,6 +11446,31 @@ func Test_Ctx_SendFile_StructAroundUncomparableFS(t *testing.T) {
 	require.Empty(t, sendFileCache(app))
 }
 
+// Concurrent first requests for a file share the handler that one of them makes.
+func Test_Ctx_SendFile_FirstRequestsShareHandler(t *testing.T) {
+	t.Parallel()
+	files := fstest.MapFS{"hello.txt": &fstest.MapFile{Data: []byte("hello")}}
+	for range 50 {
+		app := New()
+		app.Get("/", func(c Ctx) error { return c.SendFile("hello.txt", SendFile{FS: files, Compress: true}) })
+		app.Handler()
+		start := make(chan struct{})
+		var requests sync.WaitGroup
+		for range 8 {
+			requests.Go(func() {
+				<-start
+				resp, err := app.Test(httptest.NewRequest(MethodGet, "/", http.NoBody))
+				if assert.NoError(t, err) {
+					assert.Equal(t, StatusOK, resp.StatusCode)
+				}
+			})
+		}
+		close(start)
+		requests.Wait()
+		require.Len(t, sendFileCache(app), 1)
+	}
+}
+
 func Test_Ctx_SendFile_FreshConfigPerCallDoesNotGrowHandlerCache(t *testing.T) {
 	t.Parallel()
 	files := fstest.MapFS{"public/hello.txt": &fstest.MapFile{Data: []byte("hello")}}
@@ -11549,7 +11707,8 @@ func Test_Ctx_Body_With_Compression_TooManyCodings(t *testing.T) {
 	}
 }
 
-// Body and BodyRaw results alias the request body buffer, so decoding must not hand it back to the pool.
+// Body and BodyRaw results alias the request body, so decoding must leave it in place, and no result may alias the
+// request a chain is decoded on, which goes back to the pool.
 func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 	t.Parallel()
 	plain := []byte("john=doe")
@@ -11566,7 +11725,6 @@ func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 		{encoding: "gzip, gzip", sent: gzipLayers(t, plain, 2), want: plain},
 		{encoding: "unknown, gzip", sent: gzipLayers(t, plain, 1), want: []byte(ErrUnsupportedMediaType.Error())},
 	} {
-		// A bare RequestCtx does not keep its body buffer, like ReduceMemoryUsage or the adaptor.
 		c := app.AcquireCtx(&fasthttp.RequestCtx{})
 		c.Request().Header.Set(HeaderContentEncoding, tc.encoding)
 		c.Request().SetBody(tc.sent)
@@ -11822,7 +11980,7 @@ func Test_Ctx_PathSlashCount(t *testing.T) {
 					want := strings.Count(string(c.detectionPath), "/")
 					name := fmt.Sprintf("cs=%v/sr=%v/unescape=%v %q (detection %q)",
 						caseSensitive, strictRouting, unescape, path, c.detectionPath)
-					require.Contains(t, []int{0, want}, c.pathSlashes, "cached count: %s", name)
+					require.Contains(t, []int32{0, int32(want)}, c.pathSlashes, "cached count: %s", name)
 					require.Equal(t, want, c.pathSlashCount(app), "count: %s", name)
 					app.ReleaseCtx(c)
 				}

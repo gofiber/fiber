@@ -122,6 +122,9 @@ type hopCaching struct {
 	vary       []string
 }
 
+// maxCarriedVary bounds the Vary names of a chain: one that names more varies on "*", which stands for any field.
+const maxCarriedVary = 64
+
 // restrictiveDirectives are carried only bare: a field-qualified one names a field of the hop itself.
 var restrictiveDirectives = [...]string{"no-store", "private", "no-cache"}
 
@@ -134,8 +137,18 @@ func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
 			}
 		}
 	}
+	if slices.Contains(k.vary, "*") {
+		return
+	}
 	for name := range headerlist.AllLines(fieldname.Lines(h, fiber.HeaderVary, canonical)) {
-		k.vary = append(k.vary, strings.Clone(name))
+		switch {
+		case fieldname.ContainsFold(k.vary, name):
+		case len(k.vary) < maxCarriedVary:
+			k.vary = append(k.vary, strings.Clone(name))
+		default:
+			k.vary = []string{"*"}
+			return
+		}
 	}
 }
 
@@ -192,12 +205,11 @@ func redirectChangesMethod(req *fasthttp.Request, status int) bool {
 	}
 }
 
-// copyRequest returns a copy of req for a hop that is to differ from it, with the timeout and user
-// values CopyTo leaves out. It is not pooled: releasing it would Close the values it shares with req.
+// copyRequest returns a copy of req for a hop that is to differ from it, with the user values
+// CopyTo leaves out. It is not pooled: releasing it would Close the values it shares with req.
 func copyRequest(req *fasthttp.Request) *fasthttp.Request {
 	hop := new(fasthttp.Request)
 	req.CopyTo(hop)
-	hop.SetTimeout(req.GetTimeOut())
 	req.VisitUserValuesAll(hop.SetUserValue)
 	return hop
 }

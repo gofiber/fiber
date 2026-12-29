@@ -94,16 +94,19 @@ type Config struct {
 	Extractor extractors.Extractor
 }
 
+// defaultErrorHandler is the built-in ErrorHandler. It answers 401 with a text.
+func defaultErrorHandler(c fiber.Ctx, _ error) error {
+	return c.Status(fiber.StatusUnauthorized).SendString(ErrMissingOrMalformedAPIKey.Error())
+}
+
 // ConfigDefault is the default config
 var ConfigDefault = Config{
 	SuccessHandler: func(c fiber.Ctx) error {
 		return c.Next()
 	},
-	ErrorHandler: func(c fiber.Ctx, _ error) error {
-		return c.Status(fiber.StatusUnauthorized).SendString(ErrMissingOrMalformedAPIKey.Error())
-	},
-	Realm:     "Restricted",
-	Extractor: extractors.FromAuthHeader("Bearer"),
+	ErrorHandler: defaultErrorHandler,
+	Realm:        "Restricted",
+	Extractor:    extractors.FromAuthHeader("Bearer"),
 }
 
 // configDefault is a helper function to set default values

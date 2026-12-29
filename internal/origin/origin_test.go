@@ -1,6 +1,7 @@
 package origin
 
 import (
+	"math/rand/v2"
 	"net/url"
 	"testing"
 
@@ -382,6 +383,12 @@ func Benchmark_AllowList_Contains(b *testing.B) {
 			_ = list.Contains("https://api.example.org")
 		}
 	})
+	b.Run("miss", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = list.Contains("https://api.example.net")
+		}
+	})
 }
 
 // Test_InternationalizedHost pins that a host outside ASCII is compared in its A-label form, the one an Origin
@@ -411,5 +418,132 @@ func Test_InternationalizedHost(t *testing.T) {
 		"https://xn--mnchen-3ya.example.org": false,
 	} {
 		require.Equal(t, want, list.Contains(origin), origin)
+	}
+}
+
+func parityTestSubdomains() []Subdomain {
+	return []Subdomain{
+		{Prefix: "https://", Suffix: "example.com"},
+		{Prefix: "http://", Suffix: "example.com:8080"},
+		{Prefix: "app://", Suffix: "example.com"},
+	}
+}
+
+func assertMatchAnyParity(t *testing.T, raw string, subs []Subdomain) int {
+	t.Helper()
+	hits := 0
+	for _, policy := range []SchemePolicy{AnyScheme, WebSchemesOnly} {
+		normalized, ok := Normalize(raw, policy)
+		want := false
+		if ok && normalized == raw {
+			for _, sub := range subs {
+				if sub.MatchNormalized(raw) {
+					want = true
+					break
+				}
+			}
+		}
+		got := MatchAny(subs, raw, policy)
+		require.Equal(t, want, got, "MatchAny(%q, %d)", raw, policy)
+		if want {
+			hits++
+		}
+	}
+	return hits
+}
+
+func Test_MatchAny_MatchesNormalizeFirst(t *testing.T) {
+	t.Parallel()
+	cases := []string{
+		"",
+		"null",
+		"https://example.com",
+		"https://api.example.com",
+		"https://a.b.example.com",
+		"http://api.example.com:8080",
+		"app://api.example.com",
+		"https://API.example.com",
+		"https://api.example.com/",
+		"https://user@api.example.com",
+		"https://user:pass@api.example.com",
+		"https://evil.com:bad.example.com",
+		"https://a!b.example.com",
+		"https://a%20b.example.com",
+		"https://*.example.com",
+		"https://.example.com",
+		"https://a..example.com",
+		"https://münchen.example.com",
+		"https://api.example.com?q=1",
+		"https://api.example.com#frag",
+		"https://api.example.org",
+	}
+
+	// Probe all 256 byte values inside a wildcard-matching host label.
+	for b := range 256 {
+		ch := string([]byte{byte(b)})
+		cases = append(cases,
+			"https://a"+ch+"b.example.com",
+			"https://"+ch+".example.com",
+			"app://a"+ch+"b.example.com",
+		)
+	}
+
+	rng := rand.New(rand.NewPCG(133, 2026))
+	schemes := []string{"http://", "https://", "HTTPS://", "app://", "ws://", ""}
+	labels := []string{"api", "API", "a.b", "user@api", "a:bad", "a..b", "a!b", "münchen", "*", ""}
+	suffixes := []string{".example.com", ".example.com:8080", ".example.org", ".example.com/", ".example.com?q=1"}
+	for range 300 {
+		raw := schemes[rng.IntN(len(schemes))] +
+			labels[rng.IntN(len(labels))] +
+			suffixes[rng.IntN(len(suffixes))]
+		cases = append(cases, raw)
+	}
+
+	subs := parityTestSubdomains()
+	hits := 0
+	for _, raw := range cases {
+		hits += assertMatchAnyParity(t, raw, subs)
+	}
+	require.Positive(t, hits, "parity cases must exercise positive MatchAny hits")
+}
+
+func FuzzMatchAny(f *testing.F) {
+	for _, seed := range []string{
+		"", "null", "https://api.example.com", "http://api.example.com:8080",
+		"app://api.example.com", "https://API.example.com", "https://user@api.example.com",
+		"https://evil.com:bad.example.com", "https://a!b.example.com", "https://api.example.org",
+	} {
+		f.Add(seed)
+	}
+	subs := parityTestSubdomains()
+	f.Fuzz(func(t *testing.T, raw string) {
+		assertMatchAnyParity(t, raw, subs)
+	})
+}
+
+// AllocsPerRun panics under t.Parallel, so this test stays sequential.
+func Test_MatchAny_MissAllocations(t *testing.T) {
+	list, _, ok := ParseAllowList([]string{"https://a.com", "https://*.example.org"}, WebSchemesOnly)
+	require.True(t, ok)
+
+	for _, tc := range []struct {
+		name   string
+		origin string
+	}{
+		{name: "different domain", origin: "https://api.example.net"},
+		{name: "different scheme", origin: "http://api.example.org"},
+		{name: "apex domain", origin: "https://example.org"},
+		{name: "missing label separator", origin: "https://evilexample.org"},
+		{name: "unmatched with userinfo", origin: "https://user@api.example.net"},
+		{name: "non-url null", origin: "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got bool
+			allocs := testing.AllocsPerRun(100, func() {
+				got = list.Contains(tc.origin)
+			})
+			require.False(t, got)
+			require.Zero(t, allocs)
+		})
 	}
 }

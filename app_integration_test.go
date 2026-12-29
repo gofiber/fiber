@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
@@ -27,12 +30,15 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/csrf"
 	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/envvar"
+	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
+	"github.com/gofiber/fiber/v3/middleware/proxy"
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/session"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/valyala/fasthttp"
 )
 
@@ -563,9 +569,7 @@ func Test_Integration_App_ServerErrorHandler_LeavesUserValuesAlone(t *testing.T)
 		return c.Next()
 	})
 	app.Use(adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if err := http.NewResponseController(w).Flush(); err != nil {
-			return
-		}
+		_ = http.NewResponseController(w).Flush() //nolint:errcheck // tells if the answer was dropped by now
 		<-answered
 		marked <- errorreplay.Active(held)
 	}))
@@ -656,11 +660,13 @@ func Test_Integration_App_ServerErrorHandler_StreamCloseError(t *testing.T) {
 	require.ErrorIs(t, <-closes, io.ErrClosedPipe)
 }
 
-// The trailers an adapted net/http handler in the ErrorHandler sets at the end of its stream reach the client.
+// The trailers an adapted net/http handler in the ErrorHandler sets at the end of its stream reach the client, and only
+// those: a value the field had before goes out in the header, as from net/http's server.
 func Test_Integration_App_ServerErrorHandler_StreamTrailers(t *testing.T) {
 	t.Parallel()
 	answer := adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Trailer", "X-Sum")
+		w.Header().Set("X-Sum", "0")
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		if _, err := w.Write([]byte("refused")); err != nil {
 			return
@@ -675,7 +681,8 @@ func Test_Integration_App_ServerErrorHandler_StreamTrailers(t *testing.T) {
 
 	resp := performOversizedRequest(t, app, nil)
 	require.Equal(t, "refused", string(resp.Body()))
-	require.Equal(t, "7", string(resp.Header.Peek("X-Sum")))
+	require.Equal(t, "0", string(resp.Header.Peek("X-Sum")))
+	require.Equal(t, [][]byte{[]byte("7")}, resp.Header.PeekAllTrailer("X-Sum"))
 }
 
 func Test_Integration_App_ServerErrorHandler_CustomMultipartBodyLimit(t *testing.T) {
@@ -733,6 +740,100 @@ func Test_Integration_App_ServerErrorHandler_WithCustomCtx(t *testing.T) {
 }
 
 // integrationDomainGet requests path from app as host, requires the status and returns the response.
+// A handler can call another on the request by itself, such as the one of a nested app, as docs/extra/faq.md does to serve
+// several hosts. If that one times out it goes on using the request, and the middleware in front learns of it as from a
+// timeout.New of its own app: the context is abandoned, and Next returns the status of the timeout response.
+func Test_Integration_TimeoutBehindAHandler(t *testing.T) {
+	t.Parallel()
+	const limit = 20 * time.Millisecond
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	nested := fiber.New()
+	nested.Get("/", timeout.New(func(fiber.Ctx) error { <-release; return nil }, timeout.Config{Timeout: limit}))
+	call := func(h fasthttp.RequestHandler) fiber.Handler {
+		return func(c fiber.Ctx) error { h(c.RequestCtx()); return nil }
+	}
+	next := func(c fiber.Ctx) error { return c.Next() }
+
+	type outcome struct {
+		err       error
+		abandoned bool
+	}
+	for name, tc := range map[string]struct {
+		register func(app *fiber.App, front fiber.Handler)
+		status   int
+		returned int // the status of the error that c.Next() returns, if it is not status
+	}{
+		"nested app": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
+			app.Use(front)
+			app.Use(call(nested.Handler()))
+		}},
+		"nested app on the same route": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
+			app.Use(front, call(nested.Handler()))
+		}},
+		"nested app and an error of the handler": {status: fiber.StatusServiceUnavailable, returned: fiber.StatusTeapot, register: func(app *fiber.App, front fiber.Handler) {
+			app.Use(front, func(c fiber.Ctx) error { nested.Handler()(c.RequestCtx()); return fiber.ErrTeapot })
+		}},
+		"nested app in a nested app": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
+			middle := fiber.New()
+			middle.Use(call(nested.Handler()))
+			app.Use(front, call(middle.Handler()))
+		}},
+		"nested app behind a timeout": {status: fiber.StatusServiceUnavailable, register: func(app *fiber.App, front fiber.Handler) {
+			app.Use(timeout.New(next, timeout.Config{Timeout: time.Hour}), front)
+			app.Use(call(nested.Handler()))
+		}},
+		"fasthttp handler of a nested app": {status: fiber.StatusRequestTimeout, register: func(app *fiber.App, front fiber.Handler) {
+			slow := fiber.New()
+			slow.Get("/", fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, limit, "slow"))
+			app.Use(front, call(slow.Handler()))
+		}},
+	} {
+		for kind, newApp := range map[string]func(config ...fiber.Config) *fiber.App{
+			"default": fiber.New,
+			"custom": func(config ...fiber.Config) *fiber.App {
+				return fiber.NewWithCustomCtx(newIntegrationCustomCtx, config...)
+			},
+		} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+				seen := make(chan outcome, 1)
+				app := newApp()
+				tc.register(app, func(c fiber.Ctx) error {
+					err := c.Next()
+					seen <- outcome{err: err, abandoned: c.IsAbandoned()}
+					return nil // as a middleware that answers the error would
+				})
+				apptest.Expect(t, app, "/", tc.status)
+				got := apptest.Recv(t, seen, 5*time.Second)
+				require.True(t, got.abandoned)
+				var fiberErr *fiber.Error
+				require.ErrorAs(t, got.err, &fiberErr)
+				require.Equal(t, cmp.Or(tc.returned, tc.status), fiberErr.Code)
+			})
+		}
+	}
+}
+
+// A fasthttp.TimeoutHandler around an app answers on a goroutine of its own while the app goes on, so the app does not ask
+// the RequestCtx whether a handler timed out: under -race, that is a race with the answer.
+func Test_Integration_AppBehindTimeoutHandler(t *testing.T) {
+	t.Parallel()
+	served := make(chan error, 1)
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		served <- err
+		return err
+	})
+	// Nothing the test does releases the handler: that would order the two for the race detector.
+	app.Get("/", func(fiber.Ctx) error { time.Sleep(200 * time.Millisecond); return nil })
+	app.Server().Handler = fasthttp.TimeoutHandler(app.Handler(), 10*time.Millisecond, "slow")
+
+	apptest.Expect(t, app, "/", fiber.StatusRequestTimeout)
+	require.NoError(t, apptest.Recv(t, served, 5*time.Second))
+}
+
 func integrationDomainGet(t *testing.T, app *fiber.App, host, path string, status int) *http.Response {
 	t.Helper()
 
@@ -962,4 +1063,156 @@ func Test_Integration_Domain_ReusableSubApp(t *testing.T) {
 
 	integrationDomainBody(t, app, "api1.example.com", "/v1/status", "ok")
 	integrationDomainBody(t, app, "api2.example.com", "/v2/status", "ok")
+}
+
+// answeringClient answers every request a proxy sends through it with itself.
+type answeringClient string
+
+func (a answeringClient) DoDeadline(_ *fasthttp.Request, resp *fasthttp.Response, _ time.Time) error {
+	resp.SetBodyString(string(a))
+	return nil
+}
+
+func (answeringClient) PendingRequests() int { return 0 }
+
+// What a handler holds of a body stays its own until the request ends, also once another body took its place: no other
+// request may be given the buffer before. No server here keeps the buffers between requests, the adaptor's whatever the
+// config.
+func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
+	t.Parallel()
+	const replaced = "replaced"
+	bodyOf := func(c fiber.Ctx) string { return strings.Repeat(c.Get("X-Fill"), 200) } // no shorter one is compressed
+	respond := func(next fiber.Handler) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			if err := c.SendString(bodyOf(c)); err != nil {
+				return err
+			}
+			c.Locals("held", c.Response().Body())
+			return next(c)
+		}
+	}
+	replaceTwice := func(codings ...string) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.Request().ResetBody()
+			c.Request().SetBodyString(bodyOf(c))
+			for _, coding := range codings {
+				c.Request().Header.Set(fiber.HeaderContentEncoding, coding)
+			}
+			c.Locals("held", c.Body())
+			c.Request().SetBodyStream(strings.NewReader(replaced), -1)
+			return nil
+		}
+	}
+	for name, handlers := range map[string][]any{
+		"request": {func(c fiber.Ctx) error {
+			c.Locals("held", c.Request().Body())
+			c.Request().SetBodyStream(strings.NewReader(replaced), -1)
+			return nil
+		}},
+		"request replaced before":               {replaceTwice()},
+		"request replaced before, empty coding": {replaceTwice("")},
+		"request replaced before, identity":     {replaceTwice("identity")},
+		"response":                              {respond(func(c fiber.Ctx) error { return c.JSON(replaced) })},
+		"compress":                              {compress.New(), respond(func(fiber.Ctx) error { return nil })},
+		"etag":                                  {etag.New(), respond(func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(replaced), len(replaced)) })},
+		"proxy": {respond(fiber.Ctx.Next), proxy.Balancer(proxy.Config{
+			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(replaced)}},
+		})},
+	} {
+		for _, server := range []string{"ReduceMemoryUsage", "StreamRequestBody", "chunked StreamRequestBody", "adaptor"} {
+			t.Run(name+"/"+server, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{ReduceMemoryUsage: true, StreamRequestBody: strings.HasSuffix(server, "StreamRequestBody")})
+				request := func(fill string) *http.Request {
+					req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(strings.Repeat(fill, 200)))
+					req.Header.Set("X-Fill", fill)
+					req.Header.Set(fiber.HeaderAcceptEncoding, "gzip")
+					if strings.HasPrefix(server, "chunked") {
+						req.TransferEncoding = []string{"chunked"}
+					}
+					return req
+				}
+				app.Post("/", func(c fiber.Ctx) error {
+					err := c.Next()
+					if c.Get("X-Fill") != "a" {
+						return err
+					}
+					c.RequestCtx().VisitUserValuesAll(func(_, value any) {
+						if _, closes := value.(io.Closer); closes && !ctxcopy.Omits(value) {
+							err = fmt.Errorf("a copy of the request would give back %T as well", value)
+						}
+					})
+					for range 4 {
+						adaptor.FiberApp(app)(httptest.NewRecorder(), request("z"))
+					}
+					return errors.Join(err, c.SendString(string(fiber.Locals[[]byte](c, "held"))))
+				}, handlers...)
+				for range 20 { // under the race detector a pool drops some of the buffers it is given
+					if server != "adaptor" {
+						apptest.ExpectBody(t, app, request("a"), fiber.StatusOK, strings.Repeat("a", 200))
+						continue
+					}
+					w := httptest.NewRecorder()
+					adaptor.FiberApp(app)(w, request("a"))
+					require.Equal(t, strings.Repeat("a", 200), w.Body.String())
+				}
+			})
+		}
+	}
+}
+
+// A handler that timeout.New has given up on runs beside the middleware in front, which may read the Locals. Whatever
+// another middleware behind the timeout replaces the body with, before the deadline or after it, the two do not race.
+func Test_Integration_ReplacedBodyBehindTimeout(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 1000)
+	for name, handlers := range map[string][]any{
+		"compress": {compress.New(), func(c fiber.Ctx) error { return c.SendString(body) }},
+		"etag":     {etag.New(), func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(body), len(body)) }},
+		"proxy": {proxy.Balancer(proxy.Config{
+			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(body)}},
+		})},
+	} {
+		for _, late := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/late=%t", name, late), func(t *testing.T) {
+				t.Parallel()
+				answered, done := make(chan struct{}), make(chan struct{})
+				app := fiber.New()
+				app.Use(func(c fiber.Ctx) error {
+					err := c.Next()
+					c.Locals("read")
+					return err
+				})
+				app.Get("/", timeout.New(func(c fiber.Ctx) error {
+					defer close(done)
+					if late {
+						// Slept, as a signal from in front would put the two in an order for the race detector.
+						<-c.Context().Done()
+						time.Sleep(20 * time.Millisecond)
+					}
+					err := c.Next()
+					<-answered
+					return err
+				}, timeout.Config{Timeout: 20 * time.Millisecond}), handlers...)
+				req := apptest.Req(http.MethodGet, "/", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
+				apptest.Expect(t, app, req, fiber.StatusServiceUnavailable)
+				close(answered)
+				apptest.Recv(t, done, 10*time.Second)
+			})
+		}
+	}
+}
+
+// The server has read the start of a streamed upload into the request's buffer, and the stream reads it from there. A
+// body that takes the place of the upload must not be written over what is still to be read.
+func Test_Integration_ReplacedUploadIsReadToItsEnd(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ReduceMemoryUsage: true, StreamRequestBody: true})
+	app.Post("/", func(c fiber.Ctx) error {
+		c.Request().SetBodyStream(io.MultiReader(strings.NewReader("in front of "), c.Request().BodyStream()), -1)
+		return c.Send(c.Request().Body())
+	})
+	upload := strings.Repeat("the upload ", 1000)
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(upload))
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "in front of "+upload)
 }

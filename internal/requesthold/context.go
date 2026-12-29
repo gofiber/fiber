@@ -43,12 +43,12 @@ type local struct {
 // Context is the context of the request a handler adapted by NewFastHTTPHandler is given, in place of the one
 // fasthttpadaptor makes it. It answers with the user values of the request (c.Locals) as they were when the handler
 // started, then with the values of c.Context(), and ends when the handler returns, or before that when the server
-// shuts down.
+// shuts down or the handler flushed a response without a body (see NewFastHTTPHandler).
 //
-// fasthttpadaptor's answers with the user values of the RequestCtx as they are when asked, and once a handler that
-// flushed lets the goroutine that ran the adaptor go on, that goroutine changes them: a race, and values no net/http
-// server would hand a handler. It also ends only with the server, which net/http's does not: what a handler left
-// waiting on it waited until the shutdown, and could take the process down then (see shutdownOf).
+// fasthttpadaptor's knows no c.Context(), and answers with the user values of the RequestCtx as they are when asked,
+// those that are an io.Closer also once the handler flushed. That lets the goroutine that ran the adaptor go on, which
+// changes them: a race. It also ends with the handler of a middleware, before the Fiber handlers behind that ran (see
+// Share), and is over from the start once a shutdown of the server gave up waiting (see shutdownOf).
 type Context struct {
 	inlineL     [4]local                 // backs locals
 	user        context.Context          //nolint:containedctx // c.Context() as Offer found it, without its cancellation; nil when nothing was offered
@@ -56,12 +56,12 @@ type Context struct {
 	shutdown    <-chan struct{}          // closed when the server shuts down, nil when none is to be told of (see shutdownOf)
 	own         atomic.Pointer[canceler] // what Done and Err answer with, nil until something asks for it (see cancelable)
 	panicked    *panicError              // the handler's panic, recorded on its goroutine before fasthttpadaptor panics again
-	writer      watchedWriter            // the writer the handler is given, which tells whether it hijacked the connection
 	inlineV     [2]string                // backs values
 	pattern     string                   // the path of the route, for http.Request.Pattern
 	locals      []local                  // the user values of the request when the handler started
 	names       []string                 // the names of the route's params, for http.Request.PathValue
 	values      []string                 // their values, copied out of the Fiber context
+	writer      watchedWriter            // the writer the handler is given, which tells whether it hijacked the connection
 	inlineB     [32]byte                 // backs the copy of the values when they are short
 	holders     atomic.Int32             // who has yet to Release the context when it is not the handler alone (see Share)
 	aborted     atomic.Bool              // the handler panicked with http.ErrAbortHandler before any hijack, so nothing is sent
@@ -107,7 +107,7 @@ func (*Context) Deadline() (deadline time.Time, ok bool) { //nolint:nonamedretur
 }
 
 // Done returns a channel that is closed when the handler returns, as net/http's server ends the context of a request
-// then, or before that when the server shuts down.
+// then, or before that when the server shuts down or the handler flushed a response without a body.
 func (c *Context) Done() <-chan struct{} {
 	return c.cancelable().Done()
 }
@@ -144,7 +144,7 @@ func (c *Context) cancelable() context.Context {
 }
 
 // Share has c end only once Release was called twice: by the handler as it returns, and by the caller, once what runs
-// behind the handler has returned too.
+// behind the handler has returned too. A response without a body that the handler flushed ends it before.
 func (c *Context) Share() {
 	c.holders.Store(2)
 }
@@ -319,6 +319,8 @@ func (c *Context) recordPanic(rec any) {
 	if c.writer.tookOver() {
 		return
 	}
+	c.writer.ended.Store(true)
+	c.writer.carried.letGo()
 	if abort {
 		c.aborted.Store(true)
 	} else {
@@ -419,6 +421,7 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 			c.locals = append(c.locals, local{key: key, value: value})
 		}
 	})
+	ctx.SetUserValue(handedKey{}, true)
 
 	setContext(c, r) //nolint:contextcheck // the request gets a context of its own on purpose, see Context
 	for i, name := range c.names {
@@ -440,6 +443,16 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 		}
 	}
 	r.Pattern = c.pattern
+}
+
+// handedKey is the user value that marks a request whose user values the context of a net/http request holds.
+type handedKey struct{}
+
+// Handed reports whether the context of a net/http request holds the user values of the request on ctx. The handler can
+// keep it past the end of the request, so a value that went back to a pool then would be found in it once it belongs to
+// another request.
+func Handed(ctx *fasthttp.RequestCtx) bool {
+	return ctx.UserValue(handedKey{}) != nil
 }
 
 // setContext makes ctx the context of r in place. It is a frame of its own, gone before handTo goes on to set

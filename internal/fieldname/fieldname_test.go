@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/textproto"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -309,7 +310,7 @@ func Test_DropResponseTrailers(t *testing.T) {
 			wantLines: []string{"header"},
 		},
 		{
-			// fasthttp manages Date itself and ignores one added as a header: the line is put back another way.
+			// fasthttp keeps a single Date: the line's, not the trailer's.
 			name: "date line beside a date trailer", raw: status + "Date: Mon, 01 Jan 2024 00:00:00 GMT\r\nTrailer: Date\r\n" +
 				chunked + "Date: Tue, 02 Jan 2024 00:00:00 GMT\r\n\r\n",
 			kept: map[string]string{fasthttp.HeaderDate: "Mon, 01 Jan 2024 00:00:00 GMT"},
@@ -357,8 +358,10 @@ func Test_DropResponseTrailers(t *testing.T) {
 func Test_ClearTrailers(t *testing.T) {
 	t.Parallel()
 	const head = "POST / HTTP/1.1\r\nHost: app.example\r\nUser-Agent: ua\r\nCookie: a=1\r\nX-Role: user\r\nConnection: x-a\r\n" +
-		"Cookie: b=2\r\nConnection: x-b\r\nConnection: close\r\nX-Evil: root\r\nX-Forwarded-For: client\r\n" +
+		"Cookie: b=\"2\"\r\nConnection: x-b\r\nConnection: close\r\nX-Evil: root\r\nX-Forwarded-For: client\r\n" +
 		"Transfer-Encoding: chunked\r\nX-Forwarded-For: proxy\r\nX-After: zz\r\n\r\n5\r\nhello\r\n0\r\n"
+	// The cookies come back on one line, each as it was sent.
+	oneCookieLine := strings.NewReplacer("Cookie: a=1\r\n", "Cookie: a=1; b=\"2\"\r\n", "Cookie: b=\"2\"\r\n", "")
 
 	for _, names := range []int{2, MaxTrailers + 1} {
 		for _, canonical := range []bool{true, false} {
@@ -366,7 +369,7 @@ func Test_ClearTrailers(t *testing.T) {
 				t.Parallel()
 				extra := apptest.FieldLines("X-T", "v", names-2)
 				req := readRequest(t, head+"X-Role: x\r\nX-Evil: x\r\n"+extra+"\r\n", canonical)
-				want := readRequest(t, head+"\r\n", canonical)
+				want := readRequest(t, oneCookieLine.Replace(head)+"\r\n", canonical)
 				require.Len(t, req.Header.PeekTrailerKeys(), names)
 				raw := string(req.Header.RawHeaders())
 
@@ -380,7 +383,6 @@ func Test_ClearTrailers(t *testing.T) {
 				require.Equal(t, -1, req.Header.ContentLength())
 
 				require.Empty(t, req.Header.PeekTrailerKeys())
-				want.Header.Cookie("") // collected, as the clear collects them
 				require.Equal(t, want.Header.String(), req.Header.String())
 				require.Equal(t, raw, string(Received(req)))
 				for i, v := range aliased {
@@ -441,8 +443,9 @@ func Test_Detach(t *testing.T) {
 			req.Header.Set("x-probe", "1")
 			require.Equal(t, !canonical, strings.Contains(req.Header.String(), "x-probe:"))
 
-			// The cookie parser takes its lines out of the store, as Del does.
+			// A change of the cookies takes their lines out of the store, as Del does.
 			require.Equal(t, "2", string(req.Header.Cookie("b")))
+			req.Header.DelCookie("b")
 			for _, name := range names {
 				Del(&req.Header, name, canonical)
 			}
@@ -480,6 +483,105 @@ func Test_Detach(t *testing.T) {
 		Detach(&req.Header)
 		require.False(t, req.Header.EnableSpecialHeader())
 	})
+}
+
+// The cache collects the cookies again once the handler has returned. A net/http handler that flushed may still run then,
+// and fasthttp reads the request line to log its panic, so a header that is collected already stays where it is.
+func Test_CollectCookies(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, lines string
+		want        []string
+		asSent      bool // field names are not normalized
+	}{
+		{name: "no cookie"},
+		{name: "one line", lines: "Cookie: a=1; b=2\r\n", want: []string{"a=1; b=2"}},
+		{name: "two lines", lines: "Cookie: a=1\r\nCookie: b=\"2\"\r\n", want: []string{"a=1; b=2"}},
+		{name: "two lines without a cookie that is read", lines: "Cookie: a=x\\y\r\nCookie: b=x\\y\r\n"},
+		{name: "as sent, no cookie", asSent: true},
+		{name: "as sent, one line", lines: "Cookie: a=1\r\n", asSent: true, want: []string{"a=1"}},
+		{name: "as sent, another spelling", lines: "cookie: a=1\r\n", asSent: true, want: []string{"a=1"}},
+		{name: "as sent, unread cookie in another spelling", lines: "Cookie: a=1\r\ncookie: b=x\\y\r\n", asSent: true, want: []string{"a=1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := &readRequest(t, "GET /path HTTP/1.1\r\nHost: app.example\r\n"+tc.lines+"\r\n", !tc.asSent).Header
+			CollectCookies(h)
+			require.Equal(t, tc.want, lineValues(h.PeekAll("Cookie")))
+			require.Equal(t, tc.want, lineValues(Lines(h, "Cookie", false)), "no line in another spelling")
+
+			collected := &h.RequestURI()[0]
+			CollectCookies(h)
+			require.Same(t, collected, &h.RequestURI()[0], "moved to other buffers")
+		})
+	}
+}
+
+// Test_Without pins that f runs without the named lines, whatever their spelling, and that the header is as it was
+// afterwards, with the values read before still holding what they held, also when f panics.
+func Test_Without(t *testing.T) {
+	t.Parallel()
+	const raw = "GET /f HTTP/1.1\r\nHost: app.example\r\nCookie: a=1\r\nRange: bytes=0-1\r\nX-Role: user\r\n" +
+		"range: bytes=2-3\r\nX-After: zz\r\n\r\n"
+	for _, canonical := range []bool{true, false} {
+		t.Run(fmt.Sprintf("canonical=%v", canonical), func(t *testing.T) {
+			t.Parallel()
+			h := &readRequest(t, raw, canonical).Header
+			before, role := h.String(), h.Peek("X-Role")
+			require.PanicsWithValue(t, "f", func() {
+				Without(h, canonical, func() {
+					require.Equal(t, "GET /f HTTP/1.1\r\nHost: app.example\r\nCookie: a=1\r\nX-After: zz\r\n\r\n", h.String())
+					h.Set("X-After", "changed")
+					panic("f")
+				}, "Range", "X-Role")
+			})
+			require.Equal(t, before, h.String())
+			require.Equal(t, "user", string(role))
+			h.Set("x-probe", "1")
+			require.Equal(t, !canonical, strings.Contains(h.String(), "x-probe:"))
+		})
+	}
+}
+
+func Test_DetachResponse(t *testing.T) {
+	t.Parallel()
+	// String appends fasthttp's cached server date, which can tick between the two calls.
+	serverDate := regexp.MustCompile("\r\nDate: [^\r]*")
+	for _, canonical := range []bool{true, false} {
+		t.Run(fmt.Sprintf("canonical=%v", canonical), func(t *testing.T) {
+			t.Parallel()
+			var h fasthttp.ResponseHeader
+			if !canonical {
+				h.DisableNormalizing()
+			}
+			h.SetStatusCode(fasthttp.StatusTeapot)
+			h.SetContentType("text/plain")
+			h.SetServer("srv")
+			h.SetContentLength(5)
+			h.Set("X-Id", "3f0c2a9e")
+			h.Add("X-Id", "7b1d4c55")
+			h.Set("Set-Cookie", "a=1")
+			names := []string{"X-Id", "Content-Type", "Server"}
+			var aliased [][]byte
+			for _, name := range names {
+				aliased = append(aliased, h.PeekAll(name)...)
+			}
+			held, want := lineValues(aliased), serverDate.ReplaceAllString(h.String(), "")
+
+			DetachResponse(&h)
+
+			require.Equal(t, want, serverDate.ReplaceAllString(h.String(), ""))
+			for _, name := range names {
+				Del(&h, name, canonical)
+			}
+			for i := range aliased {
+				h.Add("X-Added-"+strconv.Itoa(i), "#")
+			}
+			h.SetContentType("text/html")
+			h.SetServer("px")
+			require.Equal(t, held, lineValues(aliased))
+		})
+	}
 }
 
 // Test_KeepReceivedOrder pins that repeated lines stay in received order. fasthttp before 1.82 moved the last

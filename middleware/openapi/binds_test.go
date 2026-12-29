@@ -8,6 +8,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/stretchr/testify/require"
 )
 
@@ -105,6 +106,13 @@ func Test_OpenAPI_LearnedBindsDocumentTheRoute(t *testing.T) {
 				require.Equal(t, "route says", chainParams(t, op)["header:X-Tenant"]["description"])
 				require.Contains(t, chainParams(t, op), "header:X-Region", "the declarations add up")
 			},
+		},
+		{
+			name: "the last bind of a header wins, also if an earlier handler makes it too",
+			register: func(app *fiber.App) {
+				app.Post("/o", headersThenNext[tenantHeader], headersThenNext[orderHeaders], bindHeaders[tenantHeader])
+			},
+			check: optionalTenant,
 		},
 		{
 			name: "a header clashes in any case",
@@ -211,19 +219,19 @@ func Test_OpenAPI_LearnedBindsDocumentTheRoute(t *testing.T) {
 			},
 		},
 		{
-			name: "the first bound body wins",
+			name: "of the bodies of one handler, JSON comes first",
 			register: func(app *fiber.App) {
 				app.Post("/o", func(c fiber.Ctx) error {
 					var (
 						address modelAddress
 						user    modelUser
 					)
-					return errors.Join(c.Bind().JSON(&address), c.Bind().Body(&user))
+					return errors.Join(c.Bind().Body(&address), c.Bind().JSON(&user))
 				})
 			},
 			check: func(t *testing.T, op map[string]any) {
 				t.Helper()
-				require.Equal(t, componentRef("modelAddress"), bodySchema(t, op))
+				require.Equal(t, componentRef("modelUser"), bodySchema(t, op))
 			},
 		},
 		{
@@ -272,7 +280,7 @@ func Test_OpenAPI_LearnedBindsDocumentTheRoute(t *testing.T) {
 			t.Parallel()
 			method, path := cmp.Or(tc.method, fiber.MethodPost), cmp.Or(tc.path, "/o")
 			app := fiber.New(fiber.Config{StructValidator: tc.validator})
-			LearnBindings(app)
+			Learn(app)
 			tc.register(app)
 			app.Use(New(tc.cfg...))
 			// A bind is learned before it decodes anything, so the request need not bind; it carries the X-Tenant that
@@ -296,7 +304,7 @@ func Test_bindParts(t *testing.T) {
 	require.Nil(t, body, "a media type that does not parse documents no body rather than panic")
 	require.True(t, badRequest, "a bind that answers its own 400 says so whatever it binds")
 	models, body, badRequest = bindParts(fiber.MethodGet, []bindDoc{
-		{model: userRequest{}, source: fiber.BindSourceAll},
+		{model: userRequest{}, source: requestwatch.SourceAll},
 		{model: &modelAddress{}, source: fiber.BindSourceBody},
 	})
 	require.Len(t, models, 3, "All on a GET splits off its path, query and header fields but no body, as Typed does")
@@ -343,7 +351,7 @@ func Test_bindParts_AllBindsTheSourcesItsTagLists(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			models, body, _ := bindParts(fiber.MethodPost, []bindDoc{{model: tc.model, source: fiber.BindSourceAll}})
+			models, body, _ := bindParts(fiber.MethodPost, []bindDoc{{model: tc.model, source: requestwatch.SourceAll}})
 			var in []ParamLocation
 			for _, model := range models {
 				in = append(in, model.In)
@@ -357,7 +365,7 @@ func Test_bindParts_AllBindsTheSourcesItsTagLists(t *testing.T) {
 func Test_OpenAPI_UseBindsCoverTheirRoutes(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	LearnBindings(app)
+	Learn(app)
 	app.Use("/api", headersThenNext[tenantOnly])
 	app.Get("/api/orders", listUsers)
 	app.Get("/apiary", listUsers)

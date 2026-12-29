@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 )
 
 // New creates a new middleware handler.
@@ -13,7 +15,7 @@ func New(config ...Config) fiber.Handler {
 	cfg := configDefault(config...)
 
 	// Return new handler
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -23,8 +25,8 @@ func New(config ...Config) fiber.Handler {
 
 		err := c.Next()
 
-		// A handler timeout.New gave up on may still write the response; IsAbandoned orders the read.
-		if c.IsAbandoned() && c.RequestCtx().LastTimeoutErrorResponse() != nil {
+		// A handler timeout.New gave up on may still write the response.
+		if answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 			return err
 		}
 
@@ -34,7 +36,7 @@ func New(config ...Config) fiber.Handler {
 		c.Set(cfg.Header, string(appendElapsed(buf[:0], time.Since(start))))
 
 		return err
-	}
+	}, &handlerinfo.Info{Header: cfg.Header})
 }
 
 // appendElapsed appends d as Duration.String formats it, but for the unit of a
