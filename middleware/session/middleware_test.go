@@ -3662,6 +3662,7 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 		setUser           string
 		wantUser          string
 		failDestroy       bool
+		corruptStored     bool
 		failRecover       bool
 		skipEmptySessions bool
 		wantSaved         bool
@@ -3669,6 +3670,7 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 		{name: "destroy_then_reset_saves_new_session", recoverOp: (*Middleware).Reset, setUser: "bob", wantUser: "bob", wantSaved: true},
 		{name: "destroy_then_regenerate_saves_new_session", recoverOp: (*Middleware).Regenerate, setUser: "bob", wantUser: "bob", wantSaved: true},
 		{name: "failed_destroy_then_regenerate_saves_new_session", recoverOp: (*Middleware).Regenerate, failDestroy: true, setUser: "bob", wantUser: "bob", wantSaved: true},
+		{name: "failed_destroy_then_corrupt_regenerate_saves_new_session", recoverOp: (*Middleware).Regenerate, failDestroy: true, corruptStored: true, setUser: "bob", wantUser: "bob", wantSaved: true},
 		{name: "destroy_then_failed_reset_keeps_destroyed", recoverOp: (*Middleware).Reset, failRecover: true, setUser: "bob", wantUser: "<nil>", wantSaved: false},
 		{name: "destroy_then_failed_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failRecover: true, setUser: "bob", wantUser: "<nil>", wantSaved: false},
 		{name: "failed_destroy_then_failed_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failDestroy: true, failRecover: true, setUser: "bob", wantUser: "alice", wantSaved: false},
@@ -3693,14 +3695,21 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 				} else {
 					require.NoError(t, destroyErr)
 				}
+				if tc.corruptStored {
+					require.NoError(t, mem.Set(string(store.storageKey(sess.ID())), []byte("not-a-valid-session-record"), time.Minute))
+				}
 				if tc.failRecover {
 					mem.SetErr(storagetest.OpDelete, "*", errBoom)
 				}
 				recoverErr := tc.recoverOp(sess)
-				if tc.failRecover {
+				switch {
+				case tc.failRecover:
 					require.ErrorIs(t, recoverErr, errBoom)
 					mem.ClearErrs()
-				} else {
+				case tc.corruptStored:
+					require.Error(t, recoverErr)
+					require.NotErrorIs(t, recoverErr, errBoom)
+				default:
 					require.NoError(t, recoverErr)
 				}
 				if tc.setUser != "" {
@@ -3730,7 +3739,8 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 			} else {
 				for _, ck := range resp.Cookies() {
 					if ck.Name == "session_id" {
-						require.NotEqual(t, newID, ck.Value)
+						require.Empty(t, ck.Value)
+						require.Negative(t, ck.MaxAge)
 					}
 				}
 				who := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)))
