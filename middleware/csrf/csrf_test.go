@@ -2765,3 +2765,111 @@ func Test_CSRF_SessionModeWarnsOnceAboutAMiddlewareWhoseStoreHasACodec(t *testin
 	}
 	require.Equal(t, 1, strings.Count(buf.String(), "has a Codec"), buf.String())
 }
+
+// csrfIntKeyContext answers a *int key lookup with a context, as the context
+// package does for its own canceler key.
+type csrfIntKeyContext struct {
+	context.Context
+	ctx context.Context
+}
+
+func (s csrfIntKeyContext) Value(key any) any {
+	if _, ok := key.(*int); ok {
+		return s.ctx
+	}
+	return s.Context.Value(key)
+}
+
+// requestContext.Value keeps Fiber values for application keys and defers the
+// context package's *int canceler lookup to the wrapped context.
+func Test_CSRF_StorageContextValuePrecedence(t *testing.T) {
+	t.Parallel()
+	type localKey struct{ name string }
+	type ctxKey struct{ name string }
+	sentinel := context.WithValue(context.Background(), ctxKey{"sentinel"}, "ctx")
+	local, ctxLookup := localKey{"local"}, ctxKey{"context"}
+	var gotCanceler, gotLocal, gotFallback any
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Locals(local, "local-value")
+		wrapped := requestContext{
+			Context: csrfIntKeyContext{Context: context.WithValue(context.Background(), ctxLookup, "context-value"), ctx: sentinel},
+			c:       c,
+		}
+		gotCanceler = wrapped.Value(new(int))
+		gotLocal = wrapped.Value(local)
+		gotFallback = wrapped.Value(ctxLookup)
+		return c.SendStatus(fiber.StatusOK)
+	})
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.Equal(t, sentinel, gotCanceler)
+	require.Equal(t, "local-value", gotLocal)
+	require.Equal(t, "context-value", gotFallback)
+}
+
+// A request whose context was already canceled reaches the storage context, so a
+// context-aware storage fails closed and the handler does not run.
+func Test_CSRF_CanceledRequest_ContextAwareStorageFailsBeforeHandler(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	storage.HonorContext = true
+	handlerRan := false
+	var captured error
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(storagetest.MarkedCanceled("request"))
+		return c.Next()
+	})
+	app.Use(New(Config{
+		Storage: storage,
+		ErrorHandler: func(_ fiber.Ctx, err error) error {
+			captured = err
+			return fiber.ErrForbidden
+		},
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		handlerRan = true
+		return c.SendStatus(fiber.StatusOK)
+	})
+	apptest.Expect(t, app, "/", fiber.StatusForbidden)
+	require.ErrorIs(t, captured, context.Canceled)
+	require.False(t, handlerRan)
+}
+
+// Only a consumed single-use token skips the handler on its own after the
+// request context ends. A context-ignoring storage keeps the mainline GET
+// behavior for a canceled request, in storage and session modes.
+func Test_CSRF_CanceledRequest_ContextIgnoringStorageStillRunsHandler(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		session bool
+	}{
+		{name: "storage"},
+		{name: "session storage", session: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			storage := storagetest.New()
+			handlerRan := false
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(storagetest.MarkedCanceled("request"))
+				return c.Next()
+			})
+			if tc.session {
+				smh, sstore := session.NewWithStore(session.Config{Storage: storage, Extractor: extractors.FromCookie("session_id")})
+				app.Use(smh)
+				app.Use(New(Config{Session: sstore}))
+			} else {
+				app.Use(New(Config{Storage: storage}))
+			}
+			app.Get("/", func(c fiber.Ctx) error {
+				handlerRan = true
+				return c.SendString("ok")
+			})
+			apptest.Expect(t, app, "/", fiber.StatusOK)
+			require.True(t, handlerRan)
+		})
+	}
+}
