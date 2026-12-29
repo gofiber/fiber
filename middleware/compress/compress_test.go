@@ -584,6 +584,22 @@ func Test_Compress_IfRange(t *testing.T) {
 	}
 }
 
+// A handler that timeout.New gave up on may still read the request, so the Range is not put back while it runs.
+func Test_Compress_IfRange_GivenUpHandler(t *testing.T) {
+	t.Parallel()
+	release, seen := make(chan struct{}), make(chan string, 1)
+	app := compressTestApp(timeout.New(func(c fiber.Ctx) error {
+		<-release
+		seen <- c.Get(fiber.HeaderRange)
+		return nil
+	}, timeout.Config{Timeout: time.Millisecond}))
+	resp := compressTestGet(t, app, "gzip", apptest.WithHeader(fiber.HeaderRange, "bytes=5-"),
+		apptest.WithHeader(fiber.HeaderIfRange, "Mon, 28 Dec 2026 10:00:00 GMT"))
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+	close(release)
+	require.Empty(t, apptest.Recv(t, seen, 5*time.Second))
+}
+
 // What keeps a GET from being compressed keeps its HEAD from it as well.
 func Test_Compress_Head_SkipsAsGet(t *testing.T) {
 	t.Parallel()
