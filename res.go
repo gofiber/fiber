@@ -33,8 +33,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
-	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
@@ -529,9 +529,12 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 
 	// Validate before fasthttp's setters can silently replace CR/LF or semicolons;
 	// rejection, rather than mutation, is this API's existing contract.
+	// The value is checked apart: it can be long, and http.Cookie takes it a byte at a time.
+	if utils.IndexNotIn(value, cookieValueBytes) >= 0 {
+		return
+	}
 	hc := &http.Cookie{ //nolint:gosec // G124: http.Cookie missing or has insecure Secure, HttpOnly, or SameSite attribute
 		Name:        c.Name,
-		Value:       value,
 		Path:        c.Path,
 		Domain:      c.Domain,
 		Expires:     c.Expires,
@@ -552,7 +555,7 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 	fcookie.SetKey(hc.Name)
 	// net/http quotes a value with a space or comma, and so does this, although
 	// RFC 6265 §4.1.1 allows neither even in quotes. fasthttp drops the quotes on read.
-	wireValue := hc.Value
+	wireValue := value
 	if quoted || utils.IndexAny2(wireValue, ' ', ',') >= 0 {
 		wireValue = `"` + wireValue + `"`
 	}
@@ -580,6 +583,11 @@ func (r *DefaultRes) Cookie(cookie *Cookie) {
 	header.SetCookie(fcookie)
 	fasthttp.ReleaseCookie(fcookie)
 }
+
+// cookieValueBytes holds the bytes http.Cookie.Valid allows in a value.
+var cookieValueBytes = simd.NewByteSet(func(c byte) bool {
+	return 0x20 <= c && c < 0x7f && c != '"' && c != ';' && c != '\\'
+})
 
 // unquoteCookieValue strips one pair of surrounding double quotes. A lone quote
 // is left for validation to reject.
@@ -1241,9 +1249,9 @@ func (r *DefaultRes) Location(path string) {
 }
 
 // appendLocation appends location to dst and percent-encodes the bytes that
-// cannot stand in a URI reference (RFC 3986 Section 2): the C0 controls, the space, DEL, the bytes
-// outside ASCII, "<>\^`{|}, a "%" that starts no escape, and "[" and "]" but for
-// the pair around an IP literal (Section 3.2.2).
+// cannot stand in a URI reference (RFC 3986 Section 2): the C0 controls, the
+// space, DEL, the bytes outside ASCII, "<>\^`{|}, a "%" that starts no escape,
+// and "[" and "]" but for the pair around an IP literal (Section 3.2.2).
 func appendLocation(dst []byte, location string) []byte {
 	const upperHex = "0123456789ABCDEF"
 	start := 0
@@ -1323,32 +1331,24 @@ func isIPLiteral(s string) bool {
 }
 
 // locationSuspectIndex returns the index of the first byte of s, from i on, that
-// appendLocation has to look at, or -1: one no URI holds, a "%" or a bracket. It
-// scans eight bytes at a time: every redirect and every link target passes
-// through here, and nearly all of them hold none.
+// appendLocation has to look at, or -1.
 func locationSuspectIndex(s string, i int) int {
-	n := len(s)
-	for ; i+swar.WordLen <= n; i += swar.WordLen {
-		w := swar.Load8(s, i)
-		// The lanes outside 0x21 to 0x7E, which are the controls, the space, DEL and the bytes
-		// outside ASCII, and the ones inside it: "%<>` alone, [\]^ and {|} as ranges.
-		m := swar.MatchRangeMask(w, 0x21, 0x7e) ^ swar.HighBits
-		m |= swar.MatchByteMask(w, '"') | swar.MatchByteMask(w, '%') | swar.MatchByteMask(w, '<') |
-			swar.MatchByteMask(w, '>') | swar.MatchByteMask(w, '`') |
-			swar.MatchRangeMask(w, '[', '^') | swar.MatchRangeMask(w, '{', '}')
-		if m != 0 {
-			return i + swar.FirstLane(m)
-		}
+	// These bytes often come in a row, as in a non-ASCII word, which a scan for each would make slow.
+	if i < len(s) && locationSuspects.Contains(s[i]) {
+		return i
 	}
-	for ; i < n; i++ {
-		switch c := s[i]; {
-		case c <= ' ', c >= '{' && c != '~', c >= '[' && c <= '^',
-			c == '"', c == '%', c == '<', c == '>', c == '`':
-			return i
-		}
+	n := utils.IndexIn(s[i:], locationSuspects)
+	if n < 0 {
+		return -1
 	}
-	return -1
+	return i + n
 }
+
+// locationSuspects holds the bytes appendLocation has to look at: the ones no URI holds, "%" and the brackets. Every
+// redirect and every link target is scanned for them, and nearly all hold none.
+var locationSuspects = simd.NewByteSet(func(c byte) bool {
+	return c <= ' ' || c >= 0x7f || strings.IndexByte("\"%<>[\\]^`{|}", c) >= 0
+})
 
 // OriginalURL contains the original request URL.
 // Returned value is only valid within the handler. Do not store any references.
@@ -2061,10 +2061,10 @@ func (r *DefaultRes) End() error {
 	if r.c.sentHead || ctx.Request.Header.IsHead() {
 		ctx.Response.SkipBody = true
 	}
-	// The request handler leaves a 205 without content, and a refusal without freshness, only after the handler
+	// The request handler leaves a 205 or a 2xx to CONNECT without content, and a refusal without freshness, only after the handler
 	// returns as well.
-	if finish.Needed(ctx.Response.StatusCode()) {
-		finish.Response(ctx)
+	if finish.Needed(ctx.Response.StatusCode(), r.c.sentConnect) {
+		finish.Response(ctx, r.c.sentConnect)
 	}
 	ctx.Response.SetConnectionClose()
 

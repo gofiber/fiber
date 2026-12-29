@@ -146,6 +146,8 @@ func Test_OpenAPI_LearnEveryResponse(t *testing.T) {
 // Test_OpenAPI_LearnSkipsResponses pins which responses are not documented on any route.
 func Test_OpenAPI_LearnSkipsResponses(t *testing.T) {
 	t.Parallel()
+	hangs := make(chan struct{})
+	t.Cleanup(func() { close(hangs) })
 	for _, tc := range []struct {
 		register func(app *fiber.App)
 		name     string
@@ -188,7 +190,7 @@ func Test_OpenAPI_LearnSkipsResponses(t *testing.T) {
 		{name: "of the documentation page in front of the route", target: "/swagger", register: func(app *fiber.App) { app.Use(New()); app.Get("/:slug", listUsers) }},
 		{name: "of a handler that ran out of time", register: func(app *fiber.App) {
 			app.Get("/x", timeout.New(func(c fiber.Ctx) error {
-				<-c.Context().Done()
+				<-hangs // if it returned at its deadline, it could still win over the timeout
 				return c.JSON(learnUser{})
 			}, timeout.Config{Timeout: time.Millisecond}))
 		}},

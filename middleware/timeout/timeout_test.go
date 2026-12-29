@@ -1531,8 +1531,8 @@ func Test_Timeout_CopyCtx(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	copied := make(chan error, 1)
-	onCopy := New(func(c fiber.Ctx) error {
-		<-c.Context().Done()
+	onCopy := New(func(fiber.Ctx) error {
+		<-release // if it returned at its deadline, it could still win over the timeout
 		return nil
 	}, Config{Timeout: time.Millisecond})
 	app.Get("/", New(func(c fiber.Ctx) error {

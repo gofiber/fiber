@@ -13,6 +13,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
 	"github.com/valyala/fasthttp"
 )
 
@@ -959,15 +960,11 @@ func WithRequestQuery(location, query string) string {
 	return location + separator + query + fragment
 }
 
-// queryChars marks the bytes a query holds as they are (RFC 3986 Section 3.4): the unreserved ones, the
+// queryChars are the bytes a query holds as they are (RFC 3986 Section 3.4): the unreserved ones, the
 // sub-delimiters, ":", "@", "/" and "?". A "%" is one only where it starts an escape, see escapeQuery.
-var queryChars = func() [256]bool {
-	var t [256]bool
-	for _, c := range []byte("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/?") {
-		t[c] = true
-	}
-	return t
-}()
+var queryChars = simd.NewByteSet(func(c byte) bool {
+	return isUnreserved(c) || strings.IndexByte("!$&'()*+,;=:@/?", c) >= 0
+})
 
 // escapeQuery percent-encodes the bytes of a query, as the request sent it, that no query of a URI holds,
 // so that the Location stays a URI reference (RFC 9110 Section 10.2.2): a "%" that starts no escape, as in
@@ -998,18 +995,22 @@ func escapeQuery(query string) string {
 
 // queryEscapeIndex returns the index of the first byte of query, from i on, that escapeQuery encodes, or -1.
 func queryEscapeIndex(query string, i int) int {
-	for ; i < len(query); i++ {
-		c := query[i]
-		if c == '%' {
-			if i+2 < len(query) && isHexDigit(query[i+1]) && isHexDigit(query[i+2]) {
-				i += 2
-				continue
+	for i < len(query) {
+		if query[i] != '%' {
+			// Bytes to encode often come in a row, as in a non-ASCII word. They need no scan.
+			if !queryChars.Contains(query[i]) {
+				return i
 			}
+			n := utils.IndexNotIn(query[i:], queryChars)
+			if n < 0 {
+				return -1
+			}
+			i += n
+		}
+		if query[i] != '%' || i+2 >= len(query) || !isHexDigit(query[i+1]) || !isHexDigit(query[i+2]) {
 			return i
 		}
-		if !queryChars[c] {
-			return i
-		}
+		i += len("%XX")
 	}
 	return -1
 }

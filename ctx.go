@@ -88,6 +88,7 @@ type DefaultCtx struct {
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
+	sentConnect            bool                         // The client sent CONNECT, whatever a Method override made of it
 	pathSwapped            bool                         // A Path override took pathSpare in this request
 	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
 	isNextOK               bool                         // Next has returned without an error, or found no route
@@ -1024,6 +1025,10 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 		wiretarget.ReadAsOriginForm(fctx, target)
 	}
 	uri := fctx.URI()
+	c.sentConnect = fctx.Request.Header.IsConnect()
+	if c.sentConnect && !isCopied(fctx) {
+		wiretarget.SetConnectHost(fctx)
+	}
 	c.pathOriginal = c.app.toString(uri.PathOriginal())
 	if uri.DisablePathNormalizing {
 		c.pathNeedsNorm = needsPathNormalization(c.pathOriginal)

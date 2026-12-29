@@ -482,6 +482,7 @@ type Ctx interface {
 	// Make copies or use the Immutable setting instead.
 	// Please use Config.TrustProxy to prevent header spoofing if your app is behind a proxy.
 	// Behind a trusted proxy it is the first non-empty X-Forwarded-Host element when there is one, trimmed but neither validated nor case-folded.
+	// For a CONNECT request it is otherwise the authority of the request target (RFC 9112 Section 3.3), unless that is a path.
 	Host() string
 	// Hostname contains the hostname derived from the X-Forwarded-Host or Host HTTP header using the c.Host() method.
 	// Returned value is only valid within the handler. Do not store any references.
@@ -572,6 +573,7 @@ type Ctx interface {
 	IsIdempotent() bool
 	// MultipartForm parse form entries from binary.
 	// This returns a map[string][]string, so given a key, the value will be a string slice.
+	// A form past BodyLimit fails with an error that wraps ErrRequestEntityTooLarge.
 	//
 	// On a form request this lowercases the case-insensitive parts of the request's
 	// own Content-Type, so a value obtained earlier from Get(HeaderContentType) —
