@@ -151,7 +151,7 @@ The HTTP server rejects some requests while it reads them. Fiber maps those erro
 | A method other than `GET` or `HEAD` while [`GETOnly`](../api/fiber.md#getonly) is enabled | `405 Method Not Allowed`, with `Allow: GET, HEAD`    |
 | A method that is not a token, such as `GE(T`                             | `400 Bad Request`                                    |
 | A `Transfer-Encoding` naming a coding the server cannot decode           | `501 Not Implemented`                                |
-| A timeout while reading the request, or another network error            | `408 Request Timeout`, or `502 Bad Gateway`          |
+| A timeout while reading the request, or another network error            | `408 Request Timeout`, or `502 Bad Gateway`; a connection that sent nothing is closed without a response |
 | Any other malformed request                                              | `400 Bad Request`                                    |
 
 The error handler receives the mapped error only, such as `fiber.ErrBadRequest`, never the parser's message: that message quotes the bytes the server had read, which behind a reverse proxy include the header fields the proxy added.

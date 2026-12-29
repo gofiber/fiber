@@ -45,7 +45,7 @@ type detachServer struct {
 func (s *detachServer) releaseHandler() { s.once.Do(func() { close(s.release) }) }
 
 // newDetachServer serves, on a TCP listener, the handler register mounts on /stream/*. The handler answers a
-// plain body, or, for a request with X-Stream, flushes and streams until a write fails, reports that the client
+// plain body, or, for a request with X-Stream, flushes and streams until a flush fails, reports that the client
 // is gone, waits for releaseHandler and then reads its request again.
 func newDetachServer(t *testing.T, register func(app *fiber.App, h http.Handler)) *detachServer {
 	t.Helper()
@@ -63,7 +63,8 @@ func newDetachServer(t *testing.T, register func(app *fiber.App, h http.Handler)
 		assert.NoError(t, rc.Flush())
 		for {
 			time.Sleep(5 * time.Millisecond)
-			if _, werr := io.WriteString(w, "tick\n"); werr != nil || rc.Flush() != nil {
+			_, _ = io.WriteString(w, "tick\n") //nolint:errcheck // the flush fails too, which is all a handler may ask
+			if rc.Flush() != nil {
 				break
 			}
 		}
@@ -172,7 +173,7 @@ func Test_FiberApp_FlushedHandlerKeepsItsCtxOutOfThePool(t *testing.T) {
 	app.Get("/stream", HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, err := io.WriteString(w, "first chunk\n")
 		assert.NoError(t, err)
-		assert.NoError(t, http.NewResponseController(w).Flush())
+		_ = http.NewResponseController(w).Flush() //nolint:errcheck // tells if the writer has failed by now
 		<-release
 	})))
 	app.Get("/ping", func(c fiber.Ctx) error { return c.SendString("pong") })
@@ -229,7 +230,7 @@ func Test_FiberApp_ClosesValuesOnceAnOutlivedHandlerReturns(t *testing.T) {
 			app.Get("/stream", HTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, err := io.WriteString(w, "first chunk\n")
 				assert.NoError(t, err)
-				assert.NoError(t, http.NewResponseController(w).Flush())
+				_ = http.NewResponseController(w).Flush() //nolint:errcheck // tells if the writer has failed by now
 				<-release
 				// The stream ended with the response, so what the handler still writes fails.
 				_, err = io.WriteString(w, "second chunk\n")

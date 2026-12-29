@@ -15,6 +15,7 @@ import (
 	"math"
 	"net/textproto"
 	"slices"
+	"strings"
 
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/utils/v2"
@@ -65,9 +66,8 @@ func HasTrailers(h Peeker) bool {
 	return len(h.PeekTrailerKeys()) > 0
 }
 
-// DropTrailers discards a request's trailer section and the names announced for it (RFC 9112 §7.1.2):
-// fasthttp files a later Set or Add under such a name with that section, out of the header readers' reach.
-// It reports false, leaving h as it is, for more than MaxTrailers names.
+// DropTrailers discards a request's trailer section and the names announced for it (RFC 9112 §7.1.2), under which
+// no header is read, see InTrailer. It reports false, leaving h as it is, for more than MaxTrailers names.
 func DropTrailers(h *fasthttp.RequestHeader) bool {
 	keys := h.PeekTrailerKeys()
 	if len(keys) == 0 {
@@ -118,8 +118,8 @@ type trailerDeleter interface {
 }
 
 // dropTrailerKeys deletes the announced names, puts the kept lines back and deletes Trailer, in that order: a line
-// added while its name is still announced is filed with the section, which unannouncing returns to the header
-// section whatever the name, where fasthttp would drop a Date added as a header once its name is not announced.
+// added under a name that was announced in code is filed with the section, which unannouncing returns to the header
+// section.
 func dropTrailerKeys(h trailerDeleter, keys [][]byte, kept []string) {
 	for _, key := range keys {
 		h.DelBytes(key)
@@ -141,7 +141,7 @@ func hasKey(keys [][]byte, key []byte) bool {
 }
 
 // Detach moves h into buffers of its own and leaves the old ones to the values read so far: fasthttp writes a line
-// added after a Del or a cookie parse into the taken line's buffers.
+// added after a Del or a change of the cookies into the taken line's buffers.
 func Detach(h *fasthttp.RequestHeader) {
 	var old fasthttp.RequestHeader // not pooled: the values read so far view its buffers
 	h.Swap(&old)
@@ -149,6 +149,49 @@ func Detach(h *fasthttp.RequestHeader) {
 	if old.EnableSpecialHeader() { // CopyTo leaves the setting out
 		h.DisableSpecialHeader()
 	}
+}
+
+// CollectCookies has h hold its cookies on the one line fasthttp writes for those it reads: without quotes around a
+// value, and without a cookie whose value holds a quote or a backslash. Most requests come with that line, and h stays
+// as it is then. Any other field is collected as for a cookie that is changed, in buffers of its own (see Detach).
+func CollectCookies(h *fasthttp.RequestHeader) {
+	var line []byte
+	lines := h.PeekAll(fasthttp.HeaderCookie)
+	if len(lines) == 1 {
+		line = lines[0]
+	}
+	// PeekAll misses the other spellings of a store that keeps names as sent, whose cookies are read all the same. First
+	// gives the lines of all spellings as one.
+	missed := h.NormalizingDisabled() && !bytes.Equal(line, First(h, fasthttp.HeaderCookie, false))
+	if missed || len(lines) > 1 || !holdsCookies(line, h) {
+		Detach(h)
+		h.DelCookie("=") // no cookie a client sends has this name
+	}
+}
+
+// holdsCookies reports whether line is the one fasthttp writes for the cookies it reads in h, which all have a name.
+func holdsCookies(line []byte, h *fasthttp.RequestHeader) bool {
+	rest, separator := utils.UnsafeString(line), ""
+	for name, value := range h.Cookies() {
+		if len(name) == 0 {
+			return false // written as its value alone, however it was sent
+		}
+		for _, part := range [...]string{separator, utils.UnsafeString(name), "=", utils.UnsafeString(value)} {
+			var found bool
+			if rest, found = strings.CutPrefix(rest, part); !found {
+				return false
+			}
+		}
+		separator = "; "
+	}
+	return rest == ""
+}
+
+// DetachResponse is Detach for a response.
+func DetachResponse(h *fasthttp.ResponseHeader) {
+	var old fasthttp.ResponseHeader // not pooled: the values read so far view its buffers
+	h.Swap(&old)
+	old.CopyTo(h)
 }
 
 // ClearTrailers is DropTrailers in one pass for any number of names, rebuilding the header in buffers of its own, so
@@ -170,7 +213,7 @@ func ClearTrailers(req *fasthttp.Request) bool {
 	}
 
 	disabled := h.NormalizingDisabled()
-	// Not Reset: values read earlier view its buffers, and the joined cookies would parse back into other slots.
+	// Not Reset: values read earlier view its buffers.
 	*h = fasthttp.RequestHeader{}
 	if disabled {
 		h.DisableNormalizing()
@@ -183,8 +226,10 @@ func ClearTrailers(req *fasthttp.Request) bool {
 		case utils.EqualFold(name, fasthttp.HeaderTrailer),
 			utils.EqualFold(name, fasthttp.HeaderConnection) && utils.EqualFold(utils.UnsafeString(v), "close"):
 			// The announced names, and the close flag, which holds no line of the store.
-		case utils.EqualFold(name, fasthttp.HeaderConnection), utils.EqualFold(name, fasthttp.HeaderTransferEncoding):
-			// As stored: Add drops the framing field and folds a second Connection line into the first.
+		case utils.EqualFold(name, fasthttp.HeaderConnection), utils.EqualFold(name, fasthttp.HeaderTransferEncoding),
+			utils.EqualFold(name, fasthttp.HeaderCookie):
+			// As stored: Add drops the framing field, folds a second Connection line into the first and keeps of the
+			// cookies, which are on one line here, only those that parse.
 			h.DisableSpecialHeader()
 			h.AddBytesKV(k, v)
 			h.EnableSpecialHeader()
@@ -202,7 +247,8 @@ func ClearTrailers(req *fasthttp.Request) bool {
 }
 
 // InTrailer reports whether name is a field of a request's trailer section. A header line under such a name is not
-// read: it may be the client's, with the Set meant to replace it filed with the section. A response's line still is.
+// read: it may be the client's, with the Set meant to replace it filed with the section, as fasthttp files one under a
+// name announced in code. A response's line still is.
 func InTrailer(h *fasthttp.RequestHeader, name string) bool {
 	for _, key := range h.PeekTrailerKeys() {
 		if utils.EqualFold(utils.UnsafeString(key), name) {
@@ -584,7 +630,7 @@ func rewriteInRankOrder(h *fasthttp.RequestHeader, lines []orderedLine) {
 }
 
 // Retain returns v, which a walk over a header yielded under name k, for a caller that keeps it past the walk. Only
-// Cookie is copied: fasthttp joins the parsed cookies in a scratch buffer that the next Set or Add reuses.
+// Cookie is copied: fasthttp joins the cookies in a scratch buffer that the next Set or Add reuses.
 func Retain(k, v []byte) []byte {
 	if len(k) == len(fasthttp.HeaderCookie) && utils.EqualFold(utils.UnsafeString(k), fasthttp.HeaderCookie) {
 		return bytes.Clone(v)
@@ -835,6 +881,26 @@ func DelSetWithin(h Deleter, names []string, spare int) bool {
 		h.Del(name)
 	}
 	return true
+}
+
+// Without runs f with every line of names, in any spelling, kept from it, and puts h back as it was once f returned or
+// panicked: unlike after a Del and a Set, the lines are in their places and the values read from them earlier hold.
+// What f changes in h is lost, and a value that f reads there is not to be kept.
+//
+//nolint:revive // flag-parameter: canonical is a property of the header store
+func Without(h *fasthttp.RequestHeader, canonical bool, f func(), names ...string) {
+	// The request keeps its own header, out of reach of f, which runs on a pooled copy in its place.
+	kept := fasthttp.AcquireRequest()
+	h.Swap(&kept.Header)
+	defer func() {
+		h.Swap(&kept.Header)
+		fasthttp.ReleaseRequest(kept)
+	}()
+	kept.Header.CopyTo(h)
+	for _, name := range names {
+		Del(h, name, canonical)
+	}
+	f()
 }
 
 // ContainsFold reports whether needle equals any of haystack, case-insensitively.

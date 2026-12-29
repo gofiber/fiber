@@ -6,19 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/static"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -854,12 +859,17 @@ func Benchmark_Compress_Vary(b *testing.B) {
 		{name: "skipped_one_line", vary: []string{"Origin"}},
 	} {
 		b.Run(bm.name, func(b *testing.B) {
-			h := compressTestApp(func(c fiber.Ctx) error {
+			handler := compressTestApp(func(c fiber.Ctx) error {
 				for _, line := range bm.vary {
 					c.Response().Header.Add(fiber.HeaderVary, line)
 				}
 				return compressTestSendUntypedReadme(c)
 			}).Handler()
+			h := func(fctx *fasthttp.RequestCtx) {
+				handler(fctx)
+				fctx.ResetUserValues() // these two as fasthttp's server ends a request, which gives the buffers it holds back
+				fctx.Response.KeepBodyBuffer = false
+			}
 			fctx := benchRequest(bm.acceptEncoding)
 
 			b.ReportAllocs()
@@ -960,6 +970,71 @@ func Test_Compress_ShouldSkip_DoesNotMaterialize_BodyStream(t *testing.T) {
 	require.True(t, c.Response().IsBodyStream())
 	require.Zero(t, stream.readCalls)
 	require.Zero(t, stream.closeCalls)
+}
+
+// fasthttp's compressors take their buffers from a pool. Once it has got back 42,000 of one size, it keeps the sizes it
+// got most of and drops larger ones, so the middleware must not add empty buffers. Here 1,000 more of them would do.
+//
+// conventions:ignore parallel: reads runtime.MemStats, and other tests use the pool as well
+func Test_Compress_AddsNoEmptyBuffersToThePool(t *testing.T) {
+	body, size := strings.Repeat("a", 4000), 0
+	handler := compressTestApp(func(c fiber.Ctx) error { return c.SendString(body[:size]) }).Handler()
+	fctx := benchRequest("br")
+	fctx.Init2(nil, nil, false) // as a server without ReduceMemoryUsage
+	send := func(length int, encoding string) {
+		size = length
+		handler(fctx)
+		require.Equal(t, encoding, string(fctx.Response.Header.ContentEncoding()), length)
+		fctx.ResetUserValues()
+		fctx.Response.Reset()
+	}
+	giveBack := func(length, times int) {
+		for range times {
+			resp := fasthttp.AcquireResponse()
+			resp.SetBodyString(body[:length])
+			fasthttp.ReleaseResponse(resp)
+		}
+	}
+
+	giveBack(2000, 42_001)
+	giveBack(len(body), 42_001) // the pool counts from zero after a second size, whatever it had counted before
+	giveBack(0, 41_000)
+	for range 1001 {
+		send(199, "")
+		send(200, "br")
+	}
+	fewest := uint64(math.MaxUint64)
+	for range 50 { // under the race detector a pool drops some of the buffers it is given
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		send(2000, "br")
+		runtime.ReadMemStats(&after)
+		fewest = min(fewest, after.TotalAlloc-before.TotalAlloc)
+	}
+	giveBack(len(body), 42_001)
+	require.Less(t, fewest, uint64(2000))
+}
+
+// The bodies that move to another buffer are those fasthttp encodes: the others would be copied for nothing, and one of
+// those left where it is would have its buffer reused at once.
+func Test_Compress_MovesWhatIsEncoded(t *testing.T) {
+	t.Parallel()
+	for _, contentType := range []string{
+		"", "text/plain", "TEXT/html", "application/json", "application/octet-stream", "font/woff2", "multipart/mixed",
+		"image/svg+xml", "image/x-icon", "image/vnd.microsoft.icon", "image/png", "image/jpeg", "image/bmp", "image/avif",
+		"audio/mpeg", "audio/wav", "video/mp4", "model/gltf+json", "message/rfc822", "chemical/x-pdb", "x-world/x-vrml",
+	} {
+		t.Run(contentType, func(t *testing.T) {
+			t.Parallel()
+			fctx := benchRequest("gzip")
+			compressTestApp(func(c fiber.Ctx) error {
+				c.Response().Header.SetContentType(contentType)
+				c.Response().SetBody(filedata)
+				return nil
+			}).Handler()(fctx)
+			require.Equal(t, len(fctx.Response.Header.ContentEncoding()) > 0, fctx.UserValue(spareKey{}) != nil)
+		})
+	}
 }
 
 func Test_Compress_Streaming_With_Compression(t *testing.T) {
@@ -1079,6 +1154,72 @@ func Test_Compress_Repeated_Accept_Encoding_Lines(t *testing.T) {
 	compressTestExpectEncoding(t, apptest.Do(t, app, req, testConfig), "gzip")
 }
 
+// A net/http handler that flushed still runs while its response is compressed, and fasthttp logs its panic with the
+// method and URL of the request. Fails under -race when the compressor's change of the request reaches those.
+func Test_Compress_FlushedHandlerPanics(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", New(), adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(fiber.HeaderContentType, "text/plain")
+		_, _ = io.WriteString(w, "text")          //nolint:errcheck // the response is not looked at
+		_ = http.NewResponseController(w).Flush() //nolint:errcheck // see above
+		panic("after the flush")
+	}))
+	ln := apptest.Serve(t, app)
+	for range 100 {
+		conn := apptest.Dial(t, ln)
+		_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+		require.NoError(t, err)
+		_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // the panic breaks the response off
+	}
+}
+
+// The response of a handler that is done after the deadline of a timeout.New in front is encoded, as cache and
+// idempotency store it. One that a handler may still write to is left alone.
+func Test_Compress_BehindTimeout(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a", 4000)
+	send := func(c fiber.Ctx) error { return c.SendString(body) }
+	stream := func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(body), len(body)) }
+	native := fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString(body) })
+	giveUp := func(c fiber.Ctx) error { c.RequestCtx().TimeoutError("late"); return send(c) }
+	for _, tc := range []struct {
+		handler        any
+		name, encoding string
+		noTimeout      bool // there is no timeout.New in front
+	}{
+		{name: "handler done", handler: send, encoding: "gzip"},
+		{name: "stream", handler: stream},           // encoded, it would have no length and not be stored
+		{name: "fasthttp handler", handler: native}, // it may have given up, as fasthttp.TimeoutHandler does
+		{name: "handler that gave up", handler: giveUp},
+		{name: "handler that gave up without a timeout in front", handler: giveUp, noTimeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			left := make(chan [2]string, 1)
+			app := fiber.New()
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				err := c.Next()
+				content, decodeErr := c.Response().BodyUncompressed()
+				require.NoError(t, decodeErr)
+				left <- [2]string{string(c.Response().Header.ContentEncoding()), string(content)}
+				return err
+			}, timeout.Config{
+				Timeout: time.Millisecond,
+				Next:    func(fiber.Ctx) bool { return tc.noTimeout },
+			}), New(), func(c fiber.Ctx) error {
+				for !tc.noTimeout && !c.IsAbandoned() { // until the timeout has answered
+					time.Sleep(time.Millisecond)
+				}
+				return c.Next()
+			}, tc.handler)
+
+			app.Handler()(benchRequest("gzip"))
+			require.Equal(t, [2]string{tc.encoding, body}, apptest.Recv(t, left, 5*time.Second))
+		})
+	}
+}
+
 func Test_Compress_KeepsRequestHeaderOrder(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1087,11 +1228,11 @@ func Test_Compress_KeepsRequestHeaderOrder(t *testing.T) {
 		disableNormalizing bool
 	}{
 		{name: "canonical", acceptEncoding: fiber.HeaderAcceptEncoding},
-		// PeekAll misses this spelling, so no saved line goes back.
 		{name: "lowercase_without_normalizing", acceptEncoding: "accept-encoding", disableNormalizing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			const weighted = "br;q=0.1, gzip" // fasthttp itself would take br
 			var forwarded, accept []string
 			app := fiber.New(fiber.Config{DisableHeaderNormalizing: tc.disableNormalizing})
 			app.Use(func(c fiber.Ctx) error {
@@ -1110,13 +1251,13 @@ func Test_Compress_KeepsRequestHeaderOrder(t *testing.T) {
 			app.Get("/", compressTestSendReadme)
 
 			req := apptest.Req(fiber.MethodGet, "/")
-			req.Header[tc.acceptEncoding] = []string{"gzip"}
+			req.Header[tc.acceptEncoding] = []string{weighted}
 			req.Header.Add(fiber.HeaderXForwardedFor, "1.1.1.1")
 			req.Header.Add(fiber.HeaderXForwardedFor, "2.2.2.2")
 
 			compressTestExpectEncoding(t, apptest.Do(t, app, req, testConfig), "gzip")
 			require.Equal(t, []string{"1.1.1.1", "2.2.2.2"}, forwarded)
-			require.Equal(t, []string{"gzip"}, accept)
+			require.Equal(t, []string{weighted}, accept)
 		})
 	}
 }
@@ -1169,4 +1310,9 @@ func Test_Compress_Cache_Control_No_Transform(t *testing.T) {
 			})
 		}
 	}
+}
+
+func Test_Compress_TimedOutResponse(t *testing.T) {
+	t.Parallel()
+	answertest.Run(t, &answertest.Case{New: func() fiber.Handler { return New() }, Changes: fiber.HeaderVary})
 }

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/redact"
 
 	"github.com/gofiber/utils/v2"
@@ -19,8 +20,9 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/handlerinfo"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
-	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -40,7 +42,30 @@ const (
 
 // heldKeys is the keys a request holds the lock of, in any instance: one that reaches the middleware again with
 // such a key, by RestartRouting or a second registration, would otherwise wait on its own lock.
-type heldKeys struct{ keys []string }
+type heldKeys struct {
+	keys []string
+	mu   sync.Mutex // a handler timeout.New gave up on goes on while the request gives its locks back
+}
+
+func (h *heldKeys) has(key string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Contains(h.keys, key)
+}
+
+func (h *heldKeys) add(key string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.keys = append(h.keys, key)
+}
+
+func (h *heldKeys) remove(key string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if i := slices.Index(h.keys, key); i >= 0 {
+		h.keys = slices.Delete(h.keys, i, i+1)
+	}
+}
 
 // CtxCopyOmits leaves the keys out of a copy of the request (see fiber.CopyCtx): the locks are the request's, and the
 // list goes back to the pool as it ends.
@@ -223,7 +248,7 @@ func New(config ...Config) fiber.Handler {
 		return false, nil
 	}
 
-	return func(c fiber.Ctx) error {
+	return handlerinfo.Describe(func(c fiber.Ctx) error {
 		// Don't execute middleware if Next returns true
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
@@ -281,7 +306,7 @@ func New(config ...Config) fiber.Handler {
 
 		// The pass that holds the lock stores the response. The keys are internal state, kept on the RequestCtx past Locals.
 		held, holding := c.RequestCtx().UserValue(localsKeyHeld).(*heldKeys)
-		if holding && slices.Contains(held.keys, storageKey) {
+		if holding && held.has(storageKey) {
 			return c.Next()
 		}
 
@@ -324,12 +349,11 @@ func New(config ...Config) fiber.Handler {
 			held = acquireHeldKeys()
 			c.RequestCtx().SetUserValue(localsKeyHeld, held)
 		}
-		held.keys = append(held.keys, storageKey)
+		held.add(storageKey)
 		defer func() {
-			n := len(held.keys) - 1
-			held.keys[n] = ""
-			held.keys = held.keys[:n]
-			if !holding {
+			held.remove(storageKey)
+			// A handler timeout.New gave up on may still find the list, so it must not go to another request.
+			if !holding && !answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 				c.RequestCtx().SetUserValue(localsKeyHeld, nil)
 				heldKeysPool.Put(held)
 			}
@@ -359,21 +383,30 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
+		before := answer.Before(c.RequestCtx())
 		// Execute the request handler
+		requesthold.Everything.Ask(c.RequestCtx()) // a response is stored whatever its size
 		if err := c.Next(); err != nil {
 			// If the request handler returned an error, return it and skip idempotency
 			return err
 		}
 
+		// A handler timeout.New gave up on may still write the response, also when a middleware in between answered its
+		// error.
+		after := before.After(c.IsAbandoned())
+		if after.Unfinished() {
+			return nil
+		}
+
 		// A dropped or hijacked connection is sent nothing, so there is no answer to replay.
-		if unsent.Is(c.RequestCtx()) {
+		if after.Unsent() {
 			return nil
 		}
 
 		// Body reads a stream to its end, maybe never, and keeps a read error as the body. One that
 		// declares no length or more than maxStoredStream, or delivers other than it declares, goes out unrecorded.
 		if c.Response().IsBodyStream() {
-			if n := c.Response().Header.ContentLength(); n < 0 || n > maxStoredStream || !sizedstream.Read(c.Response(), n) {
+			if n := c.Response().Header.ContentLength(); n < 0 || n > maxStoredStream || !sizedstream.Read(c.RequestCtx(), n) {
 				return nil
 			}
 		}
@@ -435,7 +468,7 @@ func New(config ...Config) fiber.Handler {
 		_ = ctxlocal.Set(c, localsKeyWasPutToCache, true)
 
 		return nil
-	}
+	}, &handlerinfo.Info{Header: cfg.KeyHeader, ReplayHeader: cfg.ReplayHeader, RequireKey: cfg.RequireKey})
 }
 
 func acquireHeldKeys() *heldKeys {

@@ -61,12 +61,14 @@ func compileRegex(handler any, pattern string) regexMatcher {
 // Analyze of a custom constraint parsed there is user code too, and is deferred the same way.
 type deferringRegexHandler struct {
 	handler any
-	pending *[]*deferredConstraint // the caller holds the lock that guards it
+	pending *[]*deferredConstraint // the caller holds the lock that guards it; nil defers the regex() matchers alone
 }
 
 func (d *deferringRegexHandler) stub(pattern string) regexMatcher {
 	stub := &deferredConstraint{handler: d.handler, pattern: pattern}
-	*d.pending = append(*d.pending, stub)
+	if d.pending != nil {
+		*d.pending = append(*d.pending, stub)
+	}
 	return stub
 }
 

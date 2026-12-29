@@ -9,18 +9,18 @@
 // take, and so do the files that are being compressed.
 //
 // A copy that the app put next to a file itself, under a suffix it configured for that, is still sent, see siblings.
-// Listings, and the files of an fs.FS, are compressed by fasthttp, which writes no copy of those.
+// Listings are compressed by fasthttp, which writes no copy of those.
 package filecompress
 
 import (
 	"bytes"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"hash/maphash"
 	"io"
 	"io/fs"
 	"maps"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +28,7 @@ import (
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 )
@@ -68,7 +69,7 @@ var buffers = sync.Pool{New: func() any { return new(buffer) }}
 // servers counts the file servers, to tell the paths of one from those of another.
 var servers atomic.Uint64
 
-// server sends the files of a file server on disk compressed.
+// server sends the files of a file server compressed.
 type server struct {
 	stored   fasthttp.RequestHandler  // sends a file as it is stored
 	siblings fasthttp.RequestHandler  // sends the copy of a file that the app made, or a listing compressed; nil without either
@@ -83,9 +84,14 @@ type server struct {
 // Handler returns the request handler of the file server that files configures, which it takes over. With Compress
 // set, a file is sent in the first of brotli, zstd and gzip that the client accepts, and CompressedFileSuffixes are
 // the ones under which a copy that the app made is looked for. The caller says Vary: Accept-Encoding, which has to
-// be on the answers that are not compressed as well.
-func Handler(files *fasthttp.FS) fasthttp.RequestHandler {
-	return newHandler(files, kept)
+// be on the answers that are not compressed as well. It also says whether the handler is reused: the copies of one that
+// serves a single request go with it, unless their paths name the files for every file server.
+func Handler(files *fasthttp.FS, reused bool) fasthttp.RequestHandler { //nolint:revive // reused is what the caller does
+	copies := kept
+	if !reused && files.FS != nil {
+		copies = kept.own()
+	}
+	return newHandler(files, copies)
 }
 
 func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
@@ -111,23 +117,11 @@ func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
 		}
 	}
 
-	files.CompressBrotli, files.CompressZstd = true, true
-	if files.FS != nil {
-		// No name in the file system ends in these, which are no longer than the ones they stand for.
-		unused := rand.Text()[:6]
-		for i := range encodings {
-			if name := encodings[i].name; s.suffixes[i] == "" {
-				files.CompressedFileSuffixes[name] = "." + unused + name[:2]
-			}
-		}
-		return files.NewRequestHandler()
-	}
-
 	s.disk = newDisk(files)
 	if s.path == nil {
 		s.path = (*fasthttp.RequestCtx).Path
 	}
-	if files.Root != "" {
+	if files.Root != "" || files.FS != nil {
 		s.id = servers.Add(1)
 	}
 	if !files.SkipCache {
@@ -137,8 +131,14 @@ func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
 		}
 	}
 	if len(suffixes) > 0 || files.GenerateIndexPages {
+		path := files.PathRewrite
+		if s.disk.isFile {
+			// The file server looks for no copy of what an empty path names, so the one file goes by its name there.
+			name := []byte("/" + filepath.Base(s.disk.root))
+			path = func(*fasthttp.RequestCtx) []byte { return name }
+		}
 		s.siblings = (&fasthttp.FS{
-			FS: &siblings{disk: s.disk, suffixes: suffixes}, AllowEmptyRoot: true, PathRewrite: files.PathRewrite,
+			FS: &siblings{disk: s.disk, suffixes: suffixes}, AllowEmptyRoot: true, PathRewrite: path,
 			IndexNames: files.IndexNames, GenerateIndexPages: files.GenerateIndexPages,
 			Compress: true, CompressBrotli: true, CompressZstd: true, CompressedFileSuffixes: files.CompressedFileSuffixes,
 			CacheDuration: files.CacheDuration, SkipCache: files.SkipCache, CleanStop: files.CleanStop,
@@ -153,7 +153,8 @@ func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
 // cut from what is stored.
 func accepted(ctx *fasthttp.RequestCtx) int {
 	header := &ctx.Request.Header
-	if (ctx.IsGet() || ctx.IsHead()) && len(header.Peek(fasthttp.HeaderRange)) > 0 {
+	// In any spelling, as the file server reads both fields.
+	if (ctx.IsGet() || ctx.IsHead()) && len(fieldname.First(header, fasthttp.HeaderRange, !header.NormalizingDisabled())) > 0 {
 		return -1
 	}
 	for i := range encodings {
@@ -255,7 +256,11 @@ func (s *server) refresh(header *fasthttp.ResponseHeader, e *entry, since time.T
 	if v := e.version.Load(); v != nil && v.unchanged(info, time.Now()) {
 		return v
 	}
-	return s.update(file, info, header, e, since)
+	content, ok := file.(io.ReaderAt)
+	if !ok {
+		content = sought{file}
+	}
+	return s.update(content, info, header, e, since)
 }
 
 // update reads file into a new version of e, unless another request did so while this one waited for it.
@@ -290,6 +295,14 @@ func holds(file io.ReaderAt, length int64, sum uint64) bool {
 	return err == nil && now.Sum64() == sum
 }
 
+// readStart fills p with what file starts with. An io.ReaderAt may report io.EOF along with the last bytes of a file.
+func readStart(file io.ReaderAt, p []byte) error {
+	if n, err := file.ReadAt(p, 0); n < len(p) {
+		return fmt.Errorf("filecompress: %w", err)
+	}
+	return nil
+}
+
 // read gives v the compressed copy of file, which v.info describes, or the one of last if the file holds what that was
 // made of. It gives v none for a file that is not worth compressing, and returns an error for one that cannot be
 // compressed now.
@@ -304,8 +317,8 @@ func (s *server) read(file io.ReaderAt, v, last *version, to *encoding) error {
 		return nil
 	}
 	sample := make([]byte, min(length, sampleSize))
-	if _, err := file.ReadAt(sample, 0); err != nil {
-		return fmt.Errorf("filecompress: %w", err)
+	if err := readStart(file, sample); err != nil {
+		return err
 	}
 	zipped := fasthttp.AppendGzipBytesLevel(nil, sample, fasthttp.CompressDefaultCompression)
 	if float64(len(zipped)) >= maxRatio*float64(len(sample)) {
@@ -317,8 +330,8 @@ func (s *server) read(file io.ReaderAt, v, last *version, to *encoding) error {
 		return errBusy
 	}
 	content := make([]byte, length)
-	if _, err := file.ReadAt(content, 0); err != nil {
-		return fmt.Errorf("filecompress: %w", err)
+	if err := readStart(file, content); err != nil {
+		return err
 	}
 	v.body, v.sum = bytes.Clone(to.compress(nil, content, to.level)), maphash.Bytes(contentSeed, content)
 	return nil

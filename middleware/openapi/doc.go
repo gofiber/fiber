@@ -852,6 +852,8 @@ type RouteParameter struct {
 type RouteParameterModel struct {
 	Model any           `json:"model"`
 	In    ParamLocation `json:"in"`
+	// elsewhere has the path parameters that are left out (see bindDoc). A slice would make the struct incomparable.
+	elsewhere string
 	// taggedOnly expands only the fields tagged for In, as Typed binds them; Params also takes untagged fields.
 	taggedOnly bool
 }

@@ -39,6 +39,12 @@ const (
 	tagMsgPack = "msgpack"
 )
 
+// xmlRootField is the name of the field that encoding/xml takes the name of a struct's element from.
+const xmlRootField = "XMLName"
+
+// cborKeyAsInt ends the name that cborFieldName gives a field with an integer key.
+const cborKeyAsInt = ",keyasint"
+
 type schemaRegistry struct {
 	// typedBody is the request type of a typed route while its request body is converted, nil otherwise.
 	typedBody reflect.Type
@@ -57,10 +63,15 @@ type schemaRegistry struct {
 	// bound remembers the fields a binder fills, per type and tag, and those of the form body of a typed route.
 	bound  map[schemaKey][]reflect.StructField
 	naming func(reflect.Type) string
+	// publishesKey is Config.InferKey for the route whose learned answers are described, or nil.
+	publishesKey func(key string) bool
 	// tag is the struct tag that names the fields being described, of a parameter location or a body format. It is
 	// empty for JSON.
-	tag     string
-	dialect dialect
+	tag string
+	// undecided holds the checks of examples that need a component which is not built yet; unbuilt counts those.
+	undecided []func() bool
+	unbuilt   int
+	dialect   dialect
 	// request is set while a request body is converted: its structs leave out the fields bound from the query,
 	// the path, the headers and the cookies, which are parameters.
 	request bool
@@ -126,6 +137,9 @@ func (reg *schemaRegistry) resolve(schema any) map[string]any {
 // resolveContent resolves the schema of a media type, whose JSON holds the null a nil element of a list or map is
 // written as. A parameter or header value never does, so those resolve without it.
 func (reg *schemaRegistry) resolveContent(schema any) map[string]any {
+	if shape, ok := schema.(*valueShape); ok {
+		return reg.shapeSchema(shape)
+	}
 	if t, ok := reg.formModel(schema); ok {
 		return reg.formSchema(t)
 	}
@@ -182,7 +196,15 @@ func (reg *schemaRegistry) component(key *schemaKey, describe func() map[string]
 		name = reg.claimName(key.t, key)
 		reg.names[*key] = name
 		reg.schemas[name] = nil // reserve the entry so a recursive reference finds the name taken
+		reg.unbuilt++
 		reg.schemas[name] = describe()
+		reg.unbuilt--
+		if reg.unbuilt == 0 {
+			for _, drop := range reg.undecided {
+				drop()
+			}
+			reg.undecided = nil
+		}
 	}
 	return map[string]any{schemaKeyRef: componentsSchemasRef + name}
 }
@@ -490,7 +512,7 @@ func (reg *schemaRegistry) needsCBOR(schema any) bool {
 	return slices.ContainsFunc(appendSchemaModels(nil, schema), func(t reflect.Type) bool { return reg.anyDiffers(t, tagCBOR, tagged, seen) })
 }
 
-// differsFromJSON reports whether the binary format of tag writes t in another way than JSON: a field has another name
+// differsFromJSON reports whether the format of tag writes t in another way than JSON: a field has another name
 // in it, or a type or a json:",string" is one that only one of the two has a rule for, at any depth.
 func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string) bool {
 	renamed := func(field *reflect.StructField) bool {
@@ -498,7 +520,7 @@ func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string) bool {
 			return field.Tag.Get(tag) != "" // an option for the struct
 		}
 		inJSON, info := parseJSONTag(field, tagJSON), parseJSONTag(field, tag)
-		if !field.Anonymous || derefType(field.Type).Kind() != reflect.Struct { // the fields of an embedded struct without a name are promoted
+		if embedded := field.Anonymous && derefType(field.Type).Kind() == reflect.Struct; !embedded {
 			inJSON.name, info.name = cmp.Or(inJSON.name, field.Name), cmp.Or(info.name, field.Name)
 		}
 		return field.IsExported() && (inJSON.skip != info.skip || inJSON.name != info.name)
@@ -506,8 +528,8 @@ func (reg *schemaRegistry) differsFromJSON(t reflect.Type, tag string) bool {
 	return reg.anyDiffers(t, tag, renamed, map[reflect.Type]bool{})
 }
 
-// anyDiffers reports whether t reaches a field that other accepts, or a type or a json:",string" that the binary format
-// of tag writes in another way than JSON.
+// anyDiffers reports whether t reaches a field that other accepts, or a type or a json:",string" that the format of
+// tag writes in another way than JSON.
 func (reg *schemaRegistry) anyDiffers(t reflect.Type, tag string, other func(*reflect.StructField) bool, seen map[reflect.Type]bool) bool {
 	t = derefType(t)
 	if seen[t] {
@@ -518,7 +540,7 @@ func (reg *schemaRegistry) anyDiffers(t reflect.Type, tag string, other func(*re
 	if hasCustomSchema(t, reg) {
 		return slices.ContainsFunc(customSchemaModels(t, reg), differs)
 	}
-	if schema := binarySchema(t, tag); schema != nil {
+	if schema := formatSchema(t, tag); schema != nil {
 		return !reflect.DeepEqual(schema, typeSchema(t, nil, nil))
 	}
 	if marshalsItself(t) {
@@ -789,6 +811,8 @@ func appendSchemaModels(models []reflect.Type, v any) []reflect.Type {
 		return models
 	case reflect.Type:
 		return append(models, value)
+	case *valueShape:
+		return value.appendTypes(models)
 	}
 	object, ok := asMap(v)
 	if !ok {
