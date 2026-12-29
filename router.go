@@ -1647,6 +1647,11 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 		}
 	}
 
+	isAll := slices.Contains(methods, methodAll)
+	if isAll {
+		methods = app.config.RequestMethods
+	}
+
 	// Precompute path normalization ONCE
 	use := slices.Contains(methods, methodUse)
 	isMux := app.config.Router == RouterServeMux
@@ -1680,8 +1685,6 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 	}
 
 	isMount := group != nil && group.app != app
-	served := app.config.RequestMethods
-	isAll := len(methods) == len(served) && &methods[0] == &served[0] // All hands on the list of the app itself
 	routeID := routeIDs.Add(1)
 	// Merge in every stack the registration files a copy in, or in none, so the copies
 	// keep one layout for routeIndexInTree and the automatic HEAD routes.

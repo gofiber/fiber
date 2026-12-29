@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -109,6 +110,11 @@ func (p Pattern) Prefix() Pattern {
 		return p[:n-1]
 	}
 	return p
+}
+
+// Equal reports whether p and q match the same paths, whatever their wildcards are called.
+func (p Pattern) Equal(q Pattern) bool {
+	return slices.EqualFunc(p, q, func(a, b segment) bool { return a.kind == b.kind && a.text == b.text })
 }
 
 // Names returns the names of the wildcards, in the order Match gives their values.

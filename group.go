@@ -157,7 +157,7 @@ func (grp *Group) Add(methods []string, path string, handler any, handlers ...an
 
 // All will register the handler on all HTTP methods
 func (grp *Group) All(path string, handler any, handlers ...any) Router {
-	_ = grp.Add(grp.app.config.RequestMethods, path, handler, handlers...)
+	_ = grp.Add([]string{methodAll}, path, handler, handlers...)
 	return grp
 }
 

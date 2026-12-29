@@ -17,6 +17,7 @@ const (
 	MethodTrace   = "TRACE"   // RFC 7231, 4.3.8
 	MethodQuery   = "QUERY"   // RFC 10008
 	methodUse     = "USE"
+	methodAll     = "every method" // stands for Config.RequestMethods; the space keeps it apart from a method an app can serve
 )
 
 // MIME types that are commonly used

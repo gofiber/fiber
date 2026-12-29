@@ -124,3 +124,21 @@ func Test_Pattern_Fiber(t *testing.T) {
 		require.Equal(t, want, Parse(pattern).Fiber(), pattern)
 	}
 }
+
+func Test_Pattern_Equal(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		a, b string
+		want bool
+	}{
+		{a: "/x/{a}", b: "/%78/{b}", want: true},
+		{a: "/x/", b: "/x/{rest...}", want: true},
+		{a: "/x/{a}", b: "/x/a"},
+		{a: "/x/{a}", b: "/x/{a...}"},
+		{a: "/x/{$}", b: "/x/"},
+		{a: "/x", b: "/x/y"},
+		{a: "/x", b: "/y"},
+	} {
+		require.Equal(t, tc.want, Parse(tc.a).Equal(Parse(tc.b)), "%s %s", tc.a, tc.b)
+	}
+}

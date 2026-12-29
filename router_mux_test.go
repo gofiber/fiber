@@ -240,6 +240,29 @@ func Test_ServeMux_Rerouting(t *testing.T) {
 	}
 }
 
+// Test_ServeMux_EndpointOnlyLooks pins that a request goes on where it was after a handler asked for the endpoint it
+// would have with another method, which has other Use routes.
+func Test_ServeMux_EndpointOnlyLooks(t *testing.T) {
+	t.Parallel()
+	puts, app, runs := New(Config{Router: RouterServeMux, RequestMethods: []string{MethodPut}}), New(Config{Router: RouterServeMux}), 0
+	puts.Use(func(c Ctx) error { return c.Next() })
+	app.Use(puts)
+	app.Use(func(c Ctx) error {
+		runs++
+		if runs > 1 {
+			return c.SendStatus(StatusLoopDetected)
+		}
+		c.Method(MethodPut)
+		assert.Equal(t, "/x/{put}", c.Endpoint().Path)
+		c.Method(MethodPost)
+		assert.Equal(t, "/x/{post}", c.Endpoint().Path)
+		return c.Next()
+	})
+	app.Put("/x/{put}", func(c Ctx) error { return c.SendString("put") })
+	app.Post("/x/{post}", func(c Ctx) error { return c.SendString("post") })
+	apptest.ExpectBody(t, app, apptest.Req(MethodPost, "/x/7"), StatusOK, "post")
+}
+
 // Test_ServeMux_RedirectKeepsParams pins that a middleware reads its own parameters after a redirect, which no route
 // of the request takes them over for.
 func Test_ServeMux_RedirectKeepsParams(t *testing.T) {
@@ -343,6 +366,7 @@ func Test_ServeMux_Refuses(t *testing.T) {
 	sub.All("/x", h)
 	twice.Use("/sub", sub)
 	twice.Use("/sub", sub)
+	twice.Add([]string{MethodGet, MethodPost}, "/sub/x", h) // answers in place of both
 	requirePanicContains(t, "GET /sub/x matches the same requests as GET /sub/x", func() { twice.Handler() })
 
 	requirePanicContains(t, "unknown Config.Router 9", func() { New(Config{Router: 9}) })
@@ -365,12 +389,32 @@ func Test_ServeMux_All(t *testing.T) {
 		routers := map[string]Router{"": app, "/group": app.Group("/group"), "/host": app.Domain("example.com").Group("/host")}
 		for _, router := range routers {
 			router.All("/x", func(c Ctx) error { return c.SendString("all") })
-			router.Add([]string{methods[0]}, "/x", func(c Ctx) error { return c.SendString("named") })
+			router.Add(methods[:1], "/x", func(c Ctx) error { return c.SendString("named") }) // also with the very list of the app
 		}
 		for prefix := range routers {
 			apptest.ExpectBody(t, app, apptest.Req(methods[0], prefix+"/x"), StatusOK, "named")
 			apptest.ExpectBody(t, around, apptest.Req(methods[0], "/app"+prefix+"/x"), StatusOK, "named")
 		}
+	}
+
+	// All of a mounted app that serves one method, beside a route of the app around it
+	other := func(c Ctx) error { return c.SendStatus(StatusAccepted) }
+	for name, tc := range map[string]struct {
+		register    func(around *App)
+		method, all string
+		status      int
+	}{
+		"escaped":      {method: MethodPost, all: "/%78", register: func(app *App) { app.Post("/app/x", other) }, status: StatusAccepted},
+		"wildcard":     {method: MethodPost, all: "/{a}", register: func(app *App) { app.Post("/app/{b}", other) }, status: StatusAccepted},
+		"GET for HEAD": {method: MethodHead, all: "/x", register: func(app *App) { app.Get("/app/x", other) }, status: StatusAccepted},
+		"other host":   {method: MethodPost, all: "/x", register: func(app *App) { app.Domain("a.test").Post("/app/x", other) }, status: StatusOK},
+		"All":          {method: MethodPost, all: "/x", register: func(app *App) { app.All("/app/x", other) }, status: StatusOK},
+	} {
+		app, around := New(Config{Router: RouterServeMux, RequestMethods: []string{tc.method}}), New(Config{Router: RouterServeMux})
+		app.All(tc.all, func(c Ctx) error { return c.SendStatus(StatusOK) })
+		around.Use("/app", app)
+		tc.register(around)
+		require.Equal(t, tc.status, apptest.Do(t, around, apptest.Req(tc.method, "/app/x")).StatusCode, name)
 	}
 }
 

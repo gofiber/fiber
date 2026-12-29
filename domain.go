@@ -834,7 +834,7 @@ func (d *domainRouter) Add(methods []string, path string, handler any, handlers 
 // All registers the handler on all HTTP methods.
 // The handler only executes when the request hostname matches the domain pattern.
 func (d *domainRouter) All(path string, handler any, handlers ...any) Router {
-	return d.Add(d.app.config.RequestMethods, path, handler, handlers...)
+	return d.Add([]string{methodAll}, path, handler, handlers...)
 }
 
 // Group creates a new sub-router with a common prefix, scoped to the domain pattern.
