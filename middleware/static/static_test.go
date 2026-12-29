@@ -956,7 +956,9 @@ func Test_Static_Compress_Head(t *testing.T) {
 			t.Run(order[0]+" "+target, func(t *testing.T) {
 				t.Parallel()
 				app := fiber.New(fiber.Config{CompressedFileSuffixes: map[string]string{"gzip": ".gz"}})
-				app.Get("/*", New(staticTestRoot(t, files), Config{Compress: true, CacheDuration: -1}))
+				root := staticTestRoot(t, files)
+				staticTestAge(t, root, "page.html", "small.css", "app.js", "app.js.gz")
+				app.Get("/*", New(root, Config{Compress: true, CacheDuration: -1}))
 
 				sent := map[string]http.Header{}
 				for _, method := range order {
