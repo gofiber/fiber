@@ -431,7 +431,9 @@ A request target that begins with `/` is a path ([RFC 9112 Section 3.2.1](https:
 
 `c.Host()` and `c.Hostname()` return the host the request line of a `CONNECT` request names (`example.com:443` in `CONNECT example.com:443 HTTP/1.1`), not the one of its `Host` header ([RFC 9112 Section 3.3](https://www.rfc-editor.org/rfc/rfc9112#section-3.3)), so `app.Domain` and the `hostauthorization` middleware judge the host the client asks a tunnel to. `Balancer` answers `400 Bad Request` when the two differ, as it does for an absolute-form request line.
 
-A `2xx` response to `CONNECT` is sent without content, `Content-Length` and `Transfer-Encoding` ([RFC 9110 Section 9.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6)): what follows its header section belongs to the tunnel. The connection is closed after it unless a handler hijacked it.
+A `CONNECT` request whose target is a host without a port from 1 to 65535, such as `CONNECT example.com HTTP/1.1`, is answered `400 Bad Request` ([RFC 9110 Section 9.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6)). One whose target is a path, as `net/rpc` sends, is routed as before.
+
+A `2xx` response to `CONNECT` is sent without content, `Content-Length` and `Transfer-Encoding`: what follows its header section belongs to the tunnel. The connection is closed after it unless a handler hijacked it.
 
 ### Path and method overrides
 

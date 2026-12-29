@@ -22,6 +22,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
@@ -1097,8 +1098,9 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// A Host no URI can name is malformed (RFC 9112 Section 3.2), as are those fasthttp refuses before this.
-	if !validHost(&rctx.Request.Header) {
+	// A Host no URI can name is malformed (RFC 9112 Section 3.2), as are those fasthttp refuses before this, and a
+	// CONNECT has to name a port.
+	if !validHost(&rctx.Request.Header) || (ctx.sentConnect && wiretarget.ConnectPortMissing(utils.UnsafeString(rctx.Request.Header.RequestURI()))) {
 		_ = ctx.SendStatus(StatusBadRequest) //nolint:errcheck // Always return nil
 		return
 	}
@@ -1167,8 +1169,9 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// A Host no URI can name is malformed (RFC 9112 Section 3.2), as are those fasthttp refuses before this.
-	if !validHost(&rctx.Request.Header) {
+	// A Host no URI can name is malformed (RFC 9112 Section 3.2), as are those fasthttp refuses before this, and a
+	// CONNECT has to name a port.
+	if !validHost(&rctx.Request.Header) || (rctx.IsConnect() && wiretarget.ConnectPortMissing(utils.UnsafeString(rctx.Request.Header.RequestURI()))) {
 		_ = ctx.SendStatus(StatusBadRequest) //nolint:errcheck // Always return nil
 		return
 	}

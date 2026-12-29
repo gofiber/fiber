@@ -227,7 +227,6 @@ func Test_Connect_Host(t *testing.T) {
 
 	for target, want := range map[string]string{
 		"Evil.example:443":  "evil.example:443|evil.example",
-		"evil.example":      "evil.example|evil.example",
 		"[2001:db8::1]:443": "[2001:db8::1]:443|[2001:db8::1]",
 		"/rpc":              "example.com|example.com",
 	} {
@@ -235,6 +234,33 @@ func Test_Connect_Host(t *testing.T) {
 			t.Parallel()
 			_, body := serveRaw(t, app, "CONNECT "+target+" HTTP/1.1\r\nHost: example.com\r\n\r\n")
 			require.Equal(t, want, body)
+		})
+	}
+}
+
+// Test_Connect_Port pins that a CONNECT to an authority without a port from 1 to 65535 is answered 400 (RFC 9110
+// Section 9.3.6), and that a target that is no authority is routed as a path.
+func Test_Connect_Port(t *testing.T) {
+	t.Parallel()
+	handler := func(c Ctx) error { return c.SendStatus(StatusTeapot) }
+	app, custom := New(), NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} })
+	app.Use(handler)
+	custom.Use(handler)
+
+	for target, status := range map[string]int{
+		"example.com": StatusBadRequest, "example.com:": StatusBadRequest, "example.com:0": StatusBadRequest,
+		"example.com:65536": StatusBadRequest, "example.com:abc": StatusBadRequest, "example.com:80:80": StatusBadRequest,
+		"[::1]": StatusBadRequest, "[::1]:": StatusBadRequest, "[::1]:0": StatusBadRequest, "[::1]:abc": StatusBadRequest,
+		"[::1]443": StatusBadRequest, "example.com:1": StatusTeapot, "example.com:65535": StatusTeapot,
+		"example.com:0443": StatusTeapot, "[::1]:443": StatusTeapot, "/rpc": StatusTeapot, "]:0": StatusTeapot, "/": StatusTeapot,
+	} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			raw := "CONNECT " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"
+			got, _ := serveRaw(t, app, raw)
+			require.Equal(t, status, got)
+			got, _ = serveRaw(t, custom, raw)
+			require.Equal(t, status, got)
 		})
 	}
 }
