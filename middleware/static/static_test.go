@@ -3620,18 +3620,21 @@ func Test_Static_ServeMux(t *testing.T) {
 		return c.Next()
 	}, New(root+"/sub"))
 	app.Get("/list/{user}/{file...}", New(root, Config{Browse: true}))
+	app.Get("/über/{file...}", New(root, Config{Browse: true}))
 	for target, want := range map[string]string{
 		"/use/a.txt": "a", "/dl/a.txt": "a", "/dl/sub/c.txt": "c", "/dl/": "index", "/files/sub/c.txt": "c", "/one": "c",
 		"/caf%C3%A9/me/sub/c.txt": "c", "/caf%c3%a9/a%2Fb/a.txt": "a", "/list/me/sub/c.txt": "c",
+		"/%C3%BCber/sub/c.txt": "c",
 	} {
 		apptest.ExpectBody(t, app, target, fiber.StatusOK, want)
 	}
-	for _, target := range []string{"/dl/nope.txt", "/dl/sub%2Fc.txt", "/dl/sub/..%2Fa.txt", "/moved/c.txt", "/list/%2570/sub/"} {
+	for _, target := range []string{"/dl/nope.txt", "/dl/sub%2Fc.txt", "/dl/sub/..%2Fa.txt", "/moved/c.txt", "/list/%2570/sub/", "/list/a%2Fb/sub/"} {
 		apptest.Expect(t, app, target, fiber.StatusNotFound)
 	}
-	for _, user := range []string{"me", "you"} { // a listing is not cached for another prefix
-		listing := apptest.Body(t, apptest.Expect(t, app, "/list/"+user+"/sub/", fiber.StatusOK))
-		require.Contains(t, listing, "/list/"+user+"/sub/c.txt")
+	for _, prefix := range []string{"/list/me", "/list/you", "/list/a%20b", "/%C3%BCber"} { // a listing is not cached for another prefix
+		listing := apptest.Body(t, apptest.Expect(t, app, prefix+"/sub/", fiber.StatusOK))
+		require.Contains(t, listing, `href="`+prefix+`/sub/c.txt"`)
+		require.Equal(t, prefix+"/sub/", apptest.Expect(t, app, prefix+"/sub", fiber.StatusFound).Header.Get(fiber.HeaderLocation))
 	}
 }
 

@@ -212,12 +212,21 @@ func (s *fileServer) serve(fctx *fasthttp.RequestCtx) {
 
 // plainPrefix reports whether prefix, the routed path before the name on a parameter
 // route, has no empty segment and, for a listing, nothing fasthttp would decode or a
-// browser would drop: it writes the links from the prefix decoded twice.
+// browser would drop: it writes the links from the prefix decoded twice. http.ServeMux
+// takes "/caf%C3%A9" for "/café", so what the escapes stand for decides there.
 func (s *fileServer) plainPrefix(prefix string) bool {
 	if prefix[len(prefix)-1] == '/' || strings.Contains(prefix, "//") {
 		return false
 	}
-	return !s.browse || (!strings.ContainsAny(prefix, `%\?#`) && utils.IndexControl(prefix) < 0)
+	if !s.browse {
+		return true
+	}
+	if s.usesMux() && s.decodeEscapes && wiretarget.SegmentsAsRouted(prefix, wiretarget.AllowParameters) {
+		if plain, err := utils.AppendPathUnescape(nil, prefix); err == nil {
+			prefix = utils.UnsafeString(plain)
+		}
+	}
+	return !strings.ContainsAny(prefix, `%\?#`) && utils.IndexControl(prefix) < 0
 }
 
 // errEmptyRoot is the panic for a root on disk left empty: it would name the
