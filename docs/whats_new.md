@@ -987,6 +987,15 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   used to put `X Foo: 1` on the wire, an empty name `: 1`, and `c.Set("X-Foo:", "1")` a field named `X-Foo` with the
   value `: 1`, lines that a recipient refuses or reads as something else. Such a name is now logged as an error and
   the header is left unset. Every spelling of a valid name is sent as before.
+- **Set(), Add() and Append(), values**: A control character in the value of a response header, such as a NUL, is now
+  sent as a space, as a carriage return or a line feed already was. A field value cannot hold one
+  ([RFC 9110, Section 5.5](https://www.rfc-editor.org/rfc/rfc9110#section-5.5)), and a recipient may refuse the
+  response over it. A tab and bytes outside ASCII are sent as before.
+- **Set(), under `DisableHeaderNormalizing`**: `c.Set` replaces a response header in whatever case it is stored, since
+  field names are case-insensitive ([RFC 9110, Section 5.1](https://www.rfc-editor.org/rfc/rfc9110#section-5.1)).
+  `c.Set("X-Request-ID", "a")` followed by `c.Set("x-request-id", "b")` used to send both lines, and now sends the
+  second. `Location`, `Links` and the other helpers that set a header do the same, and
+  `Set-Cookie` still gets a line for each call. The default configuration is unchanged.
 - **Status(), with `205`**: A `205 Reset Content` response never carries content, which a server must not generate for
   it ([RFC 9110, Section 15.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.6)).
   `c.Status(fiber.StatusResetContent).SendString("done")` used to send the body. It is now dropped once the handlers

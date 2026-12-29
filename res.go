@@ -280,6 +280,9 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	// the dedup check sees members added on later lines via Header.Add.
 	existing, multiLine := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, field)
 	updated := headerlist.AppendUnique(utils.UnsafeString(existing), values)
+	if utils.IndexControlExceptTab(updated) >= 0 {
+		updated = headerlist.AppendUnique(utils.UnsafeString(existing), listMembers(values))
+	}
 	if updated == "" {
 		return
 	}
@@ -289,12 +292,22 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	r.Set(field, updated)
 }
 
+// listMembers returns values as Set would write them, so that Append finds the ones already listed. A value left with
+// nothing but spaces becomes empty, which Append skips.
+func listMembers(values []string) []string {
+	members := make([]string, len(values))
+	for i, value := range values {
+		members[i] = utils.TrimSpace(fieldValue(value))
+	}
+	return members
+}
+
 // storedUnderOtherSpelling reports whether the field line Append or Vary read
 // for key (existing) is stored under a spelling other than the one Set writes,
-// as a lower-case name kept by DisableHeaderNormalizing is. Set only rewrites
-// the first line stored under key's own spelling, so such a line, like the
-// extra lines of a multi-line field, has to be removed with Del, which removes
-// every spelling.
+// as a lower-case name of a proxied response can be. Without
+// DisableHeaderNormalizing, Set only replaces the lines stored under key's own
+// spelling, so such a line has to be removed with Del, which removes every
+// spelling.
 func (r *DefaultRes) storedUnderOtherSpelling(key string, existing []byte) bool {
 	return len(existing) > 0 && len(r.c.fasthttp.Response.Header.Peek(key)) == 0
 }
@@ -396,13 +409,13 @@ func contentDispositionAttachment(fname string) string {
 // Config.DisableDefaultDate, and the current one in its place otherwise. Set-Cookie is
 // slotted too but does append, though Cookie builds that field value for you. Trailer
 // accumulates, extending the announced set.
-// A key that is not a token is logged and not added; see Set.
+// A key that is not a token is logged and not added, and a control character in val becomes a space; see Set.
 func (r *DefaultRes) Add(key, val string) {
 	if !fieldname.IsToken(utils.UnsafeBytes(key)) {
 		invalidFieldName(key)
 		return
 	}
-	r.c.fasthttp.Response.Header.Add(key, val)
+	r.c.fasthttp.Response.Header.Add(key, fieldValue(val))
 }
 
 // Attachment sets the HTTP response Content-Disposition header field to attachment.
@@ -1766,6 +1779,10 @@ func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 // as an empty key or one that holds a space, a colon or a non-ASCII byte, names
 // no field: the line fasthttp would write under it is malformed. Such a key is
 // logged and not set, as Add and Append leave it.
+// A field value holds no control character but the tab (RFC 9110 Section 5.5), so
+// Set, Add and Append write a space in place of any other.
+// Under Config.DisableHeaderNormalizing, Set replaces the field in whatever case it is stored.
+// For Set-Cookie, Set always adds a line.
 func (r *DefaultRes) Set(key, val string) {
 	// Content-Type, which every error response and most handlers set, goes
 	// straight to its dedicated slot. SetCanonical ends up in the same setter,
@@ -1775,7 +1792,7 @@ func (r *DefaultRes) Set(key, val string) {
 	// never be routed to the trailer section instead, and the slot ends up
 	// holding the same bytes either way; Test_Res_Set_MatchesHeaderSet checks it.
 	if key == HeaderContentType {
-		r.c.fasthttp.Response.Header.SetContentType(val)
+		r.c.fasthttp.Response.Header.SetContentType(fieldValue(val))
 		return
 	}
 	// A key already in canonical form skips the normalization fasthttp's Set
@@ -1791,11 +1808,42 @@ func (r *DefaultRes) Set(key, val string) {
 		invalidFieldName(key)
 		return
 	}
-	r.c.fasthttp.Response.Header.Set(key, val)
+	if r.c.app.config.DisableHeaderNormalizing {
+		r.delOtherSpellings(key)
+	}
+	r.c.fasthttp.Response.Header.Set(key, fieldValue(val))
 }
 
 func (r *DefaultRes) setCanonical(key, val string) {
-	r.c.fasthttp.Response.Header.SetCanonical(utils.UnsafeBytes(key), utils.UnsafeBytes(val))
+	if r.c.app.config.DisableHeaderNormalizing {
+		r.delOtherSpellings(key)
+	}
+	r.c.fasthttp.Response.Header.SetCanonical(utils.UnsafeBytes(key), utils.UnsafeBytes(fieldValue(val)))
+}
+
+// delOtherSpellings removes the lines that Set, which finds only key's own spelling, would leave beside its own under
+// DisableHeaderNormalizing. The callers check that option, so the default pays no call. Set-Cookie is left alone, as
+// Set adds to it, and so is Content-Length, which has one slot for all spellings and keeps its value when the new one
+// is invalid.
+func (r *DefaultRes) delOtherSpellings(key string) {
+	if !utils.EqualFold(key, HeaderSetCookie) && !utils.EqualFold(key, HeaderContentLength) {
+		fieldname.DelOthers(&r.c.fasthttp.Response.Header, key)
+	}
+}
+
+// fieldValue returns val with a space in place of each control character but the tab. fasthttp replaces only CR and LF.
+func fieldValue(val string) string {
+	i := utils.IndexControlExceptTab(val)
+	if i < 0 {
+		return val
+	}
+	b := []byte(val)
+	for ; i < len(b); i++ {
+		if c := b[i]; (c < ' ' && c != '\t') || c == 0x7f {
+			b[i] = ' '
+		}
+	}
+	return utils.UnsafeString(b)
 }
 
 // Status sets the HTTP status for the response.
