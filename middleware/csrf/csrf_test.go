@@ -2769,8 +2769,8 @@ func Test_CSRF_SessionModeWarnsOnceAboutAMiddlewareWhoseStoreHasACodec(t *testin
 // csrfIntKeyContext answers a *int key lookup with a context, as the context
 // package does for its own canceler key.
 type csrfIntKeyContext struct {
-	context.Context
-	ctx context.Context
+	context.Context                 //nolint:containedctx // what it answers all other keys from
+	ctx             context.Context //nolint:containedctx // what it answers a *int key with
 }
 
 func (s csrfIntKeyContext) Value(key any) any {
