@@ -384,6 +384,7 @@ func (c *DefaultCtx) bucketIn(tree *routeTree) *routeBucket {
 func (c *DefaultCtx) enter(tree *routeTree) {
 	c.tree, c.pathNumber = tree, tree.number(c.head)
 	c.bucket = tree.methods[c.methodInt].bucket(c.pathNumber)
+	c.firstMatchIndex = -1 // it was a position in the last one
 }
 
 // URL generates a URL from the route path and parameters.

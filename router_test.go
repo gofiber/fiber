@@ -3960,6 +3960,18 @@ func Test_RebuildTree_DuringRequest(t *testing.T) {
 		return c.Next()
 	})
 	apptest.ExpectBody(t, app, "/late", StatusOK, "late")
+
+	// With SkipUnmatchedRoutes, the endpoint is known by its position in the tree before.
+	app = New(Config{SkipUnmatchedRoutes: true})
+	app.Use(func(c Ctx) error {
+		app.RemoveRoute("/api/a")
+		app.RebuildTree()
+		return c.Next()
+	})
+	for _, path := range []string{"/api/a", "/api/b/:id", "/api/c/:id"} {
+		app.Get(path, func(c Ctx) error { return c.SendString(c.Route().Path) })
+	}
+	apptest.ExpectBody(t, app, "/api/b/1", StatusOK, "/api/b/:id")
 }
 
 // Test_BuildTree_BucketsAreExactlyFull guards the invariant the shared bucket

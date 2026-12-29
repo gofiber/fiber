@@ -994,7 +994,6 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	if c.isIPAsked.Load() {
 		c.isIPAsked.Store(false)
 	}
-	c.firstMatchIndex = -1
 	c.route = nil
 	if watching.Load() {
 		c.watch()

@@ -1308,8 +1308,6 @@ func (r *DefaultReq) Method(override ...string) string {
 	r.c.methodInt = methodInt
 	r.c.tree = nil
 	r.c.indexRoute = app.routeIndexInTree(r.c)
-	// Method changed; invalidate the lookahead index
-	r.c.firstMatchIndex = -1
 
 	// On the request too: a net/http handler or an upstream runs the method the routes and csrf decided on.
 	header := &r.c.fasthttp.Request.Header
@@ -1433,8 +1431,6 @@ func (r *DefaultReq) Path(override ...string) string {
 		}
 		// Prettify path
 		r.c.configDependentPaths()
-		// The detection path changed; invalidate the lookahead index.
-		r.c.firstMatchIndex = -1
 		// The new path may live in another bucket, so place this route there for
 		// Next to resume after it.
 		r.c.indexRoute = r.c.app.routeIndexInTree(r.c)
