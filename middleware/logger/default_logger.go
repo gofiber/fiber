@@ -49,7 +49,7 @@ func defaultLoggerInstance(c fiber.Ctx, data *Data, cfg *Config) error {
 			// Read here only: Config() copies the whole app config.
 			colors := c.App().Config().ColorScheme
 			if data.ChainErr != nil {
-				formatErr = colors.Red + " | " + sanitizeLogValue(data.ChainErr.Error()) + colors.Reset
+				formatErr = colors.Red + " | " + sanitizeLogValue(errorText(data.ChainErr)) + colors.Reset
 			}
 
 			// The same line the uncolored branch below writes, with the
@@ -94,7 +94,7 @@ func defaultLoggerInstance(c fiber.Ctx, data *Data, cfg *Config) error {
 			buf.WriteByte('\n')
 		} else {
 			if data.ChainErr != nil {
-				formatErr = " | " + sanitizeLogValue(data.ChainErr.Error())
+				formatErr = " | " + sanitizeLogValue(errorText(data.ChainErr))
 			}
 
 			// Helper function to append fixed-width string with padding

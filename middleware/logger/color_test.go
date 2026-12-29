@@ -69,6 +69,38 @@ func Test_Logger_DefaultFormat_ColoredError(t *testing.T) {
 	require.Equal(t, 1, strings.Count(out, "\n"), "scrubbed error must stay on one line")
 }
 
+// Error panics on a nil *fiber.Error, which must not take the request down.
+func Test_Logger_NilFiberError(t *testing.T) {
+	t.Parallel()
+	colors := fiber.DefaultColors
+
+	for _, tc := range []struct {
+		name string
+		want string
+		cfg  Config
+	}{
+		{name: "default format", want: "| GET     | /                | <nil>\n"},
+		{name: "colored default format", cfg: Config{ForceColors: true}, want: colors.Red + " | <nil>" + colors.Reset + "\n"},
+		{name: "error tag", cfg: Config{Format: "${status} ${error}\n"}, want: "500 <nil>\n"},
+		{
+			name: "colored error tag", cfg: Config{Format: "${error}\n", ForceColors: true},
+			want: colors.Red + "<nil>" + colors.Reset + "\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app, buf := loggerTestApp(t, &tc.cfg)
+			app.Get("/", func(fiber.Ctx) error {
+				var err *fiber.Error
+				return err
+			})
+
+			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+			require.Contains(t, buf.String(), tc.want)
+		})
+	}
+}
+
 // beforeHandlerFunc decides whether stdout keeps its escape sequences. Nothing
 // pinned that choice so far, and the env overrides are what users reach for in
 // CI logs.

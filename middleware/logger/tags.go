@@ -287,9 +287,9 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			if data.ChainErr != nil {
 				if cfg.areColorsEnabled {
 					colors := c.App().Config().ColorScheme
-					return writeSanitizedColored(output, colors.Red, data.ChainErr.Error(), colors.Reset)
+					return writeSanitizedColored(output, colors.Red, errorText(data.ChainErr), colors.Reset)
 				}
-				return writeSanitizedString(output, data.ChainErr.Error())
+				return writeSanitizedString(output, errorText(data.ChainErr))
 			}
 			return output.WriteString("-")
 		},
