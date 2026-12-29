@@ -123,6 +123,16 @@ func IgnoreDate(handler fasthttp.RequestHandler, canonical bool) fasthttp.Reques
 	}
 }
 
+// weakDateKey is the user value under which WeakenDate leaves the function that tells the types the caller encodes.
+type weakDateKey struct{}
+
+// WeakenDate tells the file server that runs for ctx, a request whose If-Range holds a date, that the caller encodes
+// files of the types encodes holds for, as the compress middleware does. Such a file is sent whole, as IgnoreDate has it
+// for one that the file server encodes itself. The parts of other files are served, as there is one form of them alone.
+func WeakenDate(ctx *fasthttp.RequestCtx, encodes func(contentType []byte) bool) {
+	ctx.SetUserValue(weakDateKey{}, encodes)
+}
+
 // Wrap returns handler, a fasthttp file server with byte ranges enabled, with the
 // Range field handled as RFC 9110 asks. The field is ignored, and the whole file
 // sent, for a non-GET request, a unit other than "bytes", several ranges, or an
@@ -135,7 +145,21 @@ func IgnoreDate(handler fasthttp.RequestHandler, canonical bool) fasthttp.Reques
 //nolint:revive // flag-parameter: canonical is a property of the header store
 func Wrap(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
 	return func(ctx *fasthttp.RequestCtx) {
+		encodes, ok := ctx.UserValue(weakDateKey{}).(func(contentType []byte) bool)
+		if !ok {
+			serveAt(ctx, handler, canonical, time.Now)
+			return
+		}
+		ahead := fasthttp.AcquireResponse()
+		defer fasthttp.ReleaseResponse(ahead)
+		ctx.Response.Header.CopyTo(&ahead.Header)
 		serveAt(ctx, handler, canonical, time.Now)
+		// The type is known only once the file is there.
+		if ctx.Response.StatusCode() == fasthttp.StatusPartialContent && encodes(ctx.Response.Header.ContentType()) {
+			ctx.Response.ResetBody()
+			ahead.Header.CopyTo(&ctx.Response.Header)
+			serveWithField(ctx, handler, canonical, nil)
+		}
 	}
 }
 
