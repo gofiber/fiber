@@ -337,6 +337,9 @@ func New(root string, cfg ...Config) fiber.Handler {
 		handler := filecompress.Handler(files, true)
 		if config.ByteRange {
 			handler = byterange.Wrap(handler, !cfg.DisableHeaderNormalizing)
+			if config.Compress {
+				handler = ignoreRangeForDate(handler, !cfg.DisableHeaderNormalizing)
+			}
 		}
 		handler = precondition.Wrap(handler, !cfg.DisableHeaderNormalizing)
 
@@ -502,6 +505,9 @@ func New(root string, cfg ...Config) fiber.Handler {
 			// asked for another one (§12.5.5).
 			if config.Compress && (status == fiber.StatusOK || status == fiber.StatusPartialContent || status == fiber.StatusNotModified) {
 				c.Vary(fiber.HeaderAcceptEncoding)
+				if sentCompressed(fctx) {
+					weakenETag(&fctx.Response.Header)
+				}
 			}
 
 			// Only a served file is an attachment; the header must not leak onto a
@@ -556,6 +562,63 @@ func New(root string, cfg ...Config) fiber.Handler {
 
 		return next(c)
 	}
+}
+
+// sentCompressed reports whether the file went out compressed or, for a 304, whether the 200 to the same request may:
+// a part is cut from the file as stored, and whether a file is worth compressing is not known without reading it.
+func sentCompressed(fctx *fasthttp.RequestCtx) bool {
+	switch fctx.Response.StatusCode() {
+	case fiber.StatusOK:
+		return len(fctx.Response.Header.ContentEncoding()) > 0
+	case fiber.StatusNotModified:
+		h := &fctx.Request.Header
+		canonical := !h.NormalizingDisabled()
+		return (len(fieldname.First(h, fiber.HeaderRange, canonical)) == 0 || holdsDate(h, canonical)) &&
+			(h.HasAcceptEncoding("br") || h.HasAcceptEncoding("zstd") || h.HasAcceptEncoding("gzip"))
+	default:
+		return false
+	}
+}
+
+// weakenETag marks a strong ETag set ahead of a compressed file as weak. It names the file as stored, from which a
+// Range is served, so it is no strong validator of the compressed one (RFC 9110 §8.8.1, §8.8.3): a client that resumed
+// that one under it would join bytes of both.
+func weakenETag(h *fasthttp.ResponseHeader) {
+	if !fieldname.Has(h, fiber.HeaderETag) {
+		return
+	}
+	tag := fieldname.First(h, fiber.HeaderETag, false)
+	if len(tag) == 0 || bytes.HasPrefix(tag, []byte("W/")) {
+		return
+	}
+	weak := "W/" + string(tag)
+	fieldname.Del(h, fiber.HeaderETag, false)
+	h.Set(fiber.HeaderETag, weak)
+}
+
+// ignoreRangeForDate returns handler, the file server of a route with Compress and ByteRange, without the Range of a
+// request whose If-Range holds a date. The compressed file and the one as stored share their Last-Modified, so it is no
+// strong validator (RFC 9110 §8.8.1) and the condition is false (§13.1.5): a client that resumed the compressed file by
+// it would be sent bytes of the other one. An entity tag is left to the file server.
+//
+//nolint:revive // flag-parameter: canonical is a property of the header store
+func ignoreRangeForDate(handler fasthttp.RequestHandler, canonical bool) fasthttp.RequestHandler {
+	return func(fctx *fasthttp.RequestCtx) {
+		header := &fctx.Request.Header
+		if !holdsDate(header, canonical) {
+			handler(fctx)
+			return
+		}
+		fieldname.Without(header, canonical, func() { handler(fctx) }, fiber.HeaderRange)
+	}
+}
+
+// holdsDate reports whether the If-Range of h, if any, is no strong entity tag.
+//
+//nolint:revive // flag-parameter: canonical is a property of the header store
+func holdsDate(h *fasthttp.RequestHeader, canonical bool) bool {
+	ifRange := fieldname.First(h, fiber.HeaderIfRange, canonical)
+	return len(ifRange) > 0 && ifRange[0] != '"'
 }
 
 // next passes c on to the next handler; off a route there is none, so it is a miss.

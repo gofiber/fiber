@@ -1016,7 +1016,9 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   server does not know and one with a method other than `GET` (a `HEAD` or `POST` with a `Range` used to get `206`).
   The unit is case-insensitive (`Bytes=0-4` used to get `416`). `If-Range` was ignored, so a resumed download was
   spliced onto a file that had changed; the range is now served only when the date in `If-Range` is exactly the file's
-  `Last-Modified` (and at least two seconds old), and the whole file is sent otherwise.
+  `Last-Modified` (and at least two seconds old), and the whole file is sent otherwise. The static middleware with
+  `Compress` takes no date there: the compressed file has the same one, so a client that resumed it was sent bytes of
+  the uncompressed file. Set a strong `ETag` in front of it to let clients resume a file that goes out uncompressed.
 - **SendFile() and the static middleware, with `MaxAge`**: The header is now `Cache-Control: max-age=<MaxAge>`, without
   `public`, and it is set only when the response has no `Cache-Control` yet, so a guard's `private, no-store` is kept.
   `public` let a shared cache, the [cache](./middleware/cache.md) middleware included, store a file sent with a cookie.
@@ -1070,6 +1072,10 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   though a `206` has to carry the `Vary` of the `200` to the same request
   ([RFC 9110, Section 15.3.7](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7)): a cache could hand them to a
   client that had asked for, and would have got, the compressed file.
+- **Static middleware, with `Compress` and an `ETag` set ahead**: A strong `ETag` goes out weak (`W/`) with a compressed
+  file ([RFC 9110, Section 8.8.3](https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3)). It used to go out as it was,
+  so a client that resumed the compressed file with `If-Range` was sent bytes of the uncompressed one. A client that
+  sends the weak tag in `If-Match` is answered `412 Precondition Failed`.
 - **SendFile() and the static middleware, compressed copies**: With `Compress`, the compressed copy of a file on
   disk is kept in memory, at most 64 MiB of them in the process, and no longer written next to the file under a suffix
   such as `.fiber.gz`. There it was a file of its own: a route that guards the file does not cover its name, it stayed
