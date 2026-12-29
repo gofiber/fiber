@@ -1373,7 +1373,7 @@ func (app *App) addPrefixToRoute(prefix string, route *Route, regexHandler any, 
 		route.routeParser.markTail()
 	}
 	route.root = false
-	route.star = false
+	route.star = prettyPath == "/*"
 	route.caseSensitive = app.config.CaseSensitive
 	route.unescapePath = app.config.UnescapePath
 	route.strictRouting = app.config.StrictRouting
