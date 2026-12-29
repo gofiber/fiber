@@ -701,13 +701,11 @@ type Config struct { // betteralign:ignore - see above
 	// Optional. Default: regexp.MustCompile
 	RegexHandler any `json:"-"`
 
-	// Router chooses the router. With RouterServeMux it is net/http's ServeMux:
-	// it picks the one route that answers a request, by its own patterns such
-	// as "/users/{id}", its precedence and its conflicts, and the middleware
-	// registered with Use runs around that route. A pattern of Fiber's router,
-	// ":id" or "*", panics then. CaseSensitive, StrictRouting,
-	// DisableHeadAutoRegister and RegexHandler have no effect, as ServeMux
-	// leaves no choice there. Apps mounted on each other use the same router.
+	// Router chooses the router. RouterServeMux is net/http's ServeMux, with
+	// its patterns such as "/users/{id}", its precedence and its conflicts. A
+	// path in Fiber's syntax, ":id" or "*", panics then. CaseSensitive,
+	// StrictRouting, DisableHeadAutoRegister and RegexHandler have no effect,
+	// and apps mounted on each other have to use the same router.
 	//
 	// Default: RouterFiber
 	Router RouterEngine `json:"router"`

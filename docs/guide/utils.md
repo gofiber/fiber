@@ -145,8 +145,8 @@ request target that has no leading slash before matching, so it routes
 `OPTIONS *` as `/*`.
 
 With `Router: fiber.RouterServeMux`, the pattern is one for the
-[ServeMux router](./routing.md#servemux-router), such as `/users/{id}`. A path
-that ServeMux would redirect, such as `/users//7`, matches no pattern.
+[ServeMux router](./routing.md#servemux-router), such as `/users/{id}`, and a
+path it would redirect, such as `/users//7`, matches none.
 
 ```go title="Signature"
 func RoutePatternMatch(path, pattern string, cfg ...Config) bool

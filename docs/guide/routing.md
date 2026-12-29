@@ -675,7 +675,7 @@ Auto-generated `HEAD` routes participate in every router scope, including `Group
 
 ## ServeMux router
 
-Set [`Router`](../api/fiber.md#router) to let [`http.ServeMux`](https://pkg.go.dev/net/http#ServeMux) find the routes instead of Fiber's own router:
+Set [`Router`](../api/fiber.md#router) to route with `net/http`'s [`ServeMux`](https://pkg.go.dev/net/http#ServeMux) instead of Fiber's own router:
 
 ```go title="Routes found by ServeMux"
 app := fiber.New(fiber.Config{Router: fiber.RouterServeMux})
@@ -687,25 +687,17 @@ app.Get("/users/new", newUser)                     // more specific, so it wins 
 app.Get("/files/{path...}", static.New("./files")) // the rest of the path
 ```
 
-Only ServeMux's own [patterns](https://pkg.go.dev/net/http#hdr-Patterns-ServeMux) work in this mode. Registering a path in Fiber's syntax, such as `/users/:id` or `/files/*`, panics; to match a literal `:` or `*`, write `%3A` or `%2A`. In the middle of a segment, a route takes `:` and `+` as text, as in `/v1/jobs:run`. `Use` panics on them even there, because a guard on a path like `/v:version` would otherwise silently do nothing. The method comes from `Get`, `Post` and the like, and `All` stands for a pattern without one. The host comes from [`Domain`](../api/app.md#domain), and for a route it cannot contain a `:parameter`.
+Routes then follow its [patterns, precedence and conflicts](https://pkg.go.dev/net/http#hdr-Patterns-ServeMux): the most specific route wins, whatever the order of registration, and two routes that conflict panic when the app starts. A path in Fiber's syntax, such as `/users/:id`, panics when you register it; write `%3A` or `%2A` to match a literal `:` or `*`. The method comes from `Get`, `Post` and the like, and the host from [`Domain`](../api/app.md#domain), without a `:parameter`.
 
-ServeMux picks the route by its own rules:
+Case and trailing slashes matter, and a `GET` route answers `HEAD`, whatever [`CaseSensitive`](../api/fiber.md#casesensitive), [`StrictRouting`](../api/fiber.md#strictrouting) and [`DisableHeadAutoRegister`](../api/fiber.md#disableheadautoregister) say. [`RegexHandler`](../api/fiber.md#regexhandler) has no effect either, and mounted apps have to use the same router. Finding a route takes longer than with Fiber's own router.
 
-- The most specific route answers a request, whatever the order of registration. If two routes match the same request and neither is more specific, or if a route is registered twice, the app panics when it starts.
-- Case matters, and so does a trailing slash: `/Users` and `/users/` are both different paths from `/users`. A pattern that ends in a slash matches every path below it, and a request without that slash is redirected to it. Fiber still [normalizes](#path-normalization) the path first.
-- A `GET` route answers `HEAD` requests too, with the same middleware.
-
-[`CaseSensitive`](../api/fiber.md#casesensitive), [`StrictRouting`](../api/fiber.md#strictrouting), [`DisableHeadAutoRegister`](../api/fiber.md#disableheadautoregister) and [`RegexHandler`](../api/fiber.md#regexhandler) have no effect, and apps mounted on each other have to use the same router. `c.Params` returns a parameter as the path spells it, or decoded if [`UnescapePath`](../api/fiber.md#unescapepath) is set. `r.PathValue` in a `net/http` handler always returns it decoded.
-
-Middleware registered with `Use` works as it does with Fiber's router: it runs in registration order for every path below its prefix, which can hold parameters (`/orgs/{org}`). ServeMux picks one route per request, so `c.Next()` continues with the next middleware or the next handler of that route, but does not fall through to another route.
+Middleware works as usual, and its prefix can hold parameters (`/orgs/{org}`). `c.Next()` runs the middleware and the handlers of the one route that matched, never another route.
 
 :::caution
-Register guards with `Use`. A guard registered as a route, such as `app.All("/admin/{path...}", auth)`, does not run for `/admin/users` if that path has a route of its own, because ServeMux picks only the more specific one.
+Register guards with `Use`. A guard registered as a route, such as `app.All("/admin/{path...}", auth)`, does not run for `/admin/users` if that path has a route of its own.
 
 Do not check `c.Path()` against a string instead: ServeMux and `Use` treat `/R&D` and `/R%26D` as the same path, but `c.Path()` returns the spelling the client sent.
 :::
-
-ServeMux takes longer to find a route than Fiber's router does, and allocates memory when the route has parameters.
 
 ## Handler types
 
