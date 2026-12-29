@@ -206,13 +206,14 @@ func (app *App) refuseBody(fctx *fasthttp.RequestCtx, err error) {
 // Close closes the server's side of the connection, if it can, then drops what arrives until the client closes its own.
 // fasthttp calls it when it resets the request, after the answer was sent and before it closes the connection.
 func (b *refusedBody) Close() error {
+	start := time.Now() // CloseWrite counts too: over TLS, it waits up to five seconds for a client that does not read
 	var err error
 	if half, ok := b.conn.(interface{ CloseWrite() error }); ok {
 		err = half.CloseWrite()
 	} else if _, ok := b.conn.LocalAddr().(*net.TCPAddr); !ok {
 		return nil // likely in memory, where nothing is reset; TCP in a wrapper, as with MaxConnsPerIP, goes on
 	}
-	dropRest(underlyingConn(b.conn), b.limit, refusedBodyIdle, b.stop) // no need to decrypt what is dropped
+	dropRest(underlyingConn(b.conn), b.limit-time.Since(start), refusedBodyIdle, b.stop) // no need to decrypt it
 	return err
 }
 

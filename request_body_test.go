@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -124,6 +125,34 @@ func Test_App_RequestBody_RefusalEnds(t *testing.T) {
 	}
 }
 
+// slowHalfClose takes as long to close the server's side as TLS does when the client does not read.
+type slowHalfClose struct{ net.Conn }
+
+func (slowHalfClose) CloseWrite() error {
+	time.Sleep(5 * time.Second)
+	return nil
+}
+
+// The time that the half-close takes counts toward the limit.
+func Test_App_RequestBody_RefusalLimit(t *testing.T) {
+	t.Parallel()
+	for limit, took := range map[time.Duration]time.Duration{
+		2 * time.Second: 5 * time.Second, // nothing is left for the rest of the body
+		7 * time.Second: 7 * time.Second,
+	} {
+		t.Run(limit.String(), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				server, client := net.Pipe()
+				defer client.Close() //nolint:errcheck // never fails
+				start := time.Now()
+				require.NoError(t, (&refusedBody{conn: slowHalfClose{server}, limit: limit}).Close())
+				require.Equal(t, took, time.Since(start))
+			})
+		})
+	}
+}
+
 func Test_App_RequestBody_DropRest(t *testing.T) {
 	t.Parallel()
 	const short, long = 200 * time.Millisecond, time.Minute
@@ -134,10 +163,9 @@ func Test_App_RequestBody_DropRest(t *testing.T) {
 		stop        <-chan struct{}
 		limit, idle time.Duration
 	}{
-		"closed by the client": {limit: long, idle: long, client: func(conn net.Conn) {
-			_ = conn.Close() //nolint:errcheck // never fails
-		}},
-		"silent": {limit: long, idle: short, client: func(net.Conn) {}},
+		//nolint:errcheck // never fails
+		"closed by the client": {limit: long, idle: long, client: func(conn net.Conn) { _ = conn.Close() }},
+		"silent":               {limit: long, idle: short, client: func(net.Conn) {}},
 		"never done": {limit: short, idle: long, client: func(conn net.Conn) {
 			for {
 				if _, err := conn.Write([]byte("a")); err != nil {

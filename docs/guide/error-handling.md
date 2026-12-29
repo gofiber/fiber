@@ -154,7 +154,7 @@ The HTTP server rejects some requests while it reads them. Fiber maps those erro
 | A timeout while reading the request, or another network error            | `408 Request Timeout`, or `502 Bad Gateway`; a connection that sent nothing is closed without a response |
 | Any other malformed request                                              | `400 Bad Request`                                    |
 
-A client is often still sending the body when the `413` goes out, and closing the connection right away would reset it, so that the client reports a network error instead of the response. The server therefore closes its own side of the connection first and drops the rest of the body, for up to 30 seconds, or [`ReadTimeout`](../api/fiber.md#readtimeout) if that is shorter.
+A client is often still sending the body when the `413` goes out, and closing the connection right away would reset it, so that the client reports a network error instead of the response. The server therefore closes its own side of the connection first, where the connection supports it, and drops the rest of the body, for up to 30 seconds, or [`ReadTimeout`](../api/fiber.md#readtimeout) if that is shorter.
 
 The error handler receives the mapped error only, such as `fiber.ErrBadRequest`, never the parser's message: that message quotes the bytes the server had read, which behind a reverse proxy include the header fields the proxy added.
 
