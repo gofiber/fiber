@@ -8,8 +8,8 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/utils/v2"
-	"github.com/valyala/bytebufferpool"
 )
 
 var _ AllLogger[*log.Logger] = (*defaultLogger)(nil)
@@ -77,7 +77,7 @@ func (l *defaultLogger) privateLog(lv Level, fmtArgs []any) {
 		return
 	}
 	level := lv.toString()
-	buf := bytebufferpool.Get()
+	buf := bufpool.Logs.Get()
 	buf.WriteString(level)
 	l.writeContext(buf)
 	fmt.Fprint(buf, fmtArgs...)
@@ -87,8 +87,7 @@ func (l *defaultLogger) privateLog(lv Level, fmtArgs []any) {
 		panic(buf.String())
 	}
 
-	buf.Reset()
-	bytebufferpool.Put(buf)
+	bufpool.Logs.Put(buf)
 	if lv == LevelFatal {
 		l.exitFatal()
 	}
@@ -105,7 +104,7 @@ func (l *defaultLogger) privateLogf(lv Level, format string, fmtArgs []any) {
 		return
 	}
 	level := lv.toString()
-	buf := bytebufferpool.Get()
+	buf := bufpool.Logs.Get()
 	buf.WriteString(level)
 	l.writeContext(buf)
 
@@ -119,8 +118,7 @@ func (l *defaultLogger) privateLogf(lv Level, format string, fmtArgs []any) {
 	if lv == LevelPanic {
 		panic(buf.String())
 	}
-	buf.Reset()
-	bytebufferpool.Put(buf)
+	bufpool.Logs.Put(buf)
 	if lv == LevelFatal {
 		l.exitFatal()
 	}
@@ -137,7 +135,7 @@ func (l *defaultLogger) privateLogw(lv Level, format string, keysAndValues []any
 		return
 	}
 	level := lv.toString()
-	buf := bytebufferpool.Get()
+	buf := bufpool.Logs.Get()
 	buf.WriteString(level)
 	l.writeContext(buf)
 
@@ -171,8 +169,7 @@ func (l *defaultLogger) privateLogw(lv Level, format string, keysAndValues []any
 	if lv == LevelPanic {
 		panic(buf.String())
 	}
-	buf.Reset()
-	bytebufferpool.Put(buf)
+	bufpool.Logs.Put(buf)
 	if lv == LevelFatal {
 		l.exitFatal()
 	}
@@ -299,8 +296,8 @@ func (l *defaultLogger) writeContext(buf Buffer) {
 		return
 	}
 
-	scratch := bytebufferpool.Get()
-	defer bytebufferpool.Put(scratch)
+	scratch := bufpool.Logs.Get()
+	defer bufpool.Logs.Put(scratch)
 
 	if err := tmpl.Execute(scratch, l.ctx.value, &ContextData{}); err != nil {
 		// The error string can carry CR/LF/ANSI bytes derived from request data

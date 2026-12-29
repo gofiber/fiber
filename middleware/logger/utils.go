@@ -7,10 +7,10 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
+	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/fiber/v3/internal/logtemplate"
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
-	"github.com/valyala/bytebufferpool"
 )
 
 func methodColor(method string, colors *fiber.Colors) string {
@@ -131,8 +131,8 @@ func writeSanitizedString(output Buffer, s string) (int, error) {
 // writeEscaped is the slow path of writeSanitizedString from idx, the first byte to replace; split out so the
 // clean path carries no defer.
 func writeEscaped(output Buffer, s string, idx int) (int, error) {
-	b := bytebufferpool.Get()
-	defer bytebufferpool.Put(b)
+	b := bufpool.Logs.Get()
+	defer bufpool.Logs.Put(b)
 	b.B = append(b.B, s[:idx]...)
 	for i := idx; i < len(s); i++ {
 		switch ch := s[i]; {
@@ -267,11 +267,11 @@ func sanitizeLogValue(s string) string {
 // indirection allocation-free; it costs roughly 30ns over writing straight to
 // output, paid only by ${locals:} values that are neither string nor []byte.
 func writeSanitizedValue(output Buffer, v any) (int, error) {
-	b := bytebufferpool.Get()
-	defer bytebufferpool.Put(b)
+	b := bufpool.Logs.Get()
+	defer bufpool.Logs.Put(b)
 
 	// Called without assignment deliberately: the only error Fprintf can report
-	// is one from the writer, and bytebufferpool.ByteBuffer.Write always returns
+	// is one from the writer, and bufpool.Buffer.Write always returns
 	// a nil error. The error that matters — a failed write to output — is the
 	// one returned below.
 	fmt.Fprintf(b, "%v", v)

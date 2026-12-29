@@ -17,7 +17,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
-	"github.com/valyala/bytebufferpool"
 
 	"github.com/gofiber/schema"
 )
@@ -612,19 +611,15 @@ func parseToMap(target reflect.Value, data map[string][]string) error {
 }
 
 func parseParamSquareBrackets(k string) (string, error) {
-	bb := bytebufferpool.Get()
-	defer bytebufferpool.Put(bb)
-
-	kbytes := []byte(k)
+	out := make([]byte, 0, 64) // stays on the stack unless the key is longer
 	openBracketsCount := 0
 
-	for i, b := range kbytes {
+	for i := range len(k) {
+		b := k[i]
 		if b == '[' {
 			openBracketsCount++
-			if i+1 < len(kbytes) && kbytes[i+1] != ']' {
-				if err := bb.WriteByte('.'); err != nil {
-					return "", err //nolint:wrapcheck // unnecessary to wrap it
-				}
+			if i+1 < len(k) && k[i+1] != ']' {
+				out = append(out, '.')
 			}
 			continue
 		}
@@ -637,16 +632,14 @@ func parseParamSquareBrackets(k string) (string, error) {
 			continue
 		}
 
-		if err := bb.WriteByte(b); err != nil {
-			return "", err //nolint:wrapcheck // unnecessary to wrap it
-		}
+		out = append(out, b)
 	}
 
 	if openBracketsCount > 0 {
 		return "", ErrUnmatchedBrackets
 	}
 
-	return bb.String(), nil
+	return string(out), nil
 }
 
 func isExported(f *reflect.StructField) bool {
