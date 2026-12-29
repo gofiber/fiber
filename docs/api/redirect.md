@@ -71,7 +71,7 @@ app.Get("/", func(c fiber.Ctx) error {
 })
 
 app.Get("/with-queries", func(c fiber.Ctx) error {
-  // /user/fiber?data[0][name]=john&data[0][age]=10&test=doe
+  // /user/fiber?data%5B0%5D%5Bname%5D=john&data%5B0%5D%5Bage%5D=10&test=doe
   return c.Redirect().Route("user", fiber.RedirectConfig{
     Params: fiber.Map{
       "name": "fiber",
@@ -89,7 +89,7 @@ app.Get("/user/:name", func(c fiber.Ctx) error {
 }).Name("user")
 ```
 
-`Route` returns `fiber.ErrNotFound` when no route has the given name. Values in `Queries` are percent-encoded and keys are written as given. The order of the query parameters is not specified.
+`Route` returns `fiber.ErrNotFound` when no route has the given name. Values in `Queries` are percent-encoded. In a key, only what a `Location` cannot hold is, such as `[` and `]`; a `&`, `=` or `#` is written as given. The order of the query parameters is not specified.
 
 :::note
 Each `Params` value is automatically percent-encoded with URL path-segment
