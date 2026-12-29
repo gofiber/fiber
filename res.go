@@ -27,6 +27,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
@@ -1295,10 +1296,28 @@ func ipLiteralBrackets(location string) (open, closing int) { //nolint:nonamedre
 	// Behind the userinfo, if any.
 	open = start + strings.LastIndexByte(location[start:end], '@') + 1
 	closing = open + strings.IndexByte(location[open:end], ']')
-	if closing < open || location[open] != '[' || (closing+1 < end && location[closing+1] != ':') {
+	if closing < open || location[open] != '[' || (closing+1 < end && location[closing+1] != ':') ||
+		!isIPLiteral(location[open+1:closing]) {
 		return -1, -1
 	}
 	return open, closing
+}
+
+// isIPLiteral reports whether s is what the brackets of an IP literal hold: an
+// IPv6 address, with a zone behind "%25" if it has one (RFC 6874 Section 2), or
+// the address of a future version, "v", hex digits, "." and the rest (RFC 3986
+// Section 3.2.2).
+func isIPLiteral(s string) bool {
+	if s != "" && s[0]|0x20 == 'v' {
+		i := 1
+		for i < len(s) && unhex(s[i]) >= 0 {
+			i++
+		}
+		return i > 1 && i+1 < len(s) && s[i] == '.' && strings.IndexByte(s, '%') < 0
+	}
+	address, zone, hasZone := strings.Cut(s, "%25")
+	_, ok := ipv6host.Parse(address)
+	return ok && (!hasZone || zone != "")
 }
 
 // locationSuspectIndex returns the index of the first byte of s, from i on, that
