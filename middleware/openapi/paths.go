@@ -601,6 +601,8 @@ func resolveConstraintName(name string) string {
 	}
 }
 
+// datetimeLayoutFormat returns the format of the values a layout accepts, or "". time.TimeOnly has none: the format "time"
+// is the full-time of RFC 3339, whose offset the layout refuses.
 func datetimeLayoutFormat(args []string) string {
 	if len(args) == 0 {
 		return ""
@@ -610,8 +612,6 @@ func datetimeLayoutFormat(args []string) string {
 		return formatDateTime
 	case time.DateOnly:
 		return "date"
-	case time.TimeOnly:
-		return "time"
 	default:
 		return ""
 	}

@@ -759,7 +759,7 @@ func Test_PathParamSchema(t *testing.T) {
 		{map[string]any{"type": "string", "format": "date-time"}, "datetime rfc3339", "datetime(" + time.RFC3339 + ")"},
 		{map[string]any{"type": "string", "format": "date-time"}, "datetime rfc3339 nano", "datetime(" + time.RFC3339Nano + ")"},
 		{map[string]any{"type": "string", "format": "date"}, "datetime date only", "datetime(" + time.DateOnly + ")"},
-		{map[string]any{"type": "string", "format": "time"}, "datetime time only", "datetime(" + time.TimeOnly + ")"},
+		{map[string]any{"type": "string"}, "datetime time only has no offset", "datetime(" + time.TimeOnly + ")"},
 		{map[string]any{"type": "string"}, "datetime custom layout", "datetime(2006/01/02)"},
 		{map[string]any{"type": "string"}, "datetime without layout", "datetime"},
 
