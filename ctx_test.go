@@ -5440,6 +5440,13 @@ func Test_Ctx_Range(t *testing.T) {
 		{name: "start is not an integer", header: "bytes=a-700"},
 		{name: "end is not an integer", header: "bytes=500-b"},
 		{name: "lone dash", header: "bytes=-"},
+		{name: "large number that ends in none", header: "bytes=0-99999999999999999999x"},
+		{name: "large signed number", header: "bytes=0-+99999999999999999999"},
+		// Numbers past int64 are numbers all the same (RFC 9110 §14.1.2).
+		{name: "end past int64", header: "bytes=500-9223372036854775808", ranges: []RangeSet{{Start: 500, End: 999}}},
+		{name: "end past uint64", header: "bytes=500-99999999999999999999", ranges: []RangeSet{{Start: 500, End: 999}}},
+		{name: "suffix past uint64", header: "bytes=-99999999999999999999", ranges: []RangeSet{{Start: 0, End: 999}}},
+		{name: "start past uint64 beside a range", header: "bytes=99999999999999999999-,0-1", ranges: []RangeSet{{Start: 0, End: 1}}},
 		{name: "end clamped to the size", header: "bytes=500-1000", ranges: []RangeSet{{Start: 500, End: 999}}},
 		{name: "start and end", header: "bytes=500-700", ranges: []RangeSet{{Start: 500, End: 700}}},
 		// Range units are case-insensitive (RFC 9110 §14.1); the reported Type is
@@ -5501,8 +5508,9 @@ func Test_Ctx_Range_Errors(t *testing.T) {
 		// Empty list elements still count toward Config.MaxRanges, so the cap
 		// bounds parsing work per header.
 		{name: "empty elements count toward MaxRanges", header: "bytes=,,,,0-1", size: 10, maxRanges: 2, wantErr: ErrRangeTooLarge},
-		{name: "start overflows int64", header: fmt.Sprintf("bytes=%d-100", tooBig), size: math.MaxInt64, wantErr: ErrRangeMalformed},
-		{name: "end overflows int64", header: fmt.Sprintf("bytes=0-%d", tooBig), size: math.MaxInt64, wantErr: ErrRangeMalformed},
+		// A start past int64 is behind the end of any content, and after a smaller end it makes the range invalid.
+		{name: "start overflows int64", header: fmt.Sprintf("bytes=%d-", tooBig), size: math.MaxInt64, wantErr: ErrRequestedRangeNotSatisfiable},
+		{name: "start overflows int64, after the end", header: fmt.Sprintf("bytes=%d-100", tooBig), size: math.MaxInt64, wantErr: ErrRangeMalformed},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

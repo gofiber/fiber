@@ -2602,6 +2602,9 @@ Only the `bytes` unit is recognized (its name is case-insensitive) and any optio
 whitespace around range specifiers will be ignored, as specified
 in RFC 9110. Empty list elements (e.g. `bytes=,0-5`) are ignored, though they
 still count toward [`Config.MaxRanges`](./fiber.md#maxranges).
+A number too large for an `int64` is valid
+([RFC 9110 §14.1.2](https://www.rfc-editor.org/rfc/rfc9110#section-14.1.2)): as the last position it stands for the end
+of the content, as a suffix length for all of it, and a first position that large cannot be satisfied.
 A range with a non-numeric bound or a last position smaller than the first
 position invalidates the whole header and `ErrRangeMalformed` (carrying a
 **400 Bad Request** status) is returned, per RFC 9110. So is a request

@@ -1018,6 +1018,9 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   spliced onto a file that had changed; the range is now served only when the date in `If-Range` is exactly the file's
   `Last-Modified` (and at least two seconds old), and the whole file is sent otherwise. A number too large for an
   `int`, as in `bytes=0-99999999999999999999`, stands for the end of the file; it used to get `416`.
+- **Range()**: A number too large for an `int64` is no longer reported as `ErrRangeMalformed`. As the last position it
+  stands for the end of the content, as a suffix length for all of it, and a first position that large cannot be
+  satisfied ([RFC 9110, Section 14.1.2](https://www.rfc-editor.org/rfc/rfc9110#section-14.1.2)).
 - **SendFile(), with `Compress` and `ByteRange`**: No range is served for a date in `If-Range`: the compressed file
   has the same one, so a client that resumed it was sent bytes of the uncompressed file. For the same reason a strong
   `ETag` set before the call goes out weak (`W/`) with a compressed file
