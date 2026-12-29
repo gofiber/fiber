@@ -944,6 +944,45 @@ func Test_Cache_HitLeavesIfMatchToETag(t *testing.T) {
 	}
 }
 
+// A handler between etag.New() and the cache may change the response the cache sent whole in place of its 304. The
+// request is then judged by the validators the response has in the end (RFC 9110 Section 13.2.2).
+func Test_Cache_HitLeftToETagAndChanged(t *testing.T) {
+	t.Parallel()
+	const modified = "Mon, 02 Jan 2006 15:04:05 GMT"
+	empty := func(c fiber.Ctx) { c.Response().ResetBody() }
+	tagged := func(c fiber.Ctx) { c.Set(fiber.HeaderETag, `"own"`) }
+	for _, tc := range []struct {
+		change func(c fiber.Ctx)
+		name   string
+		field  string
+		value  string
+		body   string
+		want   int
+	}{
+		{name: "emptied, any tag", change: empty, field: fiber.HeaderIfNoneMatch, value: "*", want: fiber.StatusNotModified},
+		{name: "emptied, the date", change: empty, field: fiber.HeaderIfModifiedSince, value: modified, want: fiber.StatusNotModified},
+		{name: "tagged, any tag", change: tagged, field: fiber.HeaderIfNoneMatch, value: "*", want: fiber.StatusNotModified},
+		{name: "tagged, the date", change: tagged, field: fiber.HeaderIfModifiedSince, value: modified, want: fiber.StatusNotModified},
+		{name: "dated later", field: fiber.HeaderIfModifiedSince, value: modified, change: func(c fiber.Ctx) { c.Set(fiber.HeaderLastModified, "Tue, 03 Jan 2006 15:04:05 GMT") }, want: fiber.StatusOK, body: "hello"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(etag.New(), func(c fiber.Ctx) error {
+				err := c.Next()
+				tc.change(c)
+				return err
+			}, New(Config{StoreResponseHeaders: true}))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderLastModified, modified)
+				return c.SendString("hello")
+			})
+			cacheTestAExpect(t, app, apptest.Req(fiber.MethodGet, "/"), cacheMiss)
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(tc.field, tc.value)), tc.want, tc.body)
+		})
+	}
+}
+
 // The tag etag.New() gives a response is compared on a hit whichever side of the cache it is registered on: in
 // front of it by etag.New() itself, behind it by the cache, which stores the tag with the entry.
 func Test_Cache_HitWithETagOnEitherSide(t *testing.T) {

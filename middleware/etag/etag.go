@@ -167,7 +167,7 @@ func New(config ...Config) fiber.Handler {
 		// checks that, and the app's setting only saves the walk over the names.
 		respHeader := &c.Response().Header
 		if len(fieldname.Lines(respHeader, fiber.HeaderETag, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))) > 0 {
-			return answerDate(c)
+			return answerUnmodified(c)
 		}
 		body := tagSource(c)
 		if len(body) == 0 {
@@ -178,7 +178,7 @@ func New(config ...Config) fiber.Handler {
 				refuse(c)
 				return nil
 			}
-			return answerDate(c)
+			return answerUnmodified(c)
 		}
 
 		if uint64(len(body)) > uint64(math.MaxUint32) {
@@ -225,14 +225,17 @@ func New(config ...Config) fiber.Handler {
 			return c.SendStatus(fiber.StatusNotModified)
 		}
 
-		return answerDate(c)
+		return answerUnmodified(c)
 	}
 }
 
-// answerDate answers 304 for a response that a file server or a cache among the handlers sent whole in place of its own
-// 304, to have the tag made of it, see precondition.TagWith. The response may hold another date by now, so the date is judged again.
-func answerDate(c fiber.Ctx) error {
-	if !precondition.Unmodified(c.RequestCtx()) || !notModifiedSince(c) {
+// answerUnmodified answers 304 for a response that a file server or a cache among the handlers sent whole in place of its
+// own 304, to have the tag made of it, see precondition.TagWith. An If-None-Match they answer without a tag is "*",
+// which holds for any response. Without that field the date is judged (RFC 9110 §13.2.2), and once more here, as a
+// handler between them may have given the response another one.
+func answerUnmodified(c fiber.Ctx) error {
+	if !precondition.Unmodified(c.RequestCtx()) ||
+		(len(fieldname.First(&c.Request().Header, fiber.HeaderIfNoneMatch, headerlookup.Canonical(c))) == 0 && !notModifiedSince(c)) {
 		return nil
 	}
 	c.Res().ResetBody()
