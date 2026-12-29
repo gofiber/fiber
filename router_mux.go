@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -25,6 +26,15 @@ const (
 	// RouterServeMux is net/http's ServeMux.
 	RouterServeMux
 )
+
+// muxReadsPatterns reports whether ServeMux reads patterns. The one of Go 1.21, which GODEBUG=httpmuxgo121=1 brings back
+// for the whole process, takes "/{name}" for text.
+var muxReadsPatterns = sync.OnceValue(func() bool {
+	mux := http.NewServeMux()
+	mux.Handle("/{name}", http.NotFoundHandler())
+	_, pattern := mux.Handler(&http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/x"}})
+	return pattern != ""
+})
 
 // muxRouter stands in for the route tree of an app that routes with http.ServeMux. The mux picks the one route that
 // answers a request, and the Use routes run around it.

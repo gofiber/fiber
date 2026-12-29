@@ -984,6 +984,9 @@ func New(config ...Config) *App {
 	switch app.config.Router {
 	case RouterFiber:
 	case RouterServeMux:
+		if !muxReadsPatterns() {
+			panic("fiber: RouterServeMux needs the patterns of ServeMux, which GODEBUG=httpmuxgo121=1 turns off")
+		}
 		// ServeMux compares a path as it is and answers HEAD with the GET route, whatever these say.
 		app.config.CaseSensitive, app.config.StrictRouting, app.config.DisableHeadAutoRegister = true, true, true
 	default:

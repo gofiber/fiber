@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -700,6 +702,26 @@ func Test_ServeMux_RoutePatternMatch(t *testing.T) {
 		require.True(t, RoutePatternMatch(paths[0], pattern, cfg), "%s %s", pattern, paths[0])
 		require.False(t, RoutePatternMatch(paths[1], pattern, cfg), "%s %s", pattern, paths[1])
 	}
+}
+
+// GODEBUG=httpmuxgo121=1 brings back the ServeMux that reads no patterns, and every route would answer 404. net/http reads
+// the setting when the process starts, so the test runs in one of its own.
+func Test_ServeMux_NeedsPatterns(t *testing.T) {
+	t.Parallel()
+	const old = "GODEBUG=httpmuxgo121=1"
+	if "GODEBUG="+os.Getenv("GODEBUG") != old {
+		exe, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), old)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return
+	}
+	require.PanicsWithValue(t, "fiber: RouterServeMux needs the patterns of ServeMux, which "+old+" turns off", func() {
+		New(Config{Router: RouterServeMux})
+	})
+	require.NotPanics(t, func() { New() })
 }
 
 // To answer a 404 takes fewer allocations than a ServeMux needs to find out that it is one. Sequential, because
