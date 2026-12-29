@@ -1308,16 +1308,18 @@ func ipLiteralBrackets(location string) (open, closing int) { //nolint:nonamedre
 // the address of a future version, "v", hex digits, "." and the rest (RFC 3986
 // Section 3.2.2).
 func isIPLiteral(s string) bool {
+	const unreserved = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
 	if s != "" && s[0]|0x20 == 'v' {
 		i := 1
 		for i < len(s) && unhex(s[i]) >= 0 {
 			i++
 		}
-		return i > 1 && i+1 < len(s) && s[i] == '.' && strings.IndexByte(s, '%') < 0
+		return i > 1 && i+1 < len(s) && s[i] == '.' && strings.Trim(s[i+1:], unreserved+"!$&'()*+,;=:") == ""
 	}
 	address, zone, hasZone := strings.Cut(s, "%25")
 	_, ok := ipv6host.Parse(address)
-	return ok && (!hasZone || zone != "")
+	// A "%" of the zone starts an escape once appendLocation is done with it.
+	return ok && (!hasZone || (zone != "" && strings.Trim(zone, unreserved+"%") == ""))
 }
 
 // locationSuspectIndex returns the index of the first byte of s, from i on, that
