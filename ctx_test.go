@@ -9003,6 +9003,41 @@ func Test_Ctx_Render_Variants(t *testing.T) {
 	}
 }
 
+// pageViews renders a page of the given size in small pieces, as template engines do.
+type pageViews int
+
+func (pageViews) Load() error { return nil }
+
+func (size pageViews) Render(w io.Writer, _ string, _ any, _ ...string) error {
+	piece := bytes.Repeat([]byte("x"), 128)
+	for range int(size) / len(piece) {
+		if _, err := w.Write(piece); err != nil {
+			return fmt.Errorf("write page: %w", err)
+		}
+	}
+	return nil
+}
+
+// A page outgrows the buffers for log lines, so it needs the pool that keeps larger ones. Growing a new buffer for
+// every page takes several times its size.
+// conventions:ignore parallel: reads runtime.MemStats, which parallel tests would disturb
+func Test_Ctx_Render_ReusesPageBuffer(t *testing.T) {
+	const size = 200 << 10
+	c := apptest.Ctx(t, New(Config{Views: pageViews(size)}))
+
+	// The fewest of 30: under -race, sync.Pool drops a quarter of what it is handed.
+	fewest := uint64(math.MaxUint64)
+	var before, after runtime.MemStats
+	for range 30 {
+		runtime.ReadMemStats(&before)
+		require.NoError(t, c.Render("page", nil))
+		runtime.ReadMemStats(&after)
+		fewest = min(fewest, after.TotalAlloc-before.TotalAlloc)
+	}
+	require.Len(t, c.Response().Body(), size)
+	require.Less(t, fewest, uint64(size/2))
+}
+
 func Test_Ctx_Matched_AfterNext(t *testing.T) {
 	t.Parallel()
 	app := New()

@@ -1194,7 +1194,7 @@ func (r *DefaultRes) Links(link ...string) {
 	if len(link) == 0 {
 		return
 	}
-	bb := make([]byte, 0, 256) // stays on the stack unless the value is longer
+	bb := make([]byte, 0, 512) // stays on the stack unless the value is longer; first, prev, next and last fit
 	existing, _ := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, HeaderLink)
 	if len(existing) > 0 {
 		bb = append(bb, existing...)
