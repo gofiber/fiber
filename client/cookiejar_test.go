@@ -575,6 +575,24 @@ func Test_CookieJar_ResponseDomainScoping(t *testing.T) {
 			sent:     map[string]bool{"http://127.0.0.1/": true, "http://evil.127.0.0.1/": false},
 		},
 		{
+			name:   "a bracketed IPv6 Domain matching the responding host is downgraded to host-only",
+			origin: "http://[::1]/", key: "sess", value: "ok", domain: "[::1]",
+			hostOnly: "::1",
+			sent:     map[string]bool{"http://[::1]/": true, "http://[0:0:0:0:0:0:0:1]/": true, "http://[::2]/": false},
+		},
+		{
+			name:   "an expanded IPv6 Domain matching the responding host is downgraded to host-only",
+			origin: "http://[::1]/", key: "sess", value: "ok", domain: "0:0:0:0:0:0:0:1",
+			hostOnly: "::1",
+			sent:     map[string]bool{"http://[::1]/": true, "http://[::2]/": false},
+		},
+		{
+			name:   "a mismatched IPv6 Domain is rejected",
+			origin: "http://[::1]/", key: "sess", value: "evil", domain: "[::2]",
+			rejected: true,
+			sent:     map[string]bool{"http://[::1]/": false, "http://[::2]/": false},
+		},
+		{
 			name:   "an IP address Domain from a hostname is rejected",
 			origin: "http://evil.127.0.0.1/", key: "sess", value: "evil", domain: "127.0.0.1",
 			rejected: true,
@@ -687,6 +705,12 @@ func Test_CookieJar_SetScoping(t *testing.T) {
 			origin: "http://evil.127.0.0.1/", key: "sess", value: "evil", domain: "127.0.0.1",
 			rejected: true,
 			sent:     map[string]bool{"http://127.0.0.1/": false},
+		},
+		{
+			name:   "a bracketed IPv6 Domain matching the origin is downgraded to host-only",
+			origin: "http://[2001:db8:0:0:0:0:0:1]/", key: "sess", value: "ok", domain: "[2001:DB8::1]",
+			hostOnly: "2001:db8::1",
+			sent:     map[string]bool{"http://[2001:db8::1]/": true, "http://[2001:db8:0:0:0:0:0:1]/": true},
 		},
 		{
 			name:   "a Domain cookie is sent to a sibling subdomain",
@@ -2631,6 +2655,9 @@ func Test_CookieJar_NormalizedHostPaths(t *testing.T) {
 		{setHost: "[::1]", getHost: "[::1]:8080"},
 		{setHost: "[::1]:8080", getHost: "::1"},
 		{setHost: "[2001:DB8::1]:443", getHost: "[2001:db8::1]"},
+		{setHost: "[0:0:0:0:0:0:0:1]:8080", getHost: "[::1]"},
+		{setHost: "[2001:db8:0:0:0:0:0:1]:443", getHost: "[2001:db8::1]"},
+		{setHost: "[::ffff:127.0.0.1]:8080", getHost: "[::ffff:7f00:1]"},
 	} {
 		t.Run(tc.setHost+"->"+tc.getHost, func(t *testing.T) {
 			t.Parallel()
