@@ -24,6 +24,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/gofiber/utils/v2/swar"
 	"github.com/valyala/fasthttp"
@@ -1274,18 +1275,12 @@ func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader, size int) bool {
 	return reflect.TypeOf(upload).Kind() != reflect.Pointer || read != upload
 }
 
-// hostBytes marks the bytes a Host may hold (RFC 3986 Section 3.2.2): unreserved, sub-delims, the "%" of an escape, the
+// hostBytes are the bytes a Host may hold (RFC 3986 Section 3.2.2): unreserved, sub-delims, the "%" of an escape, the
 // ":" in front of a port or in an IPv6 literal, and the brackets around one.
-var hostBytes = func() [256]bool {
-	var t [256]bool
-	for c := range t {
-		t[c] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-	}
-	for _, c := range []byte("-._~!$&'()*+,;=%:[]") {
-		t[c] = true
-	}
-	return t
-}()
+var hostBytes = simd.NewByteSet(func(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		strings.IndexByte("-._~!$&'()*+,;=%:[]", c) >= 0
+})
 
 // validHost reports whether the Host field value of a request holds only bytes a URI can name a host with. That of an
 // absolute-form request is ignored (RFC 9112 Section 3.2.2).
@@ -1294,12 +1289,10 @@ var hostBytes = func() [256]bool {
 // through, which RFC 3986 has no syntax for and which means nothing outside the client (RFC 9844).
 func validHost(header *fasthttp.RequestHeader) bool {
 	host := header.Host()
-	for _, c := range host {
-		if !hostBytes[c] {
-			return isAbsoluteForm(header.RequestURI())
-		}
+	if hostBytes.IndexNot(host) < 0 && (len(host) == 0 || host[0] != '[' || bytes.IndexByte(host, '%') < 0) {
+		return true
 	}
-	return len(host) == 0 || host[0] != '[' || bytes.IndexByte(host, '%') < 0 || isAbsoluteForm(header.RequestURI())
+	return isAbsoluteForm(header.RequestURI())
 }
 
 func isAbsoluteForm(target []byte) bool {
