@@ -20,6 +20,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 )
 
@@ -1549,6 +1550,82 @@ func Test_Timeout_CopyCtx(t *testing.T) {
 	app.Handler()(fctx)
 	require.ErrorIs(t, apptest.Recv(t, copied, time.Second, "the copy did not time out"), fiber.ErrServiceUnavailable)
 	require.NotNil(t, fctx.LastTimeoutErrorResponse())
+}
+
+// readCounter is a watcher that counts the reads by name. It looks for the endpoint of a request, as openapi.Learn does.
+type readCounter struct{ atomic.Int64 }
+
+func (*readCounter) Bind(fiber.Ctx, int, requestwatch.Bind)          {}
+func (r *readCounter) Read(c fiber.Ctx, _ requestwatch.Read)         { c.Endpoint(); r.Add(1) }
+func (*readCounter) Encode(c fiber.Ctx, _ any, _ *requestwatch.Note) { c.Endpoint() }
+func (*readCounter) Respond(c fiber.Ctx, _ *requestwatch.Note)       { c.Endpoint() }
+
+// Test_Timeout_WatchedWhileTheHandlerRunsOn pins that an abandoned handler and the middleware in front of it can read a
+// request at the same time while the app has a watcher, which is not told about their reads. If this breaks, the race
+// detector fails the test.
+func Test_Timeout_WatchedWhileTheHandlerRunsOn(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	var reads readCounter
+	requestwatch.Attach[fiber.Ctx](app, &reads)
+	running := make(chan struct{})
+	readLate := func(c fiber.Ctx) {
+		for range 20 {
+			fiber.Params[int](c, "late") // reading a parameter is no data race itself
+		}
+	}
+	app.Use("/:late", func(c fiber.Ctx) error {
+		err := c.Next()
+		<-running
+		readLate(c)
+		return err
+	}, New(func(c fiber.Ctx) error { return c.Next() }, Config{Timeout: time.Millisecond}))
+	app.Get("/:late", func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		for !c.IsAbandoned() {
+			time.Sleep(time.Microsecond)
+		}
+		running <- struct{}{}
+		readLate(c)
+		return nil
+	})
+	for range 50 {
+		apptest.Expect(t, app, "/7", fiber.StatusServiceUnavailable)
+	}
+	require.Zero(t, reads.Load())
+}
+
+// Test_Timeout_WatchedWhileRoutingGoesOn pins that a middleware can send the request to another route after a timeout
+// while the app has a watcher, whatever the abandoned handler did before and still does. If this breaks, the race
+// detector fails the test.
+func Test_Timeout_WatchedWhileRoutingGoesOn(t *testing.T) {
+	t.Parallel()
+	for name, routeOn := range map[string]func(c fiber.Ctx) error{
+		"with Next":         fiber.Ctx.Next,
+		"with another path": func(c fiber.Ctx) error { c.Path("/other"); return c.RestartRouting() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, done := fiber.New(), make(chan struct{})
+			requestwatch.Attach[fiber.Ctx](app, &readCounter{})
+			app.Use("/slow", func(c fiber.Ctx) error {
+				if c.Next() != nil {
+					return routeOn(c)
+				}
+				return nil
+			}, New(func(c fiber.Ctx) error {
+				defer close(done)
+				c.Query("page")
+				err := c.JSON("early")
+				for !c.IsAbandoned() {
+					time.Sleep(time.Millisecond)
+				}
+				return errors.Join(err, c.JSON("late"))
+			}, Config{Timeout: 20 * time.Millisecond}))
+			app.Get("/:any", func(fiber.Ctx) error { <-done; return nil })
+			apptest.Expect(t, app, "/slow", fiber.StatusServiceUnavailable)
+		})
+	}
 }
 
 // The race detector fails this test if a Next of the handler that was given up on puts the parameters back.

@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/byterange"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -29,7 +30,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
-	"github.com/gofiber/fiber/v3/internal/unsent"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -936,6 +936,9 @@ func (r *DefaultRes) JSON(data any, ctype ...string) error {
 	} else {
 		response.Header.SetContentType(MIMEApplicationJSONCharsetUTF8)
 	}
+	if watching.Load() {
+		watchEncode(r.c, data)
+	}
 	return nil
 }
 
@@ -956,6 +959,9 @@ func (r *DefaultRes) MsgPack(data any, ctype ...string) error {
 	} else {
 		response.Header.SetContentType(MIMEApplicationMsgPack)
 	}
+	if watching.Load() {
+		watchEncode(r.c, data)
+	}
 	return nil
 }
 
@@ -975,6 +981,9 @@ func (r *DefaultRes) CBOR(data any, ctype ...string) error {
 		response.Header.SetContentType(ctype[0])
 	} else {
 		response.Header.SetContentType(MIMEApplicationCBOR)
+	}
+	if watching.Load() {
+		watchEncode(r.c, data)
 	}
 	return nil
 }
@@ -1168,6 +1177,9 @@ func (r *DefaultRes) XML(data any) error {
 	response := &r.c.fasthttp.Response
 	response.SetBodyRaw(raw)
 	response.Header.SetContentType(MIMEApplicationXMLCharsetUTF8)
+	if watching.Load() {
+		watchEncode(r.c, data)
+	}
 	return nil
 }
 
@@ -1958,7 +1970,7 @@ func (r *DefaultRes) WriteString(s string) (int, error) {
 // or when blocking access to sensitive endpoints.
 func (r *DefaultRes) Drop() error {
 	// The untouched response left on the context is never sent: middleware must not take it for the answer.
-	unsent.Mark(r.c.fasthttp)
+	answer.MarkDropped(r.c.fasthttp)
 	//nolint:wrapcheck // error wrapping is avoided to keep the operation lightweight and focused on connection closure.
 	return r.c.fasthttp.Conn().Close()
 }

@@ -149,6 +149,8 @@ type App struct {
 	// from, which is the one GetRoute answers with, or nil since the stack or a
 	// name changed: GetRoute then reads the stack. See indexRouteNames.
 	routeNames atomic.Pointer[map[string]*Route]
+	// watcher is what openapi.Learn attached, or nil
+	watcher atomic.Pointer[requestWatcher]
 	// shutdowns is the channel ShutdownSignal returns
 	shutdowns shutdownSignal
 	// nextStop is the server stop that shutdowns with a ShutdownDelay wait for, or nil (see serverStop).
@@ -256,7 +258,9 @@ func isNilViews(views any) bool {
 }
 
 // Config is a struct holding the server settings.
-type Config struct { //nolint:govet // Aligning the struct fields is not necessary. betteralign:ignore
+//
+//nolint:govet // Aligning the struct fields is not necessary.
+type Config struct { // betteralign:ignore - see above
 	// Enables the "Server: value" HTTP header.
 	//
 	// Default: ""
@@ -2045,6 +2049,10 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	// timed-out handler may still be writing: leave the context alone.
 	if ctx.RequestCtx().LastTimeoutErrorResponse() != nil {
 		return nil
+	}
+
+	if watching.Load() {
+		defer resumeWatch(ctx, pauseWatch(ctx))
 	}
 
 	// Fast path: no mounted sub-apps, so no prefix lookup is needed

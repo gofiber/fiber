@@ -249,7 +249,7 @@ func statusHasNoBody(code string) bool {
 type routePolicy struct {
 	equal               segmentEqual
 	custom              map[codeSite]middlewareKind // by where the constructor of each Config.Middleware handler was written
-	learned             map[learnedKey][]bindDoc    // the binds LearnBindings learned for the routes; nil for Generate
+	learned             map[learnedKey]learnedDocs  // what Learn learned for the routes; nil for Generate
 	infer               func(route *fiber.Route, name string) bool
 	tagUses             map[string]int // the number of operations with each tag, set or suggested by the path, plus one if Config.Tags has it
 	defaultProduces     string
@@ -318,7 +318,8 @@ func newRoutePolicy(cfg *Config, env specEnv) routePolicy {
 type routeFacts struct {
 	doc                *Operation // the route's own copy of its documentation, never nil
 	security           *[]map[string][]string
-	defaultResponses   map[string]RouteResponse // from Config.Defaults, for the statuses the route does not declare
+	defaultResponses   map[string]RouteResponse     // from Config.Defaults, for the statuses the route does not declare
+	answered           map[string][]learnedResponse // the answers learned for the route, by status
 	defaultParams      []RouteParameter
 	defaultSecurity    *[]map[string][]string // from Config.Defaults, for a route that sets none and has no authentication inferred
 	host               string                 // the effective host pattern of a domain route, or "" for any host
@@ -329,11 +330,13 @@ type routeFacts struct {
 	tags               []string
 	inferred           []RouteParameter      // what the route's handlers bind, and what recognized middleware reads
 	declared           []RouteParameter      // what Config.Middleware and the route's models declare
-	bound              []RouteParameterModel // what the route's handlers bind, as LearnBindings learned it
+	bound              []RouteParameterModel // the binds learned for the route
+	reads              []learnedRead         // the reads learned for the route, including those of the Use handlers in front of it
 	links              []chainLink           // the recognized middleware in front of the route, outermost first
 	chain              middlewareSet         // the kinds of links that are documented
 	authReplaced       middlewareSet         // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
 	documentsInput     bool
+	bodyOpen           bool // the route declares no body, so what its handlers read from a form is documented
 	parametersDeclared bool
 	badRequest         bool
 	boundBadRequest    bool // a handler binds with auto handling, which answers 400 to a request that does not bind
@@ -348,12 +351,16 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 	handler := routeHandlerName(r, doc)
 	// The binds of the Use routes in front of the route come before those of its own handlers, so on a name clash the
 	// handler closest to the route wins, as a later parameter replaces an earlier one.
-	bound, body, boundBadRequest := bindParts(r.Method, append(coveringBinds(covering, r, policy.equal), learnedBinds(policy.learned, r)...))
-	if doc.RequestBody == nil {
+	learned := learnedFor(policy.learned, r)
+	bound, body, boundBadRequest := bindParts(r.Method, append(coveringBinds(covering, r, policy.equal), learned.binds...))
+	bodyOpen := doc.RequestBody == nil
+	if bodyOpen {
 		doc.RequestBody = body // the body the route declares wins
 	}
 	facts := routeFacts{
 		doc:             doc,
+		bodyOpen:        bodyOpen,
+		reads:           addedReads(coveringReads(covering, r, policy.equal), learned.reads),
 		summary:         doc.Summary,
 		tags:            doc.Tags,
 		respType:        doc.Produces,
@@ -361,6 +368,7 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 		bodyType:        doc.Consumes,
 		bound:           bound,
 		boundBadRequest: boundBadRequest,
+		answered:        byStatus(learned.responses),
 		documentsInput: doc.RequestBody != nil || len(doc.ParameterModels) > 0 ||
 			len(doc.Parameters) > 0 || len(bound) > 0,
 	}

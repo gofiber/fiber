@@ -3,6 +3,7 @@ package openapi
 import (
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
@@ -389,9 +390,16 @@ func expandParameterModels(models []RouteParameterModel, reg *schemaRegistry) []
 		} else {
 			fields = reg.binderFieldsOf(t, tagKey)
 		}
+		var own []RouteParameter
 		for i := range fields {
-			params = appendParameter(params, &fields[i], model.In, nesting{}, reg)
+			own = appendParameter(own, &fields[i], model.In, nesting{}, reg)
 		}
+		if model.In == ParamInPath {
+			for name := range strings.SplitSeq(model.elsewhere, "/") {
+				own = slices.DeleteFunc(own, func(p RouteParameter) bool { return utils.EqualFold(p.Name, name) })
+			}
+		}
+		params = append(params, own...)
 	}
 	return params
 }
