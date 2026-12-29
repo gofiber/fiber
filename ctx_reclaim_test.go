@@ -6,15 +6,18 @@ package fiber
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"mime/multipart"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -47,6 +50,7 @@ func TestDefaultCtx_ScheduleReclaim_HappyPath(t *testing.T) {
 	t.Parallel()
 	app, c := acquireReclaimTestCtx(t)
 
+	c.timeouts = nil // as in a process that had no timeout.New when the request came in
 	handlerDone := make(chan struct{})
 	c.ScheduleReclaim(handlerDone, nil)
 	require.True(t, c.IsAbandoned(), "ScheduleReclaim must Abandon the ctx internally")
@@ -56,6 +60,26 @@ func TestDefaultCtx_ScheduleReclaim_HappyPath(t *testing.T) {
 
 	app.ReleaseCtx(c)
 	ctxExpectReclaimed(t, c, "ctx must be reclaimed once both signals fire")
+}
+
+// In a process without timeout.New, ScheduleReclaim has the requests after it watched. Other tests here call timeout.New,
+// so this one runs in a process of its own.
+func TestDefaultCtx_ScheduleReclaim_WatchesTheNext(t *testing.T) {
+	t.Parallel()
+	const child = "FIBER_TEST_WITHOUT_TIMEOUTS"
+	if os.Getenv(child) == "" {
+		exe, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return
+	}
+	require.Nil(t, wiretarget.WatchTimeouts(&fasthttp.RequestCtx{}, nil))
+	_, c := acquireReclaimTestCtx(t)
+	c.ScheduleReclaim(make(chan struct{}), nil)
+	require.NotNil(t, wiretarget.WatchTimeouts(&fasthttp.RequestCtx{}, nil))
 }
 
 // An application that releases its timed-out contexts itself must not pool one a second time.
@@ -82,6 +106,23 @@ func TestDefaultCtx_ForceRelease_LeavesReclaimedCtx(t *testing.T) {
 		require.NotNil(t, c.route)
 		require.NotNil(t, c.fasthttp)
 	})
+}
+
+// The request of an abandoned context may be over when it is released, and its RequestCtx serve the next one by then.
+func TestDefaultCtx_ForceRelease_LeavesTheNextRequest(t *testing.T) {
+	t.Parallel()
+	app, c := acquireReclaimTestCtx(t)
+	fctx := c.RequestCtx()
+	c.SetContext(t.Context())
+	c.Abandon()
+	app.ReleaseCtx(c)
+
+	next, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	fctx.SetUserValue(userContextKey, next)
+	c.ForceRelease()
+	require.False(t, c.IsAbandoned())
+	require.Same(t, next, fctx.UserValue(userContextKey))
 }
 
 // A ForceRelease that runs the moment ScheduleReclaim abandons the ctx must see the reclaim it arms.
@@ -197,6 +238,29 @@ func TestDefaultCtx_ScheduleReclaim_Concurrent(t *testing.T) {
 
 	close(innerDone)
 	ctxExpectReclaimed(t, c, "ctx must be reclaimed once both goroutines have finished")
+}
+
+// A second call can come as soon as the first has made the latch. Its reclaimer must not finish without the first.
+func TestDefaultCtx_ScheduleReclaim_DuringTheFirst(t *testing.T) {
+	t.Parallel()
+	app := New()
+	handlerDone := make(chan struct{})
+	close(handlerDone)
+	for range 1000 {
+		c, ok := app.AcquireCtx(&fasthttp.RequestCtx{}).(*DefaultCtx)
+		require.True(t, ok)
+		first := make(chan struct{})
+		go func() {
+			defer close(first)
+			c.ScheduleReclaim(handlerDone, nil)
+		}()
+		for c.reclaim.Load() == nil {
+			runtime.Gosched()
+		}
+		c.ScheduleReclaim(handlerDone, nil)
+		app.ReleaseCtx(c)
+		<-first
+	}
 }
 
 // TestDefaultCtx_ScheduleReclaim_Cancel verifies the cancel hook fires exactly

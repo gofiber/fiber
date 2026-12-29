@@ -1369,6 +1369,10 @@ func Test_Compress_BehindTimeout(t *testing.T) {
 	send := func(c fiber.Ctx) error { return c.SendString(body) }
 	stream := func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(body), len(body)) }
 	native := fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) { ctx.SetBodyString(body) })
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	runsOn := fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, time.Millisecond, "late")
+	nativeGivenUp := fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) { native(ctx); runsOn(ctx) })
 	giveUp := func(c fiber.Ctx) error { c.RequestCtx().TimeoutError("late"); return send(c) }
 	for _, tc := range []struct {
 		handler        any
@@ -1376,8 +1380,9 @@ func Test_Compress_BehindTimeout(t *testing.T) {
 		noTimeout      bool // there is no timeout.New in front
 	}{
 		{name: "handler done", handler: send, encoding: "gzip"},
-		{name: "stream", handler: stream},           // encoded, it would have no length and not be stored
-		{name: "fasthttp handler", handler: native}, // it may have given up, as fasthttp.TimeoutHandler does
+		{name: "stream", handler: stream}, // encoded, it would have no length and not be stored
+		{name: "fasthttp handler done", handler: native, encoding: "gzip"},
+		{name: "fasthttp handler that was given up on", handler: nativeGivenUp},
 		{name: "handler that gave up", handler: giveUp},
 		{name: "handler that gave up without a timeout in front", handler: giveUp, noTimeout: true},
 	} {
@@ -1401,7 +1406,9 @@ func Test_Compress_BehindTimeout(t *testing.T) {
 				return c.Next()
 			}, tc.handler)
 
-			app.Handler()(benchRequest("gzip"))
+			fctx := benchRequest("gzip")
+			fctx.Init2(nil, nil, true) // a fasthttp.TimeoutHandler needs a server
+			app.Handler()(fctx)
 			require.Equal(t, [2]string{tc.encoding, body}, apptest.Recv(t, left, 5*time.Second))
 		})
 	}

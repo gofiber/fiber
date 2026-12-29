@@ -423,6 +423,25 @@ func Rebind(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) {
 	}
 }
 
+// runs marks, in place of a hold, a request that RunsOn was called for.
+type runs struct{}
+
+// CtxCopyOmits leaves the mark out of a copy of the request: the handler runs on the request itself.
+func (runs) CtxCopyOmits() bool { return true }
+
+// RunsOn records that a handler of the request on ctx runs once those in front of it have returned, as the one of an sse
+// stream does.
+func RunsOn(ctx *fasthttp.RequestCtx) {
+	if !Held(ctx) {
+		wiretarget.SetBeforeAnswer(ctx, holdKey{}, runs{})
+	}
+}
+
+// Held reports whether a handler of the request on ctx may still run once those in front of it have returned: a net/http
+// handler that flushed its response, or whose response outgrew what is held, or that hijacked the connection, and one
+// that RunsOn was called for. It may use what they left in c.Locals.
+func Held(ctx *fasthttp.RequestCtx) bool { return ctx.UserValue(holdKey{}) != nil }
+
 // Pending reports whether the net/http handler of the request on ctx still runs. A caller that owns ctx must not
 // reuse it then. Its Reset of the request waits for the handler before it closes any other value of the request, so
 // a caller that cannot wait leaves that Reset to a goroutine.

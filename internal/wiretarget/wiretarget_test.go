@@ -12,8 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -804,4 +806,39 @@ func Test_TimeoutWatch_Kept(t *testing.T) {
 	require.NotSame(t, next, wiretarget.WatchTimeouts(other(), next), "a handler was given up on")
 	require.False(t, next.Leave(ctx))
 	require.False(t, wiretarget.WatchTimeouts(other(), nil).Leave(nil), "the context was abandoned")
+}
+
+// Test_TimeoutWatch_Hold covers the end of a request on which a fasthttp.TimeoutHandler gave up on a handler that calls
+// apps. The first context leaves then, and the called one may be done before a timeout.New between the two gives up as
+// well: the request does not end until all of them are done, and it ends once, for all contexts.
+func Test_TimeoutWatch_Hold(t *testing.T) {
+	t.Parallel()
+	wiretarget.UseTimeouts()
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Init(new(fasthttp.Request), nil, nil)
+	first, between, called := wiretarget.WatchTimeouts(ctx, nil), wiretarget.WatchTimeouts(ctx, nil), wiretarget.WatchTimeouts(ctx, nil)
+	release := make(chan struct{})
+	fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, time.Millisecond, "late")(ctx)
+
+	var released []string
+	context := func(name string) func() { return func() { released = append(released, name) } }
+	ended := make(chan []string, 2)
+	end := func(contexts []func()) {
+		for _, release := range contexts {
+			release()
+		}
+		ended <- released
+	}
+	hasEnded := func() bool { return len(ended) > 0 }
+
+	require.False(t, first.Leave(nil))
+	called.Hold(ctx, end)
+	go called.Done(context("called"))
+	require.Never(t, hasEnded, 20*time.Millisecond, time.Millisecond, "the handler still runs")
+	between.Hold(ctx, end)
+	close(release)
+	require.Never(t, hasEnded, 50*time.Millisecond, time.Millisecond, "the timeout.New between the two gave up as well")
+	between.Done(context("between"))
+	require.Equal(t, []string{"called", "between"}, apptest.Recv(t, ended, 5*time.Second))
+	require.Never(t, hasEnded, 50*time.Millisecond, time.Millisecond, "it ended twice")
 }

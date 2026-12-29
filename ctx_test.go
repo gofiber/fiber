@@ -1349,18 +1349,78 @@ func Test_Ctx_FormValue_KeepsBodyStream(t *testing.T) {
 	}
 }
 
-func Test_Ctx_Body_With_Compression_BodyLimitExceeded(t *testing.T) {
+// DecompressedBodyLimit is how large a body may get once it is decompressed, whoever reads it: BodyLimit unless it is set,
+// which may be less or more than that. A negative one refuses compressed bodies. No other body is affected.
+func Test_App_DecompressedBodyLimit(t *testing.T) {
 	t.Parallel()
-	c := apptest.CtxAs[*DefaultCtx](t, New(Config{BodyLimit: 8}))
-	c.Request().Header.Set(HeaderContentEncoding, StrGzip)
+	const payload = `{"name":"decompressed"}`
+	form, formType := ctxTestMultipartField(t, "name", "decompressed")
+	for name, tc := range map[string]struct {
+		want   *Error // nil for a body that is taken
+		config Config
+	}{
+		"BodyLimit by default":   {config: Config{BodyLimit: 16}, want: ErrRequestEntityTooLarge},
+		"smaller than BodyLimit": {config: Config{DecompressedBodyLimit: 16}, want: ErrRequestEntityTooLarge},
+		"larger than BodyLimit":  {config: Config{BodyLimit: 16, DecompressedBodyLimit: 1024}},
+		"the largest, streamed":  {config: Config{DecompressedBodyLimit: math.MaxInt, StreamRequestBody: true}},
+		"negative":               {config: Config{DecompressedBodyLimit: -1}, want: ErrUnsupportedMediaType},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New(tc.config)
+			request := func(contentType, coding string, body []byte) Ctx {
+				c := apptest.Ctx(t, app)
+				c.Request().Header.SetContentType(contentType)
+				if coding != "" {
+					c.Request().Header.Set(HeaderContentEncoding, coding)
+				}
+				if tc.config.StreamRequestBody {
+					c.Request().SetBodyStream(bytes.NewReader(body), len(body))
+				} else {
+					c.Request().SetBody(body)
+				}
+				return c
+			}
+			var bound struct {
+				Name string `form:"name" json:"name"`
+			}
 
-	compressedBody := ctxTestACompress(t, StrGzip, []byte("payload-over-limit"))
-	c.Request().SetBody(compressedBody)
+			compressed := ctxTestACompress(t, StrGzip, []byte(payload))
+			c := request(MIMEApplicationJSON, StrGzip, compressed)
+			body := string(c.Body())
+			bindErr := request(MIMEApplicationJSON, StrGzip, compressed).Bind().Body(&bound)
+			require.Equal(t, compressed, c.Request().Body())
+			if tc.want == nil {
+				require.JSONEq(t, payload, body)
+				require.NoError(t, bindErr)
+				require.Equal(t, "decompressed", bound.Name)
+			} else {
+				require.Equal(t, tc.want.Code, c.Response().StatusCode())
+				require.Same(t, tc.want, bindErr)
+			}
+			if tc.want == ErrUnsupportedMediaType {
+				require.Equal(t, StrIdentity, string(c.Response().Header.Peek(HeaderAcceptEncoding)))
+			}
 
-	body := c.Body()
-	require.Equal(t, []byte(fasthttp.ErrBodyTooLarge.Error()), body)
-	require.Equal(t, compressedBody, c.Request().Body())
-	require.Equal(t, StatusRequestEntityTooLarge, c.Response().StatusCode())
+			c = request(formType, StrGzip, ctxTestACompress(t, StrGzip, form))
+			_, formErr := c.MultipartForm()
+			bound.Name = ""
+			bindErr = request(formType, StrGzip, ctxTestACompress(t, StrGzip, form)).Bind().Form(&bound)
+			if tc.want == nil {
+				require.NoError(t, errors.Join(formErr, bindErr))
+				require.Equal(t, "decompressed", c.FormValue("name"))
+				require.Equal(t, "decompressed", bound.Name)
+			} else {
+				require.ErrorIs(t, formErr, tc.want)
+				require.ErrorIs(t, bindErr, tc.want)
+			}
+
+			require.JSONEq(t, payload, string(request(MIMEApplicationJSON, StrIdentity, []byte(payload)).Body()))
+			if tc.config.BodyLimit == 0 {
+				require.Equal(t, "decompressed", request(formType, "", form).FormValue("name"))
+			}
+		})
+	}
 }
 
 // ctxBenchCompression is one Body decoding sub-benchmark: a body sent with contentEncoding that must decode to want.
@@ -6273,20 +6333,23 @@ func Test_Ctx_SaveFileToStorage(t *testing.T) {
 func Test_Ctx_SaveFileToStorage_Stores(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name      string
-		filename  string
-		payload   []byte
-		bodyLimit int
-		zeroLimit bool // bypass the app default coercion of BodyLimit to exercise the fallback branch
+		name         string
+		filename     string
+		payload      []byte
+		bodyLimit    int
+		decompressed int
+		zeroLimit    bool // bypass the app default coercion of BodyLimit to exercise the fallback branch
 	}{
 		{name: "large upload", filename: "large.bin", payload: bytes.Repeat([]byte{'a'}, 5*1024*1024), bodyLimit: 8 * 1024 * 1024},
+		{name: "upload that came compressed", filename: "form.bin", payload: bytes.Repeat([]byte{'a'}, 100), bodyLimit: 10, decompressed: 1024},
+		{name: "the largest limit", filename: "small.txt", payload: []byte("hello"), decompressed: math.MaxInt},
 		{name: "default body limit fallback", filename: "small.txt", payload: []byte("hello"), zeroLimit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			app := New(Config{BodyLimit: tc.bodyLimit})
+			app := New(Config{BodyLimit: tc.bodyLimit, DecompressedBodyLimit: tc.decompressed})
 			if tc.zeroLimit {
-				app.config.BodyLimit = 0
+				app.config.BodyLimit, app.config.DecompressedBodyLimit = 0, 0
 			}
 			storage := memory.New()
 			ctx := apptest.Ctx(t, app)

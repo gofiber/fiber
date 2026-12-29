@@ -3382,7 +3382,19 @@ func Test_Bind_Form_ContentEncoding(t *testing.T) {
 	require.NoError(t, gz.Close())
 	multipartBody, multipartType := ctxTestMultipartField(t, "name", "admin")
 
-	app := New()
+	type form struct {
+		Name string `form:"name"`
+	}
+	app, refusing := New(), New(Config{DecompressedBodyLimit: -1})
+	for _, a := range []*App{app, refusing} {
+		a.Post("/bind", func(c Ctx) error { return c.Bind().Form(new(form)) })
+		a.Post("/auto", func(c Ctx) error { return c.Bind().WithAutoHandling().Form(new(form)) })
+		a.Post("/read", func(c Ctx) error {
+			_, err := c.MultipartForm()
+			return err
+		})
+	}
+	handler, refusingHandler := app.Handler(), refusing.Handler()
 	for _, tc := range []struct {
 		name, contentType, encoding string // encoding: the Content-Encoding field lines, as sent
 		want                        string // empty: the form is refused
@@ -3401,10 +3413,24 @@ func Test_Bind_Form_ContentEncoding(t *testing.T) {
 			t.Parallel()
 			raw := "POST /?q=1 HTTP/1.1\r\nHost: example.com\r\nContent-Type: " + tc.contentType + "\r\n" + tc.encoding +
 				"Content-Length: " + strconv.Itoa(len(tc.sent)) + "\r\n\r\n" + string(tc.sent)
-			c := apptest.CtxFor(t, app, wireRequestCtx(t, raw, nil))
-			var bound struct {
-				Name string `form:"name"`
+			// An app that takes no compressed body refuses one with the coding it takes, and answers any other form as usual.
+			answer := func(handler fasthttp.RequestHandler, path string) (int, string) {
+				fctx := wireRequestCtx(t, strings.Replace(raw, "/", path, 1), nil)
+				handler(fctx)
+				return fctx.Response.StatusCode(), string(fctx.Response.Header.Peek(HeaderAcceptEncoding))
 			}
+			for _, path := range []string{"/bind", "/auto", "/read"} {
+				wantStatus, wantAccepted := answer(handler, path)
+				if strings.Contains(tc.encoding, StrGzip) {
+					wantStatus, wantAccepted = StatusUnsupportedMediaType, StrIdentity
+				}
+				status, accepted := answer(refusingHandler, path)
+				require.Equal(t, wantStatus, status, path)
+				require.Equal(t, wantAccepted, accepted, path)
+			}
+
+			c := apptest.CtxFor(t, app, wireRequestCtx(t, raw, nil))
+			var bound form
 			bindErr := c.Bind().Form(&bound)
 			require.Equal(t, tc.want, bound.Name)
 			require.Equal(t, tc.want, c.FormValue("name"))

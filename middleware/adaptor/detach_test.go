@@ -84,9 +84,9 @@ func newDetachServer(t *testing.T, register func(app *fiber.App, h http.Handler)
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
 		c.SetContext(context.WithValue(c.Context(), localKey{}, "mine-"+c.Path()))
-		// stored before the hold is: the hold has to keep them readable
-		c.Locals(earlierKey("a"), "v1")
-		c.Locals(earlierKey("b"), "v2")
+		// stored before the hold is: the hold has to keep them readable, and so has the ctx whose path the first one views
+		c.Locals(earlierKey("a"), c.Path())
+		c.Locals(earlierKey("b"), c.Get(fiber.HeaderAuthorization))
 		return c.Next()
 	})
 	register(app, h)
@@ -133,16 +133,16 @@ func Test_HTTPHandler_FlushedHandlerKeepsItsRequest(t *testing.T) {
 			apptest.Recv(t, s.gone, 10*time.Second, "the handler did not notice that the client left")
 			time.Sleep(50 * time.Millisecond)
 
-			// Client B reuses the request contexts of the server.
+			// Client B reuses the request contexts of the server, with paths of the same length, which fit the same buffer.
 			for i := range 50 {
 				b, err := net.Dial("tcp", s.addr)
 				require.NoError(t, err)
 				require.NoError(t, b.SetDeadline(time.Now().Add(10*time.Second)))
-				_, err = fmt.Fprintf(b, "GET /stream/path-b-longer-%d HTTP/1.1\r\nHost: host-b.example\r\nAuthorization: Bearer token-b-longer\r\nConnection: close\r\n\r\n", i)
+				_, err = fmt.Fprintf(b, "GET /stream/b-%04d HTTP/1.1\r\nHost: host-b.example\r\nAuthorization: Bearer token-b-longer\r\nConnection: close\r\n\r\n", i)
 				require.NoError(t, err)
 				answer, err := io.ReadAll(b)
 				require.NoError(t, err)
-				require.True(t, strings.HasSuffix(string(answer), fmt.Sprintf("plain /stream/path-b-longer-%d", i)), string(answer))
+				require.True(t, strings.HasSuffix(string(answer), fmt.Sprintf("plain /stream/b-%04d", i)), string(answer))
 				require.NoError(t, b.Close())
 			}
 
@@ -156,7 +156,7 @@ func Test_HTTPHandler_FlushedHandlerKeepsItsRequest(t *testing.T) {
 				authBefore: "Bearer token-a", authAfter: "Bearer token-a",
 				pathBefore: "/stream/path-a", pathAfter: "/stream/path-a",
 				hostBefore: "host-a.example", hostAfter: "host-a.example",
-				methodAfter: "POST", bodyAfter: payload, localAfter: local, earlierAfter: "v1|v2", paramAfter: "path-a",
+				methodAfter: "POST", bodyAfter: payload, localAfter: local, earlierAfter: "/stream/path-a|Bearer token-a", paramAfter: "path-a",
 			}, apptest.Recv(t, s.readings, 10*time.Second))
 		})
 	}

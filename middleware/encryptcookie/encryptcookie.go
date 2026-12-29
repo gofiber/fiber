@@ -44,7 +44,7 @@ func New(config ...Config) fiber.Handler {
 		defer func() {
 			// A handler that was given up on may still write the response. One that is done, but behind a timeout.New that
 			// answered, may have its response stored by a middleware in between.
-			if before.After(c.IsAbandoned()).MaybeUnfinished() {
+			if before.After(c.IsAbandoned()).Unfinished() {
 				return
 			}
 			if encErr := encrypt(&c.Response().Header); encErr != nil {
