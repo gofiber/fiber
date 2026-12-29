@@ -1154,6 +1154,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 }
 
 func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
+	tunnel := rctx.IsConnect() // before the Reset of the context or a handler can change the method
 	ctx := app.AcquireCtx(rctx)
 	upload, size := uploadOf(&rctx.Request)
 	defer func() {
@@ -1171,7 +1172,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 
 	// A Host no URI can name is malformed (RFC 9112 Section 3.2), as are those fasthttp refuses before this, and a
 	// CONNECT has to name a port.
-	if !validHost(&rctx.Request.Header) || (rctx.IsConnect() && wiretarget.ConnectPortMissing(utils.UnsafeString(rctx.Request.Header.RequestURI()))) {
+	if !validHost(&rctx.Request.Header) || (tunnel && wiretarget.ConnectPortMissing(utils.UnsafeString(rctx.Request.Header.RequestURI()))) {
 		_ = ctx.SendStatus(StatusBadRequest) //nolint:errcheck // Always return nil
 		return
 	}
@@ -1196,17 +1197,16 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 			ctx.getDetectionPath(), ctx.getPath(), ctx.getValues())
 		switch res.decision {
 		case skipNotFound:
-			app.emitSkipCustom(ctx, 0, ErrNotFound)
+			app.emitSkipCustom(ctx, 0, ErrNotFound, tunnel)
 			return
 		case skipNotAllowed:
-			app.emitSkipCustom(ctx, res.allowMask, ErrMethodNotAllowed)
+			app.emitSkipCustom(ctx, res.allowMask, ErrMethodNotAllowed, tunnel)
 			return
 		default:
 			ctx.setFirstMatchIndex(res.matchIndex)
 		}
 	}
 
-	tunnel := rctx.IsConnect() // before a handler can change the method
 	_, err := app.nextCustom(ctx)
 	err = ctx.leaveTimedOut(err)
 	if err != nil {

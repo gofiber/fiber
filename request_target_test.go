@@ -9,6 +9,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // serveRaw runs app on the request raw, read off the wire, and returns the answer's body.
@@ -261,6 +262,43 @@ func Test_Connect_Port(t *testing.T) {
 			require.Equal(t, status, got)
 			got, _ = serveRaw(t, custom, raw)
 			require.Equal(t, status, got)
+		})
+	}
+}
+
+// getCtx is a custom context whose Reset makes a GET of every request.
+type getCtx struct{ DefaultCtx }
+
+func (c *getCtx) Reset(fctx *fasthttp.RequestCtx) {
+	c.DefaultCtx.Reset(fctx)
+	c.Method(MethodGet)
+}
+
+// Test_Connect_MethodChangedByReset pins that the method the client sent decides, not one the Reset of a custom context
+// made of it, on every path that ends a request.
+func Test_Connect_MethodChangedByReset(t *testing.T) {
+	t.Parallel()
+	send := func(c Ctx) error { return c.SendString("content") }
+	for name, handler := range map[string]Handler{
+		"served":                    send,
+		"answered by SkipUnmatched": func(c Ctx) error { return c.Next() }, // no route matches, so the ErrorHandler answers
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := NewWithCustomCtx(func(app *App) CustomCtx { return &getCtx{DefaultCtx: *NewDefaultCtx(app)} }, Config{
+				SkipUnmatchedRoutes: name != "served",
+				ErrorHandler:        func(c Ctx, _ error) error { return send(c.Status(StatusOK)) },
+			})
+			app.Use(handler)
+
+			status, _ := serveRaw(t, app, "CONNECT example.com HTTP/1.1\r\nHost: example.com\r\n\r\n")
+			require.Equal(t, StatusBadRequest, status)
+
+			fctx := wireRequestCtx(t, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", nil)
+			app.Handler()(fctx)
+			require.Equal(t, StatusOK, fctx.Response.StatusCode())
+			require.NotContains(t, fctx.Response.String(), HeaderContentLength)
+			require.NotContains(t, fctx.Response.String(), "content")
 		})
 	}
 }

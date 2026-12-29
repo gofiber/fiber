@@ -309,9 +309,9 @@ func (app *App) emitSkip(c *DefaultCtx, allowMask uint64, err error) {
 	}
 }
 
-// emitSkipCustom is the CustomCtx counterpart of emitSkip; Append allocates here.
-func (app *App) emitSkipCustom(c CustomCtx, allowMask uint64, err error) {
-	connect := c.RequestCtx().IsConnect()
+// emitSkipCustom is the CustomCtx counterpart of emitSkip; Append allocates here. connect says
+// that the client sent a CONNECT request.
+func (app *App) emitSkipCustom(c CustomCtx, allowMask uint64, err error, connect bool) { //nolint:revive // flag-parameter: what the request was
 	if allowMask != 0 {
 		methods := app.config.RequestMethods
 		for i := range methods {

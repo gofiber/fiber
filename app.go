@@ -2217,10 +2217,10 @@ func (app *App) getOnlyRefuses(fctx *fasthttp.RequestCtx) bool {
 
 // answerRefusedRequest runs the Use chain and the ErrorHandler for a request the server refused with err.
 func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
+	connect := fctx.Request.Header.IsConnect() // before the Reset of the context or a handler can change the method
 	// Acquire Ctx with fasthttp request from pool
 	c := app.AcquireCtx(fctx)
 	defer app.ReleaseCtx(c)
-	connect := fctx.Request.Header.IsConnect() // a handler can change the method
 
 	var (
 		errNetOP    *net.OpError
