@@ -715,6 +715,9 @@ func Test_CSRF_Origin(t *testing.T) {
 		{name: "Origin without default HTTP port against host with default port", scheme: "http", host: "example.com:80", origin: "http://example.com", status: fiber.StatusOK},
 		{name: "Origin with default HTTP port against host without port", scheme: "http", host: "example.com", origin: "http://example.com:80", status: fiber.StatusOK},
 		{name: "Correct Origin with wrong port", scheme: "http", host: "example.com", origin: "http://example.com:3000", status: fiber.StatusForbidden},
+		// A URI without a host is invalid (RFC 9110 Section 4.2.1), so it is not the origin of a request without one.
+		{name: "Origin without a host", origin: "http://", status: fiber.StatusForbidden},
+		{name: "Origin with only a port", scheme: "http", host: ":80", origin: "http://:80", status: fiber.StatusForbidden},
 		{name: "Correct Origin with null", scheme: "http", host: "example.com", origin: "null", status: fiber.StatusOK},
 		{
 			name:       "Correct Origin with ReverseProxy",
@@ -871,6 +874,9 @@ func Test_CSRF_Referer(t *testing.T) {
 			headers: map[string]string{fiber.HeaderXForwardedProto: "https", fiber.HeaderXForwardedHost: "example.com"},
 			status:  fiber.StatusForbidden,
 		},
+		// A URI without a host is invalid (RFC 9110 Section 4.2.2), so it does not match a request without one.
+		{name: "Referer without a host", referer: "https:///path", headers: viaHTTPS, status: fiber.StatusForbidden},
+		{name: "Referer with only a port", scheme: "https", host: ":443", referer: "https://:443/path", headers: viaHTTPS, status: fiber.StatusForbidden},
 		// An HTTPS request whose Origin downgrades to HTTP for the same host is
 		// rejected: the scheme is part of the origin and must match.
 		{

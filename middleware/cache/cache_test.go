@@ -2705,6 +2705,136 @@ func Test_CacheExpirationGeneratorOverridesInvalidExpires(t *testing.T) {
 	}
 }
 
+// An empty Expires is an invalid date, which reads as already expired (RFC 9111 Section 5.3).
+func Test_CacheEmptyExpiresIsExpired(t *testing.T) {
+	t.Parallel()
+	app, _ := cacheTestAOrigin(New(), "body", fiber.HeaderExpires, "")
+
+	cacheTestAExpectBody(t, app, "/", cacheMiss, "body1")
+	cacheTestAExpectBody(t, app, "/", cacheMiss, "body2")
+}
+
+// An Expires lifetime is measured from the response's Date (RFC 9111 Section 4.2.1), so an origin whose clock
+// runs ahead does not have its response served for that much longer.
+func Test_CacheExpiresIsMeasuredFromALaterDate(t *testing.T) {
+	t.Parallel()
+	clock := cacheTestCClock()
+	app := fiber.New()
+	app.Use(New(Config{clock: clock.Now}))
+	app.Get("/", func(c fiber.Ctx) error {
+		date := clock.Now().UTC().Add(time.Hour)
+		return c.Response().Read(bufio.NewReader(strings.NewReader("HTTP/1.1 200 OK\r\nDate: " + date.Format(http.TimeFormat) +
+			"\r\nExpires: " + date.Add(time.Minute).Format(http.TimeFormat) + "\r\nContent-Length: 2\r\n\r\nok")))
+	})
+
+	cacheTestAExpect(t, app, "/", cacheMiss)
+	clock.Add(59 * time.Second)
+	cacheTestAExpect(t, app, "/", cacheHit)
+	clock.Add(time.Second)
+	require.NotEqual(t, cacheHit, apptest.Do(t, app, "/").Header.Get("X-Cache"))
+}
+
+// An Age counts from when the request was sent, not from when its response came (RFC 9111 Section 4.2.3).
+func Test_CacheUpstreamAgeCountsTheResponseDelay(t *testing.T) {
+	t.Parallel()
+	clock := cacheTestCClock()
+	app := fiber.New()
+	app.Use(New(Config{clock: clock.Now}))
+	app.Get("/:age", func(c fiber.Ctx) error {
+		clock.Add(3 * time.Second)
+		c.Set(fiber.HeaderAge, c.Params("age"))
+		c.Set(fiber.HeaderCacheControl, "max-age=15")
+		return c.SendString("ok")
+	})
+
+	cacheTestAExpect(t, app, "/0", cacheMiss)
+	require.Equal(t, "3", cacheTestAExpect(t, app, "/0", cacheHit).Header.Get(fiber.HeaderAge))
+	cacheTestAExpect(t, app, "/10", cacheMiss)
+	require.Equal(t, "13", cacheTestAExpect(t, app, "/10", cacheHit).Header.Get(fiber.HeaderAge))
+	clock.Add(2 * time.Second)
+	require.NotEqual(t, cacheHit, apptest.Do(t, app, "/10").Header.Get("X-Cache"))
+}
+
+// A 304 for the entry found stands for its current header fields (RFC 9111 Section 4.3.4): one that caches the
+// response otherwise ends the entry, while one that repeats it, or is about another response, leaves it.
+func Test_CacheNotModifiedEndsAnEntryItChanges(t *testing.T) {
+	t.Parallel()
+	const lifetime, expires = "max-age=60", "Fri, 31 Dec 2100 00:00:00 GMT"
+	for _, tc := range []struct {
+		name, etag, cacheControl, expires, reload, want string
+		undated                                         bool // the stored response has no Expires
+	}{
+		{name: "restricted", etag: `"a"`, cacheControl: "no-cache", reload: "max-age=0", want: cacheMiss},
+		{name: "restricted, under no-cache", etag: `"a"`, cacheControl: "no-cache", reload: "no-cache", want: cacheMiss},
+		{name: "weak tag", etag: `W/"a"`, cacheControl: "max-age=1", reload: "max-age=0", want: cacheMiss},
+		{name: "another Expires", etag: `"a"`, cacheControl: lifetime, expires: "0", reload: "max-age=0", want: cacheMiss},
+		{name: "empty Expires", etag: `"a"`, cacheControl: lifetime, expires: " ", reload: "max-age=0", want: cacheMiss},
+		{name: "empty Expires where none is stored", etag: `"a"`, cacheControl: lifetime, expires: " ", undated: true, reload: "max-age=0", want: cacheMiss},
+		{name: "empty Cache-Control", etag: `"a"`, cacheControl: " ", reload: "max-age=0", want: cacheMiss},
+		{name: "same fields", etag: `"a"`, cacheControl: lifetime, expires: expires, reload: "max-age=0", want: cacheHit},
+		{name: "no fields", etag: `"a"`, reload: "max-age=0", want: cacheHit},
+		{name: "another tag", etag: `"b"`, cacheControl: "no-cache", reload: "max-age=0", want: cacheHit},
+	} {
+		for _, external := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, external %t", tc.name, external), func(t *testing.T) {
+				t.Parallel()
+				cfg := Config{}
+				if external {
+					cfg.Storage = storagetest.New()
+				}
+				app := fiber.New()
+				app.Use(New(cfg))
+				app.Get("/", func(c fiber.Ctx) error {
+					if c.Get(fiber.HeaderIfNoneMatch) == "" {
+						c.Set(fiber.HeaderETag, `"a"`)
+						c.Set(fiber.HeaderCacheControl, lifetime)
+						if !tc.undated {
+							c.Set(fiber.HeaderExpires, expires)
+						}
+						return c.SendString("ok")
+					}
+					c.Set(fiber.HeaderETag, tc.etag)
+					if tc.cacheControl != "" {
+						c.Set(fiber.HeaderCacheControl, strings.TrimSpace(tc.cacheControl))
+					}
+					if tc.expires != "" {
+						c.Set(fiber.HeaderExpires, strings.TrimSpace(tc.expires))
+					}
+					return c.SendStatus(fiber.StatusNotModified)
+				})
+
+				cacheTestAExpect(t, app, "/", cacheMiss)
+				reload := cacheTestAGetCC("/", tc.reload)
+				reload.Header.Set(fiber.HeaderIfNoneMatch, tc.etag)
+				require.Equal(t, fiber.StatusNotModified, cacheTestAExpect(t, app, reload, cacheUnreachable).StatusCode)
+				cacheTestAExpect(t, app, "/", tc.want)
+			})
+		}
+	}
+}
+
+// A Storage that cannot read the entry a 304 is about does not fail the request.
+func Test_CacheNotModifiedWithAFailingStorage(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	app := fiber.New()
+	app.Use(New(Config{Storage: storage}))
+	app.Get("/", func(c fiber.Ctx) error {
+		if c.Get(fiber.HeaderIfNoneMatch) == "" {
+			return c.SendString("ok")
+		}
+		storage.SetErr(storagetest.OpGet, defaultKey("/"), errors.New("boom"))
+		c.Set(fiber.HeaderCacheControl, "no-cache")
+		return c.SendStatus(fiber.StatusNotModified)
+	})
+
+	cacheTestAExpect(t, app, "/", cacheMiss)
+	reload := cacheTestAGetCC("/", "max-age=0")
+	reload.Header.Set(fiber.HeaderIfNoneMatch, "*")
+	require.Equal(t, fiber.StatusNotModified, cacheTestAExpect(t, app, reload, cacheUnreachable).StatusCode)
+	require.True(t, storage.Holds(defaultKey("/")))
+}
+
 func Test_CacheStoreDoesNotAgeItsOwnResponse(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

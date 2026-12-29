@@ -163,8 +163,8 @@ func TagPart(ctx *fasthttp.RequestCtx) {
 // left to whoever set it to judge: without the date the file server sends the
 // file, and the etag middleware compares the tag it makes of it.
 //
-// A Last-Modified later than the time of the response is replaced with that
-// time, and an If-Modified-Since later than it is kept from the file server as
+// A Last-Modified later than the Date of the response is replaced with that
+// date, and an If-Modified-Since later than it is kept from the file server as
 // well: no response carried that date since.
 //
 //nolint:revive // flag-parameter: canonical is a property of the header store
@@ -329,7 +329,10 @@ func serve(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical 
 	if ctx.IsGet() || ctx.IsHead() {
 		// A list field: its lines are one list (§5.3). A line without a value names nothing to judge by.
 		match = headerlist.Join(fieldname.Lines(header, fasthttp.HeaderIfMatch, canonical))
-		since = fieldname.First(header, fasthttp.HeaderIfUnmodifiedSince, canonical)
+		// Several lines are a list of dates, which is ignored (§13.1.4).
+		if since = fieldname.First(header, fasthttp.HeaderIfUnmodifiedSince, canonical); repeated(header, fasthttp.HeaderIfUnmodifiedSince, canonical) {
+			since = nil
+		}
 	}
 	fieldname.Without(header, canonical, func() {
 		switch {
@@ -343,19 +346,18 @@ func serve(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical 
 	}, fasthttp.HeaderIfMatch, fasthttp.HeaderIfUnmodifiedSince)
 }
 
-// clock is the latest time read here, in Unix seconds. A date that is not later than it is not later than
-// now either, so the clock is read again only for a date past it: a file that was modified before the
-// last one that asked costs no clock read.
+// clock is the latest time inFuture read, in Unix seconds. A date that is not later than it is not later than now
+// either, so the clock is read again only for a date past it.
 var clock atomic.Int64
 
-// inFuture reports whether sec, a time in Unix seconds, lies in the future, and the time it is if it does.
-func inFuture(sec int64) (int64, bool) {
+// inFuture reports whether sec, a time in Unix seconds, lies in the future.
+func inFuture(sec int64) bool {
 	if sec <= clock.Load() {
-		return 0, false
+		return false
 	}
 	nowSec := time.Now().Unix()
 	clock.Store(nowSec)
-	return nowSec, sec > nowSec
+	return sec > nowSec
 }
 
 // laterThanNow reports whether date, the value of an If-Modified-Since, is an HTTP-date that lies in the future.
@@ -366,20 +368,17 @@ func inFuture(sec int64) (int64, bool) {
 // end, while sending the file in its place is always right. A date that is none is the file server's to ignore.
 func laterThanNow(date []byte) bool {
 	at, err := fasthttp.ParseHTTPDate(date)
-	if err != nil {
-		return false
-	}
-	_, future := inFuture(at.Unix())
-	return future
+	return err == nil && inFuture(at.Unix())
 }
 
-// capLastModified replaces a Last-Modified that lies in the future with the time it is.
+// capLastModified replaces a Last-Modified that is later than the Date of the response with that date.
 //
 // An origin server MUST NOT generate a Last-Modified later than the time the message originates, and MUST
 // replace a modification time that lies in the future by its own clock with that time (RFC 9110 §8.8.2.1).
 // The file server sends the time the file system has, whatever it is: a file extracted with the dates of
 // another machine, or written under a clock that was ahead, went out dated in the future, and a client that
-// held that date was answered 304 for every version written before it came.
+// held that date was answered 304 for every version written before it came. A file asked for within the second it was
+// written in can be dated past the Date as well, see messageDate.
 //
 // The conditions of a request are still judged by the time the file system has, so until the clock passes it
 // the file is sent to every If-Modified-Since, which no date sent here is as late as.
@@ -393,10 +392,32 @@ func capLastModified(resp *fasthttp.Response) {
 	if err != nil {
 		return
 	}
-	if nowSec, future := inFuture(modified.Unix()); future {
-		var date [len(http.TimeFormat)]byte
-		resp.Header.SetBytesV(fasthttp.HeaderLastModified, fasthttp.AppendHTTPDate(date[:0], time.Unix(nowSec, 0)))
+	if modified.Unix() <= latestDate.Load() {
+		return
 	}
+	sent := messageDate()
+	latestDate.Store(sent)
+	if modified.Unix() > sent {
+		var date [len(http.TimeFormat)]byte
+		resp.Header.SetBytesV(fasthttp.HeaderLastModified, fasthttp.AppendHTTPDate(date[:0], time.Unix(sent, 0)))
+	}
+}
+
+// latestDate is the latest time messageDate returned. No later response has an earlier Date, so only a file dated
+// past it costs a call.
+var latestDate atomic.Int64
+
+// messageDate returns the time, in Unix seconds, of the Date the server would send now. fasthttp renews that field
+// once a second, so it is behind the clock for up to a second, and gives it away only with a header it writes.
+func messageDate() int64 {
+	var header fasthttp.ResponseHeader
+	_, field, _ := bytes.Cut(header.AppendBytes(nil), []byte("\r\nDate: "))
+	field, _, _ = bytes.Cut(field, []byte("\r\n"))
+	date, err := fasthttp.ParseHTTPDate(field)
+	if err != nil {
+		return time.Now().Unix()
+	}
+	return date.Unix()
 }
 
 // serveIfMatch serves a request that carries If-Match, with the value match (§13.1.1).
@@ -512,12 +533,18 @@ func serveIfNoneMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler,
 	judgeIfNoneMatch(ctx, canonical)
 }
 
+// repeated reports whether h holds several lines of the field name.
+func repeated(h *fasthttp.RequestHeader, name string, canonical bool) bool { //nolint:revive // flag-parameter: see Wrap
+	return len(fieldname.Lines(h, name, canonical)) > 1
+}
+
 // serveForIfNoneMatch runs handler without the If-Modified-Since field of a request that carries If-None-Match, or
-// whose date lies in the future.
+// whose date lies in the future or comes with another one (§13.1.3).
 func serveForIfNoneMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, canonical bool) { //nolint:revive // flag-parameter: see Wrap
 	header := &ctx.Request.Header
 	since := ifModifiedSince(header, canonical)
-	if len(since) > 0 && (len(fieldname.First(header, fasthttp.HeaderIfNoneMatch, canonical)) > 0 || laterThanNow(since)) {
+	if len(since) > 0 && (len(fieldname.First(header, fasthttp.HeaderIfNoneMatch, canonical)) > 0 || laterThanNow(since) ||
+		repeated(header, fasthttp.HeaderIfModifiedSince, canonical)) {
 		fieldname.Without(header, canonical, func() { handler(ctx) }, fasthttp.HeaderIfModifiedSince)
 		return
 	}

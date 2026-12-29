@@ -665,6 +665,26 @@ func Lines(h Peeker, name string, canonical bool) [][]byte {
 	return values
 }
 
+// AnyLine reports whether match holds for one of the lines Lines returns for a request. It keeps none of them and
+// allocates nothing.
+//
+//nolint:revive // flag-parameter: canonical is a property of the header store, not a mode of operation
+func AnyLine(h *fasthttp.RequestHeader, name string, canonical bool, match func(line []byte) bool) bool {
+	if canonical && !HasTrailers(h) && exactLookupFinds(h.NormalizingDisabled(), name) {
+		return slices.ContainsFunc(h.PeekAll(name), match)
+	}
+	if InTrailer(h, name) {
+		return false
+	}
+	// Ranged, as in Has.
+	for k, v := range h.All() {
+		if utils.EqualFold(utils.UnsafeString(k), name) && match(v) {
+			return true
+		}
+	}
+	return false
+}
+
 // Has reports whether h holds a line named name in any spelling, an empty one
 // included: fasthttp keeps an empty value in a fresh slot nil, so Peek cannot
 // tell it from none, and a name stored in another spelling escapes PeekAll.

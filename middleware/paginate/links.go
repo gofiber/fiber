@@ -3,6 +3,7 @@ package paginate
 import (
 	"bytes"
 	"net/url"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
@@ -124,7 +125,8 @@ func (p *PageInfo) RequestLinks(c fiber.Ctx) Links {
 // slashes would read as a host, so //evil.example/items is written
 // /.//evil.example/items, which resolves to that path on this origin (RFC
 // 3986 Section 5.2.4). A '%' that starts no escape, and a control byte, are
-// percent-encoded, as url.Parse refuses them.
+// percent-encoded, as url.Parse refuses them, and so are the characters
+// []^`{|}, which a path may not hold (RFC 3986 Section 3.3).
 func requestPath(c fiber.Ctx) string {
 	target := c.Request().Header.RequestURI()
 	if len(target) > 0 && target[0] != '/' {
@@ -151,7 +153,7 @@ func requestPath(c fiber.Ctx) string {
 		switch {
 		case b == '%' && (i+2 >= len(path) || !isHex(path[i+1]) || !isHex(path[i+2])):
 			buf = append(buf, "%25"...)
-		case b < 0x20 || b == 0x7f:
+		case b < 0x20 || b == 0x7f || strings.IndexByte("[]^`{|}", b) >= 0:
 			buf = append(buf, '%', upperHex[b>>4], upperHex[b&0x0f])
 		default:
 			buf = append(buf, b)

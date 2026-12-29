@@ -73,6 +73,9 @@ func New(config ...Config) fiber.Handler {
 
 	// Before handling func
 	cfg.BeforeHandlerFunc(&cfg)
+	if isJSONFormat(cfg.Format) {
+		cfg.areColorsEnabled = false // an escape sequence is not valid JSON
+	}
 
 	logsTag := func(tag string) bool { return strings.Contains(cfg.Format, "${"+tag+"}") }
 	logsMethod, logsPath, logsURL := logsTag(TagMethod), logsTag(TagPath), logsTag(TagURL)

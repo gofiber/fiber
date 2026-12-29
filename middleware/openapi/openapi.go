@@ -9,6 +9,7 @@ import (
 	"fmt"
 	htemplate "html/template"
 	"maps"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,8 @@ import (
 	"weak"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/etag"
+	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/utils/v2"
 )
@@ -58,11 +61,15 @@ func newCachedBody(data []byte) cachedBody {
 	return cachedBody{data: data, etag: `"` + hex.EncodeToString(sum[:16]) + `"`}
 }
 
-// send writes the body with its entity tag and answers a matching If-None-Match with 304.
+// send writes the body with its entity tag. An If-Match that does not name the tag is answered with 412, and then a
+// matching If-None-Match with 304 (RFC 9110 Section 13.2.2).
 func (b cachedBody) send(c fiber.Ctx, contentType string) error {
-	c.Set(fiber.HeaderContentType, contentType)
 	c.Set(fiber.HeaderETag, b.etag)
 	c.Set(fiber.HeaderCacheControl, "no-cache")
+	if match := headerlookup.Combined(c, fiber.HeaderIfMatch); match != "" && !etag.Wildcard(match) && !etag.AnyStrongMatch(match, b.etag) {
+		return c.Status(fiber.StatusPreconditionFailed).Send(nil)
+	}
+	c.Set(fiber.HeaderContentType, contentType)
 	// The status first: Fresh answers only for a 2xx, and an earlier middleware may have set another.
 	c.Status(fiber.StatusOK)
 	if c.Fresh() {
@@ -211,13 +218,13 @@ func New(config ...Config) fiber.Handler {
 			return body.send(c, fiber.MIMEApplicationJSONCharsetUTF8)
 		case targets.uiOK && equal(request, targets.ui):
 			// A rooted path: "//host/..." would be a network-path reference, and a root spec trims to "".
-			specURL := urlnorm.RootedPath(targets.spec)
+			specURL := urlnorm.RootedPath(uiURLPath(c, targets.spec))
 			redirectURL := ""
 			if oauthOn {
 				// The redirect page sits beside the UI under the same mount prefix. The prefix comes from the
 				// target just resolved: resolving again against the OAuth path would lose an optional or greedy
 				// mount's prefix, since the request ends in the UI path, not the OAuth path.
-				redirectURL = urlnorm.RootedPath(targets.ui[:len(targets.ui)-len(uiPath)] + oauthPath)
+				redirectURL = urlnorm.RootedPath(uiURLPath(c, targets.ui[:len(targets.ui)-len(uiPath)]+oauthPath))
 			}
 			body, err := uiBytes(c.App(), specURL, redirectURL)
 			if err != nil {
@@ -228,6 +235,16 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 	}
+}
+
+// uiURLPath returns path, one derived from the request's, as the UI page writes it into a URL. UnescapePath has decoded
+// it, so its data is percent-encoded again: a "?", "#" or "%" would otherwise change what the URL names (RFC 3986
+// Sections 2.2 and 2.4).
+func uiURLPath(c fiber.Ctx, path string) string {
+	if !c.App().Config().UnescapePath {
+		return path
+	}
+	return (&url.URL{Path: path}).EscapedPath()
 }
 
 func stringsEqual(a, b string) bool { return a == b }

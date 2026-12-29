@@ -2111,6 +2111,21 @@ func Test_OpenAPI_SwaggerUI_Assets(t *testing.T) {
 	})
 }
 
+// With UnescapePath the request path is decoded, so the URLs on the UI page need its data percent-encoded again (RFC 3986
+// Sections 2.2 and 2.4).
+func Test_OpenAPI_UIEncodesDecodedPath(t *testing.T) {
+	t.Parallel()
+	for _, unescape := range []bool{false, true} {
+		app := fiber.New(fiber.Config{UnescapePath: unescape})
+		app.Use("/:tenant", New(Config{OAuth2RedirectPath: "/oauth2-redirect.html"}))
+		for _, tenant := range []string{"a%3Fb", "a%23b", "a%2541", "a%20b", "a%09b", "caf%C3%A9"} {
+			page := apptest.Body(t, apptest.Expect(t, app, "/"+tenant+"/swagger", fiber.StatusOK))
+			require.Contains(t, page, `data-url="/`+tenant+`/openapi.json"`)
+			require.Contains(t, page, `data-oauth2-redirect="/`+tenant+`/oauth2-redirect.html"`)
+		}
+	}
+}
+
 func Test_OpenAPI_ConditionalRequests(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
@@ -2143,6 +2158,21 @@ func Test_OpenAPI_ConditionalRequests(t *testing.T) {
 		// An end-to-end reload always gets the body.
 		require.Equal(t, fiber.StatusOK, get(path, fiber.HeaderIfNoneMatch, etag, fiber.HeaderCacheControl,
 			"no-cache").StatusCode, path)
+	}
+
+	// If-Match comes before If-None-Match and compares strongly (RFC 9110 Sections 13.1.1 and 13.2.2).
+	for _, path := range []string{"/openapi.json", "/swagger"} {
+		etag := get(path).Header.Get(fiber.HeaderETag)
+		for _, stale := range []string{`"something-else"`, "W/" + etag} {
+			refused := get(path, fiber.HeaderIfMatch, stale, fiber.HeaderIfNoneMatch, etag)
+			require.Equal(t, fiber.StatusPreconditionFailed, refused.StatusCode, path+stale)
+			require.Empty(t, apptest.Body(t, refused), path+stale)
+		}
+		for _, current := range []string{"*", `"something-else", ` + etag} {
+			require.Equal(t, fiber.StatusOK, get(path, fiber.HeaderIfMatch, current).StatusCode, path+current)
+			require.Equal(t, fiber.StatusNotModified, get(path, fiber.HeaderIfMatch, current, fiber.HeaderIfNoneMatch,
+				etag).StatusCode, path+current)
+		}
 	}
 
 	// The tag changes with the routes and only with them.

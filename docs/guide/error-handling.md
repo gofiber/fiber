@@ -92,6 +92,9 @@ func DefaultErrorHandler(c fiber.Ctx, err error) error {
     // Set Content-Type: text/plain; charset=utf-8
     c.Set(fiber.HeaderContentType, fiber.MIMETextPlainCharsetUTF8)
 
+    // The message is not encoded, whatever the failed handler set
+    c.Response().Header.Del(fiber.HeaderContentEncoding)
+
     // Return status code with error message
     return c.Status(code).SendString(message)
 }
@@ -163,5 +166,7 @@ When the app has middleware registered with `Use`, or it or an app mounted on it
 A TLS connection whose handshake failed is no such request: a client without the certificate that [`CertClientFile`](../api/fiber.md#certclientfile) requires, or plain HTTP sent to the TLS port. No request arrived on it, so neither middleware nor the error handler runs, and the connection is closed.
 
 A well-formed method that is not in [`RequestMethods`](../api/fiber.md#requestmethods), such as `FOO`, or a known one in another letter case, such as `get`, does not get that far: Fiber answers `501 Not Implemented` itself, and neither middleware nor the error handler runs. Only when the server refuses such a request for one of the causes above does the error handler answer it, still without the middleware; no route can match the method, so [`RestartRouting`](../api/ctx.md#restartrouting) returns `fiber.ErrNotImplemented` there.
+
+It also answers `400 Bad Request` itself when the `Host` header holds a byte [RFC 3986 §3.2.2](https://www.rfc-editor.org/rfc/rfc3986#section-3.2.2) does not allow in a host, such as `<`, `"` or one outside ASCII, or an IPv6 address with a zone, and when a `CONNECT` request names a host without a port from 1 to 65535 ([RFC 9110 §9.3.6](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6)). The `Host` header of an absolute-form request (`GET http://example.com/ HTTP/1.1`) is ignored and not checked.
 
 > Special thanks to the [Echo](https://echo.labstack.com/) and [Express](https://expressjs.com/) frameworks for inspiring parts of this error-handling approach.

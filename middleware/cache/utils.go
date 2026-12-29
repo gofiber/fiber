@@ -269,6 +269,23 @@ func sendsValidator(h *fasthttp.RequestHeader, canonical bool) bool { //nolint:r
 	return false
 }
 
+// changesEntry reports whether h, the header of a 304, is about the response e holds, by its entity tag, and
+// carries a Cache-Control or an Expires other than the stored one.
+func changesEntry(h *fasthttp.ResponseHeader, e *item) bool {
+	canonical := fieldname.Canonical(h)
+	weak := []byte("W/")
+	etag := fieldname.First(h, fiber.HeaderETag, canonical)
+	if !bytes.Equal(bytes.TrimPrefix(etag, weak), bytes.TrimPrefix(e.etag, weak)) {
+		return false
+	}
+	// An empty line counts: it takes the place of the stored directives, and as an Expires is an expired date.
+	if lines := fieldname.Lines(h, fiber.HeaderCacheControl, canonical); len(lines) > 0 && !bytes.Equal(headerlist.Join(lines), e.cacheControl) {
+		return true
+	}
+	expires := fieldname.Lines(h, fiber.HeaderExpires, canonical)
+	return len(expires) > 0 && (len(expires[0]) == 0 || !bytes.Equal(expires[0], e.expires))
+}
+
 // storableFieldLines copies the lines of each field of h a stored entry can hold, by lower-cased name:
 // under DisableHeaderNormalizing one field can be written under several spellings.
 func storableFieldLines(h *fasthttp.ResponseHeader) map[string][]string {

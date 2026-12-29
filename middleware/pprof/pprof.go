@@ -111,7 +111,10 @@ func New(config ...Config) fiber.Handler {
 			}
 			// pprof index only works with trailing slash
 			if strings.HasSuffix(path, "/") {
-				path = prefix + utils.TrimRight(path, '/')
+				// Escaped again: UnescapePath decoded the path, and a "#" or "?" of a
+				// name would end it in the Location (RFC 3986 Section 2.2).
+				target, _, _ := strings.Cut(wiretarget.Routed(c), "?")
+				path = utils.TrimRight(target, '/')
 			} else {
 				path = prefix + "/"
 			}

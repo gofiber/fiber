@@ -426,8 +426,8 @@ func Test_Domain_HostMatching(t *testing.T) {
 		// Label exceeding 63 characters should not match (DoS protection)
 		{name: "label longer than 63 characters", pattern: "example.com", host: strings.Repeat("a", 64) + ".example.com"},
 		{name: "empty hostname label", pattern: "example.com", host: "example..com"},
-		// Non-ASCII hostnames are rejected at runtime (DNS names are ASCII-only)
-		{name: "non-ASCII hostname", pattern: ":sub.example.com", host: "ünïcödé.example.com"},
+		// An escape in a host is decoded; DNS names are ASCII-only
+		{name: "non-ASCII hostname", pattern: ":sub.example.com", host: "%C3%BCn.example.com"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
