@@ -959,6 +959,10 @@ func Test_First_Lines_Del_KeySpelledOtherwiseInNonNormalizingStore(t *testing.T)
 	h.DisableNormalizing()
 	h.SetCanonical([]byte("Etag"), []byte(`"v"`))
 	require.True(t, Canonical(h))
+	other := &fasthttp.ResponseHeader{}
+	other.SetCanonical([]byte("x-session-id"), nil)
+	other.SetCanonical([]byte("Etag"), nil)
+	require.False(t, Canonical(other))
 
 	require.Equal(t, `"v"`, string(First(h, fasthttp.HeaderETag, true)))
 	require.Equal(t, [][]byte{[]byte(`"v"`)}, Lines(h, fasthttp.HeaderETag, true))
@@ -1064,13 +1068,26 @@ func Test_DelSetWithin_TrailerSection(t *testing.T) {
 // name is not, because fasthttp stores such a key as sent.
 func Test_IsCanonical_MatchesFasthttp(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{
+	names := []string{
 		"Origin", "Content-Type", "X-Request-Id", "Sec-Websocket-Key", "A", "X-1", "Etag",
 		"Www-Authenticate", "X-_a", "X--Y", "-", "X_Under.Score", "origin", "ORIGIN", "content-type",
 		"Content-type", "content-Type", "X-Request-ID", "ETag", "WWW-Authenticate", "Sec-WebSocket-Key",
 		"x-request-id", "X-REQUEST-ID", "cONTENT-tYPE", "x--y", "a-b-c-d-e-f", "1-a", "*-a", "X-Real-IP",
 		"Content-MD5", "DNT", "TE", "X-A", "X-a", "Ab", "aB", strings.Repeat("Ab-", 21) + "C",
-	} {
+		"X-Permitted-Cross-Domain-Policies", "X-Permitted-cross-Domain-Policies", "X-Permitted-CrOss-Domain-Policies",
+	}
+	// Every end of up to four bytes behind names that end around one word and two, as it is read by the word.
+	for _, begin := range []string{"", "Abcdef", "Abcdef-", "Abc-Defghijkl", "Abc-Defghijklm-"} {
+		level := []string{begin}
+		for range 4 {
+			var next []string
+			for _, name := range level {
+				next = append(next, name+"a", name+"Z", name+"-", name+"1")
+			}
+			names, level = append(names, next...), next
+		}
+	}
+	for _, name := range names {
 		h := &fasthttp.ResponseHeader{}
 		h.Set(name, "v")
 		stored := ""
@@ -1084,6 +1101,12 @@ func Test_IsCanonical_MatchesFasthttp(t *testing.T) {
 
 	for _, name := range []string{"", "Origin:", "Origin ", " Origin", "Ori gin", "Origin\r\nX", "Or\u00edgin", "Origin\x00", "X/Y", "(A)"} {
 		require.False(t, IsCanonical(name), "IsCanonical(%q)", name)
+	}
+	// No name with another byte than those of a token passes, however long it is.
+	for c := range 256 {
+		name := "Abcdef" + string([]byte{byte(c)}) + "1hijklmnopq"
+		upper := c >= 'A' && c <= 'Z'
+		require.Equal(t, IsToken([]byte(name)) && !upper, IsCanonical(name), "IsCanonical(%q)", name)
 	}
 }
 
