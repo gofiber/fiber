@@ -68,6 +68,8 @@ type DefaultCtx struct {
 	timeouts               *wiretarget.TimeoutWatch     // Tells of a timeout behind a handler; nil in a process without any
 	watched                *watchState                  // What the request keeps for the watcher of its app; nil without one
 	viewBindMap            Map                          // Default view map to bind template engine
+	tree                   *routeTree                   // Route tree that bucket is from; nil until the detection path is looked up there
+	bucket                 *routeBucket                 // Routes of the method and the detection path
 	resume                 *chainPosition               // Handler that Next goes on behind after its RestartRouting; nil for the one of route
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
@@ -76,19 +78,20 @@ type DefaultCtx struct {
 	path                   []byte                       // HTTP path with the modifications by the configuration
 	detectionPath          []byte                       // Route detection path, with swar.WordLen bytes to spare
 	pathSpare              []byte                       // Buffer the first Path override of a request writes to
+	scan                   pathScan                     // Scan through the filter of the route bucket, for the detection path
 	slashes                pathSlashes                  // Where the '/' of the detection path are
-	pathPrint              uint64                       // Fingerprint of the detection path; 0 until the route scan hashes it
+	head                   uint64                       // First bytes of the detection path, see pathHeadWord
 	indexRoute             int                          // Index of the current route
 	indexHandler           int                          // Index of the current handler
 	firstMatchIndex        int                          // Pre-resolved endpoint index from the SkipUnmatchedRoutes lookahead; -1 when unused
 	methodInt              int                          // HTTP method INT equivalent
-	treePathHash           uint32                       // Hash of the path for the search in the tree
+	bodyMutex              sync.Mutex                   // Held while a body that came as a stream is read, see DefaultReq.streamedBody
+	pathNumber             uint32                       // Number tree has for the first bytes of the detection path
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
 	isReleased             atomic.Bool                  // The request handler is done with an abandoned ctx, so the server sends the response
 	isEnding               atomic.Bool                  // End writes the response
 	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
 	isBodyStreamed         atomic.Bool                  // The body came as a stream, and nobody has asked for it since
-	bodyMutex              sync.Mutex                   // Held while a body that came as a stream is read, see DefaultReq.streamedBody
 	hadBodyStream          bool                         // The request came with its body as a stream
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
@@ -420,11 +423,7 @@ func (c *DefaultCtx) Next() error {
 func (c *DefaultCtx) nextRoute() (matched bool, err error) { //nolint:nonamedreturns // both branches set them
 	c.isNextDone, c.isNextOK = false, false // a middleware can call Next again
 	defer c.nextDone()                      // also when a handler panics
-	if c.handlerCtx != nil {
-		matched, err = c.app.nextCustom(c.handlerCtx)
-	} else {
-		matched, err = c.app.next(c)
-	}
+	matched, err = c.app.next(c)
 	if c.timeouts != nil {
 		err = c.leaveTimedOut(err)
 	}
@@ -613,19 +612,15 @@ func (c *DefaultCtx) Endpoint() *Route {
 		return nil
 	}
 
-	tree, filter := c.app.treeIndex[c.methodInt].lookup(int(c.treePathHash))
-	detectionPath := utils.UnsafeString(c.detectionPath)
-	path := utils.UnsafeString(c.path)
-	head := pathHeadWord(detectionPath)
-	slashes := c.slashes
+	bucket := c.bucketIn(c.app.tree)
 
 	// SkipUnmatchedRoutes already resolved the endpoint, but the index only answers
 	// while routing has not walked past it, and a route registered mid-request can
 	// shift the bucket under it, so it still has to clear the prefix filter. The
 	// index was resolved on the path alone, so the hostname is still to be checked.
-	if c.firstMatchIndex > c.indexRoute && c.firstMatchIndex < len(tree) {
-		if route := tree[c.firstMatchIndex]; route != nil && !route.use && !route.mount &&
-			!route.prefixRejects(head) && route.servesHost(c) {
+	if c.firstMatchIndex > c.indexRoute && c.firstMatchIndex < len(bucket.routes) {
+		if route := bucket.routes[c.firstMatchIndex]; !route.use && !route.mount &&
+			!route.prefixRejects(c.head) && route.servesHost(c) {
 			return route
 		}
 	}
@@ -635,26 +630,10 @@ func (c *DefaultCtx) Endpoint() *Route {
 
 	// Starting past indexRoute follows the chain, which is why the result needs no
 	// cache: every mutation that would invalidate one already moves a field read here.
-	// The scan rules routes out as next does, a filtered bucket's before loading them.
-	var scan routeScan
-	start := c.indexRoute + 1
-	for i := start; i < len(tree); i++ {
-		if filter != nil && i >= start+inlineCandidates {
-			if scan.slash == 0 { // init always sets a bit
-				scan.init(detectionPath, head, slashes)
-				slashes.count = 0 // skip applies it, and the probe
-			}
-			if i = scan.skip(filter, i, start, &c.pathPrint); i >= len(tree) {
-				break
-			}
-		}
-		route := tree[i]
-		if route.mount || route.use || route.prefixRejects(head) {
-			continue
-		}
+	for i := c.findEndpoint(bucket, c.indexRoute+1, &scratch); i >= 0; i = c.findEndpoint(bucket, i+1, &scratch) {
 		// A Domain route declines a request for another hostname, and next() then
 		// goes on to the routes behind it.
-		if route.match(detectionPath, path, &scratch, slashes) && route.servesHost(c) {
+		if route := bucket.routes[i]; route.servesHost(c) {
 			return route
 		}
 	}
@@ -944,20 +923,12 @@ func (c *DefaultCtx) configDependentPaths() {
 		slashes &= uint64(1)<<n - 1 // a shift by 64 or more leaves them all
 	}
 
-	// Define the path for dividing routes into areas for fast tree detection, so that fewer routes need to be traversed,
-	// since the first three characters area select a list of routes
-	c.treePathHash = 0
-	if n >= maxDetectionPaths {
-		c.treePathHash = uint32(c.detectionPath[0])<<16 |
-			uint32(c.detectionPath[1])<<8 |
-			uint32(c.detectionPath[2])
-	}
-
 	c.slashes = pathSlashes{bits: slashes, count: bits.OnesCount64(slashes)}
 	if n > slashBits {
 		c.slashes.count += bytes.Count(c.detectionPath[slashBits:], slashDelimiterBytes)
 	}
-	c.pathPrint = 0
+	c.head = swar.Load8(c.detectionPath[:n+swar.WordLen], 0) & leadingBytes[min(n, swar.WordLen)]
+	c.tree, c.scan.filter = nil, nil
 }
 
 // pathNeedsNormalization reports whether normalizeRequestPath could change
@@ -1329,21 +1300,13 @@ func (c *DefaultCtx) Bind() *Bind {
 	return c.bind
 }
 
-// Methods to use with next stack.
+// defaultCtx returns what a custom context embeds.
+func (c *DefaultCtx) defaultCtx() *DefaultCtx {
+	return c
+}
+
 func (c *DefaultCtx) getMethodInt() int {
 	return c.methodInt
-}
-
-func (c *DefaultCtx) getIndexRoute() int {
-	return c.indexRoute
-}
-
-func (c *DefaultCtx) getTreePathHash() int {
-	return int(c.treePathHash)
-}
-
-func (c *DefaultCtx) getSlashes() pathSlashes {
-	return c.slashes
 }
 
 func (c *DefaultCtx) getDetectionPath() string {
@@ -1353,10 +1316,6 @@ func (c *DefaultCtx) getDetectionPath() string {
 // getPath is the path parameters are cut from, at offsets found in the detection path; a custom Path may not fit them.
 func (c *DefaultCtx) getPath() string {
 	return c.app.toString(c.path)
-}
-
-func (c *DefaultCtx) getValues() *[maxParams]string {
-	return &c.values
 }
 
 func (c *DefaultCtx) getMatched() bool {
@@ -1452,36 +1411,8 @@ func (c *DefaultCtx) failedRoute() *Route {
 	return c.runningRoute()
 }
 
-func (c *DefaultCtx) getSkipNonUseRoutes() bool {
-	return c.shouldSkipNonUseRoutes
-}
-
-func (c *DefaultCtx) getFirstMatchIndex() int {
-	return c.firstMatchIndex
-}
-
-func (c *DefaultCtx) setIndexHandler(handler int) {
-	c.indexHandler = handler
-}
-
-func (c *DefaultCtx) setIndexRoute(route int) {
-	c.indexRoute = route
-}
-
-func (c *DefaultCtx) setMatched(matched bool) {
-	c.isMatched = matched
-}
-
 func (c *DefaultCtx) setSkipNonUseRoutes(skip bool) {
 	c.shouldSkipNonUseRoutes = skip
-}
-
-func (c *DefaultCtx) setFirstMatchIndex(index int) {
-	c.firstMatchIndex = index
-}
-
-func (c *DefaultCtx) setRoute(route *Route) {
-	c.route = route
 }
 
 func (c *DefaultCtx) getPathOriginal() string {

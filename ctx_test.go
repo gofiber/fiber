@@ -5994,7 +5994,7 @@ func Benchmark_Ctx_Endpoint(b *testing.B) {
 
 // Benchmark_Ctx_Endpoint_SharedPrefix looks ahead in a bucket of 100 resources.
 func Benchmark_Ctx_Endpoint_SharedPrefix(b *testing.B) {
-	app := sharedPrefixApp()
+	app := sharedPrefixApp("/api/v1")
 	app.startupProcess()
 	c := acquireDefaultCtxForRouterBenchmark(b, app, routerBenchCtx(MethodGet, "/api/v1/res99/42"))
 
@@ -6050,8 +6050,8 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 	// and the sweep has to notice if it ever stops doing so.
 	app.Use("/repos", func(c Ctx) error { return c.Next() })
 	registerDummyRoutes(app)
-	// An indexed bucket, in which a Domain route declines ahead of each route that runs.
-	for i := range segIndexMinBucket {
+	// A filtered bucket, in which a Domain route declines ahead of each route that runs.
+	for i := range filterMinBucket {
 		path := "/api/v1/res" + strconv.Itoa(i) + "/:id"
 		app.Domain("www.example.com").Get(path, testEmptyHandler)
 		app.Get(path, testEmptyHandler)
@@ -6071,7 +6071,7 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 	}
 
 	requests := slices.Clone(routesFixture.TestRoutes)
-	for _, i := range []int{0, 1, segIndexMinBucket - 1, segIndexMinBucket} {
+	for _, i := range []int{0, 1, filterMinBucket - 1, filterMinBucket} {
 		requests = append(requests, testRoute{Method: MethodGet, Path: "/api/v1/res" + strconv.Itoa(i) + "/42"})
 	}
 	for _, tr := range requests {
@@ -6087,7 +6087,7 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 			routeName(predicted), routeName(actual))
 	}
 	_, filter := routerTestBucket(app, MethodGet, "/ap")
-	require.NotNil(t, filter.index, "the look-ahead must have gone through a segIndex")
+	require.NotNil(t, filter, "the look-ahead must have gone through a filter")
 }
 
 func routeName(r *Route) any {
@@ -12175,7 +12175,7 @@ func Benchmark_Ctx_OverrideParam(b *testing.B) {
 	c := apptest.CtxAs[*DefaultCtx](b, New())
 	c.values = [maxParams]string{"original", "12345"}
 	c.route = &Route{Params: []string{"name", "id"}}
-	c.setMatched(true)
+	c.isMatched = true
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -12908,6 +12908,7 @@ func Test_Ctx_ConfigDependentPaths(t *testing.T) {
 					}
 					require.Equal(t, want, string(c.detectionPath), name)
 					require.Equal(t, slashesOf(want), c.slashes, name)
+					require.Equal(t, pathHeadWord(want), c.head, name)
 					require.GreaterOrEqual(t, cap(c.detectionPath), len(want)+swar.WordLen, name)
 					app.ReleaseCtx(c)
 				}

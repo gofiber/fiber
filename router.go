@@ -30,34 +30,6 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
-const (
-	// filterMinBucket is the number of routes from which a bucket carries a
-	// bucketFilter. The scan reaches the routes of a smaller bucket directly
-	// sooner than it sets up the filter and calls out to it.
-	filterMinBucket = 8
-
-	// inlineCandidates is how many candidates a scan of a filtered bucket
-	// tests as an unfiltered bucket's are before it sets up the filter. A hop
-	// that its next route takes, as each hop of a middleware chain does, or
-	// that steps over one route to it, as a chain registered between a
-	// bucket's routes does, is over sooner than the filter is set up.
-	inlineCandidates = 2
-
-	// fingerprintMinBucket is the number of static routes from which a bucket
-	// filter carries fingerprints; below it the leading-byte filter is cheaper
-	// than a hash.
-	fingerprintMinBucket = 8
-
-	// fingerprintNone is even, so no route fingerprint equals it: the scan uses
-	// it as the request fingerprint when no static route in the bucket is as
-	// long as the path, which rejects them all without hashing.
-	fingerprintNone = 2
-
-	// 64-bit FNV-1a offset basis and prime, used by pathFingerprint.
-	fingerprintBasis = 0xcbf29ce484222325
-	fingerprintPrime = 0x100000001b3
-)
-
 // Router defines all router handle interface, including app and group router.
 type Router interface {
 	Use(args ...any) Router
@@ -100,7 +72,7 @@ type Route struct { // betteralign:ignore - see below
 	// below Params. The struct takes 256 bytes, which is a size the allocator
 	// hands out and which keeps those 64 in one line; one more field makes it
 	// 288. (A bucket of filterMinBucket routes or more is filtered on its
-	// scanHeads instead, and only the candidates they let through are loaded.)
+	// signatures first, and only the candidates they let through are loaded.)
 
 	prefix     uint64 // leading path bytes packed little-endian, see buildPrefixFilter
 	prefixMask uint64 // covers the bytes of prefix that are known constants; 0 disables the filter
@@ -158,132 +130,260 @@ var (
 	preferredPlusGreedyParameters = []string{"+", "*"}
 )
 
-// routeTree is a flat, open-addressed index from a tree-path hash to the route
-// bucket of a single HTTP method. It serves the request-time lookup that used
-// to go through treeStack's map[int][]*Route, where hashing the key and walking
-// the bucket group accounted for ~14% of a routed request in CPU profiles.
-// Here the lookup is a multiply-shift plus a short linear probe, and a miss
-// resolves to the globals bucket inline instead of costing a second lookup.
+// routeTree is what requests are routed on: the routes of an app by method and
+// by tree path, the first maxDetectionPaths bytes of a path. The methods number
+// the tree paths alike, so a request looks its own up once, for all of its hops
+// and for the methods it asks for an Allow header.
+//
+// A rebuild publishes a new tree in a single pointer store and leaves the
+// previous one as it is, since a request may still be scanning it. Publishing is
+// an unsynchronized store, however, so this does not make RebuildTree safe for
+// concurrent use; RebuildTree's own doc states the contract.
 type routeTree struct {
-	// hashes is a power-of-two sized probe table holding the tree-path hash of
-	// each slot, 0 meaning free. It is kept apart from the buckets so a probe
-	// walks 4 bytes per slot (16 per cache line) instead of a slice header.
-	// nil when the method has no prefixed bucket and every request hits globals.
-	hashes []int32
-	// buckets is parallel to hashes and holds the routes of each occupied slot
-	buckets [][]*Route
-	// filters is parallel to buckets: each slot's filter, nil for a bucket
-	// below filterMinBucket routes
-	filters []*bucketFilter
-	// globalFilter is the filter of globals
-	globalFilter *bucketFilter
-	// globals is the bucket for tree hash 0, which is also where misses go
-	globals []*Route
-	// positions maps each route of routes to its index, and ids each registration id
-	// to its first route there that is no automatic HEAD route; built on first use
-	positions map[*Route]int
-	ids       map[uint64]int
-	// routes is the method's stack this tree was built from, in registration order
-	routes        []*Route
-	positionsOnce sync.Once
-	// mask is len(hashes)-1, used to wrap the probe
-	mask uint32
-	// shift is 32-log2(len(hashes)), so slot keeps the high bits of the
+	// slots is an open-addressed table of the tree paths, a power of two of
+	// them, at most half in use; nil when no route has a tree path
+	slots []treeSlot
+	// masks is indexed by the number of a tree path
+	masks []methodMasks
+	// methods is parallel to the app's stack
+	methods []methodTree
+	// shift is 32-log2(len(slots)), so slot keeps the high bits of the
 	// multiply. A fixed shift would cap the index at whatever it exposes and
 	// leave larger tables with an unreachable upper half.
 	shift uint32
 }
 
-// routeTreeHashMul is the golden-ratio constant used to spread tree hashes,
-// whose low bits are just the third path byte, across the probe table.
-const routeTreeHashMul = 0x9E3779B1
+// treeSlot holds a tree path, packed little-endian, and its number. 0 marks a
+// free slot: number 0 is that of the paths no route shares a tree path with.
+type treeSlot struct {
+	path   uint32
+	number uint32
+}
 
-// buildRouteTree converts one method's tree-path buckets into a routeTree.
-//
-// It returns a pointer, and allocates rather than recycling the previous
-// tables, so that publishing a rebuilt tree is a single pointer store. Holding
-// the tree by value instead cost a five-word store, which let a reader pair the
-// new hash table with the old buckets; recycling the tables let a reader see a
-// cleared one and fall through to globals. Both were measurable — 24 wrong
-// answers in 20k requests served across a RebuildTree loop, against 0 before
-// the index existed — so this restores the parity that assigning treeStack's
-// map pointer used to provide.
-//
-// The buckets are freshly allocated for each build so a published tree remains
-// immutable while a request scans it. Publishing is still an unsynchronized
-// store, however, so this does not make RebuildTree safe for concurrent use;
-// RebuildTree's own doc states the contract.
-func buildRouteTree(buckets map[int][]*Route) *routeTree {
-	tree := &routeTree{globals: buckets[0]}
-	tree.globalFilter = newBucketFilter(tree.globals)
+// methodMasks says what the buckets of a tree path hold, with a bit for each of
+// the first 64 methods.
+type methodMasks struct {
+	endpoints uint64 // the methods with an endpoint, a non-use route
+	dynamic   uint64 // the methods with an endpoint that is not matched by comparing the path alone
+}
 
-	prefixed := len(buckets)
-	if _, ok := buckets[0]; ok {
-		prefixed--
+// methodTree is the part of a routeTree that belongs to a method.
+type methodTree struct {
+	// positions maps each route of routes to its index, and ids each registration id
+	// to its first route there that is no automatic HEAD route; built on first use
+	positions map[*Route]int
+	ids       map[uint64]int
+	// buckets is indexed by the number of a tree path. Bucket 0 has the global
+	// routes, those without a tree path, and also serves the numbers past the end.
+	buckets []routeBucket
+	// routes is the stack the tree was built from, in registration order
+	routes        []*Route
+	positionsOnce sync.Once
+}
+
+// routeBucket holds the routes that a request can match, the global ones among
+// them, in registration order.
+type routeBucket struct {
+	filter *bucketFilter // nil in a small bucket, see filterMinBucket
+	routes []*Route
+}
+
+// buildRouteTree builds the tree of the routes in stack, which is indexed by method.
+func buildRouteTree(stack [][]*Route) *routeTree {
+	// Number the tree paths.
+	total := 0
+	for _, routes := range stack {
+		total += len(routes)
 	}
-	if prefixed == 0 {
-		return tree
-	}
-
-	// Keep the table at most half full: probes stay short, and a free slot is
-	// always reachable, which is what terminates the loop in lookup.
-	size := 8
-	for size < prefixed*2 {
-		size *= 2
-	}
-
-	tree.hashes = make([]int32, size)
-	tree.buckets = make([][]*Route, size)
-	tree.filters = make([]*bucketFilter, size)
-	tree.mask = uint32(size - 1) //nolint:gosec // G115 - size is a small power of two
-	// size is a power of two, so its trailing-zero count is log2(size).
-	tree.shift = uint32(32 - bits.TrailingZeros32(uint32(size))) //nolint:gosec // G115 - size is a small power of two
-
-	for hash, routes := range buckets {
-		if hash == 0 {
-			continue
+	numbers := make(map[uint32]uint32)
+	numbered := make([]uint32, 0, total) // the number of each route's, method by method
+	for _, routes := range stack {
+		for _, route := range routes {
+			path := route.treePath()
+			if path != 0 && numbers[path] == 0 {
+				numbers[path] = uint32(len(numbers)) + 1 //nolint:gosec // G115 - there are 1<<24 tree paths
+			}
+			numbered = append(numbered, numbers[path])
 		}
-		i := tree.slot(hash)
-		for tree.hashes[i] != 0 {
-			i = (i + 1) & tree.mask
-		}
-		tree.hashes[i] = int32(hash) //nolint:gosec // G115 - tree hashes are 24-bit, built from three path bytes
-		tree.buckets[i] = routes
-		tree.filters[i] = newBucketFilter(routes)
 	}
+	tree := &routeTree{methods: make([]methodTree, len(stack)), masks: make([]methodMasks, len(numbers)+1)}
+	tree.index(numbers)
 
+	var filters filterBuilder
+	var last *methodTree
+	counts := make([]int, len(numbers)+1)
+	for m, routes := range stack {
+		own := numbered[:len(routes)]
+		numbered = numbered[len(routes):]
+		for i, route := range routes {
+			if route.use || route.mount {
+				continue
+			}
+			masks := &tree.masks[own[i]]
+			masks.endpoints |= uint64(1) << m
+			if route.root || route.star || len(route.Params) > 0 {
+				masks.dynamic |= uint64(1) << m
+			}
+		}
+		method := &tree.methods[m]
+		method.fill(routes, own, counts)
+		for number := range method.buckets {
+			bucket := &method.buckets[number]
+			if len(bucket.routes) == 0 { // only other methods have the tree path
+				*bucket = method.buckets[0]
+				continue
+			}
+			var other *routeBucket
+			if last != nil {
+				other = last.bucket(uint32(number))
+			}
+			bucket.filter = filters.build(bucket.routes, other)
+		}
+		last = method
+	}
+	// The global routes are in every bucket.
+	for i := range tree.masks {
+		tree.masks[i].endpoints |= tree.masks[0].endpoints
+		tree.masks[i].dynamic |= tree.masks[0].dynamic
+	}
 	return tree
 }
 
-// slot returns the probe start index for a tree-path hash.
+// fill sorts routes, the stack of a method, into buckets. One stays empty if the
+// method has no route for its tree path. numbers has the number of each route's
+// tree path, and counts is scratch space, one for each number.
+func (t *methodTree) fill(routes []*Route, numbers []uint32, counts []int) {
+	t.routes = slices.Clone(routes) // the stack is edited in place
+
+	clear(counts)
+	size, last := 0, uint32(0)
+	for _, number := range numbers {
+		counts[number]++
+		last = max(last, number)
+	}
+	for number, count := range counts {
+		if number > 0 && count > 0 {
+			counts[number] += counts[0]
+		}
+		size += counts[number]
+	}
+	// Carve the buckets out of one allocation, which keeps a rebuild's count of
+	// them flat as routes are added. The capacity of each is what goes into it,
+	// so that none can reach its neighbor.
+	arena := make([]*Route, size)
+	t.buckets = make([]routeBucket, last+1)
+	for number := range t.buckets {
+		count := counts[number]
+		t.buckets[number].routes, arena = arena[:0:count], arena[count:]
+	}
+	add := func(number int, route *Route) {
+		t.buckets[number].routes = append(t.buckets[number].routes, route)
+	}
+	for i, route := range routes {
+		if numbers[i] > 0 {
+			add(int(numbers[i]), route)
+			continue
+		}
+		for number := range t.buckets {
+			if counts[number] > 0 {
+				add(number, route)
+			}
+		}
+	}
+}
+
+// index builds the table that number looks the tree paths up in.
+func (t *routeTree) index(numbers map[uint32]uint32) {
+	if len(numbers) == 0 {
+		return
+	}
+	// At most half full, probes stay short, and a free slot is always
+	// reachable, which is what terminates the loop in number.
+	size := 8
+	for size < 2*len(numbers) {
+		size *= 2
+	}
+	t.slots = make([]treeSlot, size)
+	t.shift = uint32(32 - bits.TrailingZeros32(uint32(size))) //nolint:gosec // G115 - size is a small power of two
+	for path, number := range numbers {
+		i := t.slot(path)
+		for t.slots[i].path != 0 {
+			i = (i + 1) % uint32(size)
+		}
+		t.slots[i] = treeSlot{path: path, number: number}
+	}
+}
+
+// routeTreeHashMul is the golden-ratio constant used to spread the tree paths
+// across the table.
+const routeTreeHashMul = 0x9E3779B1
+
+// slot returns where to look for a tree path first.
 //
 // Fibonacci hashing: the multiply pushes the entropy of the low bytes up into
 // the high bits, so the index has to be taken from the top. Shifting by a fixed
 // amount and masking cannot do that -- it bounds the index by whatever the
 // shift leaves, which for a table bigger than that bound makes the upper half
 // unreachable as a probe start and collapses the lower half into a linear scan.
-func (t *routeTree) slot(hash int) uint32 {
-	return uint32(hash) * routeTreeHashMul >> t.shift //nolint:gosec // G115 - tree hashes are 24-bit, built from three path bytes
+func (t *routeTree) slot(path uint32) uint32 {
+	return path * routeTreeHashMul >> t.shift
 }
 
-// lookup returns the route bucket for a tree-path hash, falling back to the
-// globals bucket when that hash has no bucket of its own.
-//
-//nolint:nonamedreturns // the pair reads better named than by position
-func (t *routeTree) lookup(hash int) (routes []*Route, filter *bucketFilter) {
-	if hash == 0 || t.hashes == nil {
-		return t.globals, t.globalFilter
+// number returns the number of the tree path that head, the pathHeadWord of a
+// detection path, starts with.
+func (t *routeTree) number(head uint64) uint32 {
+	if len(t.slots) == 0 {
+		return 0
 	}
-
-	want := int32(hash) //nolint:gosec // G115 - tree hashes are 24-bit, built from three path bytes
-	for i := t.slot(hash); ; i = (i + 1) & t.mask {
-		switch t.hashes[i] {
-		case want:
-			return t.buckets[i], t.filters[i]
-		case 0:
-			return t.globals, t.globalFilter
+	path, last := uint32(head)&treePathMask, uint32(len(t.slots)-1) //nolint:gosec // G115 - the truncation is wanted
+	for i := t.slot(path); ; i++ {
+		if slot := t.slots[i&last]; slot.path == path || slot.path == 0 {
+			return slot.number
 		}
 	}
+}
+
+// treePathMask covers the tree path in a pathHeadWord.
+const treePathMask = 1<<(8*maxDetectionPaths) - 1
+
+// treePath returns the tree path that every path the route matches starts with,
+// packed as in a pathHeadWord, or 0 when there is none.
+func (r *Route) treePath() uint32 {
+	segs := r.routeParser.segs
+	if len(segs) == 0 || segs[0].IsParam {
+		return 0
+	}
+	n := len(segs[0].Const)
+	if segs[0].HasOptionalSlash {
+		n-- // "/a/" also matches "/a", which is too short to have a tree path
+	}
+	if n < maxDetectionPaths {
+		return 0
+	}
+	return uint32(pathHeadWord(segs[0].Const)) & treePathMask //nolint:gosec // G115 - the truncation is wanted
+}
+
+// bucket returns the bucket for the tree path of that number.
+func (t *methodTree) bucket(number uint32) *routeBucket {
+	if int(number) < len(t.buckets) {
+		return &t.buckets[number]
+	}
+	return &t.buckets[0]
+}
+
+// bucketIn returns the bucket tree has for the request. It is looked up once
+// for the hops of a request, unless one overrides the method or the path, or
+// rebuilds the tree.
+func (c *DefaultCtx) bucketIn(tree *routeTree) *routeBucket {
+	if c.tree != tree {
+		c.enter(tree)
+	}
+	return c.bucket
+}
+
+func (c *DefaultCtx) enter(tree *routeTree) {
+	c.tree, c.pathNumber = tree, tree.number(c.head)
+	c.bucket = tree.methods[c.methodInt].bucket(c.pathNumber)
 }
 
 // URL generates a URL from the route path and parameters.
@@ -713,36 +813,6 @@ func (r *Route) prefixRejects(head uint64) bool {
 	return (head^r.prefix)&r.prefixMask != 0
 }
 
-// pathFingerprint hashes a path for the static-route filter. Equal strings
-// hash equal, which is all a reject-only filter needs; length seeds the hash
-// and the body is consumed a word at a time. The low bit is forced on because
-// 0 marks a route the filter cannot speak for.
-func pathFingerprint[S ~string | ~[]byte](s S) uint64 {
-	h := fingerprintBasis ^ uint64(len(s))
-	i := 0
-	for ; i+swar.WordLen <= len(s); i += swar.WordLen {
-		h = (h ^ swar.Load8(s, i)) * fingerprintPrime
-		h ^= h >> 31
-	}
-	var tail uint64
-	for ; i < len(s); i++ {
-		tail = tail<<8 | uint64(s[i])
-	}
-	h = (h ^ tail) * fingerprintPrime
-	h ^= h >> 31
-	return h | 1
-}
-
-// staticFingerprint returns a route's filter fingerprint, or 0 when its match
-// is not the exact compare against r.path (root, star, parametric, use and
-// mount routes). Test_Route_Fingerprint_MatchesMatch keeps it in step with match.
-func staticFingerprint(r *Route) uint64 {
-	if r.use || r.mount || r.star || r.root || len(r.Params) > 0 {
-		return 0
-	}
-	return pathFingerprint(r.path)
-}
-
 func (r *Route) match(detectionPath, path string, params *[maxParams]string, slashes pathSlashes) bool {
 	// root detectionPath check
 	if r.root && len(detectionPath) == 1 && detectionPath[0] == '/' {
@@ -798,63 +868,42 @@ func (r *Route) matchParams(detectionPath, path string, params *[maxParams]strin
 		if slashes.count < int(p.minSlashes) || (!r.use && p.maxBounded && slashes.count > int(p.maxSlashes)) {
 			return false
 		}
-		// Then the probe constant, one masked compare; see constProbe.
-		if p.probe.mask != 0 && p.probe.rejects(detectionPath) {
-			return false
-		}
 	}
 	// Match params using precomputed routeParser
 	return p.getMatch(detectionPath, path, params, slashes, r.use)
 }
 
 func (app *App) next(c *DefaultCtx) (bool, error) {
-	methodInt := c.methodInt
-	treeHash := int(c.treePathHash)
+	bucket := c.bucketIn(app.tree)
+	routes, filter := bucket.routes, bucket.filter
 	detectionPath := utils.UnsafeString(c.detectionPath)
 	path := utils.UnsafeString(c.path)
-	// Get the route bucket for this method and tree path
-	tree, filter := app.treeIndex[methodInt].lookup(treeHash)
-	head := pathHeadWord(detectionPath)
 	indexRoute := max(c.indexRoute+1, 0)
 	start := indexRoute
 	// Hoist loop invariants: route.match takes &c.values, so these would reload each iteration.
+	head := c.head
 	slashes := c.slashes
 	firstMatchIndex := c.firstMatchIndex
 	skipNonUse := c.shouldSkipNonUseRoutes
 	skipHasParamUse := app.skip.hasParamUse
-	// A filtered bucket is walked by scan.skip, which applies the slash count
-	// and the probe before the route is loaded, so match is then passed no
-	// count, which stands its own copies of those filters down.
-	// The scan is only set up for one: a small app routes a few ns faster
-	// without it on the stack. Its first inlineCandidates candidates are
-	// tested as an unfiltered bucket's are, and the scan is initialized only
-	// once the loop moves past them.
-	var scan *routeScan
-	scanReady := false
-	if filter != nil {
-		scan = &routeScan{}
-	}
-
 	// Loop over the route stack starting from previous index
-	for ; indexRoute < len(tree); indexRoute++ {
-		// Rule routes out before loading them where the bucket has a filter,
-		// else on the leading path bytes before touching the rest of the route
-		matchSlashes := slashes
-		if scan != nil && indexRoute >= start+inlineCandidates {
-			if !scanReady {
-				scan.init(detectionPath, head, slashes)
-				scanReady = true
-			}
-			if indexRoute = scan.skip(filter, indexRoute, start, &c.pathPrint); indexRoute >= len(tree) {
+	for ; indexRoute < len(routes); indexRoute++ {
+		// A filter leads past the routes the path cannot match without loading
+		// them. The first one is tested directly unless it has parameters: most
+		// hops of a middleware chain end there, and a mismatch costs little.
+		if filter != nil && (indexRoute != start || len(routes[start].Params) > 0) {
+			if indexRoute = c.nextCandidate(filter, indexRoute, 0); indexRoute >= len(routes) {
 				break
 			}
-			matchSlashes.count = 0
-		} else if tree[indexRoute].prefixRejects(head) {
-			continue
 		}
 
 		// Get *Route
-		route := tree[indexRoute]
+		route := routes[indexRoute]
+
+		// Rule it out on the leading path bytes before touching the rest of it
+		if route.prefixRejects(head) {
+			continue
+		}
 
 		if route.mount {
 			continue
@@ -872,14 +921,14 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 				if len(route.Handlers) > 0 {
 					c.indexHandler = 0
 					c.indexRoute = indexRoute
-					return true, route.Handlers[0](c)
+					return true, route.Handlers[0](c.ctxForHandlers())
 				}
 				return true, nil
 			}
 		}
 
 		// Check if it matches the request path
-		if !route.match(detectionPath, path, &c.values, matchSlashes) {
+		if !route.match(detectionPath, path, &c.values, slashes) {
 			continue
 		}
 
@@ -897,7 +946,7 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 		if len(route.Handlers) > 0 {
 			c.indexHandler = 0
 			c.indexRoute = indexRoute
-			return true, route.Handlers[0](c)
+			return true, route.Handlers[0](c.ctxForHandlers())
 		}
 
 		return true, nil // Stop scanning the stack
@@ -914,168 +963,7 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 		return false, ErrNotFound
 	}
 
-	if !scanReady {
-		// Not initialized, so no better than the one methodNotAllowed sets up
-		scan = nil
-	}
-	return false, app.methodNotAllowed(c, methodInt, treeHash, detectionPath, path, head, slashes, scan)
-}
-
-func (app *App) nextCustom(c CustomCtx) (bool, error) {
-	methodInt := c.getMethodInt()
-	treeHash := c.getTreePathHash()
-	// Get the route bucket for this method and tree path
-	tree, filter := app.treeIndex[methodInt].lookup(treeHash)
-	indexRoute := max(c.getIndexRoute()+1, 0)
-	start := indexRoute
-	// Hoist loop-invariant accessors; nothing changes mid-loop (Next()/RestartRouting re-enter with fresh reads).
-	detectionPath := c.getDetectionPath()
-	head := pathHeadWord(detectionPath)
-	path := c.getPath()
-	values := c.getValues()
-	slashes := c.getSlashes()
-	firstMatchIndex := c.getFirstMatchIndex()
-	skipNonUse := c.getSkipNonUseRoutes()
-	skipHasParamUse := app.skip.hasParamUse
-	// As in next; a custom context has nowhere to keep the path's fingerprint
-	// across calls, so pathPrint only lasts this one.
-	var scan *routeScan
-	scanReady := false
-	var pathPrint uint64
-	if filter != nil {
-		scan = &routeScan{}
-	}
-
-	// Loop over the route stack starting from previous index
-	for ; indexRoute < len(tree); indexRoute++ {
-		// Rule routes out before loading them where the bucket has a filter,
-		// else on the leading path bytes before touching the rest of the route
-		matchSlashes := slashes
-		if scan != nil && indexRoute >= start+inlineCandidates {
-			if !scanReady {
-				scan.init(detectionPath, head, slashes)
-				scanReady = true
-			}
-			if indexRoute = scan.skip(filter, indexRoute, start, &pathPrint); indexRoute >= len(tree) {
-				break
-			}
-			matchSlashes.count = 0
-		} else if tree[indexRoute].prefixRejects(head) {
-			continue
-		}
-
-		// Get *Route
-		route := tree[indexRoute]
-
-		if route.mount {
-			continue
-		}
-
-		// Lookahead pre-resolved the endpoint: skip endpoints already ruled out; middleware still runs.
-		if firstMatchIndex >= 0 && !route.use {
-			if indexRoute < firstMatchIndex {
-				continue
-			}
-			// Reuse the lookahead's params unless param/wildcard middleware may have clobbered them.
-			if indexRoute == firstMatchIndex && !skipHasParamUse && !skipNonUse {
-				c.setRoute(route)
-				c.setMatched(true)
-				if len(route.Handlers) > 0 {
-					c.setIndexHandler(0)
-					c.setIndexRoute(indexRoute)
-					return true, route.Handlers[0](c)
-				}
-				return true, nil
-			}
-		}
-
-		// Check if it matches the request path
-		if !route.match(detectionPath, path, values, matchSlashes) {
-			continue
-		}
-		if skipNonUse && !route.use {
-			continue
-		}
-
-		// Pass route reference and param values
-		c.setRoute(route)
-		// Non use handler matched
-		if !route.use {
-			c.setMatched(true)
-		}
-		// Execute first handler of route
-		if len(route.Handlers) > 0 {
-			c.setIndexHandler(0)
-			c.setIndexRoute(indexRoute)
-			return true, route.Handlers[0](c)
-		}
-		return true, nil // Stop scanning the stack
-	}
-
-	// If c.Next() does not match, return 404
-	// If no match, scan stack again if other methods match the request
-	// Moved from app.handler because middleware may break the route chain
-	if c.getSkipNonUseRoutes() {
-		return false, nil
-	}
-
-	if c.getMatched() || c.isErrorHandled() {
-		return false, ErrNotFound
-	}
-
-	// As in methodNotAllowed, which next calls, this leaves the route index alone.
-	exists := false
-	methods := app.config.RequestMethods
-	prune := app.skip.methodMaskValid
-	routeMethods := app.skip.routeMethods
-	// See next for lateScan.
-	var lateScan routeScan
-	for i := range methods {
-		// Skip original method
-		if methodInt == i {
-			continue
-		}
-		// Methods with no non-use route can never add an Allow entry.
-		if prune && routeMethods&(uint64(1)<<i) == 0 {
-			continue
-		}
-		tree, filter := app.treeIndex[i].lookup(treeHash)
-		if filter != nil {
-			// A filtered bucket is walked as the scan above walks one
-			if scan == nil {
-				scan = &lateScan
-			}
-			if !scanReady {
-				scan.init(detectionPath, head, slashes)
-				scanReady = true
-			}
-			if scan.endpoint(tree, filter, 0, path, values, &pathPrint) >= 0 {
-				exists = true
-				c.Append(HeaderAllow, methods[i])
-			}
-			continue
-		}
-		for _, route := range tree {
-			// Skip use routes and routes the leading path bytes already rule out
-			if route.use || route.prefixRejects(head) {
-				continue
-			}
-			// Check if it matches the request path
-			// No match, next route
-			if route.match(detectionPath, path, values, slashes) {
-				// We matched
-				exists = true
-				// Add method to Allow header
-				c.Append(HeaderAllow, methods[i])
-				// Break stack loop
-				break
-			}
-		}
-	}
-	if exists {
-		return false, ErrMethodNotAllowed
-	}
-	return false, ErrNotFound
+	return false, app.methodNotAllowed(c)
 }
 
 func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
@@ -1122,8 +1010,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	// (without middleware next() already answers 404/405 cheaply). CORS preflight is
 	// exempt so cors middleware can answer paths that lack an explicit OPTIONS route.
 	if app.skip.enabled && !ctx.IsPreflight() {
-		res := app.resolveSkip(ctx.methodInt, int(ctx.treePathHash), ctx.slashes,
-			utils.UnsafeString(ctx.detectionPath), utils.UnsafeString(ctx.path), &ctx.values)
+		res := app.resolveSkip(ctx)
 		switch res.decision {
 		case skipNotFound:
 			app.emitSkip(ctx, 0, ErrNotFound)
@@ -1195,8 +1082,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	// (without middleware next() already answers 404/405 cheaply). CORS preflight is
 	// exempt so cors middleware can answer paths that lack an explicit OPTIONS route.
 	if app.skip.enabled && !ctx.IsPreflight() {
-		res := app.resolveSkip(ctx.getMethodInt(), ctx.getTreePathHash(), ctx.getSlashes(),
-			ctx.getDetectionPath(), ctx.getPath(), ctx.getValues())
+		res := app.resolveSkip(ctx.defaultCtx())
 		switch res.decision {
 		case skipNotFound:
 			app.emitSkipCustom(ctx, 0, ErrNotFound, tunnel)
@@ -1205,11 +1091,11 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 			app.emitSkipCustom(ctx, res.allowMask, ErrMethodNotAllowed, tunnel)
 			return
 		default:
-			ctx.setFirstMatchIndex(res.matchIndex)
+			ctx.defaultCtx().firstMatchIndex = res.matchIndex
 		}
 	}
 
-	_, err := app.nextCustom(ctx)
+	_, err := app.next(ctx.defaultCtx())
 	err = ctx.leaveTimedOut(err)
 	if err != nil {
 		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
@@ -1375,15 +1261,13 @@ func (app *App) addPrefixToRoute(prefix string, route *Route, regexHandler any, 
 	if route.use {
 		route.routeParser.markTail()
 	}
+	route.routeParser.computeKeys(route.path, route.use)
 	route.root = false
 	route.star = prettyPath == "/*"
 	route.caseSensitive = app.config.CaseSensitive
 	route.unescapePath = app.config.UnescapePath
 	route.strictRouting = app.config.StrictRouting
-	// buildTree recomputes this for every route, but this function rewrites the
-	// path and parser a filter is derived from, so refresh it here too rather
-	// than depend on a caller marking the routes refreshed.
-	route.buildPrefixFilter()
+	route.buildPrefixFilter() // derived from the path and the parser rewritten above
 }
 
 func (app *App) normalizePath(path string) string {
@@ -1663,6 +1547,7 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 	if use {
 		parsedPretty.markTail()
 	}
+	parsedPretty.computeKeys(pathClean, use)
 
 	isMount := group != nil && group.app != app
 	routeID := routeIDs.Add(1)
@@ -2074,20 +1959,22 @@ func (app *App) rebuildTreeLocked() []*Route {
 	return twins
 }
 
-// routeIndexInTree returns the index in the bucket of methodInt and treeHash
-// that Next resumes behind: the last route there registered no later than route.
-func (app *App) routeIndexInTree(methodInt, treeHash int, route *Route, current int) int {
-	if route == nil || methodInt < 0 || methodInt >= len(app.treeIndex) {
-		return current
+// routeIndexInTree returns the index in the bucket for the method and path of c
+// that Next resumes behind: the last route there registered no later than c.route.
+func (app *App) routeIndexInTree(c *DefaultCtx) int {
+	route := c.route
+	if route == nil || c.methodInt < 0 {
+		return c.indexRoute
 	}
-	tree := app.treeIndex[methodInt]
-	tree.indexPositions()
+	tree := app.tree
+	method := &tree.methods[c.methodInt]
+	method.indexPositions()
 
 	// route itself after a path change, else its copy under the new method. An
 	// automatic HEAD copy shares the id but is left to routesAhead.
-	pos, ok := tree.positions[route]
+	pos, ok := method.positions[route]
 	if !ok {
-		pos, ok = tree.ids[route.id]
+		pos, ok = method.ids[route.id]
 	}
 	if !ok {
 		ahead, found := app.routesAhead(route)
@@ -2095,18 +1982,18 @@ func (app *App) routeIndexInTree(methodInt, treeHash int, route *Route, current 
 			// Resume early: rerunning a route is safer than skipping a guard.
 			return -1
 		}
-		pos = lastCopyIndex(tree.routes, ahead)
+		pos = lastCopyIndex(method.routes, ahead)
 	}
 
-	// Every bucket is a subsequence of tree.routes, so its routes up to pos lead it. The
+	// Every bucket is a subsequence of method.routes, so its routes up to pos lead it. The
 	// search gallops from the front, where they end for a route registered ahead of most.
-	bucket, _ := tree.lookup(treeHash)
+	bucket := c.bucketIn(tree).routes
 	n := 1
-	for n <= len(bucket) && tree.positions[bucket[n-1]] <= pos {
+	for n <= len(bucket) && method.positions[bucket[n-1]] <= pos {
 		n *= 2
 	}
 	lo, hi := n/2, min(n-1, len(bucket))
-	return lo + sort.Search(hi-lo, func(i int) bool { return tree.positions[bucket[lo+i]] > pos }) - 1
+	return lo + sort.Search(hi-lo, func(i int) bool { return method.positions[bucket[lo+i]] > pos }) - 1
 }
 
 // chainPosition is where a handler that restarts the routing stands in the chain, with the parameters of its route. The
@@ -2127,7 +2014,7 @@ func (p *chainPosition) restore(c *DefaultCtx) {
 	if !p.route.use {
 		c.isMatched = true // as next does
 	}
-	c.indexRoute = c.app.routeIndexInTree(c.methodInt, int(c.treePathHash), c.route, c.indexRoute)
+	c.indexRoute = c.app.routeIndexInTree(c)
 }
 
 // handlerPosition returns the position of the handler that runs, which is c.resume if it has restarted before.
@@ -2150,7 +2037,7 @@ func (c *DefaultCtx) resumeAt(p *chainPosition, wasAbandoned bool) { //nolint:re
 }
 
 // indexPositions builds positions and ids once per tree, as only overrides read them.
-func (t *routeTree) indexPositions() {
+func (t *methodTree) indexPositions() {
 	t.positionsOnce.Do(func() {
 		t.positions = make(map[*Route]int, len(t.routes))
 		t.ids = make(map[uint64]int, len(t.routes))
@@ -2170,10 +2057,10 @@ func (app *App) routesAhead(route *Route) ([]*Route, bool) {
 	if route.autoHead {
 		own = app.methodInt(MethodGet)
 	}
-	if own < 0 || own >= len(app.treeIndex) {
+	if own < 0 {
 		return nil, false
 	}
-	tree := app.treeIndex[own]
+	tree := &app.tree.methods[own]
 	tree.indexPositions()
 	end, ok := tree.positions[route]
 	if !ok && route.autoHead {
@@ -2215,99 +2102,11 @@ func (app *App) buildTree() *App { //nolint:unparam // main's signature, kept so
 		return app
 	}
 
-	// 1) First loop: determine all possible 3-char prefixes ("treePaths") for each method.
-	// The scratch below is shared by the methods, cleared between them: a
-	// method's routes share a few prefixes between them, so a map sized for
-	// the routes rather than the prefixes was most of what a rebuild allocated.
-	var treePaths []int
-	prefixCounts := make(map[int]int)
-	for method := range app.config.RequestMethods {
-		routes := app.stack[method]
-		treePaths = slices.Grow(treePaths[:0], len(routes))[:len(routes)]
-		clear(treePaths)
-		clear(prefixCounts)
-
-		globalCount := 0
-
-		for i, route := range routes {
-			// The leading-byte filter is deliberately not rebuilt here; see
-			// buildPrefixFilter. These routes are live for in-flight requests.
-
-			if segs := route.routeParser.segs; len(segs) > 0 && !segs[0].IsParam && len(segs[0].Const) >= maxDetectionPaths &&
-				!dropsOptionalSlashBelowTreeHash(&segs[0]) {
-				treePaths[i] = int(segs[0].Const[0])<<16 | int(segs[0].Const[1])<<8 | int(segs[0].Const[2])
-			}
-
-			if treePaths[i] == 0 {
-				globalCount++
-				continue
-			}
-
-			prefixCounts[treePaths[i]]++
-		}
-
-		// Carve this build's buckets out of one allocation. The arena is fresh
-		// per build, so a published bucket is never written through; a bucket
-		// per make() would give the same guarantee, but one allocation keeps a
-		// rebuild's alloc count flat as routes are added.
-		//
-		// Each bucket is a three-index slice whose cap is exactly what the
-		// append loop below puts in it, so a bucket cannot reach its
-		// neighbor: appending past that cap reallocates instead of writing
-		// into the next window.
-		total := globalCount
-		for _, count := range prefixCounts {
-			total += count + globalCount
-		}
-		arena := make([]*Route, total)
-
-		tsMap := make(map[int][]*Route, len(prefixCounts)+1)
-		tsMap[0] = arena[0:0:globalCount]
-		off := globalCount
-		for treePath, count := range prefixCounts {
-			end := off + count + globalCount
-			tsMap[treePath] = arena[off:off:end]
-			off = end
-		}
-
-		for i, route := range routes {
-			treePath := treePaths[i]
-
-			if treePath == 0 {
-				for bucket := range tsMap {
-					tsMap[bucket] = append(tsMap[bucket], route)
-				}
-				continue
-			}
-
-			tsMap[treePath] = append(tsMap[treePath], route)
-		}
-
-		app.treeStack[method] = tsMap
-		tree := buildRouteTree(tsMap)
-		// Cloned like the buckets: the stack is edited in place.
-		tree.routes = slices.Clone(routes)
-		app.treeIndex[method] = tree
-	}
-
+	app.tree = buildRouteTree(app.stack)
 	app.buildSkipIndexes()
 	app.indexRouteNames()
 
 	// reset the flag and return
 	app.hasRoutesRefreshed = false
 	return app
-}
-
-// dropsOptionalSlashBelowTreeHash reports whether a route's leading constant
-// segment can match a detection path too short to carry a tree hash.
-//
-// getMatch lets a segment with HasOptionalSlash match one byte less than its
-// Const (the trailing '/' is optional), so "/a/" also matches "/a". A
-// detection path shorter than maxDetectionPaths always hashes to 0, so a route
-// bucketed under the hash of its full Const would be invisible to that
-// request: next() would scan bucket 0 and never see it. Consts longer than
-// maxDetectionPaths are unaffected — dropping the final '/' leaves the first
-// three bytes, and therefore the hash, unchanged.
-func dropsOptionalSlashBelowTreeHash(seg *routeSegment) bool {
-	return seg.HasOptionalSlash && len(seg.Const) == maxDetectionPaths
 }

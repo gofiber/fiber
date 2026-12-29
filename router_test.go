@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +29,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/swar"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -2093,9 +2093,20 @@ func Test_Next_KeepsParamsWithoutMatch(t *testing.T) {
 	}
 }
 
+// appendRecordingCtx overrides Append, which the router adds the Allow header with.
+type appendRecordingCtx struct {
+	appended []string
+	DefaultCtx
+}
+
+func (c *appendRecordingCtx) Append(field string, values ...string) {
+	c.appended = append(c.appended, values...)
+	c.DefaultCtx.Append(field, values...)
+}
+
 func Test_NextCustom_MethodNotAllowed(t *testing.T) {
 	t.Parallel()
-	app := newCustomApp()
+	app := NewWithCustomCtx(func(app *App) CustomCtx { return &appendRecordingCtx{DefaultCtx: *NewDefaultCtx(app)} })
 	app.Get("/foo", func(c Ctx) error { return c.SendStatus(StatusOK) })
 	useRoute := &Route{use: true, path: "/foo", Path: "/foo", routeParser: new(parseRoute("/foo", regexp.MustCompile))}
 	m := app.methodInt(MethodGet)
@@ -2106,11 +2117,14 @@ func Test_NextCustom_MethodNotAllowed(t *testing.T) {
 
 	ctx := apptest.CtxFor(t, app, routerTestRequestCtx(MethodPost, "/foo"))
 
-	matched, err := app.nextCustom(ctx)
+	matched, err := app.next(ctx.defaultCtx())
 	require.False(t, matched)
 	require.ErrorIs(t, err, ErrMethodNotAllowed)
 	allow := string(ctx.Response().Header.Peek(HeaderAllow))
 	require.Equal(t, "GET, HEAD", allow)
+	custom, ok := ctx.(*appendRecordingCtx)
+	require.True(t, ok)
+	require.Equal(t, []string{MethodGet, MethodHead}, custom.appended)
 }
 
 func Test_NextCustom_SkipNonUseRoutesSkipsFallback(t *testing.T) {
@@ -2122,7 +2136,7 @@ func Test_NextCustom_SkipNonUseRoutesSkipsFallback(t *testing.T) {
 	ctx := apptest.CtxFor(t, app, routerTestRequestCtx(MethodPost, "/foo"))
 	ctx.setSkipNonUseRoutes(true)
 
-	matched, err := app.nextCustom(ctx)
+	matched, err := app.next(ctx.defaultCtx())
 	require.False(t, matched)
 	require.NoError(t, err)
 	require.Empty(t, ctx.Response().Header.Peek(HeaderAllow))
@@ -2145,10 +2159,10 @@ func Test_NextCustom_NotFound(t *testing.T) {
 
 			ctx := apptest.CtxFor(t, app, routerTestRequestCtx(MethodGet, tc.uri))
 			if tc.matched {
-				ctx.setMatched(true)
+				ctx.defaultCtx().isMatched = true
 			}
 
-			matched, err := app.nextCustom(ctx)
+			matched, err := app.next(ctx.defaultCtx())
 			require.False(t, matched)
 			var e *Error
 			require.ErrorAs(t, err, &e)
@@ -2180,7 +2194,7 @@ func Test_NextCustom_SkipMountAndNoHandlers(t *testing.T) {
 
 	ctx := apptest.CtxFor(t, app, routerTestRequestCtx(MethodGet, "/foo"))
 
-	matched, err := app.nextCustom(ctx)
+	matched, err := app.next(ctx.defaultCtx())
 	require.True(t, matched)
 	require.NoError(t, err)
 	require.Equal(t, "/foo", ctx.Route().Path)
@@ -3264,9 +3278,8 @@ func Benchmark_SkipUnmatchedRoutes_Deep(b *testing.B) {
 	}
 }
 
-// Benchmark_Router_HandlerCustom exercises the custom-context request path
-// (nextCustom) over a deep bucket, where the per-iteration accessor hoisting
-// matters most.
+// Benchmark_Router_HandlerCustom exercises the custom-context request path over
+// a deep bucket.
 func Benchmark_Router_HandlerCustom(b *testing.B) {
 	app := newCustomApp()
 	registerDummyRoutes(app)
@@ -3279,7 +3292,7 @@ func Benchmark_Router_HandlerCustom(b *testing.B) {
 }
 
 // Benchmark_Router_HandlerCustom_NotFound exercises the custom-context 404/405
-// cross-method fallback scan (nextCustom), where accessor hoisting matters.
+// cross-method fallback scan.
 func Benchmark_Router_HandlerCustom_NotFound(b *testing.B) {
 	app := newCustomApp()
 	registerDummyRoutes(app)
@@ -3343,28 +3356,26 @@ func Test_Route_PrefixFilter_Differential(t *testing.T) {
 	}
 }
 
-// newScanHead returns the scanHead a filtered bucket holds for r.
-func newScanHead(r *Route) scanHead {
-	var h scanHead
-	h.init(r)
-	return h
-}
-
-// routeFilterRejects mirrors what the scan loops apply before calling
-// Route.match: the leading-byte filter App.next, App.nextCustom and resolveSkip
-// test on a Route, and the scanHead routeScan.skip tests for a filtered bucket
-// -- two words of the prefix, the slash count and the probe. The tests below
-// assert that neither rejects a route Route.match accepts.
+// routeFilterRejects reports whether any filter a scan applies ahead of
+// Route.match could rule route out for path: the leading-byte filter of the
+// route, or a bucketFilter, whichever segments the bucket has it go by. The
+// tests below assert that none rejects a route Route.match accepts.
 func routeFilterRejects(route *Route, path string) bool {
-	head := pathHeadWord(path)
-	if route.prefixRejects(head) {
+	c := &DefaultCtx{slashes: slashesOf(path), detectionPath: append([]byte(path), make([]byte, swar.WordLen)...)[:len(path)]}
+	keys := &route.routeParser.keys
+	if route.prefixRejects(pathHeadWord(path)) || keys.notCounts>>min(c.slashes.count, filterMaxCount)&1 != 0 {
 		return true
 	}
-	var scan routeScan
-	scan.init(path, head, slashesOf(path))
-	h := newScanHead(route)
-	return h.rejects(scan.head, scan.head2, scan.slash) ||
-		h.probeLen != 0 && scan.probes.headRejects(&h, path)
+	for seg := range uint8(filterSegments) {
+		got, from := c.segmentKey(seg)
+		if key := keys.key(seg); key != segOpen && key != got {
+			return true
+		}
+		if keys.part != 0 && seg == keys.partSeg && !keys.part.leads(c.detectionPath[from:cap(c.detectionPath)]) {
+			return true
+		}
+	}
+	return false
 }
 
 // registerFilterRoutes registers patterns on a real App and returns the routes
@@ -3457,14 +3468,14 @@ func Test_Route_PrefixFilter_Rejects(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		pattern, path string
-		rejects       bool // routeFilterRejects, which also holds the scan head's two words
+		rejects       bool // routeFilterRejects, which also goes by the path segments
 		prefixRejects bool // the prefix filter alone, which an unfiltered bucket relies on
 	}{
 		{pattern: "/user/subscriptions/:owner", path: "/user/keys/1337", rejects: true, prefixRejects: true},
 		{pattern: "/user/keys/:id", path: "/user/emails", rejects: true, prefixRejects: true},
 		{pattern: "/repos/:owner", path: "/user/keys", rejects: true, prefixRejects: true},
 		{pattern: "/user/keys/:id", path: "/user/keys/1337"},
-		// Past the first word only the scan head's second word tells these apart.
+		// Past the first word only the path segments tell these apart.
 		{pattern: "/api/v1/users/:id", path: "/api/v1/teams/7", rejects: true},
 		// wildcards and leading parameters constrain nothing, so they must not filter
 		{pattern: "/*", path: "/anything/at/all"},
@@ -3472,7 +3483,7 @@ func Test_Route_PrefixFilter_Rejects(t *testing.T) {
 	} {
 		r, msg := route(tc.pattern), tc.pattern+" vs "+tc.path
 		require.Equal(t, tc.rejects, routeFilterRejects(r, tc.path), msg)
-		// on its own, which routeFilterRejects would hide behind the scan head's first word
+		// on its own, which routeFilterRejects would hide behind the segments
 		require.Equal(t, tc.prefixRejects, r.prefixRejects(pathHeadWord(tc.path)), msg+" (prefix)")
 	}
 }
@@ -3551,18 +3562,10 @@ func Benchmark_Router_GitHub_API_Serial(b *testing.B) {
 //   - the slash-count quick-reject and the slash positions are bypassed by
 //     passing unknown ones
 //   - the "/const/:param" specialization is bypassed on a parser copy
+//   - the choice of a tree bucket is bypassed by walking app.stack
 //
-// Those three may only ever skip work, so the router has to land on the same
-// route with the same parameters as this does.
-//
-// Bucket selection is bypassed too -- this walks app.stack rather than a tree
-// bucket -- but it does not belong on that list, because it is not purely
-// work-skipping: a route whose first constant segment is at least
-// maxDetectionPaths bytes is filed under a hashed bucket only, while a request
-// shorter than that hashes to 0 and scans globals, so the route is invisible to
-// the router but visible here. `/a/*` against `/a` is such a pair. That is
-// long-standing router behavior, not something this file's subject introduced,
-// so the corpus stays clear of the shape rather than asserting against it.
+// Those may only ever skip work, so the router has to land on the same route
+// with the same parameters as this does.
 //
 //nolint:gocritic // unnamedResult: the pair is documented above and named results trip nonamedreturns
 func referenceEndpoint(app *App, method int, detectionPath, path string) (*Route, [maxParams]string) {
@@ -3671,7 +3674,7 @@ func assertScanMatchesReference(t *testing.T, cfg *Config, withMiddleware, filte
 	if filtered {
 		// Global routes land in every bucket, so filterMinBucket of them
 		// carry each bucket past the threshold, and the scan then walks it
-		// through routeScan.skip instead of loading every route. Registered
+		// through a bucketFilter instead of loading every route. Registered
 		// first, every request is scanned past them, and they match no path
 		// of the corpus.
 		for i := range filterMinBucket {
@@ -3719,7 +3722,7 @@ func assertScanMatchesReference(t *testing.T, cfg *Config, withMiddleware, filte
 
 	method := app.methodInt(MethodGet)
 	require.NotEqual(t, -1, method)
-	if _, filter := app.treeIndex[method].lookup(0); filtered {
+	if filter := app.tree.methods[method].bucket(0).filter; filtered {
 		require.NotNil(t, filter, "the fillers must carry the buckets past filterMinBucket")
 	} else {
 		require.Nil(t, filter, "the corpus alone must stay below filterMinBucket")
@@ -3782,22 +3785,21 @@ func routeLabel(r *Route) string {
 // resolveSkip skip hashing the detection path for the static endpoint index.
 // The gate is a pure filter over an exact-match lookup, so a wrong bit turns a
 // matching static route into a 404 -- silently, and only when
-// SkipUnmatchedRoutes and middleware are both on and some route has a
-// parameter, which is what makes the '/' census run in the first place.
+// SkipUnmatchedRoutes and middleware are both on.
 //
 // The routes here deliberately include no wildcard or root fallback: with one
 // present, tier 2 would rescue a botched tier 1 and hide the bug.
 func Test_ResolveSkip_StaticSlashGate(t *testing.T) {
 	t.Parallel()
-	statics := []string{"/health", "/api/status", "/a/b/c/d", "/one/two/three/four/five/six"}
+	statics := []string{"/health", "/api/status", "/a/b/c/d", "/one/two/three/four/five/six", strings.Repeat("/x", 64)}
 
 	app := New(Config{SkipUnmatchedRoutes: true})
 	app.Use(func(c Ctx) error { return c.Next() })
 	for _, path := range statics {
 		app.Get(path, func(c Ctx) error { return c.SendString("ok") })
 	}
-	// A parametric route at a depth none of the statics share, so the slash
-	// census actually runs and the static bitmask is what decides tier 1.
+	// A parametric route at a depth none of the statics share, which the gate
+	// leaves to the scan.
 	app.Get("/params/:a/:b/:c/:d/:e/:f/:g", func(c Ctx) error { return c.SendString("param") })
 
 	for _, path := range statics {
@@ -3835,6 +3837,10 @@ func Test_Route_PrefixFilter_NotStale(t *testing.T) {
 					"%s: stale prefix on %s %q", stage, app.config.RequestMethods[method], route.Path)
 				require.Equal(t, wantMask, route.prefixMask,
 					"%s: stale prefixMask on %s %q", stage, app.config.RequestMethods[method], route.Path)
+				parser := *route.routeParser
+				parser.computeKeys(route.path, route.use)
+				require.Equal(t, parser.keys, route.routeParser.keys,
+					"%s: stale keys on %s %q", stage, app.config.RequestMethods[method], route.Path)
 				checked++
 			}
 		}
@@ -3885,42 +3891,37 @@ func Test_Route_PrefixFilter_NotStale(t *testing.T) {
 // taken from the high bits of the multiply, so it can address the whole table.
 //
 // Fibonacci hashing only works if the index comes off the top: the multiply
-// moves the entropy of a tree hash's low bytes upward, and a fixed shift bounds
+// moves the entropy of a tree path's low bytes upward, and a fixed shift bounds
 // the result by whatever it exposes regardless of how large the table is. With
 // a fixed >>16 every probe started below slot 65536, so a table sized past that
 // had an unreachable upper half and the lower half degraded into a linear scan
 // -- in exactly the large-route-set case the index exists to speed up.
 func Test_RouteTree_SlotSpreadsAcrossLargeTables(t *testing.T) {
 	t.Parallel()
-	// Detection paths always begin with '/', so the first hash byte is fixed
-	// and the other two vary: 65536 distinct prefixes, sizing the table to
-	// 131072 slots -- just past where a 16-bit index runs out.
-	buckets := make(map[int][]*Route, 1<<16)
-	for b1 := range 256 {
-		for b2 := range 256 {
-			buckets[int('/')<<16|b1<<8|b2] = make([]*Route, 1)
-		}
+	// Detection paths always begin with '/', so the first byte is fixed and the
+	// other two vary: 65536 distinct tree paths, sizing the table to 131072
+	// slots -- just past where a 16-bit index runs out.
+	numbers := make(map[uint32]uint32, 1<<16)
+	for i := range uint32(1 << 16) {
+		numbers['/'|i<<8] = i + 1
 	}
 
-	tree := buildRouteTree(buckets)
-	require.Len(t, tree.hashes, 1<<17)
+	var tree routeTree
+	tree.index(numbers)
+	require.Len(t, tree.slots, 1<<17)
 
 	var maxSlot uint32
-	for hash := range buckets {
-		if s := tree.slot(hash); s > maxSlot {
-			maxSlot = s
-		}
-		require.Less(t, tree.slot(hash), uint32(len(tree.hashes)), "slot out of range for hash %#x", hash)
-	}
-	require.Greater(t, maxSlot, uint32(len(tree.hashes)/2), "probe starts never reach the upper half of the table")
-
-	// The table still resolves every key to its own bucket.
-	for hash, want := range buckets {
-		got, _ := tree.lookup(hash)
-		if len(got) != 1 || &got[0] != &want[0] {
-			t.Fatalf("lookup returned the wrong bucket for hash %#x", hash)
+	for path, number := range numbers {
+		slot := tree.slot(path)
+		require.Less(t, slot, uint32(len(tree.slots)), "slot out of range for tree path %#x", path)
+		maxSlot = max(maxSlot, slot)
+		// The table still resolves every path, whatever follows its first bytes.
+		if got := tree.number(uint64(path) | 0xABCD<<24); got != number {
+			t.Fatalf("tree path %#x has number %d, not %d", path, number, got)
 		}
 	}
+	require.Greater(t, maxSlot, uint32(len(tree.slots)/2), "probe starts never reach the upper half of the table")
+	require.Zero(t, tree.number('x'), "a path no route shares its first bytes with")
 }
 
 // Test_RebuildTree_PreservesPublishedBuckets ensures rebuilding cannot rewrite
@@ -3949,6 +3950,18 @@ func Test_RebuildTree_PreservesPublishedBuckets(t *testing.T) {
 	require.Equal(t, []string{"/aa/first", "/aa/last"}, routeTreePaths(rebuilt))
 }
 
+// Test_RebuildTree_DuringRequest pins that Next goes on in the tree a middleware has just built.
+func Test_RebuildTree_DuringRequest(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Use(func(c Ctx) error {
+		app.Get("/late", func(c Ctx) error { return c.SendString("late") })
+		app.RebuildTree()
+		return c.Next()
+	})
+	apptest.ExpectBody(t, app, "/late", StatusOK, "late")
+}
+
 // Test_BuildTree_BucketsAreExactlyFull guards the invariant the shared bucket
 // arena rests on: every bucket's cap is exactly what buildTree appends to it.
 // Slack would leave a bucket able to grow into the neighboring window, which
@@ -3964,11 +3977,11 @@ func Test_BuildTree_BucketsAreExactlyFull(t *testing.T) {
 	app.Get("/x", testEmptyHandler)
 	app.startupProcess()
 
-	for method, buckets := range app.treeStack {
-		for treeHash, bucket := range buckets {
-			require.Equal(t, len(bucket), cap(bucket),
+	for method := range app.tree.methods {
+		for number, bucket := range app.tree.methods[method].buckets {
+			require.Equal(t, len(bucket.routes), cap(bucket.routes),
 				"method %d bucket %d: cap must equal len so appends cannot cross into the next bucket",
-				method, treeHash)
+				method, number)
 		}
 	}
 }
@@ -3986,8 +3999,8 @@ func routeTreePaths(routes []*Route) []string {
 // routerTestBucket returns the routes and the filter the method's route tree
 // holds for the bucket keyed by the first three bytes of prefix, e.g. "/ro".
 func routerTestBucket(app *App, method, prefix string) ([]*Route, *bucketFilter) {
-	treeHash := int(prefix[0])<<16 | int(prefix[1])<<8 | int(prefix[2])
-	return app.treeIndex[app.methodInt(method)].lookup(treeHash)
+	bucket := app.tree.methods[app.methodInt(method)].bucket(app.tree.number(pathHeadWord(prefix)))
+	return bucket.routes, bucket.filter
 }
 
 // Test_Route_PrefixFilter_UnconstrainedShapes covers the guards in
@@ -4023,12 +4036,6 @@ func Test_Route_PrefixFilter_UnconstrainedShapes(t *testing.T) {
 		head := pathHeadWord(path)
 		require.False(t, leadingParam.prefixRejects(head), "path %q", path)
 		require.False(t, empty.prefixRejects(head), "path %q", path)
-	}
-	// Nor may either prefix word of the scanHead a filtered bucket holds.
-	for _, route := range []*Route{leadingParam, empty} {
-		h := newScanHead(route)
-		require.Zero(t, h.prefixMask)
-		require.Zero(t, h.prefixMask2)
 	}
 }
 
@@ -4898,6 +4905,19 @@ func Test_App_RebuildTree_RegistersAutoHead(t *testing.T) {
 		handler(fctx)
 		require.Equal(t, StatusOK, fctx.Response.StatusCode(), "HEAD %s", path)
 	}
+}
+
+// A mount registered on a running app answers nothing until the next start takes its routes in.
+func Test_App_RebuildTree_LeavesMountsOut(t *testing.T) {
+	t.Parallel()
+	app := New()
+	handler := app.Handler()
+	app.Use("/sub", New())
+	app.RebuildTree()
+
+	fctx := routerTestRequestCtx(MethodGet, "/sub")
+	handler(fctx)
+	require.Equal(t, StatusNotFound, fctx.Response.StatusCode())
 }
 
 // stackHoldsAutoHead reports whether a stack of app holds an automatic HEAD route.
@@ -5850,68 +5870,6 @@ func Test_App_AutoHead_FailedHookKeepsTheRestPending(t *testing.T) {
 	require.Equal(t, []string{"/a", "/b"}, notified, "nothing is notified twice")
 }
 
-// Test_Route_Fingerprint_MatchesMatch is the safety contract of the static-path
-// filter in next() and nextCustom(): the filter is only ever allowed to reject
-// what Route.match would reject anyway. A route the filter speaks for (a
-// non-zero fingerprint) must never match a detection path whose fingerprint
-// differs, because the scan drops it without calling match at all.
-//
-// staticFingerprint's exclusions mirror match's branches, so this walks every
-// route shape against every path and fails if the filter is ever stricter than
-// the matcher it stands in for.
-func Test_Route_Fingerprint_MatchesMatch(t *testing.T) {
-	t.Parallel()
-	app := New()
-	app.Use("/mw", func(c Ctx) error { return c.Next() })
-	app.Use(func(c Ctx) error { return c.Next() })
-	for _, pattern := range []string{
-		"/", "/users", "/users/list", "/users/:id", "/users/:id/posts", "/files/*",
-		"/opt/:name?", "/long/static/path/segment", "/a", "/ab", "/abc",
-	} {
-		app.Get(pattern, testEmptyHandler)
-	}
-
-	paths := []string{
-		"/", "/users", "/users/", "/users/list", "/users/42", "/users/42/posts",
-		"/files/a/b", "/opt", "/opt/x", "/long/static/path/segment", "/mw",
-		"/mw/deep", "/a", "/ab", "/abc", "/abcd", "/nope", "",
-	}
-
-	for _, route := range app.stack[app.methodInt(MethodGet)] {
-		fp := staticFingerprint(route)
-		if fp == 0 {
-			continue // the filter does not speak for this route
-		}
-		for _, path := range paths {
-			if fp == pathFingerprint(path) {
-				continue // not rejected; match decides as usual
-			}
-			var params [maxParams]string
-			require.False(t, route.match(path, path, &params, slashesOf(path)),
-				"filter drops %q for %q but match accepts it", route.path, path)
-		}
-	}
-}
-
-// Test_PathFingerprint_Contract pins what the filter relies on: equal inputs
-// hash equal whatever their type, and 0 is reserved for "no fingerprint".
-func Test_PathFingerprint_Contract(t *testing.T) {
-	t.Parallel()
-	for _, path := range []string{
-		"", "/", "/a", "/ab", "/abcdefg", "/abcdefgh", "/abcdefghi",
-		"/users/list", "/long/static/path/segment/that/exceeds/one/word",
-	} {
-		require.NotZero(t, pathFingerprint(path), "fingerprint of %q must not be 0", path)
-		require.Equal(t, pathFingerprint(path), pathFingerprint([]byte(path)),
-			"string and []byte fingerprints must agree for %q", path)
-	}
-
-	// Routes are separated by length alone, without reading a byte.
-	require.NotEqual(t, pathFingerprint("/routes/1"), pathFingerprint("/routes/11"))
-	// ...and by their tail, which is where a bucket of sibling routes differs.
-	require.NotEqual(t, pathFingerprint("/routes/998"), pathFingerprint("/routes/999"))
-}
-
 // routerTestStatics registers n static GET routes, prefix+"0" through
 // prefix+"<n-1>", answered by handler: enough of them put one tree bucket past
 // the thresholds at which it carries a filter.
@@ -5924,115 +5882,13 @@ func routerTestStatics(app *App, prefix string, n int, handler func(Ctx) error) 
 // routerTestPathHandler answers with the path it was asked for.
 func routerTestPathHandler(c Ctx) error { return c.SendString(c.Path()) }
 
-// Test_RouteTree_Fingerprints_LineUp pins that a bucket's filter is the one
-// built from that same bucket. next() indexes both with the same counter, so a
-// slice that drifted by one entry would reject live routes; maxLen must come
-// from the static routes alone, as it stands the hash down for longer paths.
-// The heads are held to the same line-up.
-func Test_RouteTree_Fingerprints_LineUp(t *testing.T) {
-	t.Parallel()
-	app := New()
-	routerTestStatics(app, "/routes/", fingerprintMinBucket, testEmptyHandler) // too few for a segIndex
-	app.Use("/routes", func(c Ctx) error { return c.Next() })
-	app.Get("/routes/:id/edit", testEmptyHandler)
-	app.RebuildTree()
-
-	routes, filter := routerTestBucket(app, MethodGet, "/ro")
-	require.NotNil(t, filter, "a bucket this size must carry a filter")
-	require.Len(t, filter.prints, len(routes))
-	require.Len(t, filter.heads, len(routes))
-	for i, route := range routes {
-		require.Equal(t, staticFingerprint(route), filter.prints[i], "fingerprint %d is not this route's", i)
-		require.Equal(t, newScanHead(route), filter.heads[i], "head %d is not this route's", i)
-	}
-	require.Equal(t, len("/routes/"+strconv.Itoa(fingerprintMinBucket-1)), filter.maxLen,
-		"maxLen must be the longest static path, not the longer param route")
-}
-
-// Test_RouteTree_Fingerprints_SmallBucketNil pins the other half: a bucket below
-// the threshold carries no filter, so a small app neither allocates the slices
-// nor hashes its detection paths, and scans its routes directly.
-func Test_RouteTree_Fingerprints_SmallBucketNil(t *testing.T) {
-	t.Parallel()
-	app := New()
-	app.Get("/hello", testEmptyHandler)
-	app.RebuildTree()
-
-	routes, filter := routerTestBucket(app, MethodGet, "/he")
-	require.Equal(t, []string{"/hello"}, routeTreePaths(routes))
-	require.Nil(t, filter, "a bucket below fingerprintMinBucket must not carry a filter")
-}
-
-// Test_RouteTree_Fingerprints_CountsStaticRoutes pins that the fingerprints'
-// threshold counts static routes, not bucket size: a bucket full of param
-// routes has nothing for them to reject, so it must not make every request
-// hash its path. Its filter still carries heads, which do reject param routes.
-func Test_RouteTree_Fingerprints_CountsStaticRoutes(t *testing.T) {
-	t.Parallel()
-	app := New()
-	for i := range fingerprintMinBucket * 2 {
-		app.Get("/routes/:id/v"+strconv.Itoa(i), testEmptyHandler)
-	}
-	routerTestStatics(app, "/routes/", fingerprintMinBucket-1, testEmptyHandler)
-	app.RebuildTree()
-
-	routes, filter := routerTestBucket(app, MethodGet, "/ro")
-	require.Len(t, routes, fingerprintMinBucket*3-1)
-	require.NotNil(t, filter, "a bucket of filterMinBucket routes must carry a filter")
-	require.Len(t, filter.heads, len(routes))
-	require.Nil(t, filter.prints, "fewer static routes than fingerprintMinBucket must not carry fingerprints")
-
-	app.Get("/routes/"+strconv.Itoa(fingerprintMinBucket-1), testEmptyHandler)
-	app.RebuildTree()
-	_, filter = routerTestBucket(app, MethodGet, "/ro")
-	require.NotNil(t, filter, "a bucket of filterMinBucket routes must carry a filter")
-	require.NotNil(t, filter.prints, "fingerprintMinBucket static routes must carry fingerprints")
-}
-
-// Test_Router_Fingerprint_HashedOnDemand pins when the scan hashes the path:
-// never for a hit on the first candidate, never for a path longer than every
-// static route in the bucket, and once for anything that scans past a route.
-func Test_Router_Fingerprint_HashedOnDemand(t *testing.T) {
-	t.Parallel()
-	app := New()
-	routerTestStatics(app, "/routes/", fingerprintMinBucket, testEmptyHandler) // too few for a segIndex
-	app.startupProcess()
-
-	last := "/routes/" + strconv.Itoa(fingerprintMinBucket-1)
-	miss := "/routes/" + strconv.Itoa(fingerprintMinBucket)
-	long := "/routes/" + strings.Repeat("a", 64)
-	for _, tc := range []struct {
-		path      string
-		wantPrint uint64
-		matched   bool
-	}{
-		{path: "/routes/0", wantPrint: 0, matched: true},
-		{path: last, wantPrint: pathFingerprint(last), matched: true},
-		{path: miss, wantPrint: pathFingerprint(miss), matched: false},
-		{path: long, wantPrint: 0, matched: false},
-	} {
-		fctx := routerTestRequestCtx(MethodGet, tc.path)
-		ctx := app.AcquireCtx(fctx).(*DefaultCtx) //nolint:errcheck,forcetypeassert // default app returns DefaultCtx
-
-		matched, err := app.next(ctx)
-		require.Equal(t, tc.matched, matched, tc.path)
-		if tc.matched {
-			require.NoError(t, err, tc.path)
-		} else {
-			require.ErrorIs(t, err, ErrNotFound, tc.path)
-		}
-		require.Equal(t, tc.wantPrint, ctx.pathPrint, "hashed state after routing %s", tc.path)
-		app.ReleaseCtx(ctx)
-	}
-}
-
 // Test_Router_LargeBucket_RoutesCorrectly drives the filter through the real
 // request path: in every row the routes share one oversized bucket, so the
-// fingerprint scan is the thing deciding what runs. Rows with mw put a /routes
+// filter is the thing deciding what runs. Rows with mw put a /routes
 // middleware in front that must still run for every request.
 func Test_Router_LargeBucket_RoutesCorrectly(t *testing.T) {
 	t.Parallel()
-	n := fingerprintMinBucket * 4
+	n := filterMinBucket * 4
 	last, past := "/routes/"+strconv.Itoa(n-1), "/routes/"+strconv.Itoa(n)
 	longest, name, long := "/routes/"+strings.Repeat("s", 40), strings.Repeat("n", 64), strings.Repeat("e", 64)
 	edit := func(c Ctx) error { return c.SendString("edit:" + c.Params("id")) }
@@ -6067,20 +5923,20 @@ func Test_Router_LargeBucket_RoutesCorrectly(t *testing.T) {
 		},
 		{
 			// the default case-insensitive matching: the detection path is folded before it is
-			// hashed, and routes are registered folded, so the two fingerprints have to agree
+			// hashed, and routes are registered folded, so the keys of the two have to agree
 			name: "CaseInsensitive",
 			register: func(app *App) {
-				routerTestStatics(app, "/Routes/Item", fingerprintMinBucket*2, func(c Ctx) error { return c.SendString("hit") })
+				routerTestStatics(app, "/Routes/Item", filterMinBucket, func(c Ctx) error { return c.SendString("hit") })
 			},
 			requests: []routerReq{{path: "/Routes/Item3", status: StatusOK}, {path: "/routes/item3", status: StatusOK}, {path: "/ROUTES/ITEM3", status: StatusOK}},
 		},
 		{
-			// requests longer than every static route in the bucket, which the scan rejects
-			// without hashing: they must still reach the param route behind the statics, a
-			// static route as long as the bound must still match, and a miss is a 404
+			// segments behind the 64 bytes whose slashes are known up front: they must still
+			// reach the param route behind the statics, a long static route must still match,
+			// and a miss is a 404
 			name: "LongPath",
 			register: func(app *App) {
-				routerTestStatics(app, "/routes/", fingerprintMinBucket*2, routerTestPathHandler)
+				routerTestStatics(app, "/routes/", filterMinBucket, routerTestPathHandler)
 				app.Get(longest, routerTestPathHandler)
 				app.Get("/routes/:name", func(c Ctx) error { return c.SendString("name:" + c.Params("name")) })
 			},
@@ -6091,17 +5947,32 @@ func Test_Router_LargeBucket_RoutesCorrectly(t *testing.T) {
 			},
 		},
 		{
+			// routes that share all segments up to a parameter and differ in two places behind it
+			name: "BehindParameters",
+			register: func(app *App) {
+				routerTestStatics(app, "/api/static", filterMinBucket, routerTestPathHandler)
+				app.Get("/api/:x/foo/*", routerTestPathHandler)
+				app.Get("/api/:x/:y/bar", func(c Ctx) error { return c.SendString(c.Params("x") + "," + c.Params("y")) })
+			},
+			requests: []routerReq{
+				{path: "/api/1/2/bar", body: "1,2", status: StatusOK},
+				{path: "/api/1/foo/z", body: "/api/1/foo/z", status: StatusOK},
+				{path: "/api/1/foo/bar", body: "/api/1/foo/bar", status: StatusOK},
+				{path: "/api/static3", body: "/api/static3", status: StatusOK},
+				{path: "/api/1/2/baz", status: StatusNotFound},
+			},
+		},
+		{
 			// the scan running off the end of a bucket made entirely of static routes: the
-			// fingerprint loop rejects every entry, the scan stops without loading a Route,
-			// and the request is a 404 rather than a match against the last route in the bucket
+			// filter rejects every entry, the scan stops without loading a Route, and the
+			// request is a 404 rather than a match against the last route in the bucket
 			name:     "StaticOnlyMiss",
 			register: func(app *App) { routerTestStatics(app, "/routes/", n, routerTestPathHandler) },
 			requests: []routerReq{{path: "/routes/missing", status: StatusNotFound}, {path: last, status: StatusOK}},
 		},
 		{
-			// nextCustom, the scan a custom context takes, where the fingerprint is hashed per
-			// call rather than kept on the context: same bucket shapes and outcomes as the
-			// default context, including the long paths the scan rejects without hashing
+			// a custom context: same bucket shapes and outcomes as the default one, including
+			// the long paths
 			name: "CustomCtx", newApp: newCustom, mw: true,
 			register: func(app *App) {
 				routerTestStatics(app, "/routes/", n, routerTestPathHandler)
@@ -6120,7 +5991,7 @@ func Test_Router_LargeBucket_RoutesCorrectly(t *testing.T) {
 			// the custom-context miss with no non-static route after the statics runs the scan off the end
 			name: "CustomCtx_StaticOnlyMiss", newApp: newCustom,
 			register: func(app *App) {
-				routerTestStatics(app, "/routes/", fingerprintMinBucket*2, func(c Ctx) error { return c.SendString("ok") })
+				routerTestStatics(app, "/routes/", filterMinBucket, func(c Ctx) error { return c.SendString("ok") })
 			},
 			requests: []routerReq{{path: "/routes/missing", status: StatusNotFound}},
 		},
@@ -6152,7 +6023,7 @@ func Test_Router_LargeBucket_RoutesCorrectly(t *testing.T) {
 
 // Test_Router_LargeBucket_SkipUnmatchedRoutes covers the filter meeting the
 // SkipUnmatchedRoutes lookahead. The filter runs before next() consults
-// firstMatchIndex, so a fingerprint that wrongly rejected the pre-resolved
+// firstMatchIndex, so a filter that wrongly rejected the pre-resolved
 // endpoint would turn a match into a 404 only when that config is on.
 func Test_Router_LargeBucket_SkipUnmatchedRoutes(t *testing.T) {
 	t.Parallel()
@@ -6162,14 +6033,13 @@ func Test_Router_LargeBucket_SkipUnmatchedRoutes(t *testing.T) {
 		ran++
 		return c.Next()
 	})
-	routerTestStatics(app, "/routes/", fingerprintMinBucket*4, routerTestPathHandler)
+	routerTestStatics(app, "/routes/", filterMinBucket, routerTestPathHandler)
 	app.Get("/routes/:id/edit", func(c Ctx) error { return c.SendString("edit:" + c.Params("id")) })
-	// Enough parametric endpoints for the lookahead to go through the segIndex
 	for i := range filterMinBucket {
 		app.Get("/routes/r"+strconv.Itoa(i)+"/:id", func(c Ctx) error { return c.SendString(c.Path()) })
 	}
 
-	last := "/routes/" + strconv.Itoa(fingerprintMinBucket*4-1)
+	last := "/routes/" + strconv.Itoa(filterMinBucket-1)
 	routerTestExpectAll(t, app, []routerReq{
 		{path: "/routes/0", body: "/routes/0"},
 		{path: last, body: last},
@@ -6181,234 +6051,39 @@ func Test_Router_LargeBucket_SkipUnmatchedRoutes(t *testing.T) {
 		{method: MethodPost, path: "/routes/r7/42", status: StatusMethodNotAllowed},
 	}...)
 	require.Positive(t, ran, "the middleware must still have run")
-	require.NotZero(t, app.skip.buckets['/'<<16|'r'<<8|'o'].indexed, "the lookahead must have used the segIndex")
-}
-
-// Test_ScanHead_SlashMask pins the slash counts newScanHead lets through for
-// each route shape: the count of its path for a route without parameters, any
-// count from it up for a prefix (use) one, the parser's bounds for a
-// parametric route, only the lower one when it is a prefix route, and every
-// count for star and root routes. Bit 0, which stands for a count the scan did
-// not compute, is always set, and bit 31 stands for 31 or more.
-func Test_ScanHead_SlashMask(t *testing.T) {
-	t.Parallel()
-	// bits returns a mask with bits lo through hi set, plus bit 0.
-	bits := func(lo, hi int) uint32 {
-		var mask uint32 = 1
-		for n := lo; n <= hi; n++ {
-			mask |= uint32(1) << n
-		}
-		return mask
-	}
-	deep := strings.Repeat("/d", 70)
-
-	app := New()
-	handler := func(c Ctx) error { return c.Next() }
-	app.Get("/a/b", handler)
-	app.Use("/mw", handler)
-	app.Get("/p/:id", handler)
-	app.Get("/o/:id?", handler)
-	app.Use("/u/:id", handler)
-	app.Get("/w/*", handler)
-	app.Get("/*", handler)
-	app.Get("/", handler)
-	app.Get(deep, handler)
-	app.Get(deep+"/:id", handler)
-	app.startupProcess()
-
-	want := map[string]uint32{
-		"/a/b":        bits(2, 2),
-		"/mw":         bits(1, 31),
-		"/p/:id":      bits(2, 2),
-		"/o/:id?":     bits(1, 2),
-		"/u/:id":      bits(2, 31),
-		"/w/*":        bits(1, 31),
-		"/*":          ^uint32(0),
-		"/":           ^uint32(0),
-		deep:          bits(31, 31),
-		deep + "/:id": bits(31, 31),
-	}
-	seen := 0
-	for _, route := range app.stack[app.methodInt(MethodGet)] {
-		mask, ok := want[route.Path]
-		if !ok {
-			continue
-		}
-		seen++
-		require.Equal(t, mask, newScanHead(route).slashMask, "slash mask of %q (use %v)", route.Path, route.use)
-	}
-	require.Len(t, want, seen, "every shape must have been registered")
-
-	require.Equal(t, uint32(1), slashBit(0))
-	require.Equal(t, uint32(1)<<5, slashBit(5))
-	require.Equal(t, uint32(1)<<31, slashBit(31))
-	require.Equal(t, uint32(1)<<31, slashBit(200))
-}
-
-// Test_ScanHead_Probe pins how a head holds a route's constant probe in its
-// narrow fields: a probe that fits comes back as it went in, and one they
-// cannot hold, an offset past them or a mask that does not cover leading
-// lanes, leaves the head without a probe, for match to check.
-func Test_ScanHead_Probe(t *testing.T) {
-	t.Parallel()
-	word, mask := packConst("/issues")
-	fits := constProbe{word: word, mask: mask, from: 13, skip: 2}
-	// A filtered bucket holds a head per route: what a rebuild allocates
-	// grows with this.
-	require.Equal(t, uintptr(48), unsafe.Sizeof(scanHead{}))
-	var h scanHead
-	h.setProbe(fits)
-	require.Equal(t, uint8(7), h.probeLen)
-	require.Equal(t, fits, h.probe())
-
-	full, fullMask := packConst("/comments")
-	h = scanHead{}
-	h.setProbe(constProbe{word: full, mask: fullMask, from: 1})
-	require.Equal(t, uint8(8), h.probeLen)
-	require.Equal(t, constProbe{word: full, mask: fullMask, from: 1}, h.probe())
-
-	for _, p := range []constProbe{
-		{},
-		{word: word, mask: mask, from: math.MaxUint16 + 1},
-		{word: word, mask: mask, from: 13, skip: math.MaxUint8 + 1},
-		{word: word, mask: mask, from: -1},
-		{word: word, mask: mask, from: 0},
-		{word: word, mask: mask &^ 0xff00, from: 13},
-	} {
-		h = scanHead{}
-		h.setProbe(p)
-		require.Zero(t, h.probeLen, "probe %+v", p)
-	}
-
-	// Routes: the head's probe is the parser's.
-	app := New()
-	handler := func(c Ctx) error { return c.Next() }
-	app.Get("/repos/:owner/:repo/issues", handler)
-	app.startupProcess()
-	route := app.stack[app.methodInt(MethodGet)][0]
-	require.NotZero(t, route.routeParser.probe.mask)
-	head := newScanHead(route)
-	require.Equal(t, route.routeParser.probe, head.probe())
-
-	// headRejects agrees with the parser's probe, found or not.
-	for _, path := range []string{"/repos/gofiber/fiber/issues", "/repos/gofiber/fiber/pulls", "/repos/gofiber"} {
-		var byHead probeMemo
-		probe := route.routeParser.probe
-		require.Equal(t, probe.rejects(path), byHead.headRejects(&head, path), path)
-	}
-}
-
-// Test_ScanHead_PrefixWords pins the two leading-byte words a head compares:
-// the first is the route's own leading-byte filter, and the second continues
-// knownPrefix past it, which is what tells apart the routes of an API that all
-// begin "/api/v1/".
-func Test_ScanHead_PrefixWords(t *testing.T) {
-	t.Parallel()
-	app := New()
-	handler := func(c Ctx) error { return c.Next() }
-	patterns := []string{
-		"/api/v1/users/:id", "/api/v1/users", "/api/v1/posts/:id/comments",
-		"/short/:x", "/:x", "/opt/:x?", "/api/v1/",
-	}
-	for _, pattern := range patterns {
-		app.Get(pattern, handler)
-	}
-	app.startupProcess()
-
-	byPath := make(map[string]*Route)
-	for _, route := range app.stack[app.methodInt(MethodGet)] {
-		byPath[route.Path] = route
-	}
-	for _, pattern := range patterns {
-		route := byPath[pattern]
-		require.NotNil(t, route, pattern)
-		h := newScanHead(route)
-		require.Equal(t, route.prefix, h.prefix, "first word of %q", pattern)
-		require.Equal(t, route.prefixMask, h.prefixMask, "first mask of %q", pattern)
-
-		prefix := knownPrefix(route)
-		wantWord, wantMask := uint64(0), uint64(0)
-		if len(prefix) > 8 {
-			wantWord, wantMask = packConst(prefix[8:])
-		}
-		require.Equal(t, wantWord, h.prefix2, "second word of %q", pattern)
-		require.Equal(t, wantMask, h.prefixMask2, "second mask of %q", pattern)
-	}
-
-	// The second word rejects what the first cannot tell apart.
-	users := newScanHead(byPath["/api/v1/users/:id"])
-	for path, rejected := range map[string]bool{
-		"/api/v1/users/1":       false,
-		"/api/v1/posts/1":       true,
-		"/api/v1/usersx/1":      true,
-		"/api/v1/":              true,
-		"/api/v2/users/1":       true,
-		"/api/v1/users/1/extra": true, // too many slashes for the endpoint
-	} {
-		var scan routeScan
-		scan.init(path, pathHeadWord(path), slashesOf(path))
-		require.Equal(t, rejected, users.rejects(scan.head, scan.head2, scan.slash), "path %q", path)
-	}
-}
-
-// Test_Router_FilteredBucket_SharedProbeFrom routes through a filtered bucket
-// whose probes share their from but read different slashes: "/foo/" follows
-// the first parameter's slash, "/bar" the second's. A scan that reused the
-// word one of them located for the other would reject the route it tests.
-func Test_Router_FilteredBucket_SharedProbeFrom(t *testing.T) {
-	t.Parallel()
-	apps := map[string]*App{"default": New(), "custom": newCustomApp()}
-	for name, app := range apps {
-		handler := func(c Ctx) error { return c.SendString(c.Route().Path) }
-		routerTestStatics(app, "/api/static", filterMinBucket, handler)
-		app.Get("/api/:x/foo/*", handler)
-		app.Get("/api/:x/:y/bar", handler)
-		app.startupProcess()
-
-		routes, filter := routerTestBucket(app, MethodGet, "/ap")
-		require.NotNil(t, filter, "%s: the bucket must be filtered for this test to mean anything", name)
-		foo, bar := filter.heads[len(routes)-2], filter.heads[len(routes)-1]
-		require.NotZero(t, foo.probeLen, name)
-		require.NotZero(t, bar.probeLen, name)
-		require.Equal(t, foo.probeFrom, bar.probeFrom, "%s: the probes must share their from", name)
-		require.NotEqual(t, foo.probeSkip, bar.probeSkip, name)
-
-		for path, want := range map[string]string{
-			"/api/1/2/bar":   "/api/:x/:y/bar",
-			"/api/1/foo/z":   "/api/:x/foo/*",
-			"/api/1/foo/bar": "/api/:x/foo/*",
-			"/api/static3":   "/api/static3",
-		} {
-			resp := apptest.Do(t, app, path)
-			body := apptest.Body(t, resp)
-			require.Equal(t, StatusOK, resp.StatusCode, "%s: %s", name, path)
-			require.Equal(t, want, body, "%s: %s", name, path)
-		}
-		resp := apptest.Do(t, app, "/api/1/2/baz")
-		require.Equal(t, StatusNotFound, resp.StatusCode, name)
-	}
+	_, filter := routerTestBucket(app, MethodGet, "/ro")
+	require.NotNil(t, filter, "the lookahead must have used a filter")
 }
 
 // Test_Router_FilteredBucket_MethodNotAllowed drives the 404/405 decision
-// through filtered buckets, which routeScan.endpoint walks for the methods the
+// through filtered buckets, which findEndpoint walks for the methods the
 // request did not use. The Allow header must name exactly the methods with a
-// matching endpoint, through a default and a custom context alike, and with
-// more request methods than the router tracks in a mask.
+// matching endpoint, through a default and a custom context alike, with and
+// without the SkipUnmatchedRoutes lookahead, and with more request methods than
+// the router tracks in a mask, which turn the lookahead off.
 func Test_Router_FilteredBucket_MethodNotAllowed(t *testing.T) {
 	t.Parallel()
+	handler := func(c Ctx) error { return c.SendString(c.Route().Path) }
 	register := func(app *App) {
-		handler := func(c Ctx) error { return c.SendString(c.Route().Path) }
+		app.Use(func(c Ctx) error { return c.Next() })
 		for i := range filterMinBucket * 2 {
 			app.Get("/api/v1/res"+strconv.Itoa(i)+"/:id", handler)
 			app.Post("/api/v1/res"+strconv.Itoa(i)+"/:id/items", handler)
 		}
 		app.Put("/api/v1/res3/:id", handler)
 		app.Delete("/api/v1/static/path", handler)
+		app.Options("/:a/:b/:c", handler) // in every bucket
 	}
-	apps := map[string]*App{"default": New(), "custom": newCustomApp(), "many methods": New(Config{RequestMethods: routerTestManyMethods()})}
+	many, skip := routerTestManyMethods(), Config{SkipUnmatchedRoutes: true}
+	apps := map[string]*App{
+		"default": New(), "custom": newCustomApp(), "many methods": New(Config{RequestMethods: many}),
+		"default, skip": New(skip), "custom, skip": newCustomApp(skip), "many methods, skip": New(Config{SkipUnmatchedRoutes: true, RequestMethods: many}),
+	}
 
 	for name, app := range apps {
 		register(app)
+		last := app.config.RequestMethods[len(app.config.RequestMethods)-1]
+		app.Add([]string{last}, "/api/v1/last/:id", handler)
 		app.startupProcess()
 
 		for _, method := range []string{MethodGet, MethodPost} {
@@ -6427,8 +6102,10 @@ func Test_Router_FilteredBucket_MethodNotAllowed(t *testing.T) {
 			{method: MethodGet, path: "/api/v1/res5/7/items", status: StatusMethodNotAllowed, allow: "POST"},
 			{method: MethodPost, path: "/api/v1/res5/7", status: StatusMethodNotAllowed, allow: "GET, HEAD"},
 			{method: MethodGet, path: "/api/v1/static/path", status: StatusMethodNotAllowed, allow: "DELETE"},
+			{method: MethodGet, path: "/api/v1/any", status: StatusMethodNotAllowed, allow: "OPTIONS"},
+			{method: MethodGet, path: "/api/v1/last/7", status: StatusMethodNotAllowed, allow: last},
 			{method: MethodGet, path: "/api/v1/nope/7", status: StatusNotFound},
-			{method: MethodGet, path: "/api/v1/res5", status: StatusNotFound},
+			{method: MethodGet, path: "/api/v1", status: StatusNotFound},
 		} {
 			resp := apptest.Do(t, app, apptest.Req(tc.method, tc.path))
 			require.Equal(t, tc.status, resp.StatusCode, "%s: %s %s", name, tc.method, tc.path)
@@ -6474,8 +6151,8 @@ func Test_App_AppendAllow_MatchesAppend(t *testing.T) {
 }
 
 // Test_Router_FilteredBucket_CustomCtx runs the GitHub API corpus, whose
-// larger buckets are filtered, through nextCustom, the scan a custom context
-// takes, and requires the route and parameters App.next picks for each request.
+// larger buckets are filtered, with a custom context, and requires the route
+// and parameters a default one gets for each request.
 func Test_Router_FilteredBucket_CustomCtx(t *testing.T) {
 	t.Parallel()
 	defaultApp := New()
@@ -6487,9 +6164,8 @@ func Test_Router_FilteredBucket_CustomCtx(t *testing.T) {
 
 	filtered := 0
 	for m := range defaultApp.config.RequestMethods {
-		tree := defaultApp.treeIndex[m]
-		for _, filter := range append([]*bucketFilter{tree.globalFilter}, tree.filters...) {
-			if filter != nil {
+		for _, bucket := range defaultApp.tree.methods[m].buckets {
+			if bucket.filter != nil {
 				filtered++
 			}
 		}
@@ -6506,73 +6182,17 @@ func Test_Router_FilteredBucket_CustomCtx(t *testing.T) {
 		wantMatched, wantErr := defaultApp.next(want)
 
 		got := customApp.AcquireCtx(fctx)
-		gotMatched, gotErr := customApp.nextCustom(got)
+		gotMatched, gotErr := customApp.next(got.defaultCtx())
 
 		require.Equal(t, wantMatched, gotMatched, "%s %s", r.Method, r.Path)
 		require.Equal(t, wantErr, gotErr, "%s %s", r.Method, r.Path)
 		require.Equal(t, want.Route().Path, got.Route().Path, "%s %s", r.Method, r.Path)
 		n := len(want.Route().Params)
-		require.Equal(t, want.values[:n], got.getValues()[:n], "%s %s", r.Method, r.Path)
+		require.Equal(t, want.values[:n], got.defaultCtx().values[:n], "%s %s", r.Method, r.Path)
 
 		defaultApp.ReleaseCtx(want)
 		customApp.ReleaseCtx(got)
 	}
-}
-
-// Test_RouteTree_Heads_NotStale proves every filtered bucket's heads are the
-// ones its routes derive, after each way an app gains, loses or rewrites
-// routes. The heads are derived when the tree is built, from routes that are
-// final by then, so this guards that no path reaches a published tree without
-// a build.
-func Test_RouteTree_Heads_NotStale(t *testing.T) {
-	t.Parallel()
-	assertFresh := func(t *testing.T, app *App, stage string) {
-		t.Helper()
-		checked := 0
-		for m, tree := range app.treeIndex {
-			check := func(routes []*Route, filter *bucketFilter) {
-				if filter == nil {
-					require.Less(t, len(routes), filterMinBucket, "%s: a bucket this size must be filtered", stage)
-					return
-				}
-				require.Len(t, filter.heads, len(routes), stage)
-				for i, route := range routes {
-					require.Equal(t, newScanHead(route), filter.heads[i], "%s: stale head for %s %q",
-						stage, app.config.RequestMethods[m], route.Path)
-					checked++
-				}
-			}
-			check(tree.globals, tree.globalFilter)
-			for i, routes := range tree.buckets {
-				check(routes, tree.filters[i])
-			}
-		}
-		require.NotZero(t, checked, "%s: no filtered bucket to check", stage)
-	}
-
-	handler := func(c Ctx) error { return c.Next() }
-	app := New()
-	for i := range filterMinBucket {
-		app.Get("/api/v1/r"+strconv.Itoa(i)+"/:id", handler)
-		app.Get("/api/v1/s"+strconv.Itoa(i), handler)
-	}
-	app.Use("/api", handler)
-	group := app.Group("/api/v1/grp", handler)
-	group.Get("/:x/y", handler)
-
-	sub := New()
-	for i := range filterMinBucket {
-		sub.Get("/m"+strconv.Itoa(i)+"/:id", handler)
-	}
-	app.Use("/api/v1/mounted", sub)
-
-	app.startupProcess()
-	assertFresh(t, app, "after startup")
-
-	app.Get("/api/v1/late/:id", handler)
-	app.RemoveRoute("/api/v1/s0")
-	_ = app.RebuildTree()
-	assertFresh(t, app, "after runtime registration and RebuildTree")
 }
 
 func Test_OptionalParam_ConstraintFailureDoesNotBypassAsEmpty(t *testing.T) {

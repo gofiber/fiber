@@ -28,7 +28,6 @@ type routeParser struct {
 	segs          []routeSegment  // the parsed segments of the route
 	params        []string        // that parameter names the parsed route
 	constraints   [][]*Constraint // the constraints of each parameter; nil when none has any
-	probe         constProbe      // first constant after a parameter, checked before getMatch; see computeProbe
 	minSlashes    int32           // minimum number of '/' a matching detection path can contain
 	maxSlashes    int32           // maximum number of '/' a matching detection path can contain; only valid when maxBounded is true
 	maxBounded    bool            // false when a parameter can swallow '/', making the maximum unknowable; false also disables the max check
@@ -37,6 +36,7 @@ type routeParser struct {
 	constEscapes  bool            // a constant segment holds a '%', '?' or '#'; see buildRouteURL
 	wildCardCount uint8           // number of wildcard parameters, used internally to give the wildcard parameter its number
 	plusCount     uint8           // number of plus parameters, used internally to give the plus parameter its number
+	keys          routeKeys       // what the filter of a route bucket goes by; see computeKeys
 }
 
 var routerParserPool = &sync.Pool{
@@ -909,67 +909,6 @@ func (parser *routeParser) computeSlashBounds() {
 	}
 }
 
-// constProbe is the first constant after a parameter, packed like
-// pathHeadWord, which Route.match tests at the slash it must start at before
-// walking the segments: "/repos/:owner/:repo/issues/:number" and
-// "/repos/:owner/:repo/pulls/:number" pass the prefix filter and the slash
-// bounds alike and differ here. The slash is found per request: the first
-// parameter starts at from and ends at the next '/', and skip more slashes
-// separate it from the constant. A zero mask means no probe.
-type constProbe struct {
-	word uint64 // the constant's leading bytes, packed little-endian
-	mask uint64 // covers the packed bytes; 0 means no probe
-	from int32  // length of the leading constant, where the first parameter starts
-	skip int32  // slashes to pass over after from before the constant's own
-}
-
-// computeProbe picks the first constant after a parameter that is longer than
-// a lone '/'. Every segment before it must keep that constant's slash
-// predictable: parameters end at the next '/' (not greedy, optional or
-// fixed-length, and a compare part led by '/'), and no constant drops an
-// optional trailing '/'. Otherwise the route gets no probe.
-// Test_RouteParser_Probe pins the gate.
-func (parser *routeParser) computeProbe() {
-	parser.probe = constProbe{}
-	segs := parser.segs
-	if len(segs) == 0 || segs[0].IsParam || segs[0].HasOptionalSlash {
-		return
-	}
-	from := len(segs[0].Const)
-	skip := 0
-	for i := range segs[1:] {
-		seg := &segs[1+i]
-		if seg.IsParam {
-			if seg.IsOptional || !seg.EndsAtSlash || seg.IsLast {
-				return
-			}
-			continue
-		}
-		c := seg.Const
-		if seg.HasOptionalSlash {
-			// getMatch may match this constant without its trailing '/'
-			c = c[:len(c)-1]
-		}
-		// The parameter before this constant passed the gate above, and its
-		// compare part is derived from this constant, so c starts with '/'.
-		if len(c) > 1 {
-			parser.probe = newConstProbe(c, from, skip)
-			return
-		}
-		if seg.HasOptionalSlash {
-			return
-		}
-		// A constant this short is exactly "/": one more slash to pass over.
-		skip++
-	}
-}
-
-// newConstProbe packs the first word of c into a probe located by from and skip.
-func newConstProbe(c string, from, skip int) constProbe {
-	word, mask := packConst(c)
-	return constProbe{word: word, mask: mask, from: int32(from), skip: int32(skip)} //nolint:gosec // G115 - offsets into a route pattern
-}
-
 // packConst packs up to a word of s like pathHeadWord and returns it with the
 // mask covering its lanes; an empty s yields a zero mask.
 //
@@ -988,91 +927,6 @@ func packConst(s string) (word, mask uint64) {
 	return pathHeadWord(s), mask
 }
 
-// rejects reports whether the probe's constant is not at its slash in
-// detectionPath, or the path is too short to reach it.
-func (p *constProbe) rejects(detectionPath string) bool {
-	w, ok := p.locate(detectionPath)
-	return !ok || w&p.mask != p.word
-}
-
-// locate returns the word of detectionPath at the probe's slash, packed like
-// pathHeadWord, or false when the path is too short to reach that slash. It
-// depends on from and skip alone, which is what lets probeMemo share one
-// search among the routes of a bucket that probe the same slash. The slashes
-// are found with an inline swar.MatchByteMask scan rather than
-// strings.IndexByte: a parameter spans a few bytes, so the slash is nearly
-// always in the first word and the call was most of the check.
-func (p *constProbe) locate(detectionPath string) (uint64, bool) {
-	n := len(detectionPath)
-	i := int(p.from)
-	if i > n {
-		return 0, false
-	}
-	for skip := p.skip; ; skip-- {
-		var m uint64
-		for ; i+swar.WordLen <= n; i += swar.WordLen {
-			if m = swar.MatchByteMask(swar.Load8(detectionPath, i), slashDelimiter); m != 0 {
-				break
-			}
-		}
-		switch {
-		case m != 0:
-			i += swar.FirstLane(m)
-		case i < n && n >= swar.WordLen:
-			from := n - swar.WordLen
-			m = swar.MatchByteMask(swar.Load8(detectionPath, from), slashDelimiter) & (^uint64(0) << (8 * (i - from)))
-			if m == 0 {
-				return 0, false
-			}
-			i = from + swar.FirstLane(m)
-		default:
-			for i < n && detectionPath[i] != slashDelimiter {
-				i++
-			}
-			if i == n {
-				return 0, false
-			}
-		}
-		if skip == 0 {
-			break
-		}
-		i++
-	}
-	// common case inline; wordAt handles the end of the path
-	if i+swar.WordLen <= n {
-		return swar.Load8(detectionPath, i), true
-	}
-	return wordAt(detectionPath, i), true
-}
-
-// probeMemo shares constProbe.locate among the candidates of one route scan.
-// Routes that differ only after a parameter, as a REST resource's endpoints
-// do, probe the same slash, so the scan finds it once and each such candidate
-// costs a masked compare. The zero value is an empty memo.
-type probeMemo struct {
-	// key is the from and skip of the probe locate last ran for, packed by
-	// probeMemo.headRejects: two probes with equal keys locate the same word
-	// of any detection path. It is 0 when none has, since a probe's from is
-	// never 0 (see scanHead.setProbe).
-	key  uint64
-	word uint64 // what locate returned for that probe
-	ok   bool   // what locate returned for that probe
-}
-
-// wordAt packs s[i:i+8] little-endian without reading past s: lanes past the
-// end are zero, and when s holds a word the tail is an overlapping load
-// shifted so that lane 0 is s[i]. Requires 0 <= i <= len(s).
-func wordAt(s string, i int) uint64 {
-	rest := len(s) - i
-	if rest >= swar.WordLen {
-		return swar.Load8(s, i)
-	}
-	if len(s) >= swar.WordLen {
-		return swar.Load8(s, len(s)-swar.WordLen) >> (8 * (swar.WordLen - rest))
-	}
-	return pathHeadWord(s[i:])
-}
-
 // parseRoute analyzes the route and divides it into segments for constant areas and parameters,
 // this information is needed later when assigning the requests to the declared routes
 func parseRoute(pattern string, regexHandler any, customConstraints ...CustomConstraint) routeParser {
@@ -1086,10 +940,9 @@ func parseRouteLayout(pattern string) routeParser {
 func parseRouteWithConstraints(pattern string, parseConstraints bool, regexHandler any, customConstraints ...CustomConstraint) routeParser {
 	parser := routeParser{}
 	parser.parseRoutePattern(pattern, parseConstraints, regexHandler, customConstraints...)
-	// The slash bounds and the probe only speed up the router's scan, so they
-	// are computed here rather than on RoutePatternMatch's per-call path.
+	// The slash bounds only speed up the router's scan, so they are computed
+	// here rather than on RoutePatternMatch's per-call path.
 	parser.computeSlashBounds()
-	parser.computeProbe()
 
 	// Check if the route has too many parameters
 	if len(parser.params) > maxParams {

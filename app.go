@@ -135,16 +135,8 @@ type App struct {
 	sendfiles []*sendFileStore
 	// custom binders
 	customBinders []CustomBinder
-	// Route stack divided by HTTP methods and route prefixes. Build-time only:
-	// requests go through treeIndex. Each build replaces it with freshly
-	// allocated buckets rather than refilling the previous ones, so a published
-	// tree stays immutable; it is retained as a field because buildLookahead
-	// reads it to index the same buckets next() will scan.
-	treeStack []map[int][]*Route
-	// Request-time view of treeStack: one flat, open-addressed index per HTTP
-	// method, rebuilt with the tree (see routeTree in router.go). Held by
-	// pointer so a rebuild publishes each method's tree in one store.
-	treeIndex []*routeTree
+	// tree is the stack as requests look it up, replaced as a whole by each build
+	tree *routeTree
 	// routeNames is the first route of each name in the stack the tree was built
 	// from, which is the one GetRoute answers with, or nil since the stack or a
 	// name changed: GetRoute then reads the stack. See indexRouteNames.
@@ -979,12 +971,7 @@ func New(config ...Config) *App {
 
 	// Create router stack
 	app.stack = make([][]*Route, len(app.config.RequestMethods))
-	app.treeStack = make([]map[int][]*Route, len(app.config.RequestMethods))
-	app.treeIndex = make([]*routeTree, len(app.config.RequestMethods))
-	for i := range app.treeIndex {
-		// Never nil: next() may run before the tree is first built.
-		app.treeIndex[i] = &routeTree{}
-	}
+	app.tree = buildRouteTree(app.stack) // never nil: next() may run before the tree is first built
 
 	// Override colors
 	app.config.ColorScheme = defaultColors(&app.config.ColorScheme)
@@ -2314,13 +2301,7 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		// for a flushed net/http handler that still reads the user values.
 		errorreplay.Mark(fctx)
 
-		var nextErr error
-		if d, isDefault := c.(*DefaultCtx); isDefault {
-			_, nextErr = app.next(d)
-		} else {
-			_, nextErr = app.nextCustom(c)
-		}
-
+		_, nextErr := app.next(c.defaultCtx())
 		if nextErr != nil && !errors.Is(nextErr, ErrNotFound) && !errors.Is(nextErr, ErrMethodNotAllowed) {
 			log.Errorf("serverErrorHandler: middleware traversal failed: %v", nextErr)
 		}

@@ -279,15 +279,12 @@ type Ctx interface {
 	// It gives custom binding support, detailed binding options and more.
 	// Replacement of: BodyParser, ParamsParser, GetReqHeaders, GetRespHeaders, AllParams, QueryParser, ReqHeaderParser
 	Bind() *Bind
-	// Methods to use with next stack.
+	// defaultCtx returns what a custom context embeds.
+	defaultCtx() *DefaultCtx
 	getMethodInt() int
-	getIndexRoute() int
-	getTreePathHash() int
-	getSlashes() pathSlashes
 	getDetectionPath() string
 	// getPath is the path parameters are cut from, at offsets found in the detection path; a custom Path may not fit them.
 	getPath() string
-	getValues() *[maxParams]string
 	getMatched() bool
 	isErrorHandled() bool
 	// nextDone notes that Next is over for a middleware, which may go on.
@@ -314,14 +311,7 @@ type Ctx interface {
 	// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a
 	// handler of that route.
 	failedRoute() *Route
-	getSkipNonUseRoutes() bool
-	getFirstMatchIndex() int
-	setIndexHandler(handler int)
-	setIndexRoute(route int)
-	setMatched(matched bool)
 	setSkipNonUseRoutes(skip bool)
-	setFirstMatchIndex(index int)
-	setRoute(route *Route)
 	getPathOriginal() string
 	// Accepts checks if the specified extensions or content types are acceptable.
 	Accepts(offers ...string) string

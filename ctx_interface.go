@@ -34,24 +34,14 @@ type CustomCtx interface {
 	// It does nothing once ScheduleReclaim armed the reclaim, or for a context that is not abandoned.
 	ForceRelease()
 
-	// Methods to use with next stack.
+	// defaultCtx returns the context the router works on, which a custom one embeds.
+	defaultCtx() *DefaultCtx
 	getMethodInt() int
-	getIndexRoute() int
-	getTreePathHash() int
-	getSlashes() pathSlashes
 	getDetectionPath() string
 	getPath() string
 	getPathOriginal() string
-	getValues() *[maxParams]string
 	getMatched() bool
-	getSkipNonUseRoutes() bool
-	getFirstMatchIndex() int
-	setIndexHandler(handler int)
-	setIndexRoute(route int)
-	setMatched(matched bool)
 	setSkipNonUseRoutes(skip bool)
-	setFirstMatchIndex(index int)
-	setRoute(route *Route)
 }
 
 // NewDefaultCtx constructs the default context implementation bound to the

@@ -45,7 +45,7 @@ Fiber's request processing is designed for performance and minimal overhead. Whe
 2. Context Acquisition: The App calls AcquireCtx() to fetch a Context from the pool.
 3. Context Reset: The acquired Context is reset (via DefaultCtx.Reset()) with the new request's data.
 4. Request Handling: The request handler (default or custom) is invoked.
-5. Route Matching: The framework uses the next() (or nextCustom()) function to traverse the pre-built route tree and find a matching route based on the URL and HTTP method.
+5. Route Matching: The framework uses the next() function to traverse the pre-built route tree and find a matching route based on the URL and HTTP method.
 6. Middleware Chain Execution: The matched route's handler chain is executed in sequence.
 7. Error Handling (if required): Any errors encountered trigger the registered error handler.
 8. Response Generation: The response is sent back to the client.
@@ -57,7 +57,7 @@ flowchart LR
     A["App.Handler()<br/>(default or custom request handler)"]
     C["Acquire Context<br/>(from Pool)"]
     X["Reset Context<br/>(DefaultCtx.Reset())"]
-    N["Route Matching<br/>(next() \/ nextCustom())"]
+    N["Route Matching<br/>(next())"]
     M["Handler Chain Execution"]
     EH["Error Handling<br/>(if needed)"]
     S["HTTP Response"]
@@ -111,12 +111,12 @@ flowchart TD
 
 ## Route Matching and Parameter Extraction
 
-When a request is processed, Fiber uses its pre-computed route tree (the treeStack) to efficiently match the incoming URL against registered routes.
+When a request is processed, Fiber uses its pre-computed route tree to efficiently match the incoming URL against registered routes.
 
-1. Normalization: The request path is normalized as [RFC 3986 Section 6.2.2](https://www.rfc-editor.org/rfc/rfc3986#section-6.2.2) describes (percent-encoded unreserved characters are decoded and dot segments are removed). The "detection path" that routes are matched against is that path in lowercase unless `CaseSensitive` is set, with trailing slashes trimmed unless `StrictRouting` is set.
-2. Tree Traversal: The route tree, grouped by common prefixes, is traversed based on the HTTP method.
-3. Candidate Filtering: Before a route's segments are walked, cheap precomputed checks discard most candidates: the leading bytes of the path are compared against the route's first constant, the number of `/` bytes in the path is checked against the bounds the pattern allows, and for parametric routes the first constant segment that follows a parameter is compared at the `/` it has to start at.
-4. Matching: Constant segments are compared exactly, while parameter segments extract dynamic values.
+1. Normalization: The request path is normalized as [RFC 3986 Section 6.2.2](https://www.rfc-editor.org/rfc/rfc3986#section-6.2.2) describes (percent-encoded unreserved characters are decoded and dot segments are removed). The "detection path" that routes are matched against is that path in lowercase unless `CaseSensitive` is set, with trailing slashes trimmed unless `StrictRouting` is set. The positions of its `/` bytes are recorded along the way.
+2. Tree Lookup: The HTTP method and the first three bytes of the detection path select the group of routes that can match. The lookup is made once per request, however many middleware it passes through.
+3. Candidate Filtering: Before a route's segments are walked, cheap precomputed checks discard most candidates. A group of eight routes or more is listed by the path segment that tells most of them apart, which may be behind parameters (`issues` in `/repos/:owner/:repo/issues`), so only the routes with the segment of the path, or a parameter in its place, are considered. A signature of one word per route then rules out those that do not fit the number of `/` bytes or a second segment. A constant ahead of a parameter in that segment (`img-` in `/files/img-:id`) is compared as well, and the leading bytes of the path are compared against the route's first constant. Each middleware resumes where the one before it stopped, so a request goes through a list once.
+4. Matching: Constant segments are compared exactly, while parameter segments extract dynamic values. A parameter that ends at a `/` takes its end from the recorded positions.
 5. Constraint Validation: Extracted parameter values are validated against any defined constraints.
 
 ```mermaid
@@ -124,8 +124,8 @@ flowchart TD
     A["Incoming Request URL<br/>(e.g., '/api/john')"]
     B["Normalize Path<br/>(RFC 3986, case fold, trim trailing slashes)"]
     C["Detection Path"]
-    D["Traverse Route Tree<br/>(treeStack based on method)"]
-    D2["Filter Candidates<br/>(leading bytes, slash count, probe constant)"]
+    D["Look Up Route Group<br/>(method, first 3 bytes)"]
+    D2["Filter Candidates<br/>(path segments, slash count, leading bytes)"]
     E["Match Constant Segments"]
     F["Identify Parameter Segments<br/>(e.g., ':userId')"]
     G["Extract Parameter Values"]
@@ -208,27 +208,30 @@ Large APIs can be broken down into smaller, maintainable modules that still bene
 
 ## Route Tree Building
 
-Fiber builds a route tree (the treeStack) to optimize route matching. This involves grouping routes based on a prefix (usually the first few characters) to reduce the number of comparisons during a request.
+Fiber builds a route tree to optimize route matching. This involves grouping the routes of each HTTP method based on a prefix (the first three characters) to reduce the number of comparisons during a request.
 
 1. Iterating Over the Router Stack: Each registered route is examined.
 2. Computing the Tree Key: A key is computed from the route's normalized path (e.g. the first 3 characters).
 3. Grouping Routes: Routes are added to the appropriate branch of the tree.
 4. Ordering: Within each group, routes keep their registration order (routes without a prefix key are added to every group at their original position), so the first registered route that matches wins.
+5. Filtering: Each larger group gets a filter for the candidates of a request, built from the segments in which its routes differ. Methods whose groups hold the same patterns, as `GET` and `HEAD` mostly do, share one.
 
 ```mermaid
 flowchart TD
     A["Router Stack<br/>(All Registered Routes)"]
     B["Compute Tree Key<br/>(e.g. first 3 characters)"]
-    C["Group Routes by Key<br/>(treeStack)"]
+    C["Group Routes by Key"]
     D["Merge Global Routes<br/>(key \'\' for global matches)"]
     E[Keep Registration Order within Groups]
+    G["Build Filters<br/>(larger groups)"]
     F[Optimized Route Tree]
 
     A --> B
     B --> C
     C --> D
     D --> E
-    E --> F
+    E --> G
+    G --> F
 ```
 
 ### Explanation

@@ -35,7 +35,6 @@ func Test_Path_parseRoute(t *testing.T) {
 			minSlashes: 5,
 			maxSlashes: 5,
 			maxBounded: true,
-			probe:      newConstProbe("/color:", 15, 0),
 		}},
 		{pattern: "/api/v1/:param/abc/*", want: routeParser{
 			segs: []routeSegment{
@@ -47,7 +46,6 @@ func Test_Path_parseRoute(t *testing.T) {
 			params:        []string{"param", "*1"},
 			wildCardCount: 1,
 			minSlashes:    4,
-			probe:         newConstProbe("/abc", 8, 0),
 		}},
 		{pattern: "/v1/some/resource/name\\:customVerb", want: routeParser{
 			segs:       []routeSegment{{Const: "/v1/some/resource/name:customVerb", IsLast: true}},
@@ -285,8 +283,8 @@ func pathTestPairs(items []string) []string {
 }
 
 // Test_Route_Match_SlashBoundsDifferential generatively proves the slash-count
-// quick-reject and the probe compare in Route.match are transparent: for every
-// generated pattern and path, the filtered Route.match must agree with a raw
+// quick-reject in Route.match and the slash positions it passes on are
+// transparent: for every generated pattern and path, it must agree with a raw
 // getMatch. It needs no hand-authored expectations, so it also binds pattern
 // shapes nobody thought to add to the fixture.
 func Test_Route_Match_SlashBoundsDifferential(t *testing.T) {
@@ -294,7 +292,7 @@ func Test_Route_Match_SlashBoundsDifferential(t *testing.T) {
 	segments := []string{
 		"/api", "/foo/", "/:a", "/:b?", "/*", "/+", "/:a-:b", "/:f.:e?",
 		":tail", "/::c", "/:x:y", "/name\\:verb", "/:p/fixed",
-		// probe shapes
+		// constants behind parameters
 		"/:a/:b/fixed", "/:p/verylongconstantsegment", "/x/:y/z/", "/:q/a/b/c",
 		"/:a?/fixed", "/:x:y/fixed", "/*/fixed", "/:s<int>/x",
 	}
@@ -967,174 +965,7 @@ func Test_RouteParser_ConstParamShape(t *testing.T) {
 	}
 }
 
-// Test_RouteParser_Probe pins which patterns get a probe and what it holds.
-func Test_RouteParser_Probe(t *testing.T) {
-	t.Parallel()
-	testCases := []struct {
-		pattern string
-		want    constProbe
-	}{
-		// no parameter, or nothing after it
-		{pattern: "/", want: constProbe{}},
-		{pattern: "/api/v1/const", want: constProbe{}},
-		{pattern: "/api/:id", want: constProbe{}},
-		{pattern: "/api/:id/", want: constProbe{}},
-		{pattern: "/repos/:owner/:repo", want: constProbe{}},
-		// first constant after a parameter; skip counts the lone '/' in between
-		{pattern: "/:p/fixed", want: newConstProbe("/fixed", 1, 0)},
-		{pattern: "/repos/:owner/:repo/issues", want: newConstProbe("/issues", 7, 1)},
-		{pattern: "/repos/:owner/:repo/issues/:number", want: newConstProbe("/issues/", 7, 1)},
-		{pattern: "/:a/:b/:c/fixed", want: newConstProbe("/fixed", 1, 2)},
-		{pattern: "/api/:a/b/:c/dd/:e", want: newConstProbe("/b/", 5, 0)},
-		{pattern: "/api/:a<int>/x", want: newConstProbe("/x", 5, 0)},
-		{pattern: "/v1/some/resource/:name/x", want: newConstProbe("/x", 18, 0)},
-		// longer than a word: the first word is the probe
-		{pattern: "/api/:v/collaborators/:user", want: newConstProbe("/collabo", 5, 0)},
-		// a trailing '/' getMatch may drop is left out of the probe
-		{pattern: "/user/:name/keys/", want: newConstProbe("/keys", 6, 0)},
-		{pattern: "/api/:a/x/:b?/y", want: newConstProbe("/x", 5, 0)},
-		// parameters that do not end at the next '/'
-		{pattern: "/api/*/x", want: constProbe{}},
-		{pattern: "/api/+/x", want: constProbe{}},
-		{pattern: "/api/:a?/x", want: constProbe{}},
-		{pattern: "/api/:a:b/x", want: constProbe{}},
-		{pattern: "/api/:a-:b/x", want: constProbe{}},
-		{pattern: "/files/:name.json/:x", want: constProbe{}},
-		{pattern: "/v1/some/resource/:name\\:customVerb", want: constProbe{}},
-		// a droppable trailing '/' on the leading constant moves the first parameter
-		{pattern: "/api/:a?/:b/x", want: constProbe{}},
-	}
-	for _, tc := range testCases {
-		parser := parseRoute(tc.pattern, regexp.MustCompile)
-		require.Equal(t, tc.want, parser.probe, "route: '%s'", tc.pattern)
-	}
-
-	// reset must not carry a probe over into RoutePatternMatch's pooled parser
-	parser := parseRoute("/:p/fixed", regexp.MustCompile)
-	require.NotZero(t, parser.probe.mask)
-	parser.reset()
-	require.Equal(t, constProbe{}, parser.probe)
-}
-
-// pathTestRejects asserts that probe rejects every one of paths outright when
-// want is set, and rejects none of them otherwise.
-func pathTestRejects(t *testing.T, probe constProbe, want bool, paths ...string) {
-	t.Helper()
-
-	for _, path := range paths {
-		require.Equal(t, want, probe.rejects(path), "path %q", path)
-	}
-}
-
-// Test_ConstProbe_Rejects pins the probe compare and the paths it rejects outright.
-func Test_ConstProbe_Rejects(t *testing.T) {
-	t.Parallel()
-	probe := newConstProbe("/issues/", 7, 1)
-
-	pathTestRejects(t, probe, false, "/repos/a/b/issues/1", "/repos/a/b/issues/")
-	pathTestRejects(t, probe, true, "/repos/a/b/pulls/1")
-	// compared in full
-	pathTestRejects(t, probe, true, "/repos/a/b/issues", "/repos/a/b/issue")
-	// too few slashes, or too short for the leading constant
-	pathTestRejects(t, probe, true, "/repos/a/b", "/repos/a", "/repos/", "/repos", "")
-	// the leading constant's own bytes are not compared here
-	pathTestRejects(t, probe, false, "/xxxxx/a/b/issues/1")
-	// slashes in a later word, in the overlapping tail, and at the end
-	pathTestRejects(t, probe, false, "/repos/abcdefghijklmnop/b/issues/1", "/repos/abcdefghijklmnop/qrstuvwxyz/issues/")
-	pathTestRejects(t, probe, true,
-		"/repos/abcdefghijklmnop/qrstuvwxyz", "/repos/abcdefghijklmnop/qrstuvwxyz/", "/repos/abcdefghijklmnop/",
-		"/repos/abcdefghi/", "/repos/abcdefghi")
-
-	// a short probe masks the lanes past it; skip 0 follows the first parameter
-	short := newConstProbe("/x", 3, 0)
-	pathTestRejects(t, short, false, "/a/b/x", "/a/b/xyz/q")
-	pathTestRejects(t, short, true, "/a/b/y", "/a/b/", "/a/b", "/a/", "/a/bcdefghijklmnop")
-	pathTestRejects(t, short, false, "/a/bcdefghijklmnop/x")
-
-	// every parameter and tail length around the word boundaries
-	deep := newConstProbe("/k", 3, 1)
-	for paramLen := range 20 {
-		for tailLen := range 20 {
-			path := "/a/" + strings.Repeat("p", paramLen) + "/" + strings.Repeat("q", tailLen)
-			require.True(t, deep.rejects(path), "path %q lacks a second slash after the parameter", path)
-			require.False(t, deep.rejects(path+"/k"), "path %q has the constant at the second slash", path+"/k")
-			require.False(t, deep.rejects(path+"/kj"), "path %q: the bytes after the constant are getMatch's business", path+"/kj")
-			require.True(t, deep.rejects(path+"/j"), "path %q has a different byte at the second slash", path+"/j")
-		}
-	}
-}
-
-// Test_ProbeMemo_MatchesProbe pins that sharing locate among the probes of a
-// scan changes no answer: a memo carried across the scan heads of probes at
-// different slashes, in any order and back again, must reject exactly what
-// each probe rejects on its own. Probes that share their from but not their
-// skip, as "/:a/x" and "/:a/:b/x" do, read different slashes, so the memo
-// must tell them apart.
-func Test_ProbeMemo_MatchesProbe(t *testing.T) {
-	t.Parallel()
-	var probes []constProbe
-	var heads []scanHead
-	for _, pattern := range []string{
-		"/repos/:owner/:repo/issues", "/repos/:owner/:repo/pulls/:number",
-		"/repos/:owner/:repo/issues/:number", "/repos/:owner/pulls",
-		"/:p/fixed", "/:a/:b/:c/fixed", "/api/:a/b/:c/dd/:e", "/api/:v/collaborators/:user",
-		"/user/:name/keys/", "/v1/some/resource/:name/x", "/:a/x", "/:a/:b/x",
-	} {
-		probe := parseRoute(pattern, regexp.MustCompile).probe
-		require.NotZero(t, probe.mask, "pattern %q must carry a probe", pattern)
-		var head scanHead
-		head.setProbe(probe)
-		require.NotZero(t, head.probeLen, "pattern %q's probe must fit a scan head", pattern)
-		probes = append(probes, probe)
-		heads = append(heads, head)
-	}
-	paths := []string{
-		"", "/", "/repos", "/repos/a/b", "/repos/a/b/issues", "/repos/a/b/issues/1",
-		"/repos/a/b/pulls/2", "/repos/abcdefghijklmnop/qrstuvwxyz/issues/", "/repos/a/pulls",
-		"/p/fixed", "/a/b/c/fixed", "/api/1/b/2/dd/3", "/api/v1/collaborators/octocat",
-		"/user/bob/keys", "/user/bob/keys/", "/v1/some/resource/n/x", "/a/x", "/a/b/x", "/a/b/y",
-	}
-
-	for _, path := range paths {
-		// Forward, backward and interleaved, so the memo is both hit and
-		// replaced between probes that do and do not share a slash.
-		order := make([]int, 0, 3*len(probes))
-		for i := range probes {
-			order = append(order, i)
-		}
-		for i := range probes {
-			order = append(order, len(probes)-1-i)
-		}
-		for i := range probes {
-			order = append(order, (i*5)%len(probes))
-		}
-
-		var memo probeMemo
-		for _, i := range order {
-			require.Equal(t, probes[i].rejects(path), memo.headRejects(&heads[i], path),
-				"probe %d (from %d, skip %d) on %q", i, probes[i].from, probes[i].skip, path)
-		}
-	}
-}
-
-// Test_wordAt checks every offset of a few strings against a byte loop.
-func Test_wordAt(t *testing.T) {
-	t.Parallel()
-	pack := func(s string) uint64 {
-		var w uint64
-		for i := 0; i < len(s) && i < 8; i++ {
-			w |= uint64(s[i]) << (8 * i)
-		}
-		return w
-	}
-	for _, s := range []string{"", "/", "/a", "/abcdef", "/abcdefg", "/abcdefgh", "/abcdefghi", "/repos/a/b/issues/1"} {
-		for i := 0; i <= len(s); i++ {
-			require.Equal(t, pack(s[i:]), wordAt(s, i), "s=%q i=%d", s, i)
-		}
-	}
-}
-
-// Test_packConst pins the word and mask the prefix filter and probes are built from.
+// Test_packConst pins the word and mask the prefix filter is built from.
 func Test_packConst(t *testing.T) {
 	t.Parallel()
 	word, mask := packConst("")
