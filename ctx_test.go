@@ -11,6 +11,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"embed"
 	"encoding/hex"
@@ -856,6 +857,15 @@ func Test_Ctx_Attachment(t *testing.T) {
 	c.Attachment("ü=final@2x.png")
 	header = string(c.Response().Header.Peek(HeaderContentDisposition))
 	require.Contains(t, header, `filename*=UTF-8''%C3%BC%3Dfinal%402x.png`)
+}
+
+// Test_Ctx_Attachment_InvalidUTF8 pins that a name that is no UTF-8 is not sent as filename*, which would say that it is
+// (RFC 8187 Section 3.2.1).
+func Test_Ctx_Attachment_InvalidUTF8(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	c.Attachment("caf\xe9.txt")
+	require.Equal(t, "attachment; filename=\"caf\xe9.txt\"", string(c.Response().Header.Peek(HeaderContentDisposition)))
 }
 
 func Test_Ctx_Attachment_SanitizesFilenameControls(t *testing.T) {
@@ -5502,6 +5512,16 @@ func Test_Ctx_Range(t *testing.T) {
 		{name: "start is not an integer", header: "bytes=a-700"},
 		{name: "end is not an integer", header: "bytes=500-b"},
 		{name: "lone dash", header: "bytes=-"},
+		{name: "large number that ends in none", header: "bytes=0-99999999999999999999x"},
+		{name: "large signed number", header: "bytes=0-+99999999999999999999"},
+		// Numbers past int64 are numbers all the same (RFC 9110 §14.1.2).
+		{name: "end past int64", header: "bytes=500-9223372036854775808", ranges: []RangeSet{{Start: 500, End: 999}}},
+		{name: "end past uint64", header: "bytes=500-99999999999999999999", ranges: []RangeSet{{Start: 500, End: 999}}},
+		{name: "suffix past uint64", header: "bytes=-99999999999999999999", ranges: []RangeSet{{Start: 0, End: 999}}},
+		{name: "start and end past uint64 beside a range", header: "bytes=99999999999999999998-099999999999999999999,0-1", ranges: []RangeSet{{Start: 0, End: 1}}},
+		{name: "start past uint64 after an end past it", header: "bytes=99999999999999999999-99999999999999999998,0-1"},
+		{name: "start past int64 after the largest int64", header: "bytes=9223372036854775808-9223372036854775807,0-1"},
+		{name: "start past uint64 beside a range", header: "bytes=99999999999999999999-,0-1", ranges: []RangeSet{{Start: 0, End: 1}}},
 		{name: "end clamped to the size", header: "bytes=500-1000", ranges: []RangeSet{{Start: 500, End: 999}}},
 		{name: "start and end", header: "bytes=500-700", ranges: []RangeSet{{Start: 500, End: 700}}},
 		// Range units are case-insensitive (RFC 9110 §14.1); the reported Type is
@@ -5563,8 +5583,9 @@ func Test_Ctx_Range_Errors(t *testing.T) {
 		// Empty list elements still count toward Config.MaxRanges, so the cap
 		// bounds parsing work per header.
 		{name: "empty elements count toward MaxRanges", header: "bytes=,,,,0-1", size: 10, maxRanges: 2, wantErr: ErrRangeTooLarge},
-		{name: "start overflows int64", header: fmt.Sprintf("bytes=%d-100", tooBig), size: math.MaxInt64, wantErr: ErrRangeMalformed},
-		{name: "end overflows int64", header: fmt.Sprintf("bytes=0-%d", tooBig), size: math.MaxInt64, wantErr: ErrRangeMalformed},
+		// A start past int64 is behind the end of any content, and after a smaller end it makes the range invalid.
+		{name: "start overflows int64", header: fmt.Sprintf("bytes=%d-", tooBig), size: math.MaxInt64, wantErr: ErrRequestedRangeNotSatisfiable},
+		{name: "start overflows int64, after the end", header: fmt.Sprintf("bytes=%d-100", tooBig), size: math.MaxInt64, wantErr: ErrRangeMalformed},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -6870,6 +6891,9 @@ func Test_Ctx_Download_ErrorIsNoAttachment(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "report.pdf")
 	require.NoError(t, os.WriteFile(file, []byte("%PDF"), 0o600))
+	// a file written just now can be dated later than the Date of the response, see precondition.Wrap
+	modified := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(file, modified, modified))
 	app := New()
 	app.Get("/missing", func(c Ctx) error { return c.Download(filepath.Join(dir, "missing.pdf"), "report.pdf") })
 	app.Get("/directory", func(c Ctx) error { return c.Download(dir) })
@@ -8035,6 +8059,8 @@ func Test_SendFile_FutureModificationTime(t *testing.T) {
 	t.Parallel()
 	fixture := byteRangeFixture(t)
 	start := time.Now().Truncate(time.Second)
+	// the Date of a response, which bounds its Last-Modified, is behind the clock by a second or so
+	dated := start.Add(-2 * time.Second)
 	require.NoError(t, os.Chtimes(fixture, time.Time{}, start.Add(48*time.Hour)))
 	app := New()
 	app.Get("/", func(c Ctx) error { return c.SendFile(fixture, SendFile{CacheDuration: -1}) })
@@ -8042,7 +8068,7 @@ func Test_SendFile_FutureModificationTime(t *testing.T) {
 	sent := apptest.ExpectBody(t, app, "/", StatusOK, byteRangeContent).Header.Get(HeaderLastModified)
 	at, err := http.ParseTime(sent)
 	require.NoError(t, err)
-	require.False(t, at.Before(start), "%s is before the response", sent)
+	require.False(t, at.Before(dated), "%s is before the response", sent)
 	require.False(t, at.After(time.Now()), "%s is later than now", sent)
 }
 
@@ -11677,6 +11703,91 @@ func Test_Ctx_SendFile_FreshConfigPerCallDoesNotGrowHandlerCache(t *testing.T) {
 			cache := sendFileCache(app)
 			require.Len(t, cache, maxSendFileHandlers)
 			require.True(t, cache[0].config.Download, "a handler kept before the cache filled up stays")
+		})
+	}
+}
+
+// Test_Ctx_SendFile_CompressedValidators pins that the validators the compressed file shares with the one as stored are
+// weak (RFC 9110 Section 8.8.1): a strong ETag set ahead goes out weak with the compressed file, and a date in If-Range
+// gets the whole file. A client that resumed the compressed file by either would be sent bytes of the other one.
+func Test_Ctx_SendFile_CompressedValidators(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	content := strings.Repeat("compressible ", 1000)
+	random := make([]byte, 1000)
+	_, err := rand.Read(random)
+	require.NoError(t, err)
+	modified := time.Now().Add(-time.Hour)
+	for name, data := range map[string]string{"app.js": content, "photo.jpg": string(random)} {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		require.NoError(t, os.Chtimes(path, modified, modified))
+	}
+	date := modified.UTC().Format(http.TimeFormat)
+
+	for _, tc := range []struct {
+		name     string
+		file     string // app.js if empty
+		accept   string
+		ifRange  string
+		held     string
+		since    string
+		tag      string
+		ranged   bool
+		compress bool
+		status   int
+	}{
+		{name: "compressed", compress: true, accept: "gzip", status: 200, tag: `W/"v1"`},
+		{name: "304 for the compressed file", compress: true, accept: "gzip", held: `W/"v1"`, status: 304, tag: `W/"v1"`},
+		{name: "not worth compressing", file: "photo.jpg", compress: true, accept: "gzip", status: 200, tag: `"v1"`},
+		{name: "304 for a file not worth compressing", file: "photo.jpg", compress: true, accept: "gzip", held: `"v1"`, status: 304, tag: `"v1"`},
+		{name: "304 by date", compress: true, accept: "gzip", since: date, status: 304, tag: `W/"v1"`},
+		{name: "304 by date for a file not worth compressing", file: "photo.jpg", compress: true, accept: "gzip", since: date, status: 304, tag: `"v1"`},
+		{name: "304 by date for the file as stored", compress: true, since: date, status: 304, tag: `"v1"`},
+		{name: "as stored", compress: true, status: 200, tag: `"v1"`},
+		{name: "304 for the file as stored", compress: true, held: `"v1"`, status: 304, tag: `"v1"`},
+		{name: "a part", compress: true, accept: "gzip", ranged: true, status: 206, tag: `"v1"`},
+		{name: "a part for a tag", compress: true, accept: "gzip", ranged: true, ifRange: `"v1"`, status: 206, tag: `"v1"`},
+		{name: "a part for a date", compress: true, accept: "gzip", ranged: true, ifRange: date, status: 200, tag: `W/"v1"`},
+		{name: "304 for a part", compress: true, accept: "gzip", ranged: true, held: `"v1"`, status: 304, tag: `"v1"`},
+		{name: "304 for a part for a date", compress: true, accept: "gzip", ranged: true, ifRange: date, held: `W/"v1"`, status: 304, tag: `W/"v1"`},
+		{name: "a part for a date, no coding accepted", compress: true, ranged: true, ifRange: date, status: 200, tag: `"v1"`},
+		{name: "a part for a date, never compressed", accept: "gzip", ranged: true, ifRange: date, status: 206, tag: `"v1"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			file := cmp.Or(tc.file, "app.js")
+			app := New()
+			app.Get("/", func(c Ctx) error {
+				c.Set(HeaderETag, `"v1"`)
+				// Without the file cache, which keeps the file open, and Windows cannot remove the directory then.
+				return c.SendFile(filepath.Join(dir, file), SendFile{Compress: tc.compress, ByteRange: true, CacheDuration: -1})
+			})
+			part := ""
+			if tc.ranged {
+				part = "bytes=30-"
+			}
+			resp := apptest.Expect(t, app, apptest.Req(MethodGet, "/",
+				apptest.WithHeaderIf(HeaderAcceptEncoding, tc.accept),
+				apptest.WithHeaderIf(HeaderRange, part),
+				apptest.WithHeaderIf(HeaderIfRange, tc.ifRange),
+				apptest.WithHeaderIf(HeaderIfModifiedSince, tc.since),
+				apptest.WithHeaderIf(HeaderIfNoneMatch, tc.held)), tc.status)
+			require.Equal(t, tc.tag, resp.Header.Get(HeaderETag))
+			if file != "app.js" || tc.status == StatusNotModified {
+				return
+			}
+			want := content
+			if tc.status == StatusPartialContent {
+				want = content[30:]
+			}
+			body := []byte(apptest.Body(t, resp))
+			if resp.Header.Get(HeaderContentEncoding) == "gzip" {
+				var err error
+				body, err = fasthttp.AppendGunzipBytes(nil, body)
+				require.NoError(t, err)
+			}
+			require.Equal(t, want, string(body))
 		})
 	}
 }

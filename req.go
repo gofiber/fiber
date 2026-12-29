@@ -1650,16 +1650,19 @@ func (r *DefaultReq) Range(size int64) (Range, error) {
 
 	// parseBound parses a present (non-empty) range bound. A bound that is
 	// not a valid integer makes the range-spec, and therefore the whole
-	// ranges-specifier, invalid (RFC 9110 Section 14.1.1).
+	// ranges-specifier, invalid (RFC 9110 Section 14.1.1). A number too large
+	// for an int64 is valid, and larger than any size (Section 14.1.2).
 	parseBound := func(value string) (int64, error) {
 		parsed, err := utils.ParseUint(value)
 		if err != nil {
-			return 0, ErrRangeMalformed
+			for i := range len(value) {
+				if value[i] < '0' || value[i] > '9' {
+					return 0, ErrRangeMalformed
+				}
+			}
+			return math.MaxInt64, nil
 		}
-		if parsed > (math.MaxUint64 >> 1) {
-			return 0, ErrRangeMalformed
-		}
-		return int64(parsed), nil
+		return int64(min(parsed, math.MaxInt64)), nil
 	}
 
 	before, after, found := utils.CutByte(rangeStr, '=')
@@ -1751,7 +1754,8 @@ func (r *DefaultReq) Range(size int64) (Range, error) {
 		default: // nnn-mmm
 			// An int-range with a last-byte-pos less than its first-byte-pos
 			// invalidates the whole ranges-specifier (RFC 9110 Section 14.1.1).
-			if end < start {
+			// Bounds too large for an int64 are the same number by now.
+			if end < start || (start == math.MaxInt64 && lessDecimal(endStr, startStr)) {
 				return Range{}, ErrRangeMalformed
 			}
 			if end > size-1 { // limit last-byte-pos to current length
@@ -1781,6 +1785,12 @@ func (r *DefaultReq) Range(size int64) (Range, error) {
 	}
 
 	return rangeData, nil
+}
+
+// lessDecimal reports whether a is less than b, both decimal numbers of any length.
+func lessDecimal(a, b string) bool {
+	a, b = utils.TrimLeft(a, '0'), utils.TrimLeft(b, '0')
+	return len(a) < len(b) || (len(a) == len(b) && a < b)
 }
 
 // Endpoint returns the route that will handle this request. See Ctx.Endpoint.
