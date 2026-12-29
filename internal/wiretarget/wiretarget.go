@@ -123,9 +123,21 @@ func timeoutField[T any](name string) func(ctx *fasthttp.RequestCtx) *T {
 
 // TimeoutHandlerRuns reports whether a fasthttp.TimeoutHandler gave up on a handler that may still run on ctx, for a
 // handler that came back once Set had left its response. fasthttp's server lets go of ctx soon after the answer, as does
-// a TimeoutHandler around the app, so this waits a little for them: only a handler that has timed out is held up by it.
-func TimeoutHandlerRuns(ctx *fasthttp.RequestCtx) bool {
+// a TimeoutHandler around the app, so this waits a little for them. left tells that the timeout.New in front does not
+// wait for the caller any more: the server lets go only after that, and waiting for it would hold up the answer.
+//
+//nolint:revive // flag-parameter: left is a state of the request
+func TimeoutHandlerRuns(ctx *fasthttp.RequestCtx, left bool) bool {
+	if !left && servedByFasthttp(ctx) {
+		return true
+	}
 	return !timeoutHandlersDone(ctx, 1024*time.Millisecond)
+}
+
+// servedByFasthttp reports whether fasthttp's server serves ctx, and so lets go of it once it has timed out.
+func servedByFasthttp(ctx *fasthttp.RequestCtx) bool {
+	server := requestServer(ctx)
+	return server != nil && *server != nil && *server != customServer()
 }
 
 // awaitTimeoutHandlers waits until every handler on ctx that a fasthttp.TimeoutHandler runs is done, and fasthttp's
@@ -140,7 +152,7 @@ func timeoutHandlersDone(ctx *fasthttp.RequestCtx, limit time.Duration) bool {
 		return false
 	}
 	var done int32 // the count when all are done
-	if *server != nil && *server != customServer() {
+	if servedByFasthttp(ctx) {
 		done = -1
 	}
 	for wait := time.Millisecond; count.Load() > done; wait = min(2*wait, time.Second) {

@@ -168,6 +168,7 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			// Timeout occurred - abandon context and return immediately.
 			// Reclamation is scheduled so the abandoned fiber.Ctx is returned to
 			// the pool once the handler goroutine finishes, instead of leaking.
+			run.Leave()
 			outer.GiveUp()
 			err := handleTimeout(ctx, cancel, handlerDone, req, snap, cfg, isHead)
 			fctx := ctx.RequestCtx()

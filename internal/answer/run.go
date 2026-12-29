@@ -15,6 +15,7 @@ var RunKey any = runKey{}
 // returns there only once the handlers behind are done, so their response is finished and the caller's to use.
 type Run struct {
 	gaveUp atomic.Bool // a handler that a fasthttp.TimeoutHandler gave up on may still set it
+	left   atomic.Bool // the timeout.New does not wait for the handlers any more
 }
 
 // RunOf returns the run c.Next is about to be called in, or nil if no timeout.New is in front.
@@ -35,6 +36,12 @@ func (r *Run) GiveUp() {
 		r.gaveUp.Store(true)
 	}
 }
+
+// Leave records that the timeout.New of r timed out and does not wait for its handlers any more.
+func (r *Run) Leave() { r.left.Store(true) }
+
+// Left reports whether Leave was called.
+func (r *Run) Left() bool { return r != nil && r.left.Load() }
 
 // Inherit records what inner, a run the caller waited for, did. It reports whether a handler behind inner was given up on.
 func (r *Run) Inherit(inner *Run) bool {

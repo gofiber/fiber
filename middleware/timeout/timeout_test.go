@@ -25,6 +25,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 )
 
@@ -990,6 +991,25 @@ func Test_Timeout_BehindTimeoutHandler_RestoresContext(t *testing.T) {
 	apptest.Expect(t, app, "/", fiber.StatusRequestTimeout)
 	close(answered)
 	require.NoError(t, apptest.Recv(t, got, 5*time.Second))
+}
+
+// A timeout.New that still waits for a handler gets it back at once when one further in answers: fasthttp lets go of the
+// request only after the outer one returned, so waiting for that would hold up the answer.
+func Test_Timeout_AnsweredFurtherIn_NotHeldUp(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", New(func(c fiber.Ctx) error { return c.Next() }, Config{Timeout: time.Hour}), fasthttp.RequestHandler(func(ctx *fasthttp.RequestCtx) {
+		inner, ok := ctx.UserValue(wiretarget.TimeoutAnswerKey).(*wiretarget.TimeoutAnswer)
+		if !ok {
+			return
+		}
+		inner.Mu.Lock() // as a timeout.New further in that is about to return
+		var resp fasthttp.Response
+		resp.SetStatusCode(fiber.StatusServiceUnavailable)
+		inner.Set(ctx, &resp)
+	}))
+	resp := apptest.Do(t, app, "/", fiber.TestConfig{Timeout: 700 * time.Millisecond, FailOnTimeout: true})
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
 }
 
 // Random stacks of timeout.New (T), a fasthttp.TimeoutHandler that runs an app (H) and a handler that calls one (A), whose
