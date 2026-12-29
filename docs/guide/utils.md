@@ -121,11 +121,8 @@ Checks whether a given path matches a Fiber route pattern. Useful for testing
 patterns without registering them. Patterns may contain parameters, wildcards
 and optional segments. An optional `Config` allows control over case sensitivity
 and strict routing; only `CaseSensitive`, `StrictRouting`, `UnescapePath`,
-`RegexHandler` and `Router` are read from it. With `Router: fiber.RouterServeMux`
-the pattern is one of the [ServeMux router](./routing.md#servemux-router), such
-as `/users/{id}`, and a path that is redirected, such as `/users//7`, matches
-none. It knows no app, so a pattern that names a
-custom constraint is matched without that constraint.
+`RegexHandler` and `Router` are read from it. It knows no app, so a pattern that
+names a custom constraint is matched without that constraint.
 
 The path is read the way the router reads the `c.Path()` it matched, so the
 answer agrees with what the app would actually do: dot segments are resolved
@@ -146,6 +143,10 @@ other string without a leading slash matches no pattern, so
 `RoutePatternMatch("*", "/*")` reports `false`. The router instead roots a
 request target that has no leading slash before matching, so it routes
 `OPTIONS *` as `/*`.
+
+With `Router: fiber.RouterServeMux`, the pattern is one for the
+[ServeMux router](./routing.md#servemux-router), such as `/users/{id}`. A path
+that ServeMux would redirect, such as `/users//7`, matches no pattern.
 
 ```go title="Signature"
 func RoutePatternMatch(path, pattern string, cfg ...Config) bool
