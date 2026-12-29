@@ -1,6 +1,7 @@
 package fiber
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,14 +13,18 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1162,6 +1167,140 @@ func Test_Adapter_FastHTTP_DispatchAllocations(t *testing.T) {
 	}
 }
 
+// A large response of a net/http handler is sent as the handler writes it, and not held in memory until it returns. One
+// whose length the handler declared, as http.FileServer does, is sent so from 64 KiB on and keeps the length.
+func Test_Adapter_HTTP_LargeResponse(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		encoding string // the Transfer-Encoding that the handler sets
+		size     int
+		piece    int // how much of the body one Write is given
+		declared bool
+		flushed  bool // by the handler, after each piece
+		streamed bool
+	}{
+		{name: "declared, small", size: 64 << 10, piece: 1 << 10, declared: true},
+		{name: "declared, large", size: 64<<10 + 1, piece: 1 << 10, declared: true, streamed: true},
+		{name: "declared, in one piece", size: 4 << 20, piece: 4 << 20, declared: true, streamed: true},
+		{name: "declared, flushed", size: 100, piece: 10, declared: true, flushed: true, streamed: true},
+		{name: "declared, identity", size: 2 << 20, piece: 32 << 10, encoding: "identity", declared: true, streamed: true},
+		{name: "not declared, small", size: 1 << 20, piece: 32 << 10},
+		{name: "not declared, large", size: 1<<20 + 1, piece: 32 << 10, streamed: true},
+		{name: "not declared, in one piece", size: 4 << 20, piece: 4 << 20, streamed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := bytes.Repeat([]byte("<p>x</p>"), tc.size/8+1)[:tc.size]
+			app := New()
+			streamed := make(chan bool, 1)
+			app.Use(func(c Ctx) error {
+				err := c.Next()
+				streamed <- c.Response().IsBodyStream()
+				return err
+			})
+			app.Get("/", func(w http.ResponseWriter, _ *http.Request) {
+				if tc.declared {
+					w.Header().Set(HeaderContentLength, strconv.Itoa(tc.size))
+				}
+				if tc.encoding != "" {
+					w.Header().Set(HeaderTransferEncoding, tc.encoding)
+				}
+				for piece := range slices.Chunk(body, tc.piece) {
+					n, err := w.Write(piece)
+					assert.NoError(t, err)
+					assert.Len(t, piece, n)
+					if tc.flushed {
+						assert.NoError(t, http.NewResponseController(w).Flush())
+					}
+				}
+			})
+
+			resp := apptest.Expect(t, app, "/", StatusOK)
+			require.Equal(t, tc.streamed, apptest.Recv(t, streamed, time.Second))
+			require.Equal(t, "text/html; charset=utf-8", resp.Header.Get(HeaderContentType))
+			length := int64(tc.size)
+			if tc.streamed && !tc.declared {
+				length = -1
+			}
+			require.Equal(t, length, resp.ContentLength)
+			require.True(t, bytes.Equal(body, apptest.BodyBytes(t, resp)))
+		})
+	}
+}
+
+// A handler that writes a large body to a HEAD, as the one of a GET route does, goes on undisturbed until it flushes, and
+// is then told that nobody reads it.
+func Test_Adapter_HTTP_LargeResponse_Head(t *testing.T) {
+	t.Parallel()
+	const size = 2 << 20
+	for _, declared := range []string{"", strconv.Itoa(size)} {
+		app := New()
+		written := make(chan error, 1)
+		app.Get("/", func(w http.ResponseWriter, r *http.Request) {
+			if declared != "" {
+				w.Header().Set(HeaderContentLength, declared)
+			}
+			_, err := io.Copy(w, struct{ io.Reader }{strings.NewReader(strings.Repeat("a", size))}) // in many writes
+			undisturbed := errors.Join(err, r.Context().Err())
+			assert.NoError(t, http.NewResponseController(w).Flush())
+			assert.ErrorIs(t, r.Context().Err(), context.Canceled)
+			assert.ErrorIs(t, http.NewResponseController(w).Flush(), http.ErrBodyNotAllowed)
+			_, err = w.Write([]byte("a"))
+			assert.ErrorIs(t, err, http.ErrBodyNotAllowed)
+			written <- undisturbed
+		})
+		resp := apptest.Expect(t, app, httptest.NewRequest(MethodHead, "/", http.NoBody), StatusOK)
+		require.Equal(t, declared, resp.Header.Get(HeaderContentLength))
+		require.NoError(t, apptest.Recv(t, written, time.Second))
+	}
+}
+
+// A middleware that reads the body finds all of it behind a HEAD too, or it would send the length of a part.
+func Test_Adapter_HTTP_LargeResponse_HeadBodyIsWhole(t *testing.T) {
+	t.Parallel()
+	const size = 2 << 20
+	for _, declared := range []string{"", strconv.Itoa(size)} {
+		app := New()
+		read := make(chan int, 1)
+		app.Use(func(c Ctx) error {
+			err := c.Next()
+			read <- len(c.Response().Body())
+			return err
+		})
+		app.Get("/", func(w http.ResponseWriter, _ *http.Request) {
+			if declared != "" {
+				w.Header().Set(HeaderContentLength, declared)
+			}
+			_, err := io.WriteString(w, strings.Repeat("a", size))
+			assert.NoError(t, err)
+		})
+		resp := apptest.Expect(t, app, httptest.NewRequest(MethodHead, "/", http.NoBody), StatusOK)
+		require.Equal(t, size, apptest.Recv(t, read, time.Second))
+		require.Equal(t, int64(size), resp.ContentLength)
+	}
+}
+
+// An HTTP/1.0 client reads no chunks, so a body without a declared length is sent with the one it has in the end.
+func Test_Adapter_HTTP_LargeResponse_HTTP10(t *testing.T) {
+	t.Parallel()
+	const size = 2 << 20
+	app := New()
+	app.Get("/", func(w http.ResponseWriter, _ *http.Request) {
+		_, err := io.WriteString(w, strings.Repeat("a", size))
+		assert.NoError(t, err)
+	})
+	conn := apptest.Dial(t, apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true}))
+	_, err := io.WriteString(conn, "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+	require.NoError(t, err)
+	reply, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	header, body, _ := strings.Cut(string(reply), "\r\n\r\n")
+	require.Contains(t, header, "Content-Length: "+strconv.Itoa(size))
+	require.NotContains(t, header, HeaderTransferEncoding)
+	require.Len(t, body, size)
+}
+
 // Test_Adapter_FastHTTP_TimedOutHandlerKeepsTheRequest pins that a route handler fasthttp.TimeoutHandler gave up on, which
 // goes on reading the request, is not written to once it was answered for: under -race, the line put back is a race with it.
 func Test_Adapter_FastHTTP_TimedOutHandlerKeepsTheRequest(t *testing.T) {
@@ -1178,9 +1317,9 @@ func Test_Adapter_FastHTTP_TimedOutHandlerKeepsTheRequest(t *testing.T) {
 	conn := apptest.Dial(t, ln)
 	_, err := io.WriteString(conn, "GET /%70ub/x?q=1 HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
 	require.NoError(t, err)
-	answer, err := io.ReadAll(conn)
+	reply, err := io.ReadAll(conn)
 	require.NoError(t, err)
-	require.Contains(t, string(answer), "408 Request Timeout")
+	require.Contains(t, string(reply), "408 Request Timeout")
 	require.Equal(t, "/pub/x", apptest.Recv(t, read, 5*time.Second))
 }
 
@@ -1218,9 +1357,9 @@ func Test_Adapter_FastHTTP_TimedOutHandlerIsAbandoned(t *testing.T) {
 			conn := apptest.Dial(t, apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true}))
 			_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
 			require.NoError(t, err)
-			answer, err := io.ReadAll(conn)
+			reply, err := io.ReadAll(conn)
 			require.NoError(t, err)
-			require.Contains(t, string(answer), "408 Request Timeout")
+			require.Contains(t, string(reply), "408 Request Timeout")
 			got := apptest.Recv(t, seen, 5*time.Second)
 			require.True(t, got.abandoned)
 			require.Equal(t, NewError(StatusRequestTimeout), got.err)
@@ -1270,6 +1409,60 @@ func Test_HTTPHandler_Direct_RestoresRequestLine(t *testing.T) {
 			require.NoError(t, nextErr)
 			require.Equal(t, StatusOK, resp.StatusCode())
 			require.Equal(t, "/pub/x%20y?q=%2F /pub/x y", string(resp.Body()))
+		})
+	}
+}
+
+// Test_abandonTimedOut covers whether the handlers in front are told that a fasthttp handler behind a timeout.New still
+// runs, whichever of the two gave up first.
+func Test_abandonTimedOut(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		wantErr   error
+		name      string
+		answered  bool // the timeout.New in front has answered
+		abandoned bool // the context is abandoned without a timeout.New, as for an sse stream
+		locked    bool // it is answering now
+		gaveUp    bool // the fasthttp handler answered with a timeout response of its own
+		want      bool
+		wantDoubt bool // nothing tells whether the fasthttp handler gave up
+	}{
+		{name: "neither gave up"},
+		{name: "handler done behind an answered timeout", answered: true, wantDoubt: true},
+		{name: "abandoned without a timeout", abandoned: true},
+		{name: "handler given up behind an answered timeout", answered: true, gaveUp: true, want: true},
+		{name: "handler done while the timeout answers", locked: true},
+		{name: "handler given up while the timeout answers", locked: true, gaveUp: true, want: true},
+		{name: "only the handler given up", gaveUp: true, want: true, wantErr: NewError(StatusRequestTimeout)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.CtxFor(t, New(), &fasthttp.RequestCtx{})
+			inFront := new(wiretarget.TimeoutAnswer)
+			if tc.abandoned {
+				c.Abandon()
+			} else {
+				c.Locals(wiretarget.TimeoutAnswerKey, inFront)
+			}
+			c.Locals(answer.RunKey, new(answer.Run))
+			before := answer.Before(c.RequestCtx())
+			if tc.answered {
+				inFront.Set(c.RequestCtx(), &fasthttp.Response{})
+				c.Abandon()
+			}
+			if tc.locked {
+				inFront.Mu.Lock()
+				defer inFront.Mu.Unlock()
+			}
+			if tc.gaveUp {
+				c.RequestCtx().TimeoutErrorWithCode("handler", StatusRequestTimeout)
+			}
+
+			require.Equal(t, tc.wantErr, abandonTimedOut(c))
+			after := before.After(c.IsAbandoned())
+			require.Equal(t, tc.want, after.Unfinished())
+			require.Equal(t, tc.want || tc.wantDoubt, after.MaybeUnfinished())
+			require.Equal(t, tc.answered || tc.abandoned || tc.wantErr != nil, c.IsAbandoned())
 		})
 	}
 }

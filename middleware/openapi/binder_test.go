@@ -632,7 +632,9 @@ type unexportedShadow struct {
 }
 
 // cookieShadow tags one field with the Go name of another. The cookie of that name fills the tagged one.
-type cookieShadow struct { //nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing; betteralign:ignore
+//
+//nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing
+type cookieShadow struct { // betteralign:ignore - see above
 	Second int `cookie:"First"`
 	First  string
 }
@@ -845,8 +847,8 @@ func Test_OpenAPI_FilePartIsNoParameter(t *testing.T) {
 
 // Page is embedded below under the name of one of its own fields.
 type Page struct {
-	Page int `query:"page" form:"page" cookie:"page"`
-	Size int `query:"size" form:"size" cookie:"size"`
+	Page int `query:"page" form:"page" cookie:"page" header:"Page"`
+	Size int `query:"size" form:"size" cookie:"size" header:"Size"`
 }
 
 type pageWrap struct{ Page }
@@ -863,7 +865,7 @@ type embedsPageTwice struct {
 
 // tagsPage embeds Page under a tag of its own, which still promotes its fields.
 type tagsPage struct {
-	Page `query:"p" form:"p" cookie:"p"`
+	Page `query:"p" form:"p" cookie:"p" header:"P"`
 	filterSize
 }
 
@@ -873,8 +875,8 @@ type hidesPage struct {
 }
 
 type filterSize struct {
-	Size int `query:"size" form:"size" cookie:"size"`
-	Skip int `query:"skip" form:"skip" cookie:"skip"`
+	Size int `query:"size" form:"size" cookie:"size" header:"Size"`
+	Skip int `query:"skip" form:"skip" cookie:"skip" header:"Skip"`
 }
 
 // The binder also reads an embedded struct under its type's name, which hides a field of that name inside it. The
@@ -920,13 +922,22 @@ func Test_OpenAPI_EmbeddedStructNamedLikeItsField(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, bound.Page.Page)
 
-	// The cookie binder reads the fields of an embedded struct, but not the struct under a name.
-	params, _ = paramsOf(t, ParamInCookie, "/x", tagsPage{})
-	require.NotContains(t, params, "cookie:p.page")
-	require.Contains(t, params, "cookie:page")
-	tagged, err := bindFrom[tagsPage](t, "cookie", "page", "1", "p.page", "2")
-	require.NoError(t, err)
-	require.Equal(t, 1, tagged.Page.Page)
+	// The cookie and header binders read the fields of an embedded struct, but not the struct under a name.
+	type filtered struct {
+		Filter tagsPage `cookie:"filter" header:"Filter"`
+	}
+	for in, want := range map[ParamLocation][]string{
+		ParamInCookie: {"cookie:page", "cookie:skip", "filter.page"},
+		ParamInHeader: {"header:Page", "header:Skip", "Filter.Page"},
+	} {
+		params, _ = paramsOf(t, in, "/x", tagsPage{})
+		require.ElementsMatch(t, want[:2], rfKeys(params))
+		tagged, err := bindFrom[tagsPage](t, string(in), "page", "1", "p.page", "2")
+		require.NoError(t, err)
+		require.Equal(t, 1, tagged.Page.Page)
+		name, _ := clientFieldPath("filtered.Filter.Page.Page", reflect.TypeFor[filtered](), tagJSON, fieldSources{"0": string(in)})
+		require.Equal(t, want[2], name)
+	}
 
 	// A typed route binds each field on its own, so it still has the parameter and the form field.
 	app := fiber.New()
@@ -1038,6 +1049,7 @@ type wireNames struct {
 	JSONTag string `json:"json_tag,omitempty"`
 	wireBase
 	Num    int       `json:"num" cbor:"n,omitempty" msgpack:"m,omitempty"`
+	Zero   int       `json:"zero" cbor:"o,omitzero" msgpack:"o,omitzero"`
 	Quoted int       `json:"quoted,string"`
 	NoJSON int       `json:"-" cbor:"no_json" msgpack:"-"`
 	Nested wireChild `json:"nested"`
@@ -1081,7 +1093,7 @@ func Test_OpenAPI_CBORAndMsgPackNames(t *testing.T) {
 			require.Equal(t, componentRef(tc.component), requireMap(t, requireMap(t, response[tc.mediaType])["schema"])["items"])
 
 			// The document has the names the encoder of the format writes.
-			data, err := tc.encode(wireNames{Num: 1, JSONTag: "a"})
+			data, err := tc.encode(wireNames{Num: 1, Zero: 1, JSONTag: "a"})
 			require.NoError(t, err)
 			var written map[string]any
 			require.NoError(t, tc.decode(data, &written))
@@ -1304,7 +1316,9 @@ func Test_OpenAPI_CBORArrays(t *testing.T) {
 
 // cborKeys has names that only the rules of cbor tell apart: an integer key is no text key, 01 is the key 1, and a tag
 // with nothing but options counts as one.
-type cborKeys struct { //nolint:govet // the test needs this order of the fields; betteralign:ignore
+//
+//nolint:govet // the test needs this order of the fields
+type cborKeys struct { // betteralign:ignore - see above
 	_         struct{} `cbor:",toarray"` //nolint:revive // the encoder reads this tag
 	Integer   int      `cbor:"1,keyasint"`
 	Text      string   `cbor:"1"` //nolint:revive // the integer key above is another one
@@ -2278,7 +2292,9 @@ func Test_OpenAPI_MsgPackBodyLeavesOutParameters(t *testing.T) {
 }
 
 // typedCookieShadow is cookieShadow for a typed route, which binds only tagged fields.
-type typedCookieShadow struct { //nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing; betteralign:ignore
+//
+//nolint:govet // fieldalignment: the tagged field must come first to exercise shadowing
+type typedCookieShadow struct { // betteralign:ignore - see above
 	Second int    `cookie:"First"`
 	First  string `cookie:",omitempty"`
 }

@@ -239,6 +239,11 @@ func RoutePatternMatch(path, pattern string, cfg ...Config) bool {
 		}
 	}
 
+	// Without a parameter or wildcard there is nothing to parse
+	if !strings.ContainsAny(patternPretty, ":*+") {
+		return patternClean == detectionPath
+	}
+
 	parser, _ := routerParserPool.Get().(*routeParser) //nolint:errcheck // only contains routeParser
 	parser.reset()
 	defer routerParserPool.Put(parser)
@@ -802,6 +807,11 @@ func (parser *routeParser) parseRouteLayout(pattern string) {
 func (parser *routeParser) parseRoutePattern(pattern string, parseConstraints bool, regexHandler any, customConstraints ...CustomConstraint) {
 	var n int
 	var seg *routeSegment
+	if parser.segs == nil {
+		// A constant and a parameter take turns
+		starts := strings.Count(pattern, ":") + strings.Count(pattern, "*") + strings.Count(pattern, "+")
+		parser.segs = make([]*routeSegment, 0, 2*starts+1)
+	}
 	for pattern != "" {
 		nextParamPosition := findNextParamPosition(pattern)
 		// handle the parameter part

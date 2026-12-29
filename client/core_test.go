@@ -1548,7 +1548,7 @@ func Test_Execute_TimeoutEndsProxyDial(t *testing.T) {
 	t.Parallel()
 	newHostClient := func() *Client { return NewWithHostClient(&fasthttp.HostClient{Addr: "example.com:80"}) }
 	newBalancer := func() *Client {
-		lb := &fasthttp.LBClient{Timeout: 50 * time.Millisecond}
+		lb := &fasthttp.LBClient{Timeout: time.Hour}
 		lb.Clients = append(lb.Clients, &fasthttp.HostClient{Addr: "example.com:80"})
 		return NewWithLBClient(lb)
 	}

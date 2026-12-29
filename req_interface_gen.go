@@ -390,6 +390,11 @@ type Req interface {
 	// failed, where getBody returns its text. It answers nothing.
 	rawBody() ([]byte, error)
 	getBody() []byte
+	// streamedBody returns a body that came as a stream, which buffer reads first if nobody has. Goroutines of a handler may
+	// ask for it at once. Any other body is spared the lock, as every app would pay for it.
+	streamedBody(buffer func(*DefaultReq) error) ([]byte, error)
+	// bufferBody reads a streamed body into memory, up to BodyLimit.
+	bufferBody() error
 	// bufferBodyStream applies BodyLimit to a streamed body and answers a larger one 413 while no response body was written, as the server would.
 	bufferBodyStream() error
 }

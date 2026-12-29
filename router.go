@@ -808,7 +808,7 @@ func (r *Route) matchParams(detectionPath, path string, params *[maxParams]strin
 
 func (app *App) next(c *DefaultCtx) (bool, error) {
 	methodInt := c.methodInt
-	treeHash := c.treePathHash
+	treeHash := int(c.treePathHash)
 	detectionPath := utils.UnsafeString(c.detectionPath)
 	path := utils.UnsafeString(c.path)
 	// Get the route bucket for this method and tree path
@@ -1022,6 +1022,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 		return false, ErrNotFound
 	}
 
+	// As in methodNotAllowed, which next calls, this leaves the route index alone.
 	exists := false
 	methods := app.config.RequestMethods
 	prune := app.skip.methodMaskValid
@@ -1037,9 +1038,6 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 		if prune && routeMethods&(uint64(1)<<i) == 0 {
 			continue
 		}
-		// Reset stack index
-		indexRoute := -1
-
 		tree, filter := app.treeIndex[i].lookup(treeHash)
 		if filter != nil {
 			// A filtered bucket is walked as the scan above walks one
@@ -1050,22 +1048,13 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 				scan.init(detectionPath, head, pathSlashes)
 				scanReady = true
 			}
-			var found bool
-			if indexRoute, found = scan.endpoint(tree, filter, path, values, &pathPrint); found {
+			if scan.endpoint(tree, filter, 0, path, values, &pathPrint) >= 0 {
 				exists = true
 				c.Append(HeaderAllow, methods[i])
 			}
-			c.setIndexRoute(indexRoute)
 			continue
 		}
-		// Get stack length
-		lenr := len(tree) - 1
-		// Loop over the route stack starting from previous index
-		for indexRoute < lenr {
-			// Increment route index
-			indexRoute++
-			// Get *Route
-			route := tree[indexRoute]
+		for _, route := range tree {
 			// Skip use routes and routes the leading path bytes already rule out
 			if route.use || route.prefixRejects(head) {
 				continue
@@ -1081,7 +1070,6 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 				break
 			}
 		}
-		c.setIndexRoute(indexRoute)
 	}
 	if exists {
 		return false, ErrMethodNotAllowed
@@ -1109,7 +1097,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Before a handler writes a header under a name the client announced as a trailer.
+	// Before a handler reads a header under a name the client announced as a trailer.
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
 		return
@@ -1125,7 +1113,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	// (without middleware next() already answers 404/405 cheaply). CORS preflight is
 	// exempt so cors middleware can answer paths that lack an explicit OPTIONS route.
 	if app.skip.enabled && !ctx.IsPreflight() {
-		res := app.resolveSkip(ctx.methodInt, ctx.treePathHash, ctx.pathSlashCount(app),
+		res := app.resolveSkip(ctx.methodInt, int(ctx.treePathHash), ctx.pathSlashCount(app),
 			utils.UnsafeString(ctx.detectionPath), utils.UnsafeString(ctx.path), &ctx.values)
 		switch res.decision {
 		case skipNotFound:
@@ -1140,6 +1128,9 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	}
 
 	_, err := app.next(ctx)
+	if ctx.timeouts != nil {
+		err = ctx.leaveTimedOut(err)
+	}
 	if err != nil {
 		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
@@ -1148,6 +1139,9 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	// A handler a timeout gave up on may still write the response, so it is only read when none did.
 	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
 		finish.Response(rctx)
+	}
+	if watching.Load() {
+		watchResponse(ctx)
 	}
 }
 
@@ -1167,7 +1161,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	// Before a handler writes a header under a name the client announced as a trailer.
+	// Before a handler reads a header under a name the client announced as a trailer.
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
 		return
@@ -1198,6 +1192,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	}
 
 	_, err := app.nextCustom(ctx)
+	err = ctx.leaveTimedOut(err)
 	if err != nil {
 		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
@@ -1206,6 +1201,9 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	// As in defaultRequestHandler.
 	if !ctx.IsAbandoned() && finish.Needed(rctx.Response.StatusCode()) {
 		finish.Response(rctx)
+	}
+	if watching.Load() {
+		watchResponse(ctx)
 	}
 }
 
@@ -1259,8 +1257,8 @@ func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader, size int) bool {
 	return reflect.TypeOf(upload).Kind() != reflect.Pointer || read != upload
 }
 
-// dropTrailers drops the trailer section a request carries into the handlers, since fasthttp files a later Set or
-// Add under a received trailer name with that section. It reports false for more than fieldname.MaxTrailers names.
+// dropTrailers drops the trailer section a request carries into the handlers, since no header is read under a name
+// it holds, see fieldname.InTrailer. It reports false for more than fieldname.MaxTrailers names.
 func dropTrailers(req *fasthttp.Request) bool {
 	if len(req.Header.PeekTrailerKeys()) == 0 && !req.IsBodyStream() {
 		return true // most requests, without a call into fieldname
@@ -1282,6 +1280,7 @@ func dropStreamedTrailers(req *fasthttp.Request) {
 		return
 	}
 	req.SetBodyStream(&trailerDropReader{r: req.BodyStream(), req: req}, -1)
+	req.KeepBodyBuffer = true // the stream took the buffer along, see DefaultCtx.Reset
 }
 
 type trailerDropReader struct {
@@ -1673,8 +1672,9 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 				app.addRoute(m, &r, merge)
 			}
 		} else {
-			// Add route to stack
-			app.addRoute(method, &route, merge)
+			// Add route to stack; as a copy, so that only what a stack keeps is allocated
+			r := route
+			app.addRoute(method, &r, merge)
 		}
 	}
 

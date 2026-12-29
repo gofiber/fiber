@@ -4,6 +4,8 @@
 package headerlookup
 
 import (
+	"bytes"
+
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -81,7 +83,8 @@ func Value(c fiber.Ctx, name string) (string, bool) {
 
 // Combined returns the named request header as the one value RFC 9110 §5.3
 // gives a field carried on several lines: their values in the order received,
-// separated by ", ".
+// separated by ", ", or by "; " for Cookie (RFC 6265 §5.4), which HTTP/2 lets a
+// peer split and which is no comma-separated list.
 //
 // This is for a caller naming a field it does not choose — extractors take the
 // name from the application's config, and Accept, Forwarded and the rest are
@@ -93,18 +96,6 @@ func Value(c fiber.Ctx, name string) (string, bool) {
 func Combined(c fiber.Ctx, name string) string {
 	cfg := appconfig.Of(c.App())
 	h := &c.Request().Header
-
-	if utils.EqualFold(name, fiber.HeaderCookie) {
-		// Cookie is not a comma-separated list — RFC 6265 §5.4 joins its
-		// crumbs with "; " — and fasthttp keeps them in a store of their own,
-		// which PeekAll enumerates one cookie at a time. Joining those would
-		// hand the caller "a=1, b=2" for a request that said "a=1; b=2".
-		// Collecting first makes fasthttp reassemble the field, so what is read
-		// below is the one line it actually holds. The lookup is expected to
-		// miss; collecting is the point of the call, as it is in the cache's
-		// keyFieldLines.
-		h.Cookie("")
-	}
 
 	if cfg.DisableHeaderNormalizing || fieldname.HasTrailers(h) {
 		if fieldname.InTrailer(h, name) {
@@ -122,17 +113,11 @@ func Combined(c fiber.Ctx, name string) string {
 		return singleLine(lines[0], cfg.Immutable)
 	}
 
-	n := 2 * (len(lines) - 1)
-	for _, line := range lines {
-		n += len(line)
+	separator := []byte(", ")
+	if utils.EqualFold(name, fiber.HeaderCookie) {
+		separator[0] = ';'
 	}
-	joined := make([]byte, 0, n)
-	for i, line := range lines {
-		if i > 0 {
-			joined = append(joined, ',', ' ')
-		}
-		joined = append(joined, line...)
-	}
+	joined := bytes.Join(lines, separator)
 	// The buffer is this function's own, so no copy is owed to Immutable.
 	return utils.UnsafeString(joined)
 }
@@ -143,7 +128,7 @@ func Combined(c fiber.Ctx, name string) string {
 // Its own walk rather than fieldname.Lines, whose callback and result slice
 // both escape, costing three allocations per header read. The single-line case
 // allocates nothing; repeated lines walk twice, which is rare and already pays
-// for the join.
+// for the join. Cookie has one line here, which fasthttp joins itself.
 //
 //nolint:revive // flag-parameter: immutable is a property of the app's config, not a mode of operation
 func foldCombined(h *fasthttp.RequestHeader, name string, immutable bool) string {

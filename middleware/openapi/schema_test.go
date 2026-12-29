@@ -218,7 +218,8 @@ func Test_SchemaOf_Embedding(t *testing.T) {
 		ID   string `json:"id"`
 		Note string `json:"note"`
 	}
-	type ShadowOuter struct { //nolint:govet // fieldalignment: the embedded struct must follow the parent field to exercise shadowing; betteralign:ignore
+	//nolint:govet // fieldalignment: the embedded struct must follow the parent field to exercise shadowing
+	type ShadowOuter struct { // betteralign:ignore - see above
 		ID int `json:"id"`
 		ShadowInner
 	}
@@ -245,11 +246,13 @@ func Test_SchemaOf_Embedding(t *testing.T) {
 	type E3 struct {
 		V bool `json:"v"`
 	}
-	type P2 struct { //nolint:govet // fieldalignment: embed order mirrors the documented scenario; betteralign:ignore
+	//nolint:govet // fieldalignment: embed order mirrors the documented scenario
+	type P2 struct { // betteralign:ignore - see above
 		E1
 		E2
 	}
-	type User struct { //nolint:govet // fieldalignment: embed order mirrors the documented scenario; betteralign:ignore
+	//nolint:govet // fieldalignment: embed order mirrors the documented scenario
+	type User struct { // betteralign:ignore - see above
 		unexportedBase
 		Name string `json:"name"`
 	}
@@ -730,7 +733,7 @@ func Test_parseJSONTag_EmptyNameSkipsTheProbe(t *testing.T) {
 
 	info := parseJSONTag(&field, tagJSON)
 	require.Empty(t, info.name)
-	require.True(t, info.omit)
+	require.True(t, info.omitEmpty)
 	require.InDelta(t, 0, testing.AllocsPerRun(50, func() { _ = parseJSONTag(&field, tagJSON) }), 0, "the encoding/json probe allocates")
 }
 

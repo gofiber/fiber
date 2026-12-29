@@ -5,8 +5,10 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
@@ -31,7 +33,10 @@ func (w *steppedWriter) Header() http.Header {
 	return w.header
 }
 
-func (w *steppedWriter) Flush() { w.flush() }
+func (w *steppedWriter) FlushError() error {
+	w.flush()
+	return nil
+}
 
 func (w *steppedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.hijack()
@@ -129,6 +134,26 @@ func Test_WatchedWriter_FlushMeetsPanic(t *testing.T) {
 	}
 }
 
+// Test_WatchedWriter_FlushWaitsForTheAnswer pins that the first flush does not return before it is known that the
+// response has no body: what the handler writes next would be dropped without an error.
+func Test_WatchedWriter_FlushWaitsForTheAnswer(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		hc, _ := steppedContext(&steppedWriter{ResponseWriter: httptest.NewRecorder(), flush: func() {}})
+		hc.writer.answered.Add(1)
+		var err error
+		go func() {
+			assert.NoError(t, hc.writer.FlushError())
+			_, err = hc.writer.Write([]byte("k"))
+		}()
+		synctest.Wait() // the flush is waiting, or the write is done if it does not
+		hc.writer.bodiless.Store(true)
+		hc.writer.answered.Done()
+		synctest.Wait()
+		require.ErrorIs(t, err, http.ErrBodyNotAllowed)
+	})
+}
+
 // Test_CarriedHeader_Owned pins that what the handler was given is its own: Add does not write into the next field, and
 // the header it kept stays as it was once the response serves another request.
 func Test_CarriedHeader_Owned(t *testing.T) {
@@ -172,4 +197,11 @@ func Test_CarriedHeader_FlushMeetsTrailers(t *testing.T) {
 	require.Equal(t, http.Header{"X-Front": {"b"}}, w.header)
 	hc.writer.carried.returned(w.header)
 	require.Equal(t, http.Header{"X-Front": {"b"}, http.TrailerPrefix + "X-Sum": {"1"}}, w.header)
+}
+
+// Test_DeclaredLength_NoAllocations pins that a response which declares no length, as most do, costs nothing here. It runs
+// alone, as testing.AllocsPerRun requires.
+func Test_DeclaredLength_NoAllocations(t *testing.T) {
+	header := http.Header{"Content-Type": {"text/plain"}}
+	require.Zero(t, testing.AllocsPerRun(100, func() { declaredLength(header) }))
 }

@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -1146,4 +1147,17 @@ func Test_PageInfo_KeptPastTheRequest(t *testing.T) {
 	require.Len(t, pages, 2)
 	require.Equal(t, cursors[0], pages[0].Cursor)
 	require.Equal(t, []SortField{{Field: "name", Order: ASC}}, pages[0].Sort)
+}
+
+func Test_Paginate_TimedOutResponse(t *testing.T) {
+	t.Parallel()
+	answertest.Run(t, &answertest.Case{
+		New:     func() fiber.Handler { return New(Config{LinkHeader: true}) },
+		Changes: fiber.HeaderLink,
+		Handler: func(c fiber.Ctx) {
+			if pageInfo, ok := FromContext(c); ok {
+				pageInfo.SetTotal(100)
+			}
+		},
+	})
 }
