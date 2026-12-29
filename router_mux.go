@@ -38,6 +38,18 @@ var muxReadsPatterns = sync.OnceValue(func() bool {
 	return pattern != ""
 })
 
+// muxConnect is what the mux knows CONNECT by. ServeMux takes the path of a CONNECT request as it is, where it redirects
+// any other one to a clean path, so a handler could get a path that the guard in front of it does not cover.
+const muxConnect = MethodConnect + "-"
+
+// muxMethod returns the name the mux knows method by.
+func muxMethod(method string) string {
+	if method == MethodConnect {
+		return muxConnect
+	}
+	return method
+}
+
 // muxRouter stands in for the route tree of an app that routes with http.ServeMux. The mux picks the one route that
 // answers a request, and the Use routes run around it.
 type muxRouter struct {
@@ -135,7 +147,7 @@ func (s *muxState) resolve(app *App, c CustomCtx) {
 		}
 		s.url.Path, s.url.RawPath = plain, wiretarget.EscapePath(path) // net/url does not read a RawPath that holds "é"
 	}
-	s.req.Method, s.req.URL, s.req.Host = app.method(method), &s.url, utils.UnsafeString(s.host)
+	s.req.Method, s.req.URL, s.req.Host = muxMethod(app.method(method)), &s.url, utils.UnsafeString(s.host)
 	handler, pattern := app.mux.mux.Handler(&s.req)
 	route, ok := handler.(*muxRoute) // nil if there is none, see buildMux
 	if !ok {
@@ -345,7 +357,7 @@ func (app *App) buildMux() {
 			if r.copies[m] == nil || m == head && get >= 0 && r.copies[get] != nil { // GET answers HEAD too
 				continue
 			}
-			pattern := methods[m] + " " + r.host + r.path
+			pattern := muxMethod(methods[m]) + " " + r.host + r.path
 			if r.all { // of a mounted app that serves fewer methods: a route that names one comes before it all the same
 				alls.add(pattern, r)
 				if slices.ContainsFunc(order, func(other *muxRoute) bool { return other.names(m, r) }) {
@@ -409,7 +421,8 @@ func (app *App) placeOf(route *Route) string {
 func (r *muxRouter) add(pattern string, route *muxRoute) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			panic("fiber: http.ServeMux refuses a route: " + muxCallSites.ReplaceAllString(fmt.Sprint(rec), ""))
+			reason := strings.ReplaceAll(fmt.Sprint(rec), muxConnect, MethodConnect)
+			panic("fiber: http.ServeMux refuses a route: " + muxCallSites.ReplaceAllString(reason, ""))
 		}
 	}()
 	r.mux.Handle(pattern, route)

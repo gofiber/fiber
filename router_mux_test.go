@@ -19,9 +19,12 @@ import (
 )
 
 // Test_ServeMux_AnswersAsNetHTTP registers the same routes on a ServeMux and on an app that routes with one, and
-// expects the same route, path values, 404, 405 and redirect from both.
+// expects the same route, path values, 404, 405 and redirect from both. ServeMux knows CONNECT by another name here: it
+// does not clean the path of a CONNECT request, and the app does, as for any other method.
 func Test_ServeMux_AnswersAsNetHTTP(t *testing.T) {
 	t.Parallel()
+	const connect = "CONNECT0"
+	rename := strings.NewReplacer(MethodConnect, connect)
 	mux, app := http.NewServeMux(), New(Config{Router: RouterServeMux})
 	for _, route := range []struct{ method, path string }{
 		{MethodGet, "/{$}"},
@@ -42,11 +45,14 @@ func Test_ServeMux_AnswersAsNetHTTP(t *testing.T) {
 		{MethodGet, "/x/a/{id}"}, // it and the next one match "/x/a/b" alike, which ServeMux takes for two methods only
 		{MethodPost, "/x/{org}/b"},
 		{MethodConnect, "/tree/"},
+		{MethodGet, "/s/{$}"},
+		{MethodPost, "/s/{x}"},
+		{"", "/s/{path...}"},
 	} {
 		body := func(value func(name string) string) string {
 			return fmt.Sprintf("%s %s %q %q %q", route.method, route.path, value("id"), value("org"), value("path"))
 		}
-		mux.HandleFunc(strings.TrimSpace(route.method+" "+route.path), func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc(strings.TrimSpace(rename.Replace(route.method)+" "+route.path), func(w http.ResponseWriter, r *http.Request) {
 			_, err := w.Write([]byte(body(r.PathValue)))
 			assert.NoError(t, err)
 		})
@@ -69,14 +75,16 @@ func Test_ServeMux_AnswersAsNetHTTP(t *testing.T) {
 		"/any/1", "/any/special", "/orgs/acme/repos/7", "/caf%C3%A9/7", "/caf%c3%a9/7", "/a%2Fb", "/a%2fb", "/a/b",
 		"/v1/name:verb", "/v1/name%3Averb", "/only/delete", "/nope", "//nope", "/x/a/b", "/x/a/c", "/x/c/b", "/x/c/c", "/tree", "/tree/", "/tree/a",
 		"/%2F", "/users/%2F", "/users/%2f", "/images/%2F", "/orgs/%2F/repos/7", // ServeMux reads "/users/%2F" as "/users/"
+		"/s/%2F", "/s/%2f", "/s/%2F/secret", "/s/", "/s//x",
 	} {
 		for _, method := range []string{MethodGet, MethodHead, MethodPost, MethodPut, MethodDelete, MethodOptions, MethodConnect} {
 			want := httptest.NewRecorder()
-			mux.ServeHTTP(want, apptest.Req(method, target))
+			mux.ServeHTTP(want, apptest.Req(rename.Replace(method), target))
 			got := apptest.Do(t, app, apptest.Req(method, target))
 			require.Equal(t, want.Code, got.StatusCode, "%s %s", method, target)
 			for _, name := range []string{HeaderAllow, HeaderLocation} {
-				require.Equal(t, want.Header().Get(name), got.Header.Get(name), "%s of %s %s", name, method, target)
+				header := strings.ReplaceAll(want.Header().Get(name), connect, MethodConnect)
+				require.Equal(t, header, got.Header.Get(name), "%s of %s %s", name, method, target)
 			}
 			if want.Code == StatusOK && method != MethodHead && method != MethodConnect { // neither has a body
 				require.Equal(t, want.Body.String(), apptest.Body(t, got), "%s %s", method, target)
@@ -175,12 +183,24 @@ func Test_ServeMux_GuardsEverySpelling(t *testing.T) {
 		}
 	}
 
-	// ServeMux takes a segment that is just an escaped slash for no {x}, but picks the route behind the guard all the same.
+	// A segment that is empty or just an escaped slash is no {x} to ServeMux, but there is a route or a handler behind the
+	// guard for it all the same. ServeMux would even take the path of a CONNECT request with the empty one in it.
 	app := New(Config{Router: RouterServeMux})
-	app.Use("/a/{x}", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
-	app.Get("/a/{rest...}", func(c Ctx) error { return c.SendString("secret") })
-	for _, target := range []string{"/a/b/secret", "/a/%2F/secret", "/a/%2f"} {
-		apptest.Expect(t, app, target, StatusUnauthorized)
+	secret := func(c Ctx) error { return c.SendString("secret") }
+	for _, prefix := range []string{"/a/{x}", "/b/{x}", "/c/d"} {
+		app.Use(prefix, func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+	}
+	app.All("/a/{rest...}", secret)
+	app.Use("/b", secret)
+	app.All("/c/{rest...}", secret)
+	for _, method := range []string{MethodGet, MethodPost, MethodConnect} {
+		for _, target := range []string{
+			"/a/b/secret", "/a/%2F/secret", "/a/%2f", "/a//secret", "/a//", "/b/x", "/b/%2F/x", "/b//x", "/c/d/secret",
+		} {
+			apptest.Expect(t, app, apptest.Req(method, target), StatusUnauthorized)
+		}
+		resp := apptest.Expect(t, app, apptest.Req(method, "/c//d/secret"), StatusTemporaryRedirect)
+		require.Equal(t, "/c/d/secret", resp.Header.Get(HeaderLocation), method)
 	}
 
 	// Next to a sign that a path cannot hold as it is, net/url reads an escaped slash as a separator, which Use does not.
@@ -446,6 +466,10 @@ func Test_ServeMux_Refuses(t *testing.T) {
 	twice.Use("/sub", sub)
 	twice.Add([]string{MethodGet, MethodPost}, "/sub/x", h) // answers in place of both
 	requirePanicContains(t, "GET /sub/x matches the same requests as GET /sub/x", func() { twice.Handler() })
+
+	connect := New(Config{Router: RouterServeMux}) // which the mux knows by another name
+	connect.Connect("/x", h).Connect("/x", h)
+	requirePanicContains(t, "CONNECT /x matches the same requests as CONNECT /x", func() { connect.Handler() })
 
 	requirePanicContains(t, "unknown Config.Router 9", func() { New(Config{Router: 9}) })
 }

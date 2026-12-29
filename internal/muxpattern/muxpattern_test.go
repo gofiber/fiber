@@ -68,9 +68,11 @@ func Test_ParsePrefix_CoversAsServeMux(t *testing.T) {
 			require.Equal(t, found != "", ok, "prefix %s, path %s", prefix, path)
 		}
 	}
-	// It covers more in one case: ServeMux takes an escaped slash for no {org}, but may still pick a "/orgs/{rest...}".
-	_, ok := ParsePrefix("/orgs/{org}").Match("/orgs/%2F/x", false, nil)
-	require.True(t, ok)
+	// It covers more for a segment that ServeMux takes for no {org}: a handler on "/orgs/{rest...}" may still get the path.
+	for path, want := range map[string]bool{"/orgs/%2F/x": true, "/orgs/%2F": true, "/orgs//x": true, "/orgs//": true, "/orgs/": false} {
+		_, ok := ParsePrefix("/orgs/{org}").Match(path, false, nil)
+		require.Equal(t, want, ok, path)
+	}
 }
 
 // Test_Tree_FindsAsServeMux puts patterns into one Tree that a ServeMux takes only for different methods, and expects it to

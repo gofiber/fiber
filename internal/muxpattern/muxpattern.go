@@ -26,7 +26,7 @@ type segment struct {
 	text   string // the literal text, decoded as ServeMux decodes it, and a slash for {$}, which it does not tell from %2F
 	name   string // of a wildcard
 	kind   kind
-	isWide bool // a {name} that takes an escaped slash
+	isWide bool // a {name} that takes any segment, see ParsePrefix
 }
 
 // Pattern is the path of a ServeMux pattern.
@@ -101,8 +101,8 @@ func Parse(path string) Pattern {
 }
 
 // ParsePrefix reads the path of a Use route, which passed CheckPrefix. A slash at its end changes nothing. A {name} in it
-// takes an escaped slash as well. ServeMux takes "/a/%2F/b" for no "/a/{x}/", but can pick "/a/{rest...}" for it, and a
-// guard on "/a/{x}" must not miss that.
+// also takes a segment that is empty or an escaped slash. ServeMux takes "/a//b" and "/a/%2F/b" for no "/a/{x}/", but
+// there can be a handler on "/a/{rest...}" for them, and a guard on "/a/{x}" must not miss that.
 func ParsePrefix(path string) Pattern {
 	p := Parse(strings.TrimRight(path, "/"))
 	for i := range p {
@@ -149,7 +149,7 @@ func (p Pattern) Match(path string, unescaped bool, values []string) (int, bool)
 		if i := strings.IndexByte(text, '/'); i >= 0 && seg.kind != rest {
 			text = text[:i]
 		}
-		if seg.kind != rest && !seg.is(text, unescaped) {
+		if seg.isWide && at+1 == len(path) || !seg.isWide && seg.kind != rest && !seg.is(text, unescaped) {
 			return 0, false
 		}
 		if seg.name != "" && values != nil {
@@ -168,7 +168,7 @@ func (seg segment) is(text string, unescaped bool) bool {
 		return seg.text == "/"
 	}
 	if seg.kind == param {
-		return seg.isWide || decoded(text, unescaped) != "/"
+		return decoded(text, unescaped) != "/"
 	}
 	return decoded(text, unescaped) == seg.text
 }
