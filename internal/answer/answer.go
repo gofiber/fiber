@@ -76,28 +76,34 @@ func (a Answer) Unsent() bool { return a.ctx.Hijacked() || dropped(a.ctx) }
 
 // Pending is a request whose handlers are about to run.
 type Pending struct {
-	ctx *fasthttp.RequestCtx
-	run *Run
+	ctx  *fasthttp.RequestCtx
+	run  *Run
+	late bool // the timeout.New in front of the caller had timed out before
 }
 
 // Before is called before c.Next(): after it, a handler that was given up on may write the locals this reads.
-func Before(ctx *fasthttp.RequestCtx) Pending { return Pending{ctx: ctx, run: RunOf(ctx)} }
+func Before(ctx *fasthttp.RequestCtx) Pending {
+	run := RunOf(ctx)
+	return Pending{ctx: ctx, run: run, late: run.join()}
+}
 
 // After is called once c.Next() returned, where abandoned is c.IsAbandoned().
 func (p Pending) After(abandoned bool) Result {
-	return Result{Answer: Of(abandoned, p.ctx), run: p.run}
+	return Result{Answer: Of(abandoned, p.ctx), run: p.run, late: p.late}
 }
 
 // Result is the Answer to a request, and what the caller may do with the response the handlers wrote.
 type Result struct {
 	run *Run // the one the caller is part of, or nil if no timeout.New is in front of it
 	Answer
+	late bool
 }
 
-// Unfinished reports whether a handler behind the caller was given up on: it may still write the response.
+// Unfinished reports whether a handler behind the caller was given up on: it may still write the response. Finding out
+// can take a second after a timeout in front of the caller, but then nobody waits for the caller (see Run.GiveUpIf).
 func (r Result) Unfinished() bool {
 	if r.run != nil {
-		return r.run.gaveUp.Load()
+		return r.run.unfinished(r.late)
 	}
 	return r.timeout != nil
 }

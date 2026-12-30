@@ -1427,6 +1427,7 @@ func Test_abandonTimedOut(t *testing.T) {
 		answered  bool // the timeout.New in front has answered
 		abandoned bool // the context is abandoned without a timeout.New, as for an sse stream
 		locked    bool // it is answering now
+		behind    bool // one behind the fasthttp handler is
 		gaveUp    bool // the fasthttp handler answered with a timeout response of its own
 		want      bool
 	}{
@@ -1436,6 +1437,7 @@ func Test_abandonTimedOut(t *testing.T) {
 		{name: "handler given up behind an answered timeout", answered: true, gaveUp: true, want: true},
 		{name: "handler done while the timeout answers", locked: true},
 		{name: "handler given up while the timeout answers", locked: true, gaveUp: true, want: true},
+		{name: "handler given up while one behind answers", behind: true, gaveUp: true, want: true, wantErr: NewError(StatusRequestTimeout)},
 		{name: "only the handler given up", gaveUp: true, want: true, wantErr: NewError(StatusRequestTimeout)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1447,13 +1449,17 @@ func Test_abandonTimedOut(t *testing.T) {
 			} else {
 				c.Locals(wiretarget.TimeoutAnswerKey, inFront)
 			}
-			c.Locals(answer.RunKey, new(answer.Run))
+			run := new(answer.Run)
+			c.Locals(answer.RunKey, run)
 			before, front := answer.Before(c.RequestCtx()), wiretarget.TimeoutInFrontOf(c.RequestCtx())
+			if tc.answered || tc.locked {
+				run.Leave()
+			}
 			if tc.answered {
 				inFront.Set(c.RequestCtx(), &fasthttp.Response{})
 				c.Abandon()
 			}
-			if tc.locked {
+			if tc.locked || tc.behind {
 				inFront.Mu.Lock()
 				defer inFront.Mu.Unlock()
 			}
