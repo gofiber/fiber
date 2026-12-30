@@ -194,6 +194,7 @@ func Test_App_RequestBody_EarlyAnswerClosesAtOnce(t *testing.T) {
 		"form, chunked": "/form" + last + "Content-Type: multipart/form-data; boundary=b\r\n" +
 			"Transfer-Encoding: chunked\r\n\r\n9\r\n--b--\r\n\r\n\r\n0\r\n\r\n",
 		"small":    "/unread" + last + "Content-Length: 5\r\n\r\nhello",
+		"unread":   "/unread" + last + "Content-Length: 10000\r\n\r\n" + strings.Repeat("a", 10000),
 		"streamed": "/echo" + last + "Content-Length: 10000\r\n\r\n" + strings.Repeat("a", 10000),
 		"unread, chunked": "/unread HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n80000\r\n" +
 			strings.Repeat("a", 512<<10) + "\r\n0\r\n\r\n",

@@ -254,18 +254,21 @@ func (b *refusedBody) Close() error {
 	}
 	start := time.Now() // CloseWrite counts too: over TLS, it waits up to five seconds for a client that does not read
 	var err error
+	var wait time.Duration
 	if half, ok := conn.(interface{ CloseWrite() error }); ok {
 		err = half.CloseWrite()
 	} else if _, ok := conn.LocalAddr().(*net.TCPAddr); !ok || !last {
 		// Likely in memory, where nothing is reset. TCP in a wrapper, as with MaxConnsPerIP, goes on, but only after an
 		// answer with "Connection: close". Without one, the client would send its next request on this connection.
 		return nil
+	} else {
+		wait = min(b.limit, refusedBodyIdle/10) // the client may wait for the end of the connection, as this side does
 	}
 	conn = underlyingConn(conn) // no need to decrypt what is dropped
-	if last && b.upload != nil && conn.SetReadDeadline(start) == nil {
-		// The handler may have read all of a chunked body. uploadLeft does not ask that, as the read can wait for the
-		// client, but not once the deadline is over.
-		if _, readErr := b.upload.Read(nil); errors.Is(readErr, io.EOF) {
+	if last && b.upload != nil && conn.SetReadDeadline(start.Add(wait)) == nil {
+		// Nothing is left to drop at the end of the body, which only upload knows. The handler may have read all of it,
+		// or the rest may be here already. uploadLeft does not ask that, as the read can wait for the client.
+		if _, readErr := io.Copy(io.Discard, b.upload); readErr == nil {
 			return err
 		}
 	}
