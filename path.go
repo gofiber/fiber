@@ -1265,6 +1265,14 @@ func (parser *routeParser) analyseParameterPart(pattern string, parseConstraints
 		}
 
 		paramName = RemoveEscapeChar(GetTrimmedParam(pattern[0:paramConstraintStartPosition]))
+
+		// The parameter ends with its constraints or the "?" after them. Text that
+		// follows belongs to the next segment, as in "/:width<int>x:height<int>".
+		paramEndPosition = paramConstraintEndPosition
+		if len(pattern) > paramEndPosition+1 && pattern[paramEndPosition+1] == optionalParam {
+			paramEndPosition++
+		}
+		n = paramEndPosition + 1
 	}
 
 	if isWildCard {
