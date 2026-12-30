@@ -468,6 +468,12 @@ With `StrictRouting`, middleware registered with `Use` on `/users/` also runs fo
 
 An optional parameter that ends at a single-character constant, such as `:month?-` or `:name?.`, no longer matches across a `/`. Before, `/api/:day-:month?-:year?` matched `/api/1-/-` with `month` set to `/`, and `/file/:name?.:ext` matched `/file/a/b.txt` with `name` set to `a/b`; both now return 404. A required parameter keeps its behavior: `/file/:name.:ext` still matches `/file/a/b.txt`. With `UnescapePath` on, `Route.URL`, `GetRouteURL` and `Redirect().Route` return `ErrRouteNotRepresentable` for a `/` in the value of such an optional parameter.
 
+### Text after a constraint
+
+Text directly after a parameter constraint is now part of the route, so `/image/:width<int>x:height<int>` matches `/image/10x20`. Before, the text was dropped up to the next `/`, `-`, `.` or `:` without an error, and `/user/:id<int>name` matched `/user/42`. Now that route needs the text in the path, as in `/user/42name`, and `/user/42` returns 404. The same goes for a middleware prefix: `app.Use("/user/:id<int>name", auth)` no longer covers `/user/42/orders`. Check your routes and prefixes for such text before you upgrade, and remove it where it is there by mistake.
+
+A `*` or `+` directly after a constraint is no longer dropped either: `/files/:id<int>*` matches `/files/42/a` with `id` set to `42` and the wildcard to `/a`.
+
 ### Mount prefixes
 
 The routes of a mounted app are re-parsed with the mount prefix as written. Before, they were re-parsed from its comparison key, which has the case folded and the escapes removed: an escaped literal such as `/v1\:internal` became a parameter, and a custom constraint with an upper-case name such as `/tenants/:id<tenantID>` was dropped, so the mounted routes answered paths that middleware on the same prefix did not cover. `Route.Path` of a mounted route now keeps the prefix's case and escapes, as it does for a route registered through a `Group`.
@@ -484,7 +490,7 @@ Sub-apps mounted on the [same path](./api/app.md#mounting) each keep their own `
 
 A `Use`, `Group` or mount prefix whose only wildcard is followed only by literal text, such as `app.Use("/api/*/admin", mw)`, now covers every path in which that text ends a path segment, such as `/api/acme/admin/admins`, which it skipped before while `/api/:tenant/admin/:page` answered it; other greedy shapes in a prefix keep the v3.6.1 behavior, including the trailing slash with `StrictRouting`, so use a named parameter in the prefix and in the routes below it, as in `/api/:tenant/admin/:id`.
 
-Likewise, a prefix without wildcards whose last segment ends in a named parameter followed by literal text, such as `app.Use("/files/:name.json", mw)`, now covers `/files/a.json.json/raw`, which `/files/:name.json/raw` answered with `name` set to `a.json`; the parameter still ends at the first copy of the text when it is optional, has a constraint or shares its segment with another parameter.
+Likewise, a prefix without wildcards whose last segment ends in a named parameter followed by literal text, such as `app.Use("/files/:name.json", mw)`, now covers `/files/a.json.json/raw`, which `/files/:name.json/raw` answered with `name` set to `a.json`; the parameter still ends at the first copy of the text when it is optional, has a constraint or shares its segment with another parameter. The exception is text directly after a constraint that does not start with `-`, `.` or `:`, as in `app.Use("/t/:team<alpha>s", mw)`, which covers `/t/boss/settings`.
 
 On every route, such a parameter ends the same way when a `/` and another parameter or wildcard follow its literal text: `app.Get("/files/:name.json/*", auth)`, `app.Use("/files/:name.json/:part", auth)` and an `auth` registered on `/*` in a `Group` or sub-app on `/files/:name.json` now cover `/files/a.json.json/raw`, which they skipped before while `/files/:name.json/raw` answered it. A route of that shape also answers such a path itself, with `name` set to `a.json`, where it answered **404** before.
 

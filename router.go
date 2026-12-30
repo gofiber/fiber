@@ -535,7 +535,7 @@ func (*Route) slashLeavesParam(segment *routeSegment, value string) bool {
 	return !segment.IsGreedy &&
 		(segment.IsLast || (segment.IsOptional && len(segment.ComparePart) == 1) ||
 			(segment.Length == 1 && len(value) > 1) ||
-			(segment.Length != 1 && (len(segment.ComparePart) != 1 || segment.ComparePart[0] == slashDelimiter)))
+			(segment.Length != 1 && (segment.BeforeWildcard || len(segment.ComparePart) != 1 || segment.ComparePart[0] == slashDelimiter)))
 }
 
 // valueSplitsParam reports whether the router would end the parameter inside its
@@ -557,6 +557,10 @@ func (r *Route) valueSplitsParam(segment *routeSegment, value string, escaped []
 	}
 	if !r.caseSensitive {
 		value = utilsstrings.ToLower(value)
+	}
+	if segment.BeforeWildcard {
+		// the wildcard's value may start with a '/', so value has to survive as a whole path segment
+		return findParamLen(value+"/", segment) != len(value)
 	}
 	return findParamLen(value+segment.ComparePart, segment) != len(value)
 }

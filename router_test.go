@@ -837,6 +837,24 @@ func Test_Route_Match_Middleware_ParamBeforeConst(t *testing.T) {
 			guarded: []string{"/admin/a./x", "/admin/a.b./x", "/admin/a/b./x"},
 			open:    []string{"/admin/a.b/x", "/admin/./x"},
 		},
+		{
+			prefix:  "/t/:team<alpha>s",
+			below:   "/t/:team<alpha>s/settings",
+			guarded: []string{"/t/cats", "/t/cats/settings", "/t/boss/settings", "/t/bosses/settings"},
+			open:    []string{"/t/cat/settings", "/t/s/settings"},
+		},
+		{
+			prefix:  "/i/:w<int>x:team<alpha>s",
+			below:   "/i/:w<int>x:team<alpha>s/settings",
+			guarded: []string{"/i/10xcats/settings", "/i/10xboss/settings"},
+			open:    []string{"/i/10xcat/settings", "/i/10boss/settings"},
+		},
+		{
+			prefix:  "/p/:p<len(3)>*2",
+			below:   "/p/:p<len(3)>*2/x",
+			guarded: []string{"/p/123/2/x", "/p/1232/x", "/p/1232/2/x", "/p/123/a2/x"},
+			open:    []string{"/p/123/x", "/p/12/x", "/p/222/2/x"},
+		},
 	}
 	for name, guard := range guards {
 		for _, strict := range []bool{false, true} {
@@ -4082,6 +4100,30 @@ func Test_Route_URL_RefusesUnrepresentableRoute(t *testing.T) {
 	ref, err := neturl.Parse(url)
 	require.NoError(t, err)
 	require.Empty(t, ref.Host)
+}
+
+// The value of a parameter before a wildcard must not end with the text after the wildcard, or the router would end
+// the parameter there.
+func Test_Route_URL_ParamBeforeWildcard(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/a/:p<alpha>*z", func(c Ctx) error { return c.SendString(c.Params("p") + "," + c.Params("*")) }).Name("a")
+
+	for _, tc := range []struct{ param, wildcard, want string }{
+		{param: "foo", wildcard: "/b", want: "/a/foo/bz"},
+		{param: "foo", wildcard: "", want: "/a/fooz"},
+		{param: "fooz", wildcard: "/b"},
+	} {
+		got, err := app.GetRoute("a").URL(Map{"p": tc.param, "*1": tc.wildcard})
+		if tc.want == "" {
+			require.ErrorIs(t, err, ErrRouteNotRepresentable, "%+v", tc)
+			continue
+		}
+		require.NoError(t, err, "%+v", tc)
+		require.Equal(t, tc.want, got)
+
+		apptest.ExpectBody(t, app, got, StatusOK, tc.param+","+tc.wildcard)
+	}
 }
 
 // The URL is checked as a request for it is routed: with a single leading slash, and without the trailing ones unless
