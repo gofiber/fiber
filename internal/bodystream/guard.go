@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,7 +104,8 @@ func (g *Guard) Leave() {
 		limited.N >= 0 && limited.N <= math.MaxInt {
 		g.fctx.Response.Header.SetContentLength(int(limited.N)) // fasthttp only finds it on a stream of this very type
 	}
-	if (!g.fctx.Response.IsBodyStream() || requesthold.SendsNoBody(g.fctx)) && g.end() {
+	_, file := g.fctx.Response.BodyStream().(*os.File)
+	if (!g.fctx.Response.IsBodyStream() || file || requesthold.SendsNoBody(g.fctx)) && g.end() {
 		g.fctx.SetConnectionClose()
 	}
 }
@@ -146,6 +148,9 @@ func Until(ctx *fasthttp.RequestCtx, stream io.Reader) io.Reader {
 	g := guardOf(ctx)
 	if g == nil || stream == nil || stream == io.Reader(g) {
 		return stream
+	}
+	if _, file := stream.(*os.File); file {
+		return stream // fasthttp treats a file by its type, and Leave ends the reads
 	}
 	return &response{Reader: stream, guard: g}
 }

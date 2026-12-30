@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -62,6 +63,13 @@ func Test_Guard_ReadAfterRequest(t *testing.T) {
 		}, request: declared + whole, stays: true},
 		"goroutine of a stream": {stream: bodyStream, answer: func(c fiber.Ctx) error {
 			return c.SendStream(strings.NewReader("ok"))
+		}, request: declared + whole, stays: true},
+		"goroutine of a file": {stream: bodyStream, answer: func(c fiber.Ctx) error {
+			f, err := os.Open("guard.go")
+			if err != nil {
+				return err //nolint:wrapcheck // the test needs none
+			}
+			return c.SendStream(f)
 		}, request: declared + whole, stays: true},
 		"answer without a body": {stream: bodyStream, answer: func(c fiber.Ctx) error {
 			c.Status(fiber.StatusNoContent).Response().SetBodyStreamWriter(untilClientLeaves)
@@ -205,6 +213,13 @@ func Test_Until_KeepsWhatTheStreamDeclares(t *testing.T) {
 	app.Post("/closed", func(c fiber.Ctx) error {
 		return c.SendStream(sentStream{Reader: strings.NewReader("hello"), closed: closed})
 	})
+	app.Post("/file", func(c fiber.Ctx) error {
+		f, err := os.Open("guard.go") // longer than the size, as a log that grows is
+		if err != nil {
+			return err //nolint:wrapcheck // the test needs none
+		}
+		return c.SendStream(f, 7)
+	})
 	req := apptest.Req(fiber.MethodPost, "/limited")
 	req.Body = io.NopCloser(strings.NewReader("a"))
 	resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, "ell")
@@ -214,4 +229,8 @@ func Test_Until_KeepsWhatTheStreamDeclares(t *testing.T) {
 	req.Body = io.NopCloser(strings.NewReader("a"))
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, "hello")
 	require.NoError(t, apptest.Recv(t, closed, 10*time.Second))
+
+	req = apptest.Req(fiber.MethodPost, "/file")
+	req.Body = io.NopCloser(strings.NewReader("a"))
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "package")
 }
