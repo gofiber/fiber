@@ -3368,7 +3368,7 @@ func routeFilterRejects(route *Route, path string) bool {
 	}
 	for seg := range uint8(filterSegments) {
 		got, from := c.segmentKey(seg)
-		if key := keys.key(seg); key != segOpen && key != got {
+		if key := keys.segs[seg]; key != segOpen && key != got {
 			return true
 		}
 		if keys.part != 0 && seg == keys.partSeg && !keys.part.leads(c.detectionPath[from:cap(c.detectionPath)]) {
