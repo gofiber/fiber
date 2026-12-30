@@ -239,6 +239,7 @@ func Test_HTTPHandler_ReverseProxyAborts(t *testing.T) {
 					_, err = io.Copy(io.Discard, resp.Body)
 				}
 				require.Error(t, err, "the response should end cut, not complete")
+				require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
 			})
 		}
 	}
