@@ -70,7 +70,10 @@ func hasResponseNoTransform(c fiber.Ctx) bool {
 
 func appendVaryAcceptEncoding(c fiber.Ctx) {
 	// Several Vary lines are one list (RFC 9110 §5.3), and c.Set keeps only one line.
-	vary := utils.UnsafeString(headerlist.Join(c.Response().Header.PeekAll(fiber.HeaderVary)))
+	respHeader := &c.Response().Header
+	canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
+	lines := fieldname.Lines(respHeader, fiber.HeaderVary, canonical)
+	vary := utils.UnsafeString(headerlist.Join(lines))
 	if vary == "" {
 		c.Set(fiber.HeaderVary, fiber.HeaderAcceptEncoding)
 		return
@@ -78,6 +81,7 @@ func appendVaryAcceptEncoding(c fiber.Ctx) {
 	if headerlist.ContainsFold(vary, "*") || headerlist.ContainsFold(vary, fiber.HeaderAcceptEncoding) {
 		return
 	}
+	fieldname.Del(respHeader, fiber.HeaderVary, canonical)
 	c.Set(fiber.HeaderVary, vary+", "+fiber.HeaderAcceptEncoding)
 }
 
@@ -366,7 +370,8 @@ func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding stri
 	// The compressor merges Accept-Encoding into the first Vary line byte for
 	// byte; the handler's lines go back as one list.
 	respHeader := &c.Response().Header
-	vary := string(headerlist.Join(respHeader.PeekAll(fiber.HeaderVary)))
+	canonical := headerlookup.Canonical(c) && fieldname.Canonical(respHeader)
+	vary := string(headerlist.Join(fieldname.Lines(respHeader, fiber.HeaderVary, canonical)))
 
 	// Set in place, not with the header swapped out: a net/http handler that flushed may still run, and fasthttp reads
 	// the method and the URL to log its panic.
@@ -387,6 +392,7 @@ func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding stri
 		}
 	}
 	if vary != "" {
+		fieldname.Del(respHeader, fiber.HeaderVary, false)
 		respHeader.Set(fiber.HeaderVary, vary)
 	}
 }
