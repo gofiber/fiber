@@ -19,6 +19,8 @@ type Res interface {
 	// (RFC 9110 Section 5.6.1.2).
 	// Members are compared byte-exactly, because some lists (Link, Cache-Control)
 	// are not all field names. For Vary field names, use Vary, which folds case.
+	// Set-Cookie is not a list: each value is written as a line of its own
+	// (RFC 9110 Section 5.3), unless the response has that line already.
 	Append(field string, values ...string)
 	// storedUnderOtherSpelling reports whether the field line Append or Vary read
 	// for key (existing) is stored under a spelling other than the one Set writes,
