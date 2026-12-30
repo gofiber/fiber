@@ -97,6 +97,8 @@ With `ListenConfig.EnablePrefork`, the master process and every child process ru
 
 Fiber registers a post-shutdown hook while `fiber.New` runs, so `Shutdown`, `ShutdownWithTimeout`, `ShutdownWithContext`, and a graceful shutdown started through `ListenConfig.GracefulContext` all terminate the services. The hook runs before any `OnPostShutdown` hook you register afterwards. When `Config.SharedStorage` is set, the hook closes it once the services are done (see [SharedState](./state#sharedstate-prefork-safe)).
 
+The services of [mounted](./app.md#mounting) apps are terminated first and those of the app itself last. A mounted app that also runs on its own or under another app loses its services when the first of them shuts down.
+
 Services are terminated in reverse start order, and a terminated service is removed from the state. Termination is best effort:
 
 - If `Terminate` returns an error, Fiber logs it (`Shutdown` does not return it) and goes on with the remaining services. The failed service stays registered, so a later shutdown retries it.

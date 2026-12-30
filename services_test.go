@@ -352,6 +352,32 @@ func Test_ShutdownServices(t *testing.T) {
 	})
 }
 
+func Test_ShutdownServices_MountedApps(t *testing.T) {
+	t.Parallel()
+	var order []string
+	newApp := func(name string) *App {
+		return New(Config{
+			Services: []Service{&mockService{name: name}},
+			ServicesShutdownContextProvider: func() context.Context {
+				order = append(order, name)
+				return context.Background()
+			},
+		})
+	}
+	app, sub, nested, group, domain := newApp("app"), newApp("sub"), newApp("nested"), newApp("group"), newApp("domain")
+	sub.Use("/nested", nested)
+	app.Use("/sub", sub)
+	app.Group("/group").Use(group)
+	app.Domain("api.example.com").Use(domain)
+
+	require.NoError(t, app.Shutdown())
+	for _, a := range []*App{app, sub, nested, group, domain} {
+		require.Zero(t, a.state.ServicesLen())
+	}
+	require.Len(t, order, 5)
+	require.Equal(t, "app", order[4], "a mounted app may use the services of the app it is mounted on")
+}
+
 func Test_LogServices(t *testing.T) {
 	t.Parallel()
 	runningService := &mockService{name: "running", started: true}
