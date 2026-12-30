@@ -1603,10 +1603,9 @@ func findParamLen(s string, segment *routeSegment) int {
 	}
 
 	if segment.BeforeWildcard {
-		// ends with its path segment, or before that at the constant after the wildcard, as in "/:id<int>*z"
+		// ends with its path segment, or before that where the constant after the wildcard starts, as in "/:id<int>*z"
 		n := findParamLenForLastSegment(s, segment)
-		text, _, _ := strings.Cut(segment.ComparePart, "/")
-		if i := strings.Index(s[:n], text); i > 0 {
+		if i := strings.Index(s, segment.ComparePart); i > 0 && i < n {
 			return i
 		}
 		return n
