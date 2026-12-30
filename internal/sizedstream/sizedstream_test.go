@@ -171,16 +171,15 @@ func Test_Read_CostsNoMoreThanBodyOnceThePoolSettled(t *testing.T) {
 	require.LessOrEqual(t, fewestBytes(10, large, func() { readOne(&ctx, len(large)) }), viaBody)
 }
 
-func Test_ReadRequest_FailureLeavesNoBufferInThePool(t *testing.T) {
+// This looks at the buffer itself: the pool can also hand out a large one that another test left there.
+func Test_fill_FailureKeepsNoBytes(t *testing.T) {
 	t.Parallel()
-	const limit = 3 << 20
-	var req fasthttp.Request
-	req.SetBodyStream(bytes.NewReader(make([]byte, limit+1)), -1)
-	require.ErrorIs(t, ReadRequest(&req, limit), fasthttp.ErrBodyTooLarge)
-
-	w := acquire(1)
-	defer buffers.Put(w)
-	require.Less(t, cap(w.b), limit)
+	const limit = 10
+	for _, size := range []int{-1, limit + 1} {
+		w := &buffer{limit: limit, size: size}
+		require.ErrorIs(t, w.fill(bytes.NewReader(make([]byte, limit+1))), fasthttp.ErrBodyTooLarge)
+		require.Nil(t, w.b, size)
+	}
 }
 
 // A handler can set another stream in place of the body the request came with. fasthttp's server still reads the start
