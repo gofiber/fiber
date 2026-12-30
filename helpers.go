@@ -700,7 +700,7 @@ func getOffer(header []byte, isAccepted func(spec, offer string, specParams head
 
 			// Optimized quality parsing
 			qIndex := i + 3
-			if bytes.HasPrefix(accept[i:], semicolonQEquals) && bytes.IndexByte(accept[qIndex:], ';') == -1 {
+			if bytes.HasPrefix(accept[i:], semicolonQEquals) && bytes.IndexByte(accept[qIndex:], ';') == -1 && accept[qIndex] != '"' {
 				// A list element may be followed by optional whitespace before
 				// the comma (RFC 9110 §5.6.1.2), and forEachMediaRange only
 				// trims the leading side. Trim the trailing side here so the
