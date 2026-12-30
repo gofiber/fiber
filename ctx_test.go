@@ -5101,7 +5101,7 @@ func Benchmark_Ctx_MultipartForm(b *testing.B) {
 	c := &fasthttp.RequestCtx{}
 
 	body := []byte("--b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\njohn\r\n--b--")
-	c.Request.SetBody(body)
+	c.Request.Header.SetMethod(MethodPost)
 	c.Request.Header.SetContentType(MIMEMultipartForm + `;boundary="b"`)
 	c.Request.Header.SetContentLength(len(body))
 
@@ -5110,8 +5110,10 @@ func Benchmark_Ctx_MultipartForm(b *testing.B) {
 	b.ReportAllocs()
 
 	for b.Loop() {
+		c.Request.SetBody(body) // drops the parsed form, which would be returned again
 		h(c)
 	}
+	require.Equal(b, StatusOK, c.Response.StatusCode())
 }
 
 func Test_Ctx_OriginalURL(t *testing.T) {
