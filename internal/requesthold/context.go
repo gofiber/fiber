@@ -67,6 +67,7 @@ type Context struct {
 	aborted     atomic.Bool              // the handler panicked with http.ErrAbortHandler before any hijack, so nothing is sent
 	unescape    bool                     // the router decoded the values already (UnescapePath)
 	readsLocals bool                     // user ends in the user values of the request, which Value reads the copy of instead
+	served      bool                     // a server of the app runs the handler, see noServer
 	ends        bool                     // a handler was given the context, which ends with it; any other never ends
 	contained   bool                     // panicked was answered for on the goroutine that ran the adaptor (see Failure)
 }
@@ -175,7 +176,7 @@ func isClosed(ch <-chan struct{}) bool {
 
 // Value answers from the user values of the request as the handler found them, then with the values of c.Context()
 // unless that ends in those user values (see Offer), and for http.LocalAddrContextKey, which net/http's server sets,
-// with the address the request arrived at.
+// with the address the request arrived at. For http.ServerContextKey a handler that runs gets a noServer.
 func (c *Context) Value(key any) any {
 	if own := c.own.Load(); own != nil {
 		// Holds nothing but itself, under a key of the context package, which attaches a context derived from c to it
@@ -202,8 +203,18 @@ func (c *Context) Value(key any) any {
 	if key == http.LocalAddrContextKey {
 		return c.local
 	}
+	// Not once c ended, as a response without a body is complete then and what the handler left behind panics on a
+	// goroutine that nothing recovers. A shutdown ends c too, but the handler still runs.
+	if key == http.ServerContextKey && c.served && (c.Err() == nil || isClosed(c.shutdown)) {
+		return noServer{}
+	}
 	return nil
 }
+
+// noServer stands for the server of a handler, which is no *http.Server. httputil.ReverseProxy panics with
+// http.ErrAbortHandler over an upstream body that breaks off only if it finds a value for the server. Without one it
+// returns, and the part it copied would go out as a complete response.
+type noServer struct{}
 
 // Offer leaves c.Context() and the params of the route c runs on the request, for the handler NewFastHTTPHandler
 // adapted to read when it runs next (see Context). pattern is the route's path, "" for none, and names are its
@@ -427,7 +438,7 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *Context {
 	} else {
 		hc = new(Context)
 	}
-	hc.ends = true
+	hc.ends, hc.served = true, Served(ctx)
 	hc.handTo(ctx, r)
 	return hc
 }

@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -206,6 +208,73 @@ func Test_HTTPHandler_AbortHandlerAborts(t *testing.T) {
 	_, err := app.Test(apptest.Req(fiber.MethodGet, "/abort"))
 	require.Error(t, err, "the exchange should end without a response")
 	require.Empty(t, handled, "an aborted exchange is not answered")
+}
+
+// Test_HTTPHandler_ReverseProxyAborts pins that httputil.ReverseProxy cuts its response off when that of the upstream
+// breaks off, as under net/http, rather than sending the part that arrived as a complete one.
+func Test_HTTPHandler_ReverseProxyAborts(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stream/declared" {
+			w.Header().Set(fiber.HeaderContentLength, "1000")
+		}
+		fmt.Fprint(w, "part")
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Errorf("flush: %v", err)
+		}
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(upstream.Close)
+	target, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+
+	for name, register := range adaptedRegistrations {
+		for _, path := range []string{"/stream/declared", "/stream/chunked"} {
+			t.Run(name+path, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				register(app, httputil.NewSingleHostReverseProxy(target))
+				resp, err := app.Test(apptest.Req(fiber.MethodGet, path))
+				if err == nil {
+					_, err = io.Copy(io.Discard, resp.Body)
+				}
+				require.Error(t, err, "the response should end cut, not complete")
+			})
+		}
+	}
+}
+
+// Test_HTTPHandler_ServerContextKey pins that the context of a handler holds a value for the server only while there is
+// a response to cut off: not after the flush of one without a body, nor once the handler returned.
+func Test_HTTPHandler_ServerContextKey(t *testing.T) {
+	t.Parallel()
+	for name, register := range adaptedRegistrations {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				ctx    context.Context
+				values []any
+			)
+			app := fiber.New()
+			register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ctx = r.Context()
+				values = []any{ctx.Value(http.ServerContextKey)}
+				if r.Method == http.MethodHead {
+					assert.NoError(t, http.NewResponseController(w).Flush())
+					<-ctx.Done()
+					values = append(values, ctx.Value(http.ServerContextKey))
+				}
+			}))
+			apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/stream/"), fiber.StatusOK)
+			require.NotNil(t, values[0])
+			<-ctx.Done()
+			require.Nil(t, ctx.Value(http.ServerContextKey))
+
+			apptest.Expect(t, app, apptest.Req(fiber.MethodHead, "/stream/"), fiber.StatusOK)
+			require.NotNil(t, values[0])
+			require.Nil(t, values[1])
+		})
+	}
 }
 
 // Test_HTTPHandler_PanicBehindTimeout pins that the panic of a handler behind timeout.New reaches the ErrorHandler as
