@@ -965,6 +965,54 @@ func Test_SSE_WriteTimeoutCutsATLSClientAtOnce(t *testing.T) {
 	require.ErrorIs(t, apptest.Recv(t, handlerErr, 2*time.Second, "the handler waited for the close of the connection"), ErrWriteTimeout)
 }
 
+// Test_SSE_HTTP2 pins that over HTTP/2, too, WriteTimeout bounds a write and not the wait for the next event, and that a
+// shutdown of the server alone ends a stream.
+func Test_SSE_HTTP2(t *testing.T) {
+	t.Parallel()
+	const writeTimeout = 100 * time.Millisecond
+	app, addrs, closeErr, served := fiber.New(), make(chan string, 1), make(chan error, 1), make(chan error, 1)
+	app.Get("/events", New(Config{
+		DisableHeartbeat: true,
+		WriteTimeout:     writeTimeout,
+		Handler: func(c fiber.Ctx, stream *Stream) error {
+			time.Sleep(3 * writeTimeout)
+			if err := c.End(); err == nil {
+				return errors.New("End sent another response, or waited for this one")
+			}
+			if err := stream.Event(Event{Data: "one"}); err != nil {
+				return err
+			}
+			<-stream.Done()
+			return nil
+		},
+		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+	}))
+	go func() {
+		served <- app.Listen("127.0.0.1:0", fiber.ListenConfig{
+			HTTP2: true, DisableStartupMessage: true, ListenerAddrFunc: func(addr net.Addr) { addrs <- addr.String() },
+			CertFile: "../../.github/testdata/ssl.pem", CertKeyFile: "../../.github/testdata/ssl.key",
+		})
+	}()
+	target := "https://" + apptest.Recv(t, addrs, 5*time.Second, "the server did not start") + "/events"
+	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+		ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // self-signed test certificate
+	}}
+
+	resp, err := client.Get(target) //nolint:noctx // the client has a timeout
+	require.NoError(t, err)
+	require.Equal(t, 2, resp.ProtoMajor)
+	const want = sseTestOpening + "data: one\n\n"
+	got := make([]byte, len(want))
+	_, err = io.ReadFull(resp.Body, got)
+	require.NoError(t, err, "the stream ended while it waited for the event")
+	require.Equal(t, want, string(got))
+
+	require.NoError(t, app.Server().Shutdown())
+	require.ErrorIs(t, apptest.Recv(t, closeErr, 5*time.Second, "the stream went on"), ErrShutdown)
+	require.NoError(t, resp.Body.Close())
+	require.NoError(t, apptest.Recv(t, served, 5*time.Second, "Listen did not return"))
+}
+
 // WriteTimeout bounds a write, not the wait for the next event or the end: a client
 // that reads gets the whole stream, and its connection serves the next request.
 func Test_SSE_WriteTimeoutLeavesAReadingClient(t *testing.T) {

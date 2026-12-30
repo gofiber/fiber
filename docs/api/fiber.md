@@ -126,6 +126,7 @@ app.Listen(":8080", fiber.ListenConfig{
 | <Reference id="enableprefork">EnablePrefork</Reference>                 | `bool`                        | When set to true, this will spawn multiple Go processes listening on the same port.                                                                                                                                                                                                                                          | `false`            |
 | <Reference id="enableprintroutes">EnablePrintRoutes</Reference>         | `bool`                        | If set to true, will print all routes with their method, path, name, and handlers.                                                                                                                                                                                                                                                  | `false`            |
 | <Reference id="gracefulcontext">GracefulContext</Reference>             | `context.Context`             | Field to shutdown Fiber by given context gracefully. A context that is already done, or is canceled while `Listen` / `Listener` is still starting up, shuts the app down too; see [Server Shutdown](#server-shutdown). With `EnablePrefork`, the master stops its children too; see [Prefork](#prefork).                                                                                                                                                                              | `nil`              |
+| <Reference id="listenconfig-http2">HTTP2</Reference>                    | `bool`                        | Serves HTTP/2 as well, on the same TLS port. See [HTTP/2](#http2).                                                                                                                                                                                                                                                           | `false`            |
 | <Reference id="ShutdownTimeout">ShutdownTimeout</Reference>             | `time.Duration`               | Specifies the maximum duration to wait for the server to gracefully shutdown, not counting a `ShutdownDelay`. When the timeout is reached, the shutdown stops waiting, without closing the connections that are still active, and the `context.DeadlineExceeded` error is passed to the `OnPostShutdown` callback. A zero value applies the default; set a negative value to disable the timeout and wait indefinitely. | `10 * time.Second` |
 | <Reference id="shutdowndelay">ShutdownDelay</Reference>                 | `time.Duration`               | How long the server keeps serving after a shutdown begins, before it stops accepting connections. This gives a load balancer time to see the readiness check fail and stop sending requests; see [Shutdown behind a load balancer](#shutdown-behind-a-load-balancer). The delay does not count toward `ShutdownTimeout`. With `EnablePrefork`, each child waits for its own delay; see [Prefork](#prefork). | `0` (no delay)     |
 | <Reference id="listeneraddrfunc">ListenerAddrFunc</Reference>           | `func(addr net.Addr)`         | Called with the `net.Addr` of the listener that `Listen` creates, for example to read the port the OS picked for `:0`; with prefork, once in each child process. `Listener` does not call it.                                                                                                                                                                                                                                                                             | `nil`              |
@@ -323,7 +324,7 @@ app.Listen(":443", fiber.ListenConfig{
 
 #### TLS versions and cipher suites
 
-When Fiber builds the `tls.Config` from `CertFile`/`CertKeyFile` or `AutoCertManager`, it sets only the minimum version, the certificates, the ALPN protocol and, for mTLS, the client CA settings. The ALPN protocol is `http/1.1`, the one the server speaks, beside `acme-tls/1` for AutoCert: it is selected for a client that offers it, a client that offers only others, such as `h2`, fails the handshake with `no_application_protocol` ([RFC 7301, Section 3.2](https://www.rfc-editor.org/rfc/rfc7301#section-3.2)), and one that sends no ALPN extension is served. Set `NextProtos` in `TLSConfigFunc` to change the list. A `TLSConfig` is served as supplied. Every other field keeps the default of Go's `crypto/tls` unless you set it in `TLSConfigFunc`, in `TLSConfig`, or on the listener you pass to [`Listener`](#listener).
+When Fiber builds the `tls.Config` from `CertFile`/`CertKeyFile` or `AutoCertManager`, it sets only the minimum version, the certificates, the ALPN protocol and, for mTLS, the client CA settings. The ALPN protocol is `http/1.1`, the one the server speaks, beside `h2` with [`HTTP2`](#http2) and `acme-tls/1` for AutoCert: it is selected for a client that offers it, a client that offers only others fails the handshake with `no_application_protocol` ([RFC 7301, Section 3.2](https://www.rfc-editor.org/rfc/rfc7301#section-3.2)), and one that sends no ALPN extension is served. Set `NextProtos` in `TLSConfigFunc` to change the list. A `TLSConfig` is served as supplied, except that `HTTP2` adds `h2` to its `NextProtos`. Every other field keeps the default of Go's `crypto/tls` unless you set it in `TLSConfigFunc`, in `TLSConfig`, or on the listener you pass to [`Listener`](#listener).
 
 - `TLSMinVersion` sets the minimum version: `tls.VersionTLS12` (the default) or `tls.VersionTLS13`. Fiber has no field for the maximum version; set `MaxVersion` on the `tls.Config`. Capping it at TLS 1.2 also turns off [post-quantum key exchange](#post-quantum-key-exchange), which needs TLS 1.3.
 - Fiber does not check a `MinVersion` set in `TLSConfigFunc` or `TLSConfig`, and `crypto/tls` accepts TLS 1.0 and 1.1 when asked to. Keep it at `tls.VersionTLS12` or higher.
@@ -387,6 +388,30 @@ app.Get("/", func(c fiber.Ctx) error {
 ```
 
 Fiber's [client](../client/rest.md#tls) and the [proxy middleware](../middleware/proxy.md) use the same Go defaults when you do not give them a TLS configuration, so they offer these groups too.
+
+#### HTTP/2
+
+With `HTTP2`, one TLS port serves both HTTP/2 and HTTP/1.1:
+
+```go title="HTTP/2 next to HTTP/1.1"
+app.Listen(":443", fiber.ListenConfig{
+    CertFile:    "./cert.pem",
+    CertKeyFile: "./cert.key",
+    HTTP2:       true,
+})
+```
+
+Go's `net/http` server reads the HTTP/2 requests, and your handlers, limits and timeouts apply to them as usual. `c.Protocol()` returns `HTTP/2`. HTTP/1.1 stays on fasthttp and is as fast as without `HTTP2`; a request over HTTP/2 takes more CPU time.
+
+- WebSockets keep working, because browsers open them over HTTP/1.1. [`c.Hijack`](./ctx.md#hijack) does not work over HTTP/2.
+- `ContinueHandler`, `ExpectHandler`, `FormValueFunc` and `MaxRequestsPerConn`, set on [`app.Server()`](#server), hold for HTTP/1.1 only. Go answers `Expect: 100-continue` itself.
+- `c.RequestCtx().Done()` does not close when the server shuts down. Watch [`app.ShutdownSignal()`](#shutdownsignal), which closes for both protocols.
+- A response does not close the connection, which the client's other requests share, so `Connection: close` has no effect. Clients are told to open another one when the server stops, after any [`ShutdownDelay`](#shutdown-behind-a-load-balancer).
+- A client can run up to 250 requests at once on one connection, and [`Concurrency`](#concurrency) counts connections.
+- A panic that no [recover middleware](../middleware/recover.md) catches is logged and ends the request. Over HTTP/1.1 it ends the process.
+- `CipherSuites` that you set yourself need `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` or `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, unless `MinVersion` is TLS 1.3. Otherwise `HTTP2` has no effect.
+- Without TLS, `HTTP2` has no effect. Behind a proxy that terminates TLS, the [proxy serves HTTP/2](../guide/reverse-proxy.md#enabling-http2).
+- A listener passed to [`Listener`](#listener) has to offer HTTP/2 itself, with `NextProtos: []string{"h2", "http/1.1"}` in its `tls.Config`.
 
 ### Listener
 
@@ -455,7 +480,7 @@ func (app *App) ShutdownWithContext(ctx context.Context) error
 :::info How long does shutdown wait?
 `Shutdown` / `ShutdownWithTimeout` / `ShutdownWithContext` wait for **in-flight handlers** (including streaming responses written with `SendStream` / `SendStreamWriter`) until they return or the timeout fires. The timeout is measured from the start of shutdown and does not include a `ShutdownDelay`; if a handler finishes before the deadline, shutdown returns without waiting for the full timeout.
 
-A response written once the shutdown has begun carries `Connection: close` ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)), so the client sends its next request on another connection. Two kinds of response leave it out until the `OnPreShutdown` hooks and any `ShutdownDelay` are done:
+An HTTP/1.1 response written once the shutdown has begun carries `Connection: close` ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)), so the client sends its next request on another connection. Two kinds of response leave it out until the `OnPreShutdown` hooks and any `ShutdownDelay` are done:
 
 - A response that upgrades the connection. After that point it carries the field too, and a handler registered with [`Hijack`](./ctx.md#hijack) is not called for it.
 - With `StreamRequestBody` set, the response to an upload that the app did not read to its end. The client may still be sending the body, and could lose the response if the connection were closed. If the body is chunked or the response is a stream, Fiber cannot tell how much was read. It then leaves the field out unless the app read the body with `c.Body()`.
@@ -523,7 +548,7 @@ func main() {
 A shutdown then goes through these steps:
 
 1. `IsShuttingDown` turns true and the readiness check answers `503 Service Unavailable`. The `OnPreShutdown` hooks run.
-2. The server keeps serving for `ShutdownDelay`. Clients that hold a connection open move to another instance too, because the responses carry `Connection: close`.
+2. The server keeps serving for `ShutdownDelay`. Clients that hold a connection open move to another instance too, because the responses carry `Connection: close`. Over [HTTP/2](#http2), they move in the next step.
 3. The [`ShutdownSignal`](#shutdownsignal) channel closes and the server stops accepting connections. Requests that are still running have `ShutdownTimeout` to finish, minus the time the `OnPreShutdown` hooks took.
 4. The `OnPostShutdown` hooks run, and `Listen` returns.
 
