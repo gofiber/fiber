@@ -1603,12 +1603,7 @@ func findParamLen(s string, segment *routeSegment) int {
 	}
 
 	if segment.BeforeWildcard {
-		// ends with its path segment, or before that where the constant after the wildcard starts, as in "/:id<int>*z"
-		n := findParamLenForLastSegment(s, segment)
-		if i := strings.Index(s, segment.ComparePart); i > 0 && i < n {
-			return i
-		}
-		return n
+		return findParamLenBeforeWildcard(s, segment)
 	}
 
 	if len(segment.ComparePart) == 1 {
@@ -1650,6 +1645,18 @@ func findParamLen(s string, segment *routeSegment) int {
 	}
 
 	return len(s)
+}
+
+// findParamLenBeforeWildcard ends the parameter with its path segment, or before the text after the wildcard if that
+// text ends the segment, as in "/:id<int>*z". It looks at nothing behind the segment, so a prefix and the routes
+// below it end the parameter at the same place.
+func findParamLenBeforeWildcard(s string, segment *routeSegment) int {
+	n := findParamLenForLastSegment(s, segment)
+	text, _, _ := strings.Cut(segment.ComparePart, "/")
+	if len(text) < n && strings.HasSuffix(s[:n], text) {
+		return n - len(text)
+	}
+	return n
 }
 
 // findParamLenForLastSegment get the length of the parameter if it is the last segment

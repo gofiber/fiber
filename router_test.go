@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -848,6 +849,12 @@ func Test_Route_Match_Middleware_ParamBeforeConst(t *testing.T) {
 			below:   "/i/:w<int>x:team<alpha>s/settings",
 			guarded: []string{"/i/10xcats/settings", "/i/10xboss/settings"},
 			open:    []string{"/i/10xcat/settings", "/i/10boss/settings"},
+		},
+		{
+			prefix:  "/p/:p<len(3)>*2",
+			below:   "/p/:p<len(3)>*2/x",
+			guarded: []string{"/p/123/2/x", "/p/1232/x", "/p/1232/2/x", "/p/123/a2/x"},
+			open:    []string{"/p/123/x", "/p/12/x", "/p/222/2/x"},
 		},
 	}
 	for name, guard := range guards {
@@ -4094,6 +4101,34 @@ func Test_Route_URL_RefusesUnrepresentableRoute(t *testing.T) {
 	ref, err := neturl.Parse(url)
 	require.NoError(t, err)
 	require.Empty(t, ref.Host)
+}
+
+// The value of a parameter before a wildcard must not end with the text after the wildcard, or the router would end
+// the parameter there.
+func Test_Route_URL_ParamBeforeWildcard(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/a/:p<alpha>*z", func(c Ctx) error { return c.SendString(c.Params("p") + "," + c.Params("*")) }).Name("a")
+
+	for _, tc := range []struct{ param, wildcard, want string }{
+		{param: "foo", wildcard: "/b", want: "/a/foo/bz"},
+		{param: "foo", wildcard: "", want: "/a/fooz"},
+		{param: "fooz", wildcard: "/b"},
+	} {
+		got, err := app.GetRoute("a").URL(Map{"p": tc.param, "*1": tc.wildcard})
+		if tc.want == "" {
+			require.ErrorIs(t, err, ErrRouteNotRepresentable, "%+v", tc)
+			continue
+		}
+		require.NoError(t, err, "%+v", tc)
+		require.Equal(t, tc.want, got)
+
+		resp, err := app.Test(httptest.NewRequest(MethodGet, got, http.NoBody))
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, tc.param+","+tc.wildcard, string(body))
+	}
 }
 
 // The URL is checked as a request for it is routed: with a single leading slash, and without the trailing ones unless

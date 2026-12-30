@@ -558,6 +558,10 @@ func (r *Route) valueSplitsParam(segment *routeSegment, value string, escaped []
 	if !r.caseSensitive {
 		value = utilsstrings.ToLower(value)
 	}
+	if segment.BeforeWildcard {
+		// the wildcard's value may start with a '/', so value has to survive as a whole path segment
+		return findParamLen(value+"/", segment) != len(value)
+	}
 	return findParamLen(value+segment.ComparePart, segment) != len(value)
 }
 

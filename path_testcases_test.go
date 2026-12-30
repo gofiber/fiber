@@ -291,7 +291,7 @@ func init() {
 				pathTestMatch("/api/v1/42/x", "42", "/x"), pathTestMiss("/api/v1/42"), pathTestMiss("/api/v1/x"),
 			),
 			pathTestRoute("/api/v1/:param<alpha>*z",
-				pathTestMatch("/api/v1/fooz", "foo", ""), pathTestMatch("/api/v1/foo/z", "foo", "/"), pathTestMiss("/api/v1/foo"),
+				pathTestMatch("/api/v1/fooz", "foo", ""), pathTestMatch("/api/v1/foo/z", "foo", "/"), pathTestMatch("/api/v1/zz", "z", ""), pathTestMiss("/api/v1/foo"),
 			),
 			pathTestRoute("/api/v1/:param<alpha>*z/x",
 				pathTestMatch("/api/v1/fooz/x", "foo", ""), pathTestMatch("/api/v1/foo/z/x", "foo", "/"), pathTestMiss("/api/v1/foo/x"),
