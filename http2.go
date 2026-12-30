@@ -214,9 +214,6 @@ func (app *App) answerHTTP2(s *http2Server, w http.ResponseWriter, r *http.Reque
 		}
 		server.Handler(fctx)
 	}
-	if app.IsShuttingDown() {
-		w.Header().Set(HeaderConnection, "close") // net/http has the client send its next requests on another connection
-	}
 	x.Answer(w, r)
 }
 

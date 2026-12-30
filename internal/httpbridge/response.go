@@ -216,11 +216,6 @@ func send(w http.ResponseWriter, r *http.Request, resp *fasthttp.Response, strea
 		if stream.server.NoDefaultDate {
 			w.Header()[fasthttp.HeaderDate] = nil // unless resp has one
 		}
-		// A client takes a response with a field about the connection for malformed (RFC 9113 Section 8.2.2). For
-		// "Connection: close" net/http would end the connection, and with it what else the client sends on it.
-		for _, name := range []string{fasthttp.HeaderConnection, fasthttp.HeaderKeepAlive, fasthttp.HeaderProxyConnection, fasthttp.HeaderUpgrade} {
-			resp.Header.Del(name)
-		}
 	}
 	bodyStream := resp.BodyStream()
 	// A Content-Length the response stores is that of the body it was given first: the upstream's, when
@@ -241,6 +236,14 @@ func send(w http.ResponseWriter, r *http.Request, resp *fasthttp.Response, strea
 		resp.Header.SetNoDefaultContentType(true) // fasthttp's server sends the default with a body only
 	}
 	copyResponseHeaders(w.Header(), &resp.Header)
+	if stream != nil {
+		// A client takes a response with a field about the connection for malformed (RFC 9113 Section 8.2.2). For
+		// "Connection: close" net/http would end the connection, and with it what else the client sends on it. That
+		// holds during a shutdown, too: net/http tells the client once the server stops.
+		for _, name := range []string{fasthttp.HeaderConnection, fasthttp.HeaderKeepAlive, fasthttp.HeaderProxyConnection, fasthttp.HeaderUpgrade} {
+			delete(w.Header(), name)
+		}
+	}
 	status := resp.StatusCode()
 	// A 204 has none either (RFC 9110 Section 8.6), which net/http sees to on HTTP/1.1 only.
 	if status == fasthttp.StatusNoContent || (bodyStream == nil && trailersNeedChunks(r, resp)) {

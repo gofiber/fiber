@@ -382,28 +382,15 @@ func Test_Listen_HTTP2_OneConnection(t *testing.T) {
 		require.NotNil(t, resp)
 		require.Equal(t, tc.status, resp.StatusCode)
 	}
-}
-
-// Test_Listen_HTTP2_ShutdownMovesClients pins that an answer during a shutdown has the client open another connection,
-// which a load balancer sends to another instance.
-func Test_Listen_HTTP2_ShutdownMovesClients(t *testing.T) {
-	t.Parallel()
-	app, client, hasMoved := New(), protocolClient(t, true), false
-	app.Post("/", func(c Ctx) error { return c.SendString("ok") })
-	t.Cleanup(func() { require.True(t, hasMoved) }) // once listenHTTP2 has shut the app down
-	url := listenHTTP2(t, app)
-	app.Hooks().OnPreShutdown(func() error { // the server still answers then, as during a ShutdownDelay
-		for i := 0; i < 100 && !hasMoved; i++ { // the client can hear of it after the answer
-			resp, isReused := post(t, client, url, "")
+	app.Hooks().OnPreShutdown(func() error { // nor during a shutdown, while the server still answers
+		for range 5 {
+			resp, isReused := post(t, client, url+"/", "fits")
 			require.NotNil(t, resp)
-			require.True(t, isReused || i > 0, "the client moved before it was told to")
-			hasMoved = !isReused
-			time.Sleep(10 * time.Millisecond)
+			require.True(t, isReused)
+			time.Sleep(5 * time.Millisecond) // the client can hear of a close after the answer
 		}
 		return nil
 	})
-	resp, _ := post(t, client, url, "")
-	require.NotNil(t, resp)
 }
 
 // Test_Listen_HTTP2_Shutdown pins that a shutdown lets a request over HTTP/2 finish, does not wait for its connection

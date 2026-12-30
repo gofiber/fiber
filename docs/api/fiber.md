@@ -406,7 +406,7 @@ Go's `net/http` server reads the HTTP/2 requests, and your handlers, limits and 
 - WebSockets keep working, because browsers open them over HTTP/1.1. [`c.Hijack`](./ctx.md#hijack) does not work over HTTP/2.
 - `ContinueHandler`, `ExpectHandler`, `FormValueFunc` and `MaxRequestsPerConn`, set on [`app.Server()`](#server), hold for HTTP/1.1 only. Go answers `Expect: 100-continue` itself.
 - `c.RequestCtx().Done()` does not close when the server shuts down. Watch [`app.ShutdownSignal()`](#shutdownsignal), which closes for both protocols.
-- A response does not close the connection, which the client's other requests share, so `Connection: close` has no effect. During a shutdown, clients are told to open another one.
+- A response does not close the connection, which the client's other requests share, so `Connection: close` has no effect. Clients are told to open another one when the server stops, after any [`ShutdownDelay`](#shutdown-behind-a-load-balancer).
 - A client can run up to 250 requests at once on one connection, and [`Concurrency`](#concurrency) counts connections.
 - A panic that no [recover middleware](../middleware/recover.md) catches is logged and ends the request. Over HTTP/1.1 it ends the process.
 - Without TLS, `HTTP2` has no effect. Behind a proxy that terminates TLS, the [proxy serves HTTP/2](../guide/reverse-proxy.md#enabling-http2).
@@ -479,7 +479,7 @@ func (app *App) ShutdownWithContext(ctx context.Context) error
 :::info How long does shutdown wait?
 `Shutdown` / `ShutdownWithTimeout` / `ShutdownWithContext` wait for **in-flight handlers** (including streaming responses written with `SendStream` / `SendStreamWriter`) until they return or the timeout fires. The timeout is measured from the start of shutdown and does not include a `ShutdownDelay`; if a handler finishes before the deadline, shutdown returns without waiting for the full timeout.
 
-A response written once the shutdown has begun carries `Connection: close` ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)), so the client sends its next request on another connection. Two kinds of response leave it out until the `OnPreShutdown` hooks and any `ShutdownDelay` are done:
+An HTTP/1.1 response written once the shutdown has begun carries `Connection: close` ([RFC 9112, Section 9.6](https://www.rfc-editor.org/rfc/rfc9112#section-9.6)), so the client sends its next request on another connection. Two kinds of response leave it out until the `OnPreShutdown` hooks and any `ShutdownDelay` are done:
 
 - A response that upgrades the connection. After that point it carries the field too, and a handler registered with [`Hijack`](./ctx.md#hijack) is not called for it.
 - With `StreamRequestBody` set, the response to an upload that the app did not read to its end. The client may still be sending the body, and could lose the response if the connection were closed. If the body is chunked or the response is a stream, Fiber cannot tell how much was read. It then leaves the field out unless the app read the body with `c.Body()`.
@@ -547,7 +547,7 @@ func main() {
 A shutdown then goes through these steps:
 
 1. `IsShuttingDown` turns true and the readiness check answers `503 Service Unavailable`. The `OnPreShutdown` hooks run.
-2. The server keeps serving for `ShutdownDelay`. Clients that hold a connection open move to another instance too, because the responses carry `Connection: close`.
+2. The server keeps serving for `ShutdownDelay`. Clients that hold a connection open move to another instance too, because the responses carry `Connection: close`. Over [HTTP/2](#http2), they move in the next step.
 3. The [`ShutdownSignal`](#shutdownsignal) channel closes and the server stops accepting connections. Requests that are still running have `ShutdownTimeout` to finish, minus the time the `OnPreShutdown` hooks took.
 4. The `OnPostShutdown` hooks run, and `Listen` returns.
 
