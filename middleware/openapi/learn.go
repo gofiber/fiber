@@ -272,7 +272,7 @@ func (s *learnedStore) route(route *fiber.Route) *learnedRoute {
 	op := OperationOf(route)
 	// An automatic HEAD route is a copy of its GET route without its documentation, so it is not known as typed.
 	entry := &learnedRoute{
-		route: route, settled: settledHandlers(route), typed: op != nil && op.handlerName != "", undocumented: route.IsAutoHead(),
+		route: route, settled: settledHandlers(route.InnerHandlers()), typed: op != nil && op.handlerName != "", undocumented: route.IsAutoHead(),
 	}
 	if v, loaded := s.routes.LoadOrStore(route, entry); loaded {
 		if first, ok := v.(*learnedRoute); ok {

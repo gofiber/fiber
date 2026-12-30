@@ -448,6 +448,10 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 // handedKey is the user value that marks a request whose user values the context of a net/http request holds.
 type handedKey struct{}
 
+// CombineKeeps makes middleware/combine leave the mark on the request when it undoes the changes of a handler that
+// refused it, since the context can still be in use.
+func (handedKey) CombineKeeps() {}
+
 // Handed reports whether the context of a net/http request holds the user values of the request on ctx. The handler can
 // keep it past the end of the request, so a value that went back to a pool then would be found in it once it belongs to
 // another request.

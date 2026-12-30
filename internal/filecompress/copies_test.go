@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -93,6 +94,8 @@ func Test_Copies_Own(t *testing.T) {
 	require.Empty(t, c.entries)
 	require.Zero(t, c.size)
 	first, second := own.send(copied), own.send(copied)
+	require.True(t, SendsCopy(first))
+	require.False(t, SendsCopy(strings.NewReader("copy")))
 	require.NoError(t, first.Close())
 	require.NoError(t, first.Close(), "a second time")
 	require.Equal(t, 100, c.size)

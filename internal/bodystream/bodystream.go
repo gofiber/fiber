@@ -24,6 +24,10 @@ func (f failedReader) Read([]byte) (int, error) {
 // readKey is the user value under which Buffer keeps the first stream it read to its end.
 type readKey struct{}
 
+// CombineKeeps makes middleware/combine leave the stream on the request when it undoes the changes of a handler that
+// refused it, since the upload stays read.
+func (readKey) CombineKeeps() {}
+
 // Buffer reads a streamed body into req, since fasthttp's Body and PostArgs drain one whatever its size and keep a
 // read error as the body. Past limit (<= 0 is none) it fails with fasthttp.ErrBodyTooLarge; a failure is final.
 func Buffer(req *fasthttp.Request, limit int) error {

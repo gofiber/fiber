@@ -226,6 +226,11 @@ type looseCtx struct{ DefaultCtx }
 
 func (*looseCtx) Params(string, ...string) string { return "7" }
 
+// wrapperCtx wraps a context as a combine group does.
+type wrapperCtx struct{ Ctx }
+
+func (w *wrapperCtx) Wrapped(requestwatch.Token) Ctx { return w.Ctx }
+
 // Test_RequestWatch_HoldsValue pins when the body of a response counts as the value that was encoded for it.
 func Test_RequestWatch_HoldsValue(t *testing.T) {
 	t.Parallel()
@@ -242,6 +247,7 @@ func Test_RequestWatch_HoldsValue(t *testing.T) {
 	require.False(t, requestwatch.HoldsValue(c), "a handler wrote to the body")
 	requestwatch.Recoded(c)
 	require.True(t, requestwatch.HoldsValue(c), "the same value in another coding")
+	require.True(t, requestwatch.HoldsValue(&wrapperCtx{c}), "asked with the context of a combine group")
 	c.Response().SetBodyStream(strings.NewReader("other"), -1)
 	requestwatch.Recoded(c)
 	require.False(t, requestwatch.HoldsValue(c), "a stream is not read")

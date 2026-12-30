@@ -82,6 +82,15 @@ type Watcher[C any] interface {
 	Respond(c C, note *Note)
 }
 
+// Wrapper is a context that wraps the one of the request, as a combine group gives its handlers one. C stands for
+// fiber.Ctx. The watcher is told what is done with the wrapped one.
+type Wrapper[C any] interface {
+	Wrapped(token Token) C
+}
+
+// Token keeps the handlers of an app from calling Wrapped, because they cannot make one.
+type Token struct{}
+
 var (
 	attach     = func(_, _ any) {}
 	of         = func(any) any { return nil }
