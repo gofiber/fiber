@@ -242,6 +242,11 @@ func New(config ...Config) fiber.Handler {
 		if err != nil {
 			return cfg.ErrorHandler(c, err)
 		}
+		if cfg.SingleUseToken {
+			if err := singleUse.dropReturned(c, token, &cfg, sessionManager, storageManager); err != nil {
+				return cfg.ErrorHandler(c, err)
+			}
+		}
 
 		// Update the CSRF cookie
 		setCSRFCookie(c, &cfg, token, expires)

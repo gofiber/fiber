@@ -88,6 +88,55 @@ func Test_CSRF_SingleUseToken_Concurrent(t *testing.T) {
 	}
 }
 
+// heldSetStorage holds back the write of a token until released.
+type heldSetStorage struct {
+	*storagetest.Memory
+	entered chan struct{}
+	release chan struct{}
+	hold    atomic.Bool
+}
+
+func (s *heldSetStorage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	if s.hold.CompareAndSwap(true, false) {
+		close(s.entered)
+		<-s.release
+	}
+	return s.Memory.SetWithContext(ctx, key, val, exp)
+}
+
+// Test_CSRF_SingleUseToken_Renewal: a safe request that renews a token does not bring back one used meanwhile.
+func Test_CSRF_SingleUseToken_Renewal(t *testing.T) {
+	t.Parallel()
+	storage := &heldSetStorage{Memory: storagetest.New(), entered: make(chan struct{}), release: make(chan struct{})}
+	app := fiber.New()
+	app.Use(New(Config{Storage: storage, SingleUseToken: true}))
+	app.All("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+	cookies := cookieHeaderOf(resp)
+	token := responseCookie(t, resp, ConfigDefault.CookieName).Value
+	request := func(method string) *http.Request {
+		req := apptest.Req(method, "/")
+		req.Header.Set(fiber.HeaderCookie, cookies)
+		req.Header.Set(HeaderName, token)
+		return req
+	}
+
+	storage.hold.Store(true)
+	renewed := make(chan error, 1)
+	go func() {
+		_, err := app.Test(request(fiber.MethodGet), fiber.TestConfig{Timeout: 0})
+		renewed <- err
+	}()
+	<-storage.entered
+	apptest.Expect(t, app, request(fiber.MethodPost), fiber.StatusOK)
+	close(storage.release)
+	require.NoError(t, <-renewed)
+
+	require.False(t, storage.Holds(storagePrefix+token))
+	apptest.Expect(t, app, request(fiber.MethodPost), fiber.StatusForbidden)
+}
+
 func Test_CSRF_SingleUseToken_LateAnswer(t *testing.T) {
 	t.Parallel()
 	answertest.Run(t, &answertest.Case{New: func() fiber.Handler {
