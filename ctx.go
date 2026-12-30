@@ -64,6 +64,7 @@ type DefaultCtx struct {
 	timeouts               *wiretarget.TimeoutWatch     // Tells of a timeout behind a handler; nil in a process without any
 	watched                *watchState                  // What the request keeps for the watcher of its app; nil without one
 	viewBindMap            Map                          // Default view map to bind template engine
+	resume                 *chainPosition               // Handler that Next goes on behind after its RestartRouting; nil for the one of route
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
 	pathOriginal           string                       // Original HTTP path
@@ -386,6 +387,9 @@ func (c *DefaultCtx) Next() error {
 	if c.watched != nil && c.watched.entersNext() {
 		return c.watchedNext()
 	}
+	if c.resume != nil {
+		c.resume.restore(c)
+	}
 	// Increment handler index
 	c.indexHandler++
 
@@ -447,7 +451,8 @@ func (c *DefaultCtx) nextKeepingParams() error {
 }
 
 // RestartRouting instead of going to the next handler. This may be useful after
-// changing the request path. Note that handlers might be executed again.
+// changing the request path. Note that handlers might be executed again. Next
+// goes on behind the handler that restarted once RestartRouting has returned.
 func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
@@ -459,6 +464,10 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.watched != nil {
 		defer c.watchNextDone(c.watchNext())
 	}
+	if c.route != nil { // nil for a request the server refused before any handler ran
+		defer c.resumeAt(c.handlerPosition(), c.isAbandoned.Load())
+	}
+	c.resume = nil
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
@@ -1007,6 +1016,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
+	c.resume = nil
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
