@@ -240,11 +240,11 @@ func Test_Listen_HTTP2_ServerSettings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "HTTP/2 true", apptest.Body(t, resp))
 
-	many := manyFields(501)
-	for name := range many {
-		many.Set(name, "") // so that they fit
+	// As many fields as ReadBufferSize has room for. Each takes 5 bytes of it, and 33 as HTTP/2 counts them.
+	many := http.Header{"X": make([]string, (DefaultReadBufferSize-200)/5)}
+	for _, http2 := range []bool{false, true} {
+		require.Contains(t, exchange(t, protocolClient(t, http2), MethodGet, url+"/hello", nil, many), "200")
 	}
-	require.Contains(t, exchange(t, client, MethodGet, url+"/hello", nil, many), "200", "net/http limits how many there are")
 
 	url = listenHTTP2(t, limited)
 	stalled, _ := io.Pipe() // its body never arrives
@@ -336,12 +336,32 @@ func Test_http2Server_Stopped(t *testing.T) {
 	require.NoError(t, errors.Join(conn.Close(), other.Close()))
 }
 
-// Test_Listen_HTTP2_OneConnection pins that a request that fails leaves the connection to the others of the client.
+// post sends body and returns the answer, or nil if there is none, and whether the connection was used before.
+func post(t *testing.T, client *http.Client, url, body string) (*http.Response, bool) {
+	t.Helper()
+	isReused := false
+	ctx := httptrace.WithClientTrace(context.WithoutCancel(t.Context()), // also for a request during the cleanup
+		&httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { isReused = info.Reused }})
+	req, err := http.NewRequestWithContext(ctx, MethodPost, url, strings.NewReader(body))
+	require.NoError(t, err)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, isReused
+	}
+	require.NoError(t, resp.Body.Close())
+	return resp, isReused
+}
+
+// Test_Listen_HTTP2_OneConnection pins that no answer closes the connection, which the other requests of the client use.
 func Test_Listen_HTTP2_OneConnection(t *testing.T) {
 	t.Parallel()
 	app := New(Config{BodyLimit: 4})
 	app.Post("/", func(c Ctx) error { return c.SendString("ok") })
 	app.Post("/panic", func(Ctx) error { panic("boom") })
+	app.Post("/close", func(c Ctx) error { // as the timeout middleware does
+		c.Set(HeaderConnection, "close")
+		return c.SendString("ok")
+	})
 	client, url := protocolClient(t, true), listenHTTP2(t, app)
 	for i, tc := range []struct {
 		target, body string
@@ -350,19 +370,40 @@ func Test_Listen_HTTP2_OneConnection(t *testing.T) {
 		{target: "/", body: "fits", status: StatusOK},
 		{target: "/", body: "too long", status: StatusRequestEntityTooLarge},
 		{target: "/panic"}, // no response
+		{target: "/close", body: "fits", status: StatusOK},
 		{target: "/", body: "fits", status: StatusOK},
 	} {
-		status, isReused := 0, false
-		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { isReused = info.Reused }})
-		req, err := http.NewRequestWithContext(ctx, MethodPost, url+tc.target, strings.NewReader(tc.body))
-		require.NoError(t, err)
-		if resp, err := client.Do(req); err == nil {
-			status = resp.StatusCode
-			require.NoError(t, resp.Body.Close())
-		}
-		require.Equal(t, tc.status, status)
+		resp, isReused := post(t, client, url+tc.target, tc.body)
 		require.Equal(t, i > 0, isReused)
+		if tc.status == 0 {
+			require.Nil(t, resp)
+			continue
+		}
+		require.NotNil(t, resp)
+		require.Equal(t, tc.status, resp.StatusCode)
 	}
+}
+
+// Test_Listen_HTTP2_ShutdownMovesClients pins that an answer during a shutdown has the client open another connection,
+// which a load balancer sends to another instance.
+func Test_Listen_HTTP2_ShutdownMovesClients(t *testing.T) {
+	t.Parallel()
+	app, client, hasMoved := New(), protocolClient(t, true), false
+	app.Post("/", func(c Ctx) error { return c.SendString("ok") })
+	t.Cleanup(func() { require.True(t, hasMoved) }) // once listenHTTP2 has shut the app down
+	url := listenHTTP2(t, app)
+	app.Hooks().OnPreShutdown(func() error { // the server still answers then, as during a ShutdownDelay
+		for i := 0; i < 100 && !hasMoved; i++ { // the client can hear of it after the answer
+			resp, isReused := post(t, client, url, "")
+			require.NotNil(t, resp)
+			require.True(t, isReused || i > 0, "the client moved before it was told to")
+			hasMoved = !isReused
+			time.Sleep(10 * time.Millisecond)
+		}
+		return nil
+	})
+	resp, _ := post(t, client, url, "")
+	require.NotNil(t, resp)
 }
 
 // Test_Listen_HTTP2_Shutdown pins that a shutdown lets a request over HTTP/2 finish, does not wait for its connection
@@ -371,7 +412,7 @@ func Test_Listen_HTTP2_Shutdown(t *testing.T) {
 	t.Parallel()
 	app, started := New(), make(chan struct{})
 	app.Get("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		started <- struct{}{}
+		_, _ = w.Write(make([]byte, 2<<20))  //nolint:errcheck // more than is held in memory, so the client gets it now
 		<-r.Context().Done()                 // which ends with the shutdown
 		_, _ = io.WriteString(w, "finished") //nolint:errcheck // the client reads it
 	}))
@@ -388,9 +429,10 @@ func Test_Listen_HTTP2_Shutdown(t *testing.T) {
 				answered <- err.Error()
 				return
 			}
-			answered <- apptest.Body(t, resp)
+			started <- struct{}{}
+			answered <- strings.TrimLeft(apptest.Body(t, resp), "\x00")
 		}()
-		apptest.Recv(t, started, 5*time.Second, "the request did not arrive")
+		apptest.Recv(t, started, 5*time.Second, "the response did not begin")
 		cancel()
 		require.Equal(t, "finished", apptest.Recv(t, answered, 5*time.Second, "the request was not answered"))
 		require.NoError(t, apptest.Recv(t, served, 5*time.Second, "the shutdown did not end"))

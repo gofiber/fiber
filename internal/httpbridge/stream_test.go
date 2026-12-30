@@ -11,6 +11,21 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// Test_Answer_ConnectionFields pins that a response over HTTP/2 has no field about the connection. Go's client drops them,
+// but others take the response for malformed.
+func Test_Answer_ConnectionFields(t *testing.T) {
+	t.Parallel()
+	conn, other := net.Pipe()
+	t.Cleanup(func() { require.NoError(t, conn.Close()); require.NoError(t, other.Close()) })
+	x, w, r := new(Exchange), httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+	x.BeginStream(w, r, conn, new(fasthttp.Server), nil)
+	for _, name := range []string{"Connection", "Keep-Alive", "Proxy-Connection", "Upgrade", "X-Other"} {
+		x.Ctx.Response.Header.Set(name, "close")
+	}
+	x.Answer(w, r)
+	require.Equal(t, http.Header{"Content-Length": {"0"}, "X-Other": {"close"}}, w.Header())
+}
+
 // Test_StreamConn_Kept pins that a connection which is kept past its request, as by a handler that timed out, reaches
 // neither the stream nor a later request.
 func Test_StreamConn_Kept(t *testing.T) {

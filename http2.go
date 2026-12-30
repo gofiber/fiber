@@ -49,23 +49,17 @@ type http2Server struct {
 	stop   sync.Once
 }
 
-// http2Conn is the connection a request over HTTP/2 arrived on, and a channel that is closed when its server stops.
-type http2Conn struct {
-	net.Conn
-	serverDone <-chan struct{}
-}
-
-// http2ConnKey is the context key of an *http2Conn.
+// http2ConnKey is the context key of the connection a request over HTTP/2 arrived on.
 type http2ConnKey struct{}
 
 // newHTTP2Server returns the server for a run that begins now, with the settings app.Server() has.
 func (app *App) newHTTP2Server() *http2Server {
 	s := &http2Server{conns: make(chan net.Conn), closed: make(chan struct{})}
 	s.server = &http.Server{
-		Handler:        http.HandlerFunc(app.answerHTTP2),
+		Handler:        http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { app.answerHTTP2(s, w, r) }),
 		ReadTimeout:    app.server.ReadTimeout,
 		IdleTimeout:    app.server.IdleTimeout,
-		MaxHeaderBytes: 4 * app.server.ReadBufferSize, // answerHTTP2 has the limit itself, which HTTP/2 counts otherwise
+		MaxHeaderBytes: 7 * app.server.ReadBufferSize, // never less than answerHTTP2 allows: 5 bytes there can be 33 here
 		// The write timeout of net/http begins with the request. The one of fasthttp begins with the response, see
 		// answerHTTP2. This one ends a connection that takes nothing at all.
 		HTTP2:                        &http.HTTP2Config{WriteByteTimeout: app.server.WriteTimeout},
@@ -76,7 +70,7 @@ func (app *App) newHTTP2Server() *http2Server {
 			if wrapped, ok := conn.(wrappedConn); ok {
 				conn = wrapped.Conn
 			}
-			return context.WithValue(ctx, http2ConnKey{}, &http2Conn{conn, s.closed})
+			return context.WithValue(ctx, http2ConnKey{}, conn)
 		},
 		ConnState: func(conn net.Conn, state http.ConnState) {
 			if state == http.StateClosed {
@@ -173,10 +167,10 @@ func (app *App) serveHTTP2(conn net.Conn) error {
 	return nil
 }
 
-// answerHTTP2 answers a request that net/http's server has read, as fasthttp's server does with one it reads itself:
+// answerHTTP2 answers a request that the server of s has read, as fasthttp's server does with one it reads itself:
 // with the callbacks, the settings and the handler of app.Server(). Expect is left to net/http, which asks for the body
 // once it is read.
-func (app *App) answerHTTP2(w http.ResponseWriter, r *http.Request) {
+func (app *App) answerHTTP2(s *http2Server, w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		// net/http's server goes on after a panic, and resets the stream. It would log the panic to its own logger.
 		if rec := recover(); rec != nil {
@@ -186,10 +180,10 @@ func (app *App) answerHTTP2(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 	}()
-	conn := r.Context().Value(http2ConnKey{}).(*http2Conn) //nolint:forcetypeassert,errcheck // ConnContext has set it
+	conn := r.Context().Value(http2ConnKey{}).(net.Conn) //nolint:forcetypeassert,errcheck // ConnContext has set it
 	x, server := httpbridge.Acquire(), app.server
 	defer x.Release()
-	x.BeginStream(w, r, conn.Conn, server, conn.serverDone)
+	x.BeginStream(w, r, conn, server, s.closed)
 	fctx := &x.Ctx
 
 	length := min(r.ContentLength, math.MaxInt) // one that an int cannot hold is past every limit
@@ -219,6 +213,9 @@ func (app *App) answerHTTP2(w http.ResponseWriter, r *http.Request) {
 			fctx.Request.SetBodyStream(&http2Body{r.Body}, int(length))
 		}
 		server.Handler(fctx)
+	}
+	if app.IsShuttingDown() {
+		w.Header().Set(HeaderConnection, "close") // net/http has the client send its next requests on another connection
 	}
 	x.Answer(w, r)
 }

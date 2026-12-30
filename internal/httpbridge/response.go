@@ -216,6 +216,11 @@ func send(w http.ResponseWriter, r *http.Request, resp *fasthttp.Response, strea
 		if stream.server.NoDefaultDate {
 			w.Header()[fasthttp.HeaderDate] = nil // unless resp has one
 		}
+		// A client takes a response with a field about the connection for malformed (RFC 9113 Section 8.2.2). For
+		// "Connection: close" net/http would end the connection, and with it what else the client sends on it.
+		for _, name := range []string{fasthttp.HeaderConnection, fasthttp.HeaderKeepAlive, fasthttp.HeaderProxyConnection, fasthttp.HeaderUpgrade} {
+			resp.Header.Del(name)
+		}
 	}
 	bodyStream := resp.BodyStream()
 	// A Content-Length the response stores is that of the body it was given first: the upstream's, when
