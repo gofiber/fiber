@@ -23,7 +23,7 @@ const (
 	filterMinBucket = 8
 
 	// filterSegments is how many leading path segments a filter can go by.
-	filterSegments = 8
+	filterSegments = 16
 
 	// filterMaxCount stands in a signature for that many '/' or more.
 	filterMaxCount = 14

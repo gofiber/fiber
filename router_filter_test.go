@@ -445,6 +445,19 @@ func Test_BucketFilter_CountsWhatItCanRuleOut(t *testing.T) {
 	}
 }
 
+// Routes behind a long shared prefix are told apart as well.
+func Test_BucketFilter_DeepPrefix(t *testing.T) {
+	t.Parallel()
+	app := New()
+	for i := range filterMinBucket {
+		app.Get("/api/v1/orgs/:org/teams/:team/projects/:project/r"+strconv.Itoa(i), testEmptyHandler)
+	}
+	app.startupProcess()
+	_, filter := routerTestBucket(app, MethodGet, "/ap")
+	require.NotNil(t, filter)
+	require.Equal(t, uint8(8), filter.listSeg)
+}
+
 // countingConstraint refuses every value and counts how often it is asked.
 type countingConstraint struct{ calls *int }
 
@@ -514,5 +527,15 @@ func Benchmark_Router_SharedParam(b *testing.B) {
 				appHandler(c)
 			}
 		})
+	}
+}
+
+// Benchmark_Router_DeepPrefix has the routes differ in their ninth path segment.
+func Benchmark_Router_DeepPrefix(b *testing.B) {
+	app := sharedPrefixApp("/api/v1/orgs/:org/teams/:team/projects/:project")
+	appHandler, c := routerBenchHandler(app, MethodGet, "/api/v1/orgs/a/teams/b/projects/c/res99/42")
+	b.ReportAllocs()
+	for b.Loop() {
+		appHandler(c)
 	}
 }
