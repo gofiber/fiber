@@ -296,6 +296,7 @@ type Ctx interface {
 	getPath() string
 	getValues() *[maxParams]string
 	getMatched() bool
+	isErrorHandled() bool
 	// nextDone notes that Next is over for a middleware, which may go on.
 	nextDone()
 	// nextOK notes that an error from now on is not one of the last route.

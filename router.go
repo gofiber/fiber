@@ -910,7 +910,7 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 		return false, nil
 	}
 
-	if c.isMatched {
+	if c.isMatched || c.errorHandlerRuns > 0 {
 		return false, ErrNotFound
 	}
 
@@ -1019,7 +1019,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 		return false, nil
 	}
 
-	if c.getMatched() {
+	if c.getMatched() || c.isErrorHandled() {
 		return false, ErrNotFound
 	}
 
