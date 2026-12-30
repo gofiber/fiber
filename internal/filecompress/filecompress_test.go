@@ -1152,6 +1152,55 @@ func Test_Handler_NoCompression(t *testing.T) {
 	require.Equal(t, 1, strings.Count(listing, "<li>"), "no copy, of a former version or of the app: %s", listing)
 }
 
+func Test_WeakenETag_StoredEncoding(t *testing.T) {
+	t.Parallel()
+	root := testRoot(t, map[string]string{
+		"photo.jpg": photo(len(testPage)),
+		"page.html": testPage,
+	})
+	handler := newHandler(testFS(t, root), newCopies(maxKept))
+
+	t.Run("keeps strong ETag when app sets Content-Encoding and file is served as stored", func(t *testing.T) {
+		t.Parallel()
+		resp := serve(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set(fasthttp.HeaderContentEncoding, "gzip")
+			ctx.Response.Header.Set(fasthttp.HeaderETag, `"v1"`)
+			handler(ctx)
+			WeakenETag(ctx)
+		}, fasthttp.MethodGet, "/photo.jpg", testEncoding, "gzip")
+
+		require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
+		require.Equal(t, "gzip", string(resp.Header.ContentEncoding()))
+		require.Equal(t, `"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
+	})
+
+	t.Run("keeps strong ETag on 304 when app sets Content-Encoding and file is served as stored", func(t *testing.T) {
+		t.Parallel()
+		resp := serve(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set(fasthttp.HeaderContentEncoding, "gzip")
+			ctx.Response.Header.Set(fasthttp.HeaderETag, `"v1"`)
+			handler(ctx)
+			WeakenETag(ctx)
+		}, fasthttp.MethodGet, "/photo.jpg", testEncoding, "gzip", fasthttp.HeaderIfModifiedSince, time.Now().Add(time.Hour).UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"))
+
+		require.Equal(t, fasthttp.StatusNotModified, resp.StatusCode())
+		require.Equal(t, `"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
+	})
+
+	t.Run("weakens strong ETag when filecompress compresses the file", func(t *testing.T) {
+		t.Parallel()
+		resp := serve(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set(fasthttp.HeaderETag, `"v1"`)
+			handler(ctx)
+			WeakenETag(ctx)
+		}, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")
+
+		require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
+		require.Equal(t, "gzip", string(resp.Header.ContentEncoding()))
+		require.Equal(t, `W/"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
+	})
+}
+
 func Benchmark_Handler(b *testing.B) {
 	root := testRoot(b, map[string]string{
 		"page.html": testPage, "photo.jpg": photo(len(testPage)), "large.csv": strings.Repeat("1,2,3\n", maxFile/6),

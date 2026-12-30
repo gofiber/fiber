@@ -191,7 +191,7 @@ func WeakenETag(ctx *fasthttp.RequestCtx) {
 // answers 304 in place of a file, or that hid a Range it ignores, has another response and request by then.
 func (s *server) serve(ctx *fasthttp.RequestCtx) {
 	tagged := fieldname.Has(&ctx.Response.Header, fasthttp.HeaderETag)
-	s.answer(ctx)
+	coded := s.answer(ctx)
 	if !tagged {
 		return
 	}
@@ -200,9 +200,9 @@ func (s *server) serve(ctx *fasthttp.RequestCtx) {
 	if unchanged {
 		// The 304 carries the tag of the 200 (Section 15.4.5), and only that tells whether the file is worth compressing.
 		ctx.Response.SetStatusCode(fasthttp.StatusOK)
-		fieldname.Without(header, !header.NormalizingDisabled(), func() { s.answer(ctx) }, fasthttp.HeaderIfModifiedSince)
+		fieldname.Without(header, !header.NormalizingDisabled(), func() { coded = s.answer(ctx) }, fasthttp.HeaderIfModifiedSince)
 	}
-	if ctx.Response.StatusCode() == fasthttp.StatusOK && len(ctx.Response.Header.ContentEncoding()) > 0 {
+	if coded {
 		ctx.SetUserValue(codedKey{}, struct{}{})
 	} else {
 		ctx.RemoveUserValue(codedKey{})
@@ -212,46 +212,48 @@ func (s *server) serve(ctx *fasthttp.RequestCtx) {
 	}
 }
 
-// answer sends the file. The file as it is stored is asked for first, which says whether there is
-// one for this request. That answer goes out if there is no compressed copy to replace its body with.
-func (s *server) answer(ctx *fasthttp.RequestCtx) {
+// answer sends the file and reports whether it replaced the stored file with a compressed copy. The file as it is stored
+// is asked for first, which says whether there is one for this request. That answer goes out if there is no compressed
+// copy to replace its body with.
+func (s *server) answer(ctx *fasthttp.RequestCtx) bool {
 	header := &ctx.Response.Header
 	date := string(header.PeekCanonical(lastModifiedKey)) // set by the app, before the file server writes its own
 	s.stored(ctx)
 	if ctx.Response.StatusCode() != fasthttp.StatusOK || header.ContentLength() <= 0 {
-		return
+		return false
 	}
 	to := accepted(ctx)
 	if to < 0 {
-		return
+		return false
 	}
 	e := s.copies.entry(key{path: utils.UnsafeString(s.path(ctx)), suffix: s.suffixes[to], server: s.id, encoding: to})
 	v, since := e.version.Load(), time.Now().Add(-s.lifetime)
 	if !v.current(header, since) {
 		if s.suffixes[to] != "" && s.serveSibling(ctx, date) {
-			return
+			return true
 		}
 		v = s.refresh(header, e, since)
 	}
 	switch {
 	case v == nil && s.siblings != nil:
-		s.serveSibling(ctx, date) // a listing
+		return s.serveSibling(ctx, date) // a listing
 	case v != nil && v.body != nil:
-		s.send(ctx, v, encodings[to].name, date)
+		return s.send(ctx, v, encodings[to].name, date)
 	}
+	return false
 }
 
 // send replaces the body of the response with the compressed copy in v, and the date with the one of the file that the
 // copy is of: the file server may still have the file open that this one replaced. The copy is read, not handed over:
 // it is sent again. Without room for it, the file goes out as it is stored.
-func (s *server) send(ctx *fasthttp.RequestCtx, v *version, name, appDate string) {
+func (s *server) send(ctx *fasthttp.RequestCtx, v *version, name, appDate string) bool {
 	if ctx.LastTimeoutErrorResponse() != nil {
-		return // this response is not sent, and may never be closed, which would give the room of the copy back
+		return false // this response is not sent, and may never be closed, which would give the room of the copy back
 	}
 	var body *sending
 	if !ctx.IsHead() {
 		if body = s.copies.send(v.body); body == nil {
-			return
+			return false
 		}
 	}
 	header := &ctx.Response.Header
@@ -263,9 +265,10 @@ func (s *server) send(ctx *fasthttp.RequestCtx, v *version, name, appDate string
 	}
 	if body == nil {
 		header.SetContentLength(len(v.body.data))
-		return
+		return true
 	}
 	ctx.Response.SetBodyStream(body, len(v.body.data))
+	return true
 }
 
 // resetDate takes off the date that the file server gave, which can be the one of a file that was replaced, and puts back
