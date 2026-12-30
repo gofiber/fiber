@@ -114,14 +114,17 @@ func (c *DefaultCtx) watchNextDone(wasAbandoned bool) { //nolint:revive // flag-
 // res.go, so Ctx does not have it, and neither does a mock that embeds Ctx.
 func (c *DefaultCtx) core() *DefaultCtx { return c }
 
-// lockWatched returns the DefaultCtx that c is or embeds, if its app has a watcher, and locks its watched.mu, which the
-// caller has to unlock. It returns nil for a mock, whose methods may not work.
+// lockWatched returns the DefaultCtx that c is, embeds or wraps, if its app has a watcher, and locks its watched.mu,
+// which the caller has to unlock. It returns nil for a mock, whose methods may not work.
 //
 // The watcher is given this DefaultCtx, even if the app has a custom context: the methods of that one can do anything,
 // and a read by name would wait for the lock forever.
 func lockWatched(c Ctx) *DefaultCtx {
 	core, ok := c.(*DefaultCtx)
 	if !ok {
+		if wrapper, isWrapper := c.(requestwatch.Wrapper[Ctx]); isWrapper {
+			return lockWatched(wrapper.Wrapped(requestwatch.Token{}))
+		}
 		custom, isReal := c.(interface{ core() *DefaultCtx })
 		if !isReal {
 			return nil

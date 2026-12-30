@@ -332,7 +332,8 @@ type routeFacts struct {
 	declared           []RouteParameter      // what Config.Middleware and the route's models declare
 	bound              []RouteParameterModel // the binds learned for the route
 	reads              []learnedRead         // the reads learned for the route, including those of the Use handlers in front of it
-	links              []chainLink           // the recognized middleware in front of the route, outermost first
+	grouped            []chainLink           // the recognized middleware in front of the route, outermost first
+	links              []chainLink           // the same with the links in each combine.Any group behind that of the group
 	chain              middlewareSet         // the kinds of links that are documented
 	authReplaced       middlewareSet         // custom authentication middleware whose scheme and 401/403 an explicit Security replaces
 	documentsInput     bool
@@ -388,8 +389,9 @@ func resolveRoute(r *fiber.Route, covering []coveringMiddleware, policy *routePo
 	}
 	applyDefaults(&facts, r, policy)
 	if policy.middlewareInference {
-		facts.links = middlewareOn(covering, r, policy)
-		facts.chain = setOf(facts.links)
+		facts.grouped = middlewareOn(covering, r, policy)
+		facts.links = flat(facts.grouped)
+		facts.chain = policy.documented(r, setOf(facts.links))
 	}
 	if doc.Security != nil {
 		// Explicit security replaces what authentication middleware documents: built-in authentication is dropped

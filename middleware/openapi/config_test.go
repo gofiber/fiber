@@ -15,6 +15,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/combine"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/fiber/v3/middleware/earlydata"
@@ -496,7 +497,7 @@ func Test_OpenAPI_InferMiddlewareCanSkipARoute(t *testing.T) {
 	}}))
 	app.Use(chainKeyAuth())
 	app.Get("/guarded", listUsers)
-	app.Get("/health", listUsers)
+	app.Get("/health", combine.Any(chainKeyAuth(), chainBasicAuth()), listUsers)
 	spec := mountedSpec(t, app)
 	require.NotNil(t, rfSecurity(t, spec, "/guarded"))
 	require.Nil(t, rfSecurity(t, spec, "/health"), "the skipped middleware documents nothing")
@@ -579,6 +580,10 @@ func Test_OpenAPI_CustomMiddlewareDocumentsItself(t *testing.T) {
 				{Handler: customAuth()}, {Handler: customAuth(), ResponseHeaders: map[string]any{"X-Other": "never documented"}},
 			}})
 		})
+	for _, group := range []fiber.Handler{combine.Any(customAuth(), listUsers), combine.All(customAuth(), listUsers)} {
+		require.PanicsWithValue(t, "openapi: Middleware[1].Handler is a combine group; document the handlers in it instead",
+			func() { New(Config{Middleware: []MiddlewareDoc{{Handler: customAuth()}, {Handler: group}}}) })
+	}
 }
 
 func Test_OpenAPI_ServedDocumentCarriesTheNewConfigThroughACachedBuild(t *testing.T) {

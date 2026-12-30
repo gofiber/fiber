@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer"
@@ -21,7 +22,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/utils/v2"
 	"github.com/gofiber/utils/v2/simd"
-	"github.com/valyala/bytebufferpool"
 )
 
 // maxTagLen is the maximum length of a weak ETag: W/"<10-digit len>-<10-digit crc32>".
@@ -34,7 +34,7 @@ var crc32q = simd.NewCRC32(polynomial)
 const polynomial = 0xD5828281
 
 // blocks holds the buffers tagFile reads a file through.
-var blocks bytebufferpool.Pool
+var blocks = sync.Pool{New: func() any { return new([blockSize]byte) }}
 
 const blockSize = 64 << 10
 
@@ -61,15 +61,14 @@ func GenerateWeak(body []byte) []byte {
 // tagFile returns the tag GenerateWeak makes of the size bytes of file, which it reads in blocks, or nil if file
 // delivers any other number of bytes.
 func tagFile(file io.Reader, size int) []byte {
-	buf := blocks.Get()
+	buf := blocks.Get().(*[blockSize]byte) //nolint:forcetypeassert,errcheck // We store nothing else in the pool
 	defer blocks.Put(buf)
-	buf.B = slices.Grow(buf.B[:0], blockSize)[:blockSize]
 
 	var sum uint32
 	read := 0
 	for {
-		n, err := io.ReadFull(file, buf.B)
-		sum = update(sum, buf.B[:n])
+		n, err := io.ReadFull(file, buf[:])
+		sum = update(sum, buf[:n])
 		read += n
 		if err != nil {
 			if read != size || (!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)) {

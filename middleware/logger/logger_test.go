@@ -2094,6 +2094,56 @@ func Test_Logger_SharedByApps_ErrorHandler(t *testing.T) {
 	apptest.ExpectBody(t, second, "/", fiber.StatusInternalServerError, "second")
 }
 
+// The logger runs the ErrorHandler itself, so one that restarts the routing gets back to it. That has to end, but not
+// before a handler has tried a second page.
+func Test_Logger_ErrorHandlerRestartsRouting(t *testing.T) {
+	t.Parallel()
+	restartTo := func(path string) fiber.ErrorHandler {
+		return func(c fiber.Ctx, _ error) error { c.Path(path); return c.RestartRouting() }
+	}
+	secondPage := func(c fiber.Ctx, err error) error {
+		switch c.Path() {
+		case "/first":
+			return restartTo("/second")(c, err)
+		case "/second":
+			return c.Status(fiber.StatusServiceUnavailable).SendString("fallback")
+		default:
+			return restartTo("/first")(c, err)
+		}
+	}
+	for _, tc := range []struct {
+		handler fiber.ErrorHandler
+		name    string
+		method  string
+		target  string
+		body    string
+		status  int
+		lines   int // one for each pass through the logger
+	}{
+		{name: "to a page", handler: restartTo("/error"), method: fiber.MethodGet, target: "/fail", status: fiber.StatusOK, body: "sorry", lines: 2},
+		{name: "to a second page", handler: secondPage, method: fiber.MethodPost, target: "/fail", status: fiber.StatusServiceUnavailable, body: "fallback", lines: 3},
+		{name: "without end", handler: restartTo("/error"), method: fiber.MethodPost, target: "/fail", status: fiber.StatusInternalServerError, body: "Internal Server Error", lines: 11},
+		{name: "without end after Abandon", handler: restartTo("/error"), method: fiber.MethodPost, target: "/abandon", status: fiber.StatusInternalServerError, body: "Internal Server Error", lines: 11},
+		{name: "without end in a mounted app", handler: restartTo("/sub/error"), method: fiber.MethodPost, target: "/sub/fail", status: fiber.StatusInternalServerError, body: "Internal Server Error", lines: 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fail := func(fiber.Ctx) error { return errors.New("failed") }
+			var logged bytes.Buffer
+			app, sub := fiber.New(fiber.Config{ErrorHandler: tc.handler}), fiber.New(fiber.Config{ErrorHandler: tc.handler})
+			app.Use(New(Config{Stream: &logged, Format: "${status}\n"}))
+			app.All("/fail", fail)
+			app.All("/abandon", func(c fiber.Ctx) error { c.Abandon(); return fail(c) })
+			app.Get("/error", func(c fiber.Ctx) error { return c.SendString("sorry") })
+			sub.All("/fail", fail)
+			app.Use("/sub", sub)
+
+			apptest.ExpectBody(t, app, apptest.Req(tc.method, tc.target), tc.status, tc.body)
+			require.Equal(t, strings.Repeat(strconv.Itoa(tc.status)+"\n", tc.lines), logged.String())
+		})
+	}
+}
+
 // retainingLogger keeps the messages it is handed, as a logger that writes them out later does.
 type retainingLogger struct {
 	fiberlog.AllLogger[*log.Logger]

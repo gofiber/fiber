@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -28,6 +29,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
@@ -276,8 +278,14 @@ func (r *DefaultRes) App() *App {
 // (RFC 9110 Section 5.6.1.2).
 // Members are compared byte-exactly, because some lists (Link, Cache-Control)
 // are not all field names. For Vary field names, use Vary, which folds case.
+// Set-Cookie is not a list: each value is written as a line of its own
+// (RFC 9110 Section 5.3), unless the response has that line already.
 func (r *DefaultRes) Append(field string, values ...string) {
 	if len(values) == 0 {
+		return
+	}
+	if utils.EqualFold(field, HeaderSetCookie) {
+		appendSetCookie(&r.c.fasthttp.Response.Header, values)
 		return
 	}
 	// Consider all existing field lines combined (RFC 9110 Section 5.2) so
@@ -294,6 +302,19 @@ func (r *DefaultRes) Append(field string, values ...string) {
 		r.Del(field)
 	}
 	r.Set(field, updated)
+}
+
+// appendSetCookie adds a Set-Cookie line to header for each value that is not empty and that no line holds yet.
+func appendSetCookie(header *fasthttp.ResponseHeader, values []string) {
+	for _, line := range listMembers(values) {
+		sent := line == ""
+		for _, value := range header.Cookies() {
+			sent = sent || string(value) == line
+		}
+		if !sent {
+			header.Add(HeaderSetCookie, line)
+		}
+	}
 }
 
 // listMembers returns values as Set would write them, so that Append finds the ones already listed. A value left with
@@ -1578,8 +1599,8 @@ func (r *DefaultRes) Send(body []byte) error {
 //
 // NOTE: Older HTTP/1.1 non-browser clients may face compatibility issues.
 //
-// Once the timeout middleware has answered for the handler, no hints are sent for an HTTP/1.1 request, and a call
-// with a hint to send returns fasthttp.ErrTimeout. A blank string does not count as a hint.
+// Once the timeout middleware has answered for the handler, no hints are sent, and a call with a hint to send returns
+// fasthttp.ErrTimeout. A blank string does not count as a hint.
 //
 // See: https://developer.chrome.com/docs/web-platform/early-hints and
 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
@@ -1590,10 +1611,13 @@ func (r *DefaultRes) SendEarlyHints(hints []string) error {
 	for _, h := range hints {
 		r.c.fasthttp.Response.Header.Add("Link", h)
 	}
+	if stream, ok := r.c.fasthttp.Conn().(*httpbridge.StreamConn); ok {
+		return stream.EarlyHints(r.c.fasthttp.Response.Header.PeekAll(HeaderLink))
+	}
 	// A server MUST NOT send a 1xx response to an HTTP/1.0 (or earlier)
 	// client (RFC 9110 Section 15.2), and fasthttp can only write interim
 	// responses on real HTTP/1.1 connections, so send the 103 exclusively
-	// for HTTP/1.1 requests. The Link headers above still go out on the
+	// for HTTP/1.1 requests, and HTTP/2 above. The Link headers still go out on the
 	// final response; only the interim 103 is skipped.
 	if !r.c.fasthttp.Request.Header.IsHTTP11() {
 		return nil
@@ -2100,6 +2124,9 @@ func (r *DefaultRes) Drop() error {
 //
 // Note: End does not work when using streaming (e.g. fasthttp's HijackConn or SendStream),
 // because in streaming mode the connection is managed asynchronously and ctx.Conn() may return nil.
+//
+// Once the response is being sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
+// sse middleware, and in a handler that goes on after its request timed out.
 func (r *DefaultRes) End() error {
 	ctx := r.c.fasthttp
 	if ctx == nil {
@@ -2111,6 +2138,13 @@ func (r *DefaultRes) End() error {
 		return nil
 	}
 
+	// The response that is sent already ends without this End, and its body may come from the very handler that calls it,
+	// as in a stream of the sse middleware.
+	if r.c.isReleased.Load() || !r.c.isEnding.CompareAndSwap(false, true) {
+		return net.ErrClosed
+	}
+	defer r.c.isEnding.Store(false)
+
 	// fasthttp marks the answer to HEAD body-less only after the handler returns, and the
 	// connection is closed below, so both are announced here.
 	if r.c.sentHead || ctx.Request.Header.IsHead() {
@@ -2120,6 +2154,9 @@ func (r *DefaultRes) End() error {
 	// returns as well.
 	if finish.Needed(ctx.Response.StatusCode(), r.c.sentConnect) {
 		finish.Response(ctx, r.c.sentConnect)
+	}
+	if stream, ok := conn.(*httpbridge.StreamConn); ok {
+		return stream.End(&ctx.Response)
 	}
 	ctx.Response.SetConnectionClose()
 

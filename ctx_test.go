@@ -809,6 +809,34 @@ func Test_Ctx_Append(t *testing.T) {
 	require.Empty(t, string(c.Response().Header.Peek("x-custom-header")))
 }
 
+// Set-Cookie is not a list: a client reads one cookie out of each line
+// (RFC 6265 Section 3, RFC 9110 Section 5.3).
+func Test_Ctx_Append_SetCookie(t *testing.T) {
+	t.Parallel()
+	for _, disableNormalizing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("DisableHeaderNormalizing=%t", disableNormalizing), func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: disableNormalizing}))
+
+			c.Cookie(&Cookie{Name: "session", Value: "s1", HTTPOnly: true})
+			c.Append(HeaderSetCookie, "lang=ru; Path=/", "", "theme=dark; Expires=Wed, 30 Dec 2099 10:00:00 GMT")
+			c.Append("set-cookie", "lang=ru; Path=/", "lang=ru; Path=/admin", "bad=a\x00b")
+
+			var lines []string
+			for _, line := range c.Response().Header.Cookies() {
+				lines = append(lines, string(line))
+			}
+			require.Equal(t, []string{
+				"session=s1; path=/; HttpOnly; SameSite=Lax",
+				"lang=ru; Path=/",
+				"theme=dark; Expires=Wed, 30 Dec 2099 10:00:00 GMT",
+				"lang=ru; Path=/admin",
+				"bad=a b",
+			}, lines)
+		})
+	}
+}
+
 func Benchmark_Ctx_Append(b *testing.B) {
 	app := New()
 	c := apptest.CtxAs[*DefaultCtx](b, app)
@@ -5101,7 +5129,7 @@ func Benchmark_Ctx_MultipartForm(b *testing.B) {
 	c := &fasthttp.RequestCtx{}
 
 	body := []byte("--b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\njohn\r\n--b--")
-	c.Request.SetBody(body)
+	c.Request.Header.SetMethod(MethodPost)
 	c.Request.Header.SetContentType(MIMEMultipartForm + `;boundary="b"`)
 	c.Request.Header.SetContentLength(len(body))
 
@@ -5110,8 +5138,10 @@ func Benchmark_Ctx_MultipartForm(b *testing.B) {
 	b.ReportAllocs()
 
 	for b.Loop() {
+		c.Request.SetBody(body) // drops the parsed form, which would be returned again
 		h(c)
 	}
+	require.Equal(b, StatusOK, c.Response.StatusCode())
 }
 
 func Test_Ctx_OriginalURL(t *testing.T) {
@@ -9616,6 +9646,131 @@ func Test_Ctx_RestartRoutingWithChangedPathAndCatchAll(t *testing.T) {
 	apptest.Expect(t, app, "http://example.com/old", StatusOK)
 }
 
+// Test_Ctx_RestartRouting_NextGoesOn pins that Next goes on behind the handler that restarted once the restart has
+// returned, with the route and parameters of that handler. A middleware in front, which the restart runs again, must not
+// lead back to the handler.
+func Test_Ctx_RestartRouting_NextGoesOn(t *testing.T) {
+	t.Parallel()
+	// tryFirst sends the request to each path and goes on where it was if all of them fail.
+	tryFirst := func(paths ...string) Handler {
+		return func(c Ctx) error {
+			// Without a limit, a test that fails would overflow the stack and end the process.
+			if runs := Locals[int](c, "runs"); runs > 0 {
+				return fmt.Errorf("run %d of the handler", runs+1)
+			}
+			Locals(c, "runs", 1)
+			path := c.Path()
+			for _, to := range paths {
+				c.Path(to)
+				if c.RestartRouting() == nil {
+					return nil
+				}
+			}
+			c.Path(path)
+			return c.Next()
+		}
+	}
+	show := func(c Ctx) error {
+		return c.SendString(c.Route().Path + " " + c.Params("id") + " " + strconv.FormatBool(c.Matched()))
+	}
+	for _, tc := range []struct {
+		register func(app *App)
+		name     string
+	}{
+		{name: "a route behind", register: func(app *App) {
+			app.Get("/a/:id", tryFirst("/missing/x"))
+			app.Get("/between", testEmptyHandler) // else the next line adds its handler to the route above
+			app.Get("/a/:id", show)
+		}},
+		{name: "a handler of the same route", register: func(app *App) {
+			app.Get("/a/:id", tryFirst("/missing/x"), show)
+			app.Get("/a/:id", testEmptyHandler)
+		}},
+		{name: "a middleware", register: func(app *App) {
+			app.Use("/a", tryFirst("/missing/x"))
+			app.Get("/a/:id", show)
+		}},
+		{name: "several restarts", register: func(app *App) {
+			app.Get("/a/:id", tryFirst("/missing/x", "/missing/y", "/missing/z"), show)
+		}},
+		{name: "a restart inside of the restart", register: func(app *App) {
+			app.Get("/a/:id", tryFirst("/inner/x"), show)
+			app.Get("/inner/:id", func(c Ctx) error { c.Path("/missing/y"); return c.RestartRouting() })
+		}},
+		{name: "a restart that ran a route", register: func(app *App) {
+			app.Get("/fails/:id", func(Ctx) error { return ErrNotFound })
+			app.Get("/a/:id", tryFirst("/fails/x"), show)
+		}},
+		{name: "an abandoned context", register: func(app *App) {
+			app.Get("/a/:id", func(c Ctx) error { c.Abandon(); return tryFirst("/missing/x")(c) }, show)
+		}},
+		{name: "another method", register: func(app *App) {
+			app.Get("/a/:id", func(c Ctx) error { c.Method(MethodPost); return tryFirst("/missing/x")(c) })
+			app.Post("/a/:id", show)
+		}},
+		{name: "a group", register: func(app *App) {
+			group := app.Group("/a", func(c Ctx) error { return c.Next() })
+			group.Get("/:id", tryFirst("/missing/x"))
+			group.Get("/:id", show)
+		}},
+		{name: "a mounted app", register: func(app *App) {
+			sub := New()
+			sub.Get("/:id", tryFirst("/missing/x"))
+			sub.Get("/:id", show)
+			app.Use("/a", sub)
+		}},
+	} {
+		for name, newApp := range map[string]func(...Config) *App{"default ctx": New, "custom ctx": ctxTestACustomApp} {
+			t.Run(tc.name+", "+name, func(t *testing.T) {
+				t.Parallel()
+				app := newApp()
+				app.Use("/:mw", func(c Ctx) error { return c.Next() })
+				tc.register(app)
+				want := "/a/:id 1 true"
+				if name == "custom ctx" {
+					want = "/a/:id prefix_1 true" // customCtx adds it
+				}
+				apptest.ExpectBody(t, app, "/a/1", StatusOK, want)
+			})
+		}
+	}
+}
+
+// Test_Ctx_RestartRouting_LastRoute pins that a handler, and the ErrorHandler, see the route that ran last once a restart
+// has returned, as after Next, and that a restart that ran none leaves them their own.
+func Test_Ctx_RestartRouting_LastRoute(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, to, want string }{
+		{name: "nothing", to: "/missing/x", want: "/a/:id 1 false"},
+		{name: "a middleware", to: "/mw/2", want: "/mw/:id 2 true"},
+		{name: "a route", to: "/fails/3", want: "/fails/:id 3 false"},
+	} {
+		for _, isErrorHandler := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, ErrorHandler %t", tc.name, isErrorHandler), func(t *testing.T) {
+				t.Parallel()
+				var seen string
+				restart := func(c Ctx) error {
+					c.Path(tc.to)
+					err := c.RestartRouting()
+					seen = fmt.Sprintf("%s %s %t", c.FullPath(), c.Params("id"), c.IsMiddleware())
+					return err
+				}
+				handler, config := restart, Config{}
+				if isErrorHandler {
+					handler = func(Ctx) error { return ErrTeapot }
+					config.ErrorHandler = func(c Ctx, _ error) error { return restart(c) }
+				}
+				app := New(config)
+				app.Use("/mw/:id", func(c Ctx) error { return c.Next() })
+				app.Get("/a/:id", handler)
+				app.Get("/fails/:id", func(Ctx) error { return ErrConflict })
+				apptest.Do(t, app, "/a/1")
+				require.Equal(t, tc.want, seen)
+			})
+		}
+	}
+}
+
 type testTemplateEngine struct {
 	templates *template.Template
 	path      string
@@ -12603,6 +12758,38 @@ func Test_Ctx_End_WriteDeadlineError(t *testing.T) {
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Init2(deadlineRefusingConn{err: refused}, nil, true)
 	require.ErrorIs(t, apptest.CtxFor(t, app, fctx).End(), refused)
+}
+
+// endingBody is a response body that calls End when it is read.
+type endingBody struct {
+	c   Ctx
+	err error
+}
+
+func (b *endingBody) Read([]byte) (int, error) {
+	c := b.c
+	if b.c = nil; c != nil { // once, as an End that sends the response reads it again
+		b.err = c.End()
+	}
+	return 0, io.EOF
+}
+
+// Test_Ctx_End_WhileSending pins that End does not send a response that is being sent already, by the server or by another
+// End. Called from what writes the body, as in a stream of the sse middleware, it would wait for itself.
+func Test_Ctx_End_WhileSending(t *testing.T) {
+	t.Parallel()
+	for name, send := range map[string]func(c Ctx, body io.Reader) error{
+		"server": func(c Ctx, body io.Reader) error { c.Abandon(); return c.SendStream(body) },
+		"End":    func(c Ctx, body io.Reader) error { return errors.Join(c.SendStream(body), c.End()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, body := New(), new(endingBody)
+			app.Get("/", func(c Ctx) error { body.c = c; return send(c, body) })
+			apptest.ExpectBody(t, app, "/", StatusOK, "")
+			require.ErrorIs(t, body.err, net.ErrClosed)
+		})
+	}
 }
 
 func Benchmark_Ctx_GetRouteURL(b *testing.B) {

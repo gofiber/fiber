@@ -3,6 +3,7 @@ package filecompress
 import (
 	"bytes"
 	"container/list"
+	"io"
 	"io/fs"
 	"os"
 	"strings"
@@ -194,6 +195,12 @@ type sending struct {
 	room *room
 	body *body // nil once it is closed
 	bytes.Reader
+}
+
+// SendsCopy reports whether stream is the body of a response that sends a copy. Reading it does not have to wait.
+func SendsCopy(stream io.Reader) bool {
+	_, ok := stream.(*sending)
+	return ok
 }
 
 // send returns the body of a response that sends b, or nil if b was dropped and there is no room for it any more.

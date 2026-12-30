@@ -21,6 +21,7 @@ func Test_Read(t *testing.T) {
 	t.Parallel()
 	reset := errors.New("connection reset")
 	for name, tc := range map[string]struct {
+		wantErr  error // what a reader that does not know the length gets at the end
 		stream   func() io.Reader
 		body     string
 		declared int
@@ -29,11 +30,11 @@ func Test_Read(t *testing.T) {
 	}{
 		"exact":  {stream: func() io.Reader { return strings.NewReader("hello") }, declared: 5, complete: true, body: "hello"},
 		"empty":  {stream: func() io.Reader { return strings.NewReader("") }, complete: true},
-		"short":  {stream: func() io.Reader { return strings.NewReader("hel") }, declared: 5, cut: true},
-		"longer": {stream: func() io.Reader { return strings.NewReader("hello, world") }, declared: 5, cut: true},
+		"short":  {stream: func() io.Reader { return strings.NewReader("hel") }, declared: 5, wantErr: io.ErrUnexpectedEOF, cut: true},
+		"longer": {stream: func() io.Reader { return strings.NewReader("hello, world") }, declared: 5, wantErr: errTooLong, cut: true},
 		"failed": {
 			stream:   func() io.Reader { return io.MultiReader(strings.NewReader("hel"), iotest.ErrReader(reset)) },
-			declared: 5, cut: true,
+			declared: 5, wantErr: reset, cut: true,
 		},
 		"failed at the end": {
 			stream:   func() io.Reader { return io.MultiReader(strings.NewReader("hello"), iotest.ErrReader(reset)) },
@@ -64,6 +65,10 @@ func Test_Read(t *testing.T) {
 				err := resp.Write(bufio.NewWriter(&wire))
 				require.Equal(t, tc.cut, err != nil)
 				require.NotContains(t, wire.String(), reset.Error())
+
+				resp.SetBodyStream(stream(), tc.declared)
+				require.False(t, Read(&ctx, tc.declared))
+				require.ErrorIs(t, resp.BodyWriteTo(io.Discard), tc.wantErr)
 			})
 		}
 	}

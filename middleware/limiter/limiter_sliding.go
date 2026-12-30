@@ -2,7 +2,7 @@ package limiter
 
 import (
 	"context"
-	"math"
+	"math/bits"
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
@@ -210,9 +210,19 @@ func (e *item) rate(resetInSec, windowSec uint64) int {
 func weigh(hits int, resetInSec, windowSec uint64) int {
 	// weight = time until current window reset / total window length, capped at 1
 	// since the open window may be longer than this request's
-	weight := min(float64(resetInSec)/float64(windowSec), 1)
-
-	return int(math.Ceil(float64(hits) * weight))
+	left := min(resetInSec, windowSec)
+	if hits <= 0 || left == 0 {
+		return 0
+	}
+	// ceil(hits * left / windowSec) in whole numbers, since a float64 weight
+	// such as 31.0/60 is not exact and can round a whole result up by one.
+	// The 128-bit product cannot overflow, and the quotient is hits at most.
+	hi, lo := bits.Mul64(uint64(hits), left)
+	weighed, rest := bits.Div64(hi, lo, windowSec)
+	if rest > 0 {
+		weighed++
+	}
+	return int(weighed) //nolint:gosec // G115: at most hits, which is an int
 }
 
 // retryAfter returns how many seconds after ts the client of a request refused

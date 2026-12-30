@@ -402,7 +402,7 @@ holds a `?` or `#`, and such a route returns `ErrRouteNotRepresentable`.
 
 ### Hijack
 
-Registers a handler that takes over the connection once the current response is sent, for protocols Fiber does not speak itself. The handler runs on a goroutine of its own once the response has been written, after which the connection is closed unless the server has `KeepHijackedConns` set. It is not called for a response that closes the connection, one with `Connection: close`, as every response written while the server [shuts down](./fiber.md#server-shutdown) is.
+Registers a handler that takes over the connection once the current response is sent, for protocols Fiber does not speak itself. The handler runs on a goroutine of its own once the response has been written, after which the connection is closed unless the server has `KeepHijackedConns` set. It is not called for a response that closes the connection, one with `Connection: close`, as every response written while the server [shuts down](./fiber.md#server-shutdown) is. Over [HTTP/2](./fiber.md#http2), whose connection other requests share, it is not called either, and the request ends without a response.
 
 :::caution
 The `Ctx` is pooled and reused, so the hijack handler must not touch it.
@@ -817,6 +817,23 @@ app.Get("/new", func(c fiber.Ctx) error {
 app.Get("/old", func(c fiber.Ctx) error {
   c.Path("/new")
   return c.RestartRouting()
+})
+```
+
+Once `RestartRouting` has returned, `c.Next()` goes on behind the handler that called it, with the route and parameters of that handler, whether the restart found a route or not. Until then, `c.Route()` and `c.Params()` are those of the last route that ran, as after `c.Next()`; that can be a middleware. The path and the method stay as they were set, so set them back before going on:
+
+```go title="Example"
+app.Get("/page", func(c fiber.Ctx) error {
+  c.Path("/custom/page")
+  if err := c.RestartRouting(); err == nil {
+    return nil
+  }
+  c.Path("/page")
+  return c.Next() // runs the handler below
+})
+
+app.Get("/page", func(c fiber.Ctx) error {
+  return c.SendString("default page")
 })
 ```
 
@@ -2979,6 +2996,8 @@ Empty values are skipped, since a sender must not generate empty list elements (
 
 Members are compared byte-exactly. Some lists (`Link`, `Cache-Control`) are not all field names, so case folding would be the wrong default. For `Vary` field names, use [`Vary()`](#vary), which compares case-insensitively.
 
+`Set-Cookie` is not a list, so each value becomes a line of its own, as [`Add`](#add) writes it, unless the response has the same line already.
+
 ```go title="Signature"
 func (c fiber.Ctx) Append(field string, values ...string)
 func (r fiber.Res) Append(field string, values ...string)
@@ -3441,6 +3460,8 @@ Terminates the client connection silently without sending any HTTP headers or re
 Use it to block certain requests without notifying the client, for example to mitigate
 DDoS attacks or to protect sensitive endpoints from unauthorized access.
 
+Over [HTTP/2](./fiber.md#http2), it ends the request only: the connection stays open for the client's other requests.
+
 ```go title="Signature"
 func (c fiber.Ctx) Drop() error
 func (r fiber.Res) Drop() error
@@ -3459,6 +3480,8 @@ app.Get("/", func(c fiber.Ctx) error {
 ### End
 
 End immediately flushes the current response and closes the underlying connection. The response carries `Connection: close`, and the answer to a `HEAD` request ends after its header block. `End` writes straight to the connection, so it is not for a client that pipelines requests: the responses the server still holds for the earlier requests on the connection are lost.
+
+Over [HTTP/2](./fiber.md#http2), the connection stays open for the client's other requests. The response goes out at once and nothing can change it any more, but the client sees its end only when the handlers return.
 
 ```go title="Signature"
 func (c fiber.Ctx) End() error
@@ -3480,6 +3503,8 @@ Calling `c.End()` will disallow further writes to the underlying connection.
 `c.End()` does **not** work in streaming mode (e.g. when using `fasthttp`'s `HijackConn` or `SendStream`).
 In streaming mode the connection is managed asynchronously and `ctx.Conn()` may return `nil`,
 so `c.End()` will return `nil` without flushing or closing the connection.
+
+In the handler of the [SSE middleware](../middleware/sse.md) it returns `net.ErrClosed`, and the stream goes on. Return from the handler to end it.
 :::
 
 End can be used to stop a middleware from modifying a response of a handler/other middleware down the method chain
@@ -3911,13 +3936,12 @@ resources while the server prepares the full response.
 
 :::caution
 Browsers use Early Hints (`103` responses) most reliably over HTTP/2 or newer. Some legacy HTTP/1.1 clients may not support `SendEarlyHints`: they may ignore these interim responses or misbehave when receiving them.
-See [Enabling HTTP/2](../guide/reverse-proxy#enabling-http2) for instructions on how to use a reverse proxy (e.g. Nginx or Traefik) to enable HTTP/2 support.
+Fiber serves HTTP/2 with [`ListenConfig.HTTP2`](./fiber.md#http2), and so does a [reverse proxy](../guide/reverse-proxy#enabling-http2) such as Nginx or Traefik.
 :::
 
-For requests that are not HTTP/1.1 (e.g. HTTP/1.0), no interim `103` response is
-sent (RFC 9110 forbids sending 1xx responses to HTTP/1.0 clients), but the
-`Link` headers are still included in the final response. For an HTTP/1.1 request
-that the [timeout middleware](../middleware/timeout.md) has answered for the
+For an HTTP/1.0 request, no interim `103` response is sent (RFC 9110 forbids
+sending 1xx responses to HTTP/1.0 clients), but the `Link` headers are still
+included in the final response. For a request that the [timeout middleware](../middleware/timeout.md) has answered for the
 handler, hints are not sent either, and a call with a hint to send returns
 `fasthttp.ErrTimeout`. A blank string does not count as a hint.
 

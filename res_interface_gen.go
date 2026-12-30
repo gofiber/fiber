@@ -19,6 +19,8 @@ type Res interface {
 	// (RFC 9110 Section 5.6.1.2).
 	// Members are compared byte-exactly, because some lists (Link, Cache-Control)
 	// are not all field names. For Vary field names, use Vary, which folds case.
+	// Set-Cookie is not a list: each value is written as a line of its own
+	// (RFC 9110 Section 5.3), unless the response has that line already.
 	Append(field string, values ...string)
 	// storedUnderOtherSpelling reports whether the field line Append or Vary read
 	// for key (existing) is stored under a spelling other than the one Set writes,
@@ -209,8 +211,8 @@ type Res interface {
 	//
 	// NOTE: Older HTTP/1.1 non-browser clients may face compatibility issues.
 	//
-	// Once the timeout middleware has answered for the handler, no hints are sent for an HTTP/1.1 request, and a call
-	// with a hint to send returns fasthttp.ErrTimeout. A blank string does not count as a hint.
+	// Once the timeout middleware has answered for the handler, no hints are sent, and a call with a hint to send returns
+	// fasthttp.ErrTimeout. A blank string does not count as a hint.
 	//
 	// See: https://developer.chrome.com/docs/web-platform/early-hints and
 	// https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
@@ -282,5 +284,8 @@ type Res interface {
 	//
 	// Note: End does not work when using streaming (e.g. fasthttp's HijackConn or SendStream),
 	// because in streaming mode the connection is managed asynchronously and ctx.Conn() may return nil.
+	//
+	// Once the response is being sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
+	// sse middleware, and in a handler that goes on after its request timed out.
 	End() error
 }

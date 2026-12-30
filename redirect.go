@@ -126,7 +126,7 @@ type FlashMessage struct {
 // Redirect is a struct that holds the redirect data.
 type Redirect struct {
 	c        *DefaultCtx     // Embed ctx
-	seen     string          // Copy of the request's flash cookie as last decoded
+	seen     []byte          // Copy of the request's flash cookie as last decoded
 	messages redirectionMsgs // Flash messages and old input data
 	status   int             // Status code of redirection. Default: 303 StatusSeeOther
 	parsed   bool            // Whether the request's flash cookie was decoded, seen can be empty then
@@ -171,7 +171,8 @@ func (r *Redirect) release() {
 	// array for as long as the pooled *Redirect lives.
 	clear(r.messages[:cap(r.messages)])
 	r.messages = r.messages[:0]
-	r.seen = ""
+	clear(r.seen[:cap(r.seen)]) // holds old input too, and a shorter cookie leaves the end of a longer one behind
+	r.seen = r.seen[:0]
 	r.parsed = false
 	r.c = nil
 }
@@ -566,14 +567,14 @@ func (r *Redirect) parseFlashMessages() {
 		}
 	}
 
-	r.seen = strings.Clone(cookie)
+	r.seen = append(r.seen[:0], cookie...)
 	r.parsed = true
 }
 
 // reparseFlashMessages decodes the flash cookie again once middleware has rewritten or removed it, as encryptcookie
 // does: Fiber reads the cookie before any middleware runs, but not with Config.DisableFlashMessages.
 func (r *Redirect) reparseFlashMessages() {
-	if r.parsed && r.seen != r.c.Cookies(FlashCookieName) {
+	if r.parsed && string(r.seen) != r.c.Cookies(FlashCookieName) {
 		r.parseFlashMessages()
 	}
 }
@@ -600,7 +601,59 @@ func (r *Redirect) expireFlashCookie() {
 	})
 }
 
-// processFlashMessages sets the flash messages and old input data as cookies, unless they take more than a cookie may.
+func trimOldInput(msgs redirectionMsgs) redirectionMsgs {
+	const (
+		maxPayload     = 1500
+		maxShortArray  = 15
+		longArrayExtra = 2
+	)
+
+	var kept redirectionMsgs
+	for _, msg := range msgs {
+		if !msg.isOldInput {
+			kept = append(kept, msg)
+		}
+	}
+	buf, err := kept.MarshalMsg(nil)
+	if err != nil {
+		return nil
+	}
+
+	size := len(buf)
+	firstInput := len(kept)
+	leftOut := make(map[string]struct{})
+	for _, msg := range slices.Backward(msgs) {
+		if !msg.isOldInput {
+			continue
+		}
+		if _, ok := leftOut[msg.key]; ok {
+			continue
+		}
+		needed := len(msg.key) + len(msg.value)
+		if size+needed <= maxPayload {
+			buf, err = msg.MarshalMsg(buf[:0])
+			needed = len(buf)
+			if len(kept) == maxShortArray {
+				needed += longArrayExtra
+			}
+		}
+		if err != nil || size+needed > maxPayload {
+			leftOut[msg.key] = struct{}{}
+			continue
+		}
+		size += needed
+		kept = append(kept, msg)
+	}
+	slices.Reverse(kept[firstInput:])
+	return kept
+}
+
+func flashCookieFits(payload []byte) bool {
+	return len(FlashCookieName)+hex.EncodedLen(len(payload)) <= maxFlashCookie
+}
+
+// processFlashMessages sets the flash messages and old input data as cookies. Old input data that
+// does not fit in a cookie with the messages is left out, and no cookie is set if the messages alone do not fit.
 //
 // The payload is hex-encoded, not signed, and WithInput copies the whole form
 // into it — so the cookie is HTTPOnly, and Secure whenever the request was TLS.
@@ -610,7 +663,12 @@ func (r *Redirect) processFlashMessages() {
 	}
 
 	val, err := r.messages.MarshalMsg(nil)
-	if err != nil || len(FlashCookieName)+hex.EncodedLen(len(val)) > maxFlashCookie {
+	if err != nil || !flashCookieFits(val) {
+		if msgs := trimOldInput(r.messages); len(msgs) > 0 {
+			val, err = msgs.MarshalMsg(nil)
+		}
+	}
+	if err != nil || !flashCookieFits(val) {
 		if len(r.c.fasthttp.Response.Header.PeekCookie(FlashCookieName)) > 0 {
 			r.expireFlashCookie() // the messages of a redirect before this one
 		}

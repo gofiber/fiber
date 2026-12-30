@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -257,12 +259,8 @@ func Test_EncryptCookie_Rejects_Swapped_Names(t *testing.T) {
 func Test_Middleware_FlashMessages(t *testing.T) {
 	t.Parallel()
 	key := GenerateKey(32)
-	app := newApp(Config{Key: key}, func(c fiber.Ctx) error {
-		return c.JSON(fiber.Map{"messages": c.Redirect().Messages(), "input": c.Redirect().OldInputs()})
-	})
-	app.Post("/", func(c fiber.Ctx) error { return c.Redirect().With("status", "saved").WithInput().To("/") })
-
-	resp := apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/?name=tom"), fiber.StatusSeeOther)
+	sender := newApp(Config{Key: key}, func(c fiber.Ctx) error { return c.Redirect().With("status", "saved").WithInput().To("/") })
+	resp := apptest.Expect(t, sender, "/?name=tom", fiber.StatusSeeOther)
 	require.Len(t, resp.Cookies(), 1)
 	encrypted := resp.Cookies()[0].Value
 	// The ErrorHandler runs after encryptcookie, so a message set there is sent like this.
@@ -270,11 +268,68 @@ func Test_Middleware_FlashMessages(t *testing.T) {
 	require.NoError(t, err)
 
 	want := `{"messages":[{"Key":"status","Value":"saved","Level":0}],"input":[{"Key":"name","Value":"tom"}]}`
-	h := app.Handler()
-	for cookie, body := range map[string]string{encrypted: want, plain: `{"messages":null,"input":null}`} {
-		ctx := serve(t, h, fiber.MethodGet, fiber.FlashCookieName, cookie)
-		require.JSONEq(t, body, string(ctx.Response.Body()))
-		require.Contains(t, string(ctx.Response.Header.Peek(fiber.HeaderSetCookie)), "max-age=0", "the cookie must be expired")
+	read := func(c fiber.Ctx, r *fiber.Redirect) error {
+		return c.JSON(fiber.Map{"messages": r.Messages(), "input": r.OldInputs()})
+	}
+	for name, register := range map[string]func(app *fiber.App){
+		"behind the middleware": func(app *fiber.App) {
+			app.Use(New(Config{Key: key}))
+			app.Get("/", func(c fiber.Ctx) error { return read(c, c.Redirect()) })
+		},
+		"with a Redirect from in front of it": func(app *fiber.App) {
+			app.Use(func(c fiber.Ctx) error {
+				c.Locals("redirect", c.Redirect())
+				return c.Next()
+			}, New(Config{Key: key}))
+			app.Get("/", func(c fiber.Ctx) error { return read(c, fiber.Locals[*fiber.Redirect](c, "redirect")) })
+		},
+		"by a handler that ran in front of it": func(app *fiber.App) {
+			app.Use("/secure", New(Config{Key: key}))
+			app.Get("/*", func(c fiber.Ctx) error {
+				if c.Path() == "/" {
+					c.Redirect().OldInput("name")
+					c.Path("/secure")
+					return c.RestartRouting()
+				}
+				return read(c, c.Redirect())
+			})
+		},
+		"by a handler that Next runs again": func(app *fiber.App) {
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Redirect().OldInput("name")
+				if fiber.Locals[bool](c, "again") {
+					return read(c, c.Redirect())
+				}
+				c.Locals("again", true)
+				c.Method(fiber.MethodPost)
+				return c.Next()
+			})
+			app.Post("/", New(Config{Key: key}), func(c fiber.Ctx) error {
+				c.Method(fiber.MethodGet)
+				return c.Next()
+			})
+		},
+		"by a handler that ran another app with it": func(app *fiber.App) {
+			inner := fiber.New()
+			inner.Use(New(Config{Key: key}), func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Redirect().OldInput("name")
+				inner.Handler()(c.RequestCtx())
+				return read(c, c.Redirect())
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			register(app)
+			h := app.Handler()
+			for cookie, body := range map[string]string{encrypted: want, plain: `{"messages":null,"input":null}`} {
+				ctx := serve(t, h, fiber.MethodGet, fiber.FlashCookieName, cookie)
+				require.JSONEq(t, body, string(ctx.Response.Body()))
+				require.Contains(t, string(ctx.Response.Header.Peek(fiber.HeaderSetCookie)), "max-age=0", "the cookie must be expired")
+			}
+		})
 	}
 }
 
@@ -1302,4 +1357,35 @@ func Test_Middleware_EncryptorFailureOnRestoredCookie(t *testing.T) {
 			require.EqualValues(t, 2, calls.Load())
 		})
 	}
+}
+
+func Test_Encrypt_Cookie_Large_Flash_Cookie(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Key: GenerateKey(32)}))
+	app.Post("/", func(c fiber.Ctx) error {
+		return c.Redirect().With("error", "invalid").WithInput().To("/")
+	})
+	app.Get("/", func(c fiber.Ctx) error {
+		return c.SendString(c.Redirect().Message("error").Value)
+	})
+
+	form := make([]string, 40)
+	for i := range form {
+		form[i] = fmt.Sprintf("id=00000000-0000-4000-8000-%012d", i)
+	}
+	req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(strings.Join(form, "&")))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationForm)
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	cookies := resp.Cookies()
+	require.Len(t, cookies, 1)
+	require.LessOrEqual(t, len(cookies[0].Name)+len(cookies[0].Value), 4096)
+
+	req = httptest.NewRequest(fiber.MethodGet, "/", http.NoBody)
+	req.AddCookie(cookies[0])
+	resp, err = app.Test(req)
+	require.NoError(t, err)
+	require.Equal(t, "invalid", apptest.Body(t, resp))
 }

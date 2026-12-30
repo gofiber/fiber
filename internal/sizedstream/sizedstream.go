@@ -118,18 +118,32 @@ func Read(ctx *fasthttp.RequestCtx, n int) bool {
 		w.b = make([]byte, 0, n)
 	}
 	// BodyWriteTo keeps the stream's own WriteTo and closes it with the error that stopped it.
-	if err := resp.BodyWriteTo(w); err == nil && w.past == 0 && len(w.b) == n {
+	err := resp.BodyWriteTo(w)
+	if err == nil && w.past == 0 && len(w.b) == n {
 		w.b = resp.SwapBody(w.b)
 		// As in ReadRequest: a handler may still hold what c.Response().Body() returned from the old buffer.
 		bodyhold.Keep(ctx, heldResponseKey{}, w)
 		return true
 	}
 	// Sent on as it arrived, so a stream that fell short or ran longer still does for the client and an outer reader.
-	resp.SetBodyStream(bytes.NewReader(append(w.b, w.tail[:w.past]...)), n)
+	var arrived io.Reader = bytes.NewReader(append(w.b, w.tail[:w.past]...))
+	if len(w.b) < n || w.past > 0 {
+		// The compress middleware drops the declared length, so only an error tells that the body is not as declared.
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		arrived = io.MultiReader(arrived, failedReader{err: err})
+	}
+	resp.SetBodyStream(arrived, n)
 	w.b = nil
 	buffers.Put(w)
 	return false
 }
+
+// failedReader fails with err, the error that ended a stream.
+type failedReader struct{ err error }
+
+func (r failedReader) Read([]byte) (int, error) { return 0, r.err }
 
 // ReadRequest reads the body stream of req into its body, failing with fasthttp.ErrBodyTooLarge past limit or with the
 // stream's own error, which Request.Body would keep as the body. A client's declared length is not presized for.

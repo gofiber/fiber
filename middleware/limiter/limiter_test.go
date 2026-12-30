@@ -2212,6 +2212,26 @@ func Test_Limiter_Sliding_MixedWindowsDoNotInflateThePreviousWindow(t *testing.T
 	require.Equal(t, "2", resp.Header.Get(xRateLimitRemaining))
 }
 
+// The previous window weighs ceil(hits * left / window): 60 hits weigh 31 with 31 of 60 seconds left, not 32.
+func Test_Limiter_Sliding_PreviousWindowWeighsWholeHits(t *testing.T) {
+	t.Parallel()
+	app, clock := limiterTestClockedApp(&Config{Max: 60, Expiration: time.Minute, LimiterMiddleware: SlidingWindow{}})
+
+	for range 60 {
+		require.Equal(t, fiber.StatusOK, apptest.Do(t, app, "/").StatusCode)
+	}
+	clock.Add(time.Minute + 29*time.Second) // 31 seconds of the next window are left
+
+	// The rate is 31 + 1, leaving 28 of 60, all of which pass.
+	resp := apptest.Do(t, app, "/")
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "28", resp.Header.Get(xRateLimitRemaining))
+	for range 28 {
+		require.Equal(t, fiber.StatusOK, apptest.Do(t, app, "/").StatusCode)
+	}
+	require.Equal(t, fiber.StatusTooManyRequests, apptest.Do(t, app, "/").StatusCode)
+}
+
 // limiterStores are the built-in store, which copies keys, and a Storage that keeps the string it is given.
 var limiterStores = []struct {
 	storage func() fiber.Storage

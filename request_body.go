@@ -11,6 +11,7 @@ import (
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
@@ -212,17 +213,25 @@ func (app *App) readBody(fctx *fasthttp.RequestCtx) bool {
 	return true
 }
 
-// refuseBody answers a request whose body is not read as the server answers one it cannot read: with its error handler,
-// and with the last response of the connection, on which the rest of the body may still arrive.
-func (app *App) refuseBody(fctx *fasthttp.RequestCtx, err error) {
+// refuse has the error handler of the server answer a request that the app does not get.
+func (app *App) refuse(fctx *fasthttp.RequestCtx, err error) {
 	handle := app.server.ErrorHandler
 	if handle == nil { // taken off by the application
 		handle = app.serverErrorHandler
 	}
 	handle(fctx, err)
-	fctx.SetConnectionClose()
+}
+
+// refuseBody answers a request whose body is not read as the server answers one it cannot read: with its error handler,
+// and with the last response of the connection, on which the rest of the body may still arrive.
+func (app *App) refuseBody(fctx *fasthttp.RequestCtx, err error) {
+	app.refuse(fctx, err)
 
 	conn := fctx.Conn()
+	if _, ok := conn.(*httpbridge.StreamConn); ok {
+		return // net/http stops the upload, and the connection goes on with other requests
+	}
+	fctx.SetConnectionClose()
 	if tlsConn, ok := conn.(*memconn.TLSConn); ok {
 		conn = tlsConn.Conn
 	}

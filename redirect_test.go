@@ -728,13 +728,14 @@ func Test_Redirect_release_ZeroesMessages(t *testing.T) {
 	r := AcquireRedirect()
 	r.With("password", "hunter2")
 	r.With("token", "s3cr3t")
-	r.seen, r.parsed = "sealed", true
+	r.seen, r.parsed = []byte("a longer cookie before")[:6], true
 	require.Len(t, r.messages, 2)
 
-	full := r.messages[:cap(r.messages)]
+	full, seen := r.messages[:cap(r.messages)], r.seen[:cap(r.seen)]
 	r.release()
 
 	require.Empty(t, r.seen)
+	require.Equal(t, make([]byte, len(seen)), seen, "the cookie survived release")
 	require.False(t, r.parsed)
 	for i := range full {
 		require.Equal(t, redirectionMsg{}, full[i], "index %d survived release", i)
@@ -1207,6 +1208,94 @@ func Test_Redirect_FlashCookie_Limit(t *testing.T) {
 				got += len(cookie.Name) + len(cookie.Value)
 			}
 			require.Equal(t, size, got)
+		})
+	}
+}
+
+func Test_Redirect_FlashCookie_Limit_KeepsMessages(t *testing.T) {
+	t.Parallel()
+	status := redirectionMsg{key: "status", value: "invalid", level: 2}
+	ids := make(redirectionMsgs, maxPoolableMessages+1)
+	query := make([]string, len(ids))
+	for i := range ids {
+		ids[i] = redirectionMsg{key: "id", value: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), isOldInput: true}
+		query[i] = "id=" + ids[i].value
+	}
+	large := "bio=" + strings.Repeat("a", maxFlashCookie)
+
+	for _, tc := range []struct {
+		name  string
+		query string
+		want  redirectionMsgs
+	}{
+		{name: "all input fits", query: strings.Join(query[:28], "&"), want: ids[:28]},
+		{name: "one value too many", query: strings.Join(query[:29], "&"), want: ids[9:29]},
+		{name: "more entries than allowed", query: strings.Join(query, "&"), want: ids[len(ids)-20:]},
+		{name: "a value too large", query: large + "&id=1", want: redirectionMsgs{{key: "id", value: "1", isOldInput: true}}},
+		{name: "no input fits", query: large},
+		{name: "only an earlier value fits", query: "bio=x&" + large},
+		{
+			name:  "only the last value fits",
+			query: large + "&bio=x",
+			want:  redirectionMsgs{{key: "bio", value: "x", isOldInput: true}},
+		},
+		{
+			name:  "a value that takes all the space",
+			query: "id=" + strings.Repeat("a", 1418) + "&" + large,
+			want:  redirectionMsgs{{key: "id", value: strings.Repeat("a", 1418), isOldInput: true}},
+		},
+		{
+			name:  "a value that takes too much space",
+			query: "id=" + strings.Repeat("a", 1419) + "&" + large,
+		},
+	} {
+		for order, redirect := range map[string]func(r *Redirect) *Redirect{
+			"With first":      func(r *Redirect) *Redirect { return r.With("status", "invalid", 2).WithInput() },
+			"WithInput first": func(r *Redirect) *Redirect { return r.WithInput().With("status", "invalid", 2) },
+		} {
+			t.Run(tc.name+", "+order, func(t *testing.T) {
+				t.Parallel()
+				c := apptest.CtxAs[*DefaultCtx](t, New())
+				c.Request().URI().SetQueryString(tc.query)
+
+				require.NoError(t, redirect(c.Redirect()).To("/form"))
+				require.NotEmpty(t, c.GetRespHeader(HeaderSetCookie))
+				msgs := redirFlashCookieMsgs(t, c)
+				require.LessOrEqual(t, len(FlashCookieName)+len(c.Cookies(FlashCookieName)), maxFlashCookie)
+
+				var messages, input redirectionMsgs
+				for _, msg := range msgs {
+					if msg.isOldInput {
+						input = append(input, msg)
+					} else {
+						messages = append(messages, msg)
+					}
+				}
+				require.Equal(t, redirectionMsgs{status}, messages)
+				require.Equal(t, tc.want, input)
+			})
+		}
+	}
+}
+
+func Test_Redirect_FlashCookie_Limit_Messages(t *testing.T) {
+	t.Parallel()
+	for name, send := range map[string]func(r *Redirect){
+		"a message too large": func(r *Redirect) { r.With("status", strings.Repeat("a", maxFlashCookie)) },
+		"too many messages": func(r *Redirect) {
+			for i := range maxPoolableMessages + 1 {
+				r.With(strconv.Itoa(i), "")
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.CtxAs[*DefaultCtx](t, New())
+			c.Request().URI().SetQueryString("id=1")
+			send(c.Redirect())
+
+			require.NoError(t, c.Redirect().WithInput().To("/form"))
+			require.Empty(t, c.GetRespHeader(HeaderSetCookie))
 		})
 	}
 }
