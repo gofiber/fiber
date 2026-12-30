@@ -763,20 +763,25 @@ func Test_Listen_WarnsHTTP2(t *testing.T) {
 		tls   *tls.Config
 		want  string // no warning if empty
 		http2 bool
+		own   bool // the app has a handler of its own for HTTP/2
 	}{
 		"without TLS":            {http2: true, want: "HTTP2 is ignored: it needs TLS"},
 		"without a cipher suite": {http2: true, tls: &tls.Config{CipherSuites: cbc}, want: "HTTP2 is ignored: with TLS 1.2"},
 		"with TLS 1.3 only":      {http2: true, tls: &tls.Config{CipherSuites: cbc, MinVersion: tls.VersionTLS13}},
 		"with a cipher suite":    {http2: true, tls: &tls.Config{CipherSuites: append(cbc, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)}},
 		"offered but not set":    {tls: &tls.Config{NextProtos: []string{"h2", "http/1.1"}}, want: "HTTP2 is not set"},
+		"served by the app":      {tls: &tls.Config{NextProtos: []string{"h2", "http/1.1"}}, own: true},
 		"neither":                {tls: &tls.Config{NextProtos: []string{"http/1.1"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			buf := loggertest.CaptureContextLog(t, "")
+			buf, app := loggertest.CaptureContextLog(t, ""), New()
 			if tc.tls != nil {
 				tc.tls.Certificates = []tls.Certificate{cert}
 			}
-			rootrestListenFor(t, New(), 100*time.Millisecond, ListenConfig{DisableStartupMessage: true, HTTP2: tc.http2, TLSConfig: tc.tls})
+			if tc.own {
+				app.Server().NextProto("h2", func(net.Conn) error { return nil })
+			}
+			rootrestListenFor(t, app, 100*time.Millisecond, ListenConfig{DisableStartupMessage: true, HTTP2: tc.http2, TLSConfig: tc.tls})
 			if tc.want == "" {
 				require.NotContains(t, buf.String(), "HTTP2")
 				return

@@ -36,10 +36,14 @@ func http2Config(addrs chan<- string) ListenConfig {
 }
 
 // listenHTTP2 has app serve HTTP/2 until the test ends, and returns its URL.
-func listenHTTP2(t *testing.T, app *App) string {
+func listenHTTP2(t *testing.T, app *App, config ...func(*ListenConfig)) string {
 	t.Helper()
 	addrs, served := make(chan string, 1), make(chan error, 1)
-	go func() { served <- app.Listen("127.0.0.1:0", http2Config(addrs)) }()
+	cfg := http2Config(addrs)
+	for _, change := range config {
+		change(&cfg)
+	}
+	go func() { served <- app.Listen("127.0.0.1:0", cfg) }()
 	t.Cleanup(func() {
 		require.NoError(t, app.ShutdownWithTimeout(5*time.Second))
 		require.NoError(t, apptest.Recv(t, served, 5*time.Second, "Listen did not return"))
@@ -372,6 +376,23 @@ func Test_answerHTTP2_Malformed(t *testing.T) {
 	}
 }
 
+// Test_Listen_HTTP2_NoCipher pins that a server without a cipher suite for HTTP/2 does not offer it, not even if its config
+// does: a client that selects it over TLS 1.2 is cut off.
+func Test_Listen_HTTP2_NoCipher(t *testing.T) {
+	t.Parallel()
+	url := listenHTTP2(t, New(), func(cfg *ListenConfig) {
+		cfg.TLSConfigFunc = func(config *tls.Config) {
+			config.CipherSuites = []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA}
+			config.NextProtos = []string{alpnHTTP2, alpnHTTP11}
+		}
+	})
+	client := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{alpnHTTP2, alpnHTTP11}} // self-signed test certificate
+	conn, err := tls.Dial("tcp", strings.TrimPrefix(url, "https://"), client)
+	require.NoError(t, err)
+	require.Equal(t, alpnHTTP11, conn.ConnectionState().NegotiatedProtocol)
+	require.NoError(t, conn.Close())
+}
+
 // Test_http2Server_Stopped pins that a connection which negotiates HTTP/2 while the server stops is not kept waiting.
 func Test_http2Server_Stopped(t *testing.T) {
 	t.Parallel()
@@ -486,6 +507,8 @@ func Test_offerHTTP2(t *testing.T) {
 		config := &tls.Config{NextProtos: has}
 		offerHTTP2(config)
 		require.Equal(t, tc.want, config.NextProtos)
+		withdrawHTTP2(config)
+		require.NotContains(t, config.NextProtos, "h2")
 		require.Equal(t, tc.has, has, "a clone of the config shares the slice")
 	}
 }

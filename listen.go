@@ -332,7 +332,8 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 
 	switch {
 	case !cfg.HTTP2:
-		if tlsConfig != nil && slices.Contains(tlsConfig.NextProtos, alpnHTTP2) {
+		// An app can serve HTTP/2 itself: its call of NextProto names the protocol in the server's TLSConfig.
+		if offersHTTP2(tlsConfig) && !offersHTTP2(app.server.TLSConfig) {
 			log.Warn(`[Listen] the TLS config offers "h2", but HTTP2 is not set: a client that selects it gets no answer.`)
 		}
 	case tlsConfig == nil:
@@ -340,6 +341,7 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 	case !hasHTTP2Cipher(tlsConfig):
 		log.Warn("[Listen] HTTP2 is ignored: with TLS 1.2, it needs TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 or " +
 			"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 in CipherSuites.")
+		withdrawHTTP2(tlsConfig)
 	default:
 		offerHTTP2(tlsConfig)
 	}
@@ -456,7 +458,7 @@ func warnIgnoredTLSFieldsOnListener(cfg *ListenConfig, ln net.Listener) {
 		ignored = append(ignored, "TLSConfigFunc")
 	}
 	tlsConfig := getTLSConfig(ln)
-	if cfg.HTTP2 && (tlsConfig == nil || !slices.Contains(tlsConfig.NextProtos, alpnHTTP2)) {
+	if cfg.HTTP2 && !offersHTTP2(tlsConfig) {
 		ignored = append(ignored, `HTTP2 (there is no "h2" in its NextProtos)`)
 	}
 	if len(ignored) == 0 {

@@ -27,9 +27,14 @@ import (
 // alpnHTTP2 is the ALPN protocol ID of HTTP/2 over TLS (RFC 9113 Section 3.2).
 const alpnHTTP2 = "h2"
 
+// offersHTTP2 reports whether a server with config offers HTTP/2.
+func offersHTTP2(config *tls.Config) bool {
+	return config != nil && slices.Contains(config.NextProtos, alpnHTTP2)
+}
+
 // offerHTTP2 has a server with config offer HTTP/2, and HTTP/1.1 to the clients that do not speak it.
 func offerHTTP2(config *tls.Config) {
-	if slices.Contains(config.NextProtos, alpnHTTP2) {
+	if offersHTTP2(config) {
 		return
 	}
 	protocols := []string{alpnHTTP2} // the server's order decides
@@ -37,6 +42,12 @@ func offerHTTP2(config *tls.Config) {
 		protocols = append(protocols, alpnHTTP11)
 	}
 	config.NextProtos = append(protocols, config.NextProtos...)
+}
+
+// withdrawHTTP2 has a server with config no longer offer HTTP/2.
+func withdrawHTTP2(config *tls.Config) {
+	protocols := slices.Clone(config.NextProtos) // a clone of the config shares the slice
+	config.NextProtos = slices.DeleteFunc(protocols, func(protocol string) bool { return protocol == alpnHTTP2 })
 }
 
 // hasHTTP2Cipher reports whether a client that negotiates HTTP/2 over TLS 1.2 finds a cipher suite that is allowed there
