@@ -4434,6 +4434,23 @@ func Test_App_serverErrorHandler_RawRequestStatus(t *testing.T) {
 	}
 }
 
+// An ErrorHandler that restarts twice each time does not multiply its runs, behind a middleware that calls it and hands
+// the error on as well. The runs count anew once it is done.
+func Test_App_ErrorHandler_RestartsAreLimited(t *testing.T) {
+	t.Parallel()
+	runs := 0
+	app := New(Config{ErrorHandler: func(c Ctx, _ error) error {
+		runs++
+		return errors.Join(c.RestartRouting(), c.RestartRouting())
+	}})
+	app.Use(func(c Ctx) error {
+		err := c.Next()
+		return errors.Join(err, c.App().ErrorHandler(c, err))
+	})
+	apptest.Expect(t, app, "/", StatusInternalServerError)
+	require.Equal(t, 2*maxErrorHandlerRuns, runs) // for the middleware, then for the app
+}
+
 // The server refuses this request before the router can answer its method with 501, so the ErrorHandler runs for a
 // method that has no routing tree.
 func Test_App_serverErrorHandler_RestartRoutingUnregisteredMethod(t *testing.T) {

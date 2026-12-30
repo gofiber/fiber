@@ -302,6 +302,12 @@ type Ctx interface {
 	// setChainOver says whether the chain of handlers has ended, as it has with the error that an ErrorHandler runs for. It
 	// returns what was said before.
 	setChainOver(over bool) bool
+	// enterErrorHandler notes that an ErrorHandler is about to run, unless ok is false: then its restarts have led to
+	// maxErrorHandlerRuns runs, and one more would likely restart as well. Both other results are for leaveErrorHandler.
+	enterErrorHandler() (runs uint8, wasOver, ok bool)
+	// leaveErrorHandler notes that the ErrorHandler is done. The runs count until the first one is over, so that a handler
+	// that restarts more than once does not multiply them.
+	leaveErrorHandler(runs uint8, wasOver bool)
 	// timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
 	timeoutWatch() *wiretarget.TimeoutWatch
 	// leaveTimedOut abandons c if a handler that one of c's called on the request, such as the one of a nested app, was given

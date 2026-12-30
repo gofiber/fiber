@@ -93,6 +93,7 @@ type DefaultCtx struct {
 	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
 	isNextOK               bool                         // Next has returned without an error, or found no route
 	isChainOver            bool                         // An ErrorHandler runs, for which Next finds no handler
+	errorHandlerRuns       uint8                        // The ErrorHandler that runs, and the runs its restarts have led to
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -1385,6 +1386,30 @@ func (c *DefaultCtx) setChainOver(over bool) bool {
 	before := c.isChainOver
 	c.isChainOver = over
 	return before
+}
+
+// maxErrorHandlerRuns is how often App.ErrorHandler runs a handler before the first of these runs is over. Only a handler
+// that restarts the routing leads to another run, one for each error page that fails.
+const maxErrorHandlerRuns = 10
+
+// enterErrorHandler notes that an ErrorHandler is about to run, unless ok is false: then its restarts have led to
+// maxErrorHandlerRuns runs, and one more would likely restart as well. Both other results are for leaveErrorHandler.
+func (c *DefaultCtx) enterErrorHandler() (runs uint8, wasOver, ok bool) { //nolint:nonamedreturns // they read better named
+	runs = c.errorHandlerRuns
+	if runs >= maxErrorHandlerRuns {
+		return runs, false, false
+	}
+	c.errorHandlerRuns = runs + 1
+	return runs, c.setChainOver(true), true
+}
+
+// leaveErrorHandler notes that the ErrorHandler is done. The runs count until the first one is over, so that a handler
+// that restarts more than once does not multiply them.
+func (c *DefaultCtx) leaveErrorHandler(runs uint8, wasOver bool) { //nolint:revive // flag-parameter: it is what enterErrorHandler returned
+	c.setChainOver(wasOver)
+	if runs == 0 {
+		c.errorHandlerRuns = 0
+	}
 }
 
 // timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
