@@ -79,6 +79,8 @@ type DefaultCtx struct {
 	treePathHash           uint32                       // Hash of the path for the search in the tree
 	pathSlashes            int32                        // Number of '/' in the detection path, used to quick-reject routes
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
+	isReleased             atomic.Bool                  // The request handler is done with an abandoned ctx, so the server sends the response
+	isEnding               atomic.Bool                  // End writes the response
 	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
 	isBodyStreamed         atomic.Bool                  // The body came as a stream, and nobody has asked for it since
 	bodyMutex              sync.Mutex                   // Held while a body that came as a stream is read, see DefaultReq.streamedBody
@@ -1143,6 +1145,7 @@ func (c *DefaultCtx) ForceRelease() {
 }
 
 func (c *DefaultCtx) releaseAbandoned() {
+	c.isReleased.Store(false)
 	if c.timeouts != nil {
 		c.timeouts.Leave(nil)
 		c.timeouts = nil
@@ -1267,9 +1270,10 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 }
 
 // signalReleased records that the request handler is done touching an abandoned,
-// reclaim-armed context (event b). Without an armed reclamation it only tells the
-// contexts that share the request with c. It is safe to call multiple times.
+// reclaim-armed context (event b). Without an armed reclamation it only tells End and
+// the contexts that share the request with c. It is safe to call multiple times.
 func (c *DefaultCtx) signalReleased() {
+	c.isReleased.Store(true)
 	if c.watched != nil {
 		c.watched.isReleased.Store(true)
 	}

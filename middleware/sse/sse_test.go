@@ -965,6 +965,21 @@ func Test_SSE_WriteTimeoutCutsATLSClientAtOnce(t *testing.T) {
 	require.ErrorIs(t, apptest.Recv(t, handlerErr, 2*time.Second, "the handler waited for the close of the connection"), ErrWriteTimeout)
 }
 
+// Test_SSE_End pins that End returns in the handler, which writes the body of the response that is sent.
+func Test_SSE_End(t *testing.T) {
+	t.Parallel()
+	app, ended := fiber.New(), make(chan error, 1)
+	app.Get("/", New(Config{
+		DisableHeartbeat: true,
+		Handler: func(c fiber.Ctx, stream *Stream) error {
+			ended <- c.End()
+			return stream.Event(Event{Data: "one"})
+		},
+	}))
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, sseTestOpening+"data: one\n\n")
+	require.ErrorIs(t, apptest.Recv(t, ended, 5*time.Second, "End waits for the stream"), net.ErrClosed)
+}
+
 // Test_SSE_HTTP2 pins that over HTTP/2, too, WriteTimeout bounds a write and not the wait for the next event, and that a
 // shutdown of the server alone ends a stream.
 func Test_SSE_HTTP2(t *testing.T) {

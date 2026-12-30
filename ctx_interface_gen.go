@@ -270,8 +270,8 @@ type Ctx interface {
 	// separately. Calling Abandon before ScheduleReclaim is still safe (idempotent).
 	ScheduleReclaim(handlerDone <-chan struct{}, cancel context.CancelFunc)
 	// signalReleased records that the request handler is done touching an abandoned,
-	// reclaim-armed context (event b). Without an armed reclamation it only tells the
-	// contexts that share the request with c. It is safe to call multiple times.
+	// reclaim-armed context (event b). Without an armed reclamation it only tells End and
+	// the contexts that share the request with c. It is safe to call multiple times.
 	signalReleased()
 	renderExtensions(bind any)
 	// Bind You can bind body, cookie, headers etc. into the map, map slice, struct easily by using Binding method.
@@ -885,5 +885,8 @@ type Ctx interface {
 	//
 	// Note: End does not work when using streaming (e.g. fasthttp's HijackConn or SendStream),
 	// because in streaming mode the connection is managed asynchronously and ctx.Conn() may return nil.
+	//
+	// Once the response is being sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
+	// sse middleware, and in a handler that goes on after its request timed out.
 	End() error
 }

@@ -284,5 +284,8 @@ type Res interface {
 	//
 	// Note: End does not work when using streaming (e.g. fasthttp's HijackConn or SendStream),
 	// because in streaming mode the connection is managed asynchronously and ctx.Conn() may return nil.
+	//
+	// Once the response is being sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
+	// sse middleware, and in a handler that goes on after its request timed out.
 	End() error
 }

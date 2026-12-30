@@ -3486,6 +3486,8 @@ Calling `c.End()` will disallow further writes to the underlying connection.
 `c.End()` does **not** work in streaming mode (e.g. when using `fasthttp`'s `HijackConn` or `SendStream`).
 In streaming mode the connection is managed asynchronously and `ctx.Conn()` may return `nil`,
 so `c.End()` will return `nil` without flushing or closing the connection.
+
+In the handler of the [SSE middleware](../middleware/sse.md) it returns `net.ErrClosed`, and the stream goes on. Return from the handler to end it.
 :::
 
 End can be used to stop a middleware from modifying a response of a handler/other middleware down the method chain

@@ -12635,6 +12635,38 @@ func Test_Ctx_End_WriteDeadlineError(t *testing.T) {
 	require.ErrorIs(t, apptest.CtxFor(t, app, fctx).End(), refused)
 }
 
+// endingBody is a response body that calls End when it is read.
+type endingBody struct {
+	c   Ctx
+	err error
+}
+
+func (b *endingBody) Read([]byte) (int, error) {
+	c := b.c
+	if b.c = nil; c != nil { // once, as an End that sends the response reads it again
+		b.err = c.End()
+	}
+	return 0, io.EOF
+}
+
+// Test_Ctx_End_WhileSending pins that End does not send a response that is being sent already, by the server or by another
+// End. Called from what writes the body, as in a stream of the sse middleware, it would wait for itself.
+func Test_Ctx_End_WhileSending(t *testing.T) {
+	t.Parallel()
+	for name, send := range map[string]func(c Ctx, body io.Reader) error{
+		"server": func(c Ctx, body io.Reader) error { c.Abandon(); return c.SendStream(body) },
+		"End":    func(c Ctx, body io.Reader) error { return errors.Join(c.SendStream(body), c.End()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, body := New(), new(endingBody)
+			app.Get("/", func(c Ctx) error { body.c = c; return send(c, body) })
+			apptest.ExpectBody(t, app, "/", StatusOK, "")
+			require.ErrorIs(t, body.err, net.ErrClosed)
+		})
+	}
+}
+
 func Benchmark_Ctx_GetRouteURL(b *testing.B) {
 	app := New()
 	c := app.AcquireCtx(&fasthttp.RequestCtx{}).(*DefaultCtx) //nolint:errcheck,forcetypeassert // not needed
