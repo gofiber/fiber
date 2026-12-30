@@ -1011,6 +1011,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
 	c.sentHead = false
 	c.pathSwapped = false
+	c.errorHandlerRuns = 0
 	c.timeouts = wiretarget.WatchTimeouts(fctx, c.timeouts)
 	if c.isIPAsked.Load() {
 		c.isIPAsked.Store(false)
@@ -1407,7 +1408,7 @@ func (c *DefaultCtx) enterErrorHandler() (runs uint8, wasOver, ok bool) { //noli
 // that restarts more than once does not multiply them.
 func (c *DefaultCtx) leaveErrorHandler(runs uint8, wasOver bool) { //nolint:revive // flag-parameter: it is what enterErrorHandler returned
 	c.setChainOver(wasOver)
-	if runs == 0 {
+	if runs == 0 && !c.isAbandoned.Load() { // the handler a timeout gave up on may still count its own, until Reset
 		c.errorHandlerRuns = 0
 	}
 }

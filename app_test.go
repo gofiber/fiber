@@ -4451,6 +4451,24 @@ func Test_App_ErrorHandler_RestartsAreLimited(t *testing.T) {
 	require.Equal(t, 2*maxErrorHandlerRuns, runs) // for the middleware, then for the app
 }
 
+// A handler that a timeout gave up on may note its runs after the ErrorHandler around it is done. They must not count for
+// the next request of the context.
+func Test_App_ErrorHandler_RunsEndWithRequest(t *testing.T) {
+	t.Parallel()
+	c := NewDefaultCtx(New())
+	c.Reset(&fasthttp.RequestCtx{})
+	runs, wasOver, ok := c.enterErrorHandler()
+	require.True(t, ok)
+	c.Abandon()
+	_, _, ok = c.enterErrorHandler() // of the handler that still runs
+	require.True(t, ok)
+	c.leaveErrorHandler(runs, wasOver)
+	require.Equal(t, uint8(2), c.errorHandlerRuns, "the handler that still runs may write it")
+
+	c.Reset(&fasthttp.RequestCtx{})
+	require.Zero(t, c.errorHandlerRuns)
+}
+
 // The server refuses this request before the router can answer its method with 501, so the ErrorHandler runs for a
 // method that has no routing tree.
 func Test_App_serverErrorHandler_RestartRoutingUnregisteredMethod(t *testing.T) {
