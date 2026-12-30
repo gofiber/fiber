@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/fiber/v3/internal/byterange"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
@@ -1874,7 +1875,8 @@ func (r *DefaultRes) SendStream(stream io.Reader, size ...int) error {
 // SendStreamWriter sets response body stream writer
 func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 	filestream.StartWriter(r.c.fasthttp)
-	r.c.fasthttp.Response.SetBodyStreamWriter(fasthttp.StreamWriter(streamWriter))
+	stream := fasthttp.NewStreamReader(streamWriter)
+	r.c.fasthttp.Response.SetBodyStream(bodystream.Until(r.c.fasthttp, stream), -1)
 
 	return nil
 }
