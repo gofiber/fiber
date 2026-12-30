@@ -18,6 +18,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/combine"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/sse"
@@ -493,6 +494,7 @@ func Test_OpenAPI_LearnChangedAnswers(t *testing.T) {
 	} {
 		for name, chain := range map[string][]any{
 			tc.name: {tc.use}, tc.name + ", then compressed": {compress.New(), tc.use}, "compressed, then " + tc.name: {tc.use, compress.New()},
+			tc.name + ", in a group": {combine.All(compress.New(), tc.use)},
 		} {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()

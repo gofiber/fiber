@@ -81,6 +81,10 @@ func wholeOf(ctx *fasthttp.RequestCtx) Whole {
 
 type holdKey struct{}
 
+// CombineKeeps makes middleware/combine leave the hold as it is, set or not, when it undoes the changes of a handler
+// that refused the request. A net/http handler that flushed its refusal may still be running.
+func (holdKey) CombineKeeps() {}
+
 // hold counts the net/http handler of one request that is still running.
 type hold struct {
 	// resp is the response whose stream Close ends: nil once the handler hijacked the connection, and while the hold
@@ -210,7 +214,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			// The stream ends where it starts, and a middleware that reads the body would send the length of that part.
 			hc.writer.whole = math.MaxInt64
 		}
-		if !ctx.Request.Header.IsHTTP11() {
+		switch string(ctx.Request.Header.Protocol()) {
+		case "HTTP/1.1", "HTTP/2", "HTTP/3": // the latter two as httpbridge names them
+		default:
 			hc.writer.unsized = math.MaxInt64 // the client reads no chunks
 		}
 		defer hc.Release()

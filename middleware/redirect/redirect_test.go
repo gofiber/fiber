@@ -13,6 +13,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // testApp builds an app running the middleware over cfg, redirecting with 302,
@@ -1086,6 +1087,22 @@ func Benchmark_Redirect_NewDeprecatedMap(b *testing.B) {
 			}
 		})
 	}
+}
+
+// Sequential because FewestAllocs uses testing.AllocsPerRun.
+func Test_Redirect_NoCapturesDoesNotAllocate(t *testing.T) {
+	app := testApp(Config{RuleList: []Rule{{From: "/old", To: " /ne\tw "}}}, false)
+	handler := app.Handler()
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Request.Header.SetMethod(fiber.MethodGet)
+	ctx.Request.SetRequestURI("/old")
+	allocs := apptest.FewestAllocs(200, 1, func() {
+		ctx.Response.Reset()
+		handler(ctx)
+	})
+	require.Equal(t, fiber.StatusFound, ctx.Response.StatusCode())
+	require.Equal(t, "/new", string(ctx.Response.Header.Peek(fiber.HeaderLocation)))
+	require.Zero(t, allocs)
 }
 
 // Benchmark_Redirect_Handler measures the request path over the target shapes

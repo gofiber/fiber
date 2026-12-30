@@ -19,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
 	"github.com/gofiber/fiber/v3/middleware/cache"
+	"github.com/gofiber/fiber/v3/middleware/combine"
 	"github.com/gofiber/fiber/v3/middleware/csrf"
 	"github.com/gofiber/fiber/v3/middleware/deprecation"
 	"github.com/gofiber/fiber/v3/middleware/healthcheck"
@@ -122,6 +123,17 @@ func Test_OpenAPI_KeyAuthSettings(t *testing.T) {
 		{
 			name: "such a source beside another authentication", handlers: []any{chainBasicAuth(), keyAuthFrom(extractors.FromForm("key"))},
 			security: []any{needs("basicAuth")}, schemes: map[string]any{"basicAuth": basic},
+		},
+		{
+			name: "two keys in a group", handlers: []any{combine.Any(keyAuthFrom(header), keyAuthFrom(extractors.FromHeader("X-Admin-Key")))},
+			security: []any{needs("apiKeyAuth_X-API-Key"), needs("apiKeyAuth_X-Admin-Key")},
+			schemes:  map[string]any{"apiKeyAuth_X-API-Key": apiKey("header", "X-API-Key"), "apiKeyAuth_X-Admin-Key": apiKey("header", "X-Admin-Key")},
+		},
+		{
+			name:     "one of several sources in a group",
+			handlers: []any{combine.Any(keyAuthFrom(extractors.FromForm("key")), chainBasicAuth(), keyAuthFrom(extractors.Chain(extractors.FromAuthHeader("Bearer"), header)))},
+			security: []any{needs("basicAuth"), needs("bearerAuth"), needs("apiKeyAuth")},
+			schemes:  map[string]any{"basicAuth": basic, "bearerAuth": bearer, "apiKeyAuth": apiKey("header", "X-API-Key")},
 		},
 		{
 			name: "KeyAuthLookup wins", handlers: []any{keyAuthFrom(header)}, cfg: Config{KeyAuthLookup: &APIKeyLookup{In: "query", Name: "k"}},
@@ -344,6 +356,12 @@ func Test_OpenAPI_SettingsAddUp(t *testing.T) {
 		}},
 		{name: "two IDs and two times", outer: []any{requestid.New(), responsetime.New()}, inner: []any{requestid.New(requestid.Config{Header: "X-Job"}), responsetime.New(responsetime.Config{Header: "X-Took"})}, headers: []string{"X-Request-ID", "X-Job", "X-Response-Time", "X-Took"}},
 		{name: "a key that is required and one that is not", outer: []any{idempotency.New(idempotency.Config{RequireKey: true})}, inner: []any{idempotency.New()}, params: map[string]bool{"header:Idempotency-Key": true}, status: fiber.StatusBadRequest},
+		{name: "such keys in a group", outer: []any{combine.Any(idempotency.New(idempotency.Config{RequireKey: true}), idempotency.New())}, inner: []any{passThrough}, params: map[string]bool{"header:Idempotency-Key": false}},
+		{name: "one token in every way through a group", outer: []any{combine.Any(csrf.New(), combine.All(passThrough, csrf.New()))}, inner: []any{passThrough}, params: map[string]bool{"header:X-Csrf-Token": true}, status: fiber.StatusForbidden},
+		{
+			name: "another token in every way through a group", status: fiber.StatusForbidden, params: map[string]bool{"header:X-Csrf-Token": false, "header:X-Token": false},
+			outer: []any{combine.Any(csrf.New(), csrf.New(csrf.Config{Extractor: extractors.FromHeader("X-Token")}))}, inner: []any{passThrough},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

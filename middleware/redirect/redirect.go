@@ -256,27 +256,10 @@ func New(config ...Config) fiber.Handler {
 		// below read a location as they read it there.
 		unescaped := appconfig.Of(c.App()).UnescapePath
 		// Rewrite
-		for _, rule := range compiled {
-			captures := rulematch.CaptureTokens(rule.pattern, path, unescaped)
-			if captures == nil {
-				continue
-			}
-
-			// In the query of a target a capture stays one value in either mode:
-			// a raw "&", "=" or "+" of the request path is data there too.
-			var location string
-			if rule.query != nil {
-				location = rule.query.replace(captures)
-			} else {
-				location = captures.Replace(rule.target)
-			}
-			// Normalize on every branch: the bytes removed are never meaningful
-			// and the client drops them anyway, so the guard below always runs
-			// on the location as it will be read.
-			location = urlnorm.AsBrowserReads(location)
-			// A capture may add to the target's path but not climb out of it. Checked
-			// after AsBrowserReads, which turns ".\t." into "..".
-			if rulematch.DotSegments(location) > rule.dotSegments {
+		for i := range compiled {
+			rule := &compiled[i]
+			location, ok := rule.match(path, unescaped)
+			if !ok {
 				continue
 			}
 			// The target had a scheme and an opaque path, so it named no host at all. A
@@ -301,6 +284,39 @@ func New(config ...Config) fiber.Handler {
 		}
 		return c.Next()
 	}
+}
+
+// match applies the rule to path, rejecting captures that add dot segments.
+func (rule *compiledRule) match(path string, unescaped bool) (string, bool) {
+	if rule.pattern.NumSubexp() == 0 {
+		// Without captures the target cannot change. New already normalized it
+		// and counted its dot segments.
+		return rule.target, rule.pattern.MatchString(path)
+	}
+
+	captures := rulematch.CaptureTokens(rule.pattern, path, unescaped)
+	if captures == nil {
+		return "", false
+	}
+
+	// In the query of a target a capture stays one value in either mode:
+	// a raw "&", "=" or "+" of the request path is data there too.
+	var location string
+	if rule.query != nil {
+		location = rule.query.replace(captures)
+	} else {
+		location = captures.Replace(rule.target)
+	}
+	// Normalize after substitution: the bytes removed are never meaningful
+	// and the client drops them anyway, so the guard below always runs
+	// on the location as it will be read.
+	location = urlnorm.AsBrowserReads(location)
+	// A capture may add to the target's path but not climb out of it. Checked
+	// after AsBrowserReads, which turns ".\t." into "..".
+	if rulematch.DotSegments(location) > rule.dotSegments {
+		return "", false
+	}
+	return location, true
 }
 
 // cutTokenQuery returns target cut at the "$N" tokens of its query, or nil

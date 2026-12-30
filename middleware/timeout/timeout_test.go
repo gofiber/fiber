@@ -884,6 +884,7 @@ func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 	for name, tc := range map[string]struct {
 		timeout time.Duration // of timeout.New
 		limit   time.Duration // of the fasthttp.TimeoutHandler
+		late    time.Duration // how long the middleware in between holds the handler back
 		after   time.Duration // how long the middleware in between goes on
 		answer  time.Duration // how long one in front of timeout.New holds the answer back
 		wrapped time.Duration // the limit of another fasthttp.TimeoutHandler that the app is behind, if any
@@ -895,11 +896,13 @@ func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 	}{
 		"which gives up last":                          {timeout: 20 * ms, limit: 200 * ms, runsOn: true, status: 503, gaveUp: true},
 		"which gives up last, without a server":        {timeout: 20 * ms, limit: 200 * ms, runsOn: true, status: 503, gaveUp: true, alone: true},
+		"which gives up last, behind a slow answer":    {timeout: 20 * ms, limit: 50 * ms, answer: 500 * ms, status: 503},
 		"which gives up first":                         {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, status: 408, gaveUp: true},
 		"which gives up first, on one that runs on":    {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, runsOn: true, status: 408, gaveUp: true},
 		"which gives up first, without a server":       {timeout: 200 * ms, limit: 10 * ms, after: 400 * ms, runsOn: true, status: 408, gaveUp: true, alone: true},
 		"which does not give up":                       {timeout: 20 * ms, limit: time.Hour, status: 503},
 		"which does not give up, behind a slow answer": {timeout: 20 * ms, limit: time.Hour, answer: 500 * ms, status: 503},
+		"which starts late, behind a slow answer":      {timeout: 20 * ms, late: 40 * ms, limit: time.Hour, answer: 500 * ms, status: 503},
 		"which does not give up, in an app behind one": {timeout: 20 * ms, limit: time.Hour, answer: 200 * ms, wrapped: time.Hour, status: 503},
 		"in an app behind one that gives up first":     {timeout: 200 * ms, limit: time.Hour, after: 400 * ms, wrapped: 10 * ms, status: 408, gaveUp: true},
 		"whose handler calls TimeoutError first":       {timeout: 200 * ms, limit: 100 * ms, after: 200 * ms, retains: 10 * ms, status: 408, gaveUp: true},
@@ -920,6 +923,7 @@ func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 			}, outerTimeout(Config{Timeout: tc.timeout}), func(c fiber.Ctx) error {
 				c.Locals("resource", closerFunc(func() { closed.Add(1) }))
 				before := answer.Before(c.RequestCtx())
+				time.Sleep(tc.late)
 				err := c.Next()
 				time.Sleep(tc.after)
 				seen <- outcome{gaveUp: before.After(c.IsAbandoned()).Unfinished(), closed: closed.Load()}
@@ -1008,6 +1012,20 @@ func Test_Timeout_AnsweredFurtherIn_NotHeldUp(t *testing.T) {
 		resp.SetStatusCode(fiber.StatusServiceUnavailable)
 		inner.Set(ctx, &resp)
 	}))
+	resp := apptest.Do(t, app, "/", fiber.TestConfig{Timeout: 700 * time.Millisecond, FailOnTimeout: true})
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+}
+
+// A middleware in front can go on after the timeout. The client waits for the fasthttp handler it gets to, so that one must
+// not wait for fasthttp to let go of the request.
+func Test_Timeout_HandlerAfterTheAnswer_NotHeldUp(t *testing.T) {
+	t.Parallel()
+	answered := make(chan struct{})
+	defer close(answered)
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error { _ = c.Next(); return c.Next() }) //nolint:errcheck // that of the timeout
+	app.Get("/", New(func(fiber.Ctx) error { <-answered; return nil }, Config{Timeout: time.Millisecond}),
+		fasthttp.RequestHandler(func(*fasthttp.RequestCtx) {}))
 	resp := apptest.Do(t, app, "/", fiber.TestConfig{Timeout: 700 * time.Millisecond, FailOnTimeout: true})
 	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
 }
@@ -2110,7 +2128,7 @@ func Test_Timeout_ParamsAfterLateNext(t *testing.T) {
 
 // Test_Timeout_ErrorHandlerRestart_LateNestedRestart pins that a late nested
 // RestartRouting from a timed-out handler inside an ErrorHandler restart does
-// not race with the outer RestartRouting's deferred cleanup of isErrorRestart.
+// not race with the outer RestartRouting's deferred cleanup of the run count.
 func Test_Timeout_ErrorHandlerRestart_LateNestedRestart(t *testing.T) {
 	t.Parallel()
 	lateRestartErr := make(chan error, 1)

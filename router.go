@@ -906,7 +906,7 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 		return false, nil
 	}
 
-	if c.isMatched || c.isErrorRestart {
+	if c.isMatched || c.errorHandlerRuns > 0 {
 		return false, ErrNotFound
 	}
 
@@ -1015,7 +1015,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 		return false, nil
 	}
 
-	if c.getMatched() || c.getErrorRestart() {
+	if c.getMatched() || c.isErrorHandled() {
 		return false, ErrNotFound
 	}
 
@@ -2103,6 +2103,46 @@ func (app *App) routeIndexInTree(methodInt, treeHash int, route *Route, current 
 	}
 	lo, hi := n/2, min(n-1, len(bucket))
 	return lo + sort.Search(hi-lo, func(i int) bool { return tree.positions[bucket[lo+i]] > pos }) - 1
+}
+
+// chainPosition is where a handler that restarts the routing stands in the chain, with the parameters of its route. The
+// handlers that the restart runs leave the context at a place of their own, from which Next could lead back to the handler
+// that restarted, again and again.
+type chainPosition struct {
+	route        *Route
+	params       []string
+	indexHandler int
+}
+
+// restore has Next go on behind p. The route is looked up again, since the path and the method can have changed.
+func (p *chainPosition) restore(c *DefaultCtx) {
+	c.resume = nil
+	c.isNextDone, c.isNextOK = false, false // the handlers of p.route run again, so an error is one of its app
+	c.route, c.indexHandler = p.route, p.indexHandler
+	copy(c.values[:], p.params)
+	if !p.route.use {
+		c.isMatched = true // as next does
+	}
+	c.indexRoute = c.app.routeIndexInTree(c.methodInt, int(c.treePathHash), c.route, c.indexRoute)
+}
+
+// handlerPosition returns the position of the handler that runs, which is c.resume if it has restarted before.
+func (c *DefaultCtx) handlerPosition() *chainPosition {
+	if c.resume != nil {
+		return c.resume
+	}
+	return &chainPosition{
+		route:        c.route,
+		params:       append([]string(nil), c.values[:len(c.route.Params)]...),
+		indexHandler: c.indexHandler,
+	}
+}
+
+// resumeAt has the next Next go on behind p, once a restart has returned.
+func (c *DefaultCtx) resumeAt(p *chainPosition, wasAbandoned bool) { //nolint:revive // flag-parameter: the context was abandoned before the restart
+	if wasAbandoned || !c.isAbandoned.Load() { // else others may use c by now, as in nextDone
+		c.resume = p
+	}
 }
 
 // indexPositions builds positions and ids once per tree, as only overrides read them.

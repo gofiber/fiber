@@ -162,3 +162,32 @@ func Test_item_ttl(t *testing.T) {
 	require.Equal(t, time.Second, (&item{exp: 60}).ttl(60))
 	require.Equal(t, time.Second, (&item{exp: 60}).ttl(100))
 }
+
+// Test_weigh checks the weight of the previous window against the documented formula, ceil(hits * left / window),
+// including where hits * left / window is a whole number, which a float64 quotient such as 31.0/60 rounds up by one.
+func Test_weigh(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		hits       int
+		resetInSec uint64
+		windowSec  uint64
+		want       int
+	}{
+		{name: "no hits", hits: 0, resetInSec: 31, windowSec: 60, want: 0},
+		{name: "whole window left", hits: 60, resetInSec: 60, windowSec: 60, want: 60},
+		{name: "longer window left than asked for", hits: 60, resetInSec: 90, windowSec: 60, want: 60},
+		{name: "rounded up", hits: 1, resetInSec: 9, windowSec: 10, want: 1},
+		{name: "31 of 60 seconds", hits: 60, resetInSec: 31, windowSec: 60, want: 31},
+		{name: "33 of 60 seconds", hits: 100, resetInSec: 33, windowSec: 60, want: 55},
+		{name: "23 of 30 seconds", hits: 150, resetInSec: 23, windowSec: 30, want: 115},
+		{name: "28 of 100 seconds", hits: 25, resetInSec: 28, windowSec: 100, want: 7},
+		{name: "1008 of 3600 seconds", hits: 25, resetInSec: 1008, windowSec: 3600, want: 7},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, weigh(tc.hits, tc.resetInSec, tc.windowSec))
+		})
+	}
+}
