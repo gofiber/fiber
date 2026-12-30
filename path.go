@@ -1123,6 +1123,11 @@ func addParameterMetaInfo(segs []*routeSegment) []*routeSegment {
 			if segLen > i+1 && !segs[i].IsGreedy && segs[i+1].IsParam && !segs[i+1].IsGreedy {
 				segs[i].Length = 1
 			}
+			// a required parameter right before a wildcard, as in "/:id<int>*/x", ends with its
+			// path segment, the constant after the wildcard does not limit it
+			if segLen > i+1 && !segs[i].IsGreedy && !segs[i].IsOptional && segs[i+1].IsGreedy {
+				segs[i].ComparePart = ""
+			}
 			if segs[i].ComparePart == "" {
 				continue
 			}
@@ -1598,6 +1603,11 @@ func findParamLen(s string, segment *routeSegment) int {
 		if searchCount > 1 {
 			return findGreedyParamLen(s, searchCount, segment)
 		}
+	}
+
+	if segment.ComparePart == "" && !segment.IsGreedy && !segment.IsOptional {
+		// a parameter right before a wildcard, as in "/:id<int>*", ends with its path segment
+		return findParamLenForLastSegment(s, segment)
 	}
 
 	if len(segment.ComparePart) == 1 {
