@@ -1228,14 +1228,24 @@ func Test_Redirect_FlashCookie_Limit_KeepsMessages(t *testing.T) {
 		want  redirectionMsgs
 	}{
 		{name: "all input fits", query: strings.Join(query[:28], "&"), want: ids[:28]},
-		{name: "one value too many", query: strings.Join(query[:29], "&"), want: ids[:28]},
-		{name: "more entries than allowed", query: strings.Join(query, "&"), want: ids[:28]},
+		{name: "one value too many", query: strings.Join(query[:29], "&"), want: ids[9:29]},
+		{name: "more entries than allowed", query: strings.Join(query, "&"), want: ids[len(ids)-20:]},
 		{name: "a value too large", query: large + "&id=1", want: redirectionMsgs{{key: "id", value: "1", isOldInput: true}}},
 		{name: "no input fits", query: large},
+		{name: "only an earlier value fits", query: "bio=x&" + large},
 		{
-			name:  "a value that fills the cookie",
-			query: "id=" + strings.Repeat("a", 1959) + "&" + large,
-			want:  redirectionMsgs{{key: "id", value: strings.Repeat("a", 1959), isOldInput: true}},
+			name:  "only the last value fits",
+			query: large + "&bio=x",
+			want:  redirectionMsgs{{key: "bio", value: "x", isOldInput: true}},
+		},
+		{
+			name:  "a value that takes all the space",
+			query: "id=" + strings.Repeat("a", 1418) + "&" + large,
+			want:  redirectionMsgs{{key: "id", value: strings.Repeat("a", 1418), isOldInput: true}},
+		},
+		{
+			name:  "a value that takes too much space",
+			query: "id=" + strings.Repeat("a", 1419) + "&" + large,
 		},
 	} {
 		for order, redirect := range map[string]func(r *Redirect) *Redirect{

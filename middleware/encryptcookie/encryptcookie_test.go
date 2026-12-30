@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -1302,4 +1304,35 @@ func Test_Middleware_EncryptorFailureOnRestoredCookie(t *testing.T) {
 			require.EqualValues(t, 2, calls.Load())
 		})
 	}
+}
+
+func Test_Encrypt_Cookie_Large_Flash_Cookie(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Key: GenerateKey(32)}))
+	app.Post("/", func(c fiber.Ctx) error {
+		return c.Redirect().With("error", "invalid").WithInput().To("/")
+	})
+	app.Get("/", func(c fiber.Ctx) error {
+		return c.SendString(c.Redirect().Message("error").Value)
+	})
+
+	form := make([]string, 40)
+	for i := range form {
+		form[i] = fmt.Sprintf("id=00000000-0000-4000-8000-%012d", i)
+	}
+	req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(strings.Join(form, "&")))
+	req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationForm)
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	cookies := resp.Cookies()
+	require.Len(t, cookies, 1)
+	require.LessOrEqual(t, len(cookies[0].Name)+len(cookies[0].Value), 4096)
+
+	req = httptest.NewRequest(fiber.MethodGet, "/", http.NoBody)
+	req.AddCookie(cookies[0])
+	resp, err = app.Test(req)
+	require.NoError(t, err)
+	require.Equal(t, "invalid", apptest.Body(t, resp))
 }

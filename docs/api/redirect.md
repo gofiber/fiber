@@ -341,11 +341,15 @@ attribute protects the payload from whoever is at the browser.
 
 Browsers drop a cookie whose name and value take more than 4096 bytes, which is
 about 2 KB of messages and input. When a redirect needs more than that, Fiber keeps
-the messages and as many input values as fit with them, so a large form does not
-make the round trip in full. Which values are left out is not defined. Fiber sets no
-flash cookie at all when the messages alone need more than that, or are more than 256.
-The limit applies before `encryptcookie` makes the cookie larger, so a browser can
-still drop an encrypted cookie that is close to it.
+the messages and as many input values as fit with them in about 1.5 KB, so a large
+form does not make the round trip in full. Which values are left out is not defined,
+but `OldInput` never returns an earlier value of a field whose last value was left out.
+Fiber sets no flash cookie at all when the messages alone need more than 4096 bytes, or
+are more than 256.
+
+`encryptcookie` makes the cookie about a third larger. The lower limit of 1.5 KB leaves
+room for that, but a browser can still drop an encrypted cookie when the messages alone,
+or messages and input that fit without leaving anything out, are close to 4096 bytes.
 
 :::
 

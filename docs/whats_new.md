@@ -1456,7 +1456,7 @@ The default redirect status code has been updated from `302 Found` to `303 See O
 
 :::
 
-The flash cookie is kept within 4096 bytes, about 2 KB of messages and input, since browsers drop a larger one: input values that do not fit with the messages are left out, and no cookie is set when the messages alone do not fit. The limit applies before `encryptcookie` makes the cookie larger. `WithInput` used to send a large form back in a cookie of more than twice its size.
+The flash cookie is kept within 4096 bytes, about 2 KB of messages and input, since browsers drop a larger one: when they need more, only the input values that fit with the messages in about 1.5 KB are kept, which leaves room for `encryptcookie`, and no cookie is set when the messages alone do not fit. The limit of 4096 bytes applies before `encryptcookie` makes the cookie larger. `WithInput` used to send a large form back in a cookie of more than twice its size.
 
 `Redirect().Back()` with a `300`, `301` or `308` status adds `Referer` to `Vary`, since the referer picks the target: a cache that stores the redirect must not send one client's target to another.
 

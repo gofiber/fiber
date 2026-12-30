@@ -602,7 +602,7 @@ func (r *Redirect) expireFlashCookie() {
 
 func trimOldInput(msgs redirectionMsgs) redirectionMsgs {
 	const (
-		maxPayload     = (maxFlashCookie - len(FlashCookieName)) / 2
+		maxPayload     = 1500
 		maxShortArray  = 15
 		longArrayExtra = 2
 	)
@@ -619,22 +619,34 @@ func trimOldInput(msgs redirectionMsgs) redirectionMsgs {
 	}
 
 	size := len(buf)
-	for i := range msgs {
-		if !msgs[i].isOldInput || size+len(msgs[i].key)+len(msgs[i].value) > maxPayload {
+	firstInput := len(kept)
+	leftOut := make(map[string]struct{})
+	for _, msg := range slices.Backward(msgs) {
+		if !msg.isOldInput {
 			continue
 		}
-		if buf, err = msgs[i].MarshalMsg(buf[:0]); err != nil {
+		if _, ok := leftOut[msg.key]; ok {
 			continue
 		}
-		needed := len(buf)
-		if len(kept) == maxShortArray {
-			needed += longArrayExtra
-		}
+		needed := len(msg.key) + len(msg.value)
 		if size+needed <= maxPayload {
-			size += needed
-			kept = append(kept, msgs[i])
+			if buf, err = msg.MarshalMsg(buf[:0]); err != nil {
+				leftOut[msg.key] = struct{}{}
+				continue
+			}
+			needed = len(buf)
+			if len(kept) == maxShortArray {
+				needed += longArrayExtra
+			}
 		}
+		if size+needed > maxPayload {
+			leftOut[msg.key] = struct{}{}
+			continue
+		}
+		size += needed
+		kept = append(kept, msg)
 	}
+	slices.Reverse(kept[firstInput:])
 	return kept
 }
 
