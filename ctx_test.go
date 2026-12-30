@@ -610,6 +610,7 @@ func Test_Ctx_Accepts_HeaderForms(t *testing.T) {
 		{name: "quoted Q=0", lines: []string{`text/html;q="0"`}, offers: []string{"html"}},
 		{name: "quoted Q=0 after space", lines: []string{`text/html; q="0"`}, offers: []string{"html"}},
 		{name: "quoted Q=0.5", lines: []string{`text/html;q="0.5"`}, offers: []string{"html"}, want: "html"},
+		{name: "empty Q weight", lines: []string{"text/html;q="}, offers: []string{"html"}, want: "html"},
 
 		{name: "repeated field lines", lines: []string{"text/plain;q=0.5", "application/json"}, offers: []string{"text/plain", "application/json"}, want: "application/json"},
 		{name: "no Accept header", offers: []string{".forwarded"}, want: ".forwarded"},
