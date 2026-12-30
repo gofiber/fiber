@@ -1993,6 +1993,75 @@ func Test_Next_AgainWithoutMatch(t *testing.T) {
 	}
 }
 
+// Test_Next_AfterRestartRouting pins that Next goes on behind the handler that restarted the routing, wherever the restart
+// ended. Behind a middleware, it ran that handler again, without end.
+func Test_Next_AfterRestartRouting(t *testing.T) {
+	t.Parallel()
+	restartTo := func(c Ctx, path string) error {
+		c.Path(path)
+		err := c.RestartRouting()
+		c.Path("/api/acme")
+		return err
+	}
+	fails := func(c Ctx) error { return errors.Join(restartTo(c, "/none"), c.Next()) }
+	for _, tc := range []struct {
+		handler Handler
+		behind  func(app *App, look Handler) // registers what Next finds
+		name    string
+		want    string
+	}{
+		{name: "nothing is left", handler: fails, want: "Not Found\nNot Found"},
+		{name: "after two restarts", handler: func(c Ctx) error { return errors.Join(restartTo(c, "/none"), fails(c)) }, want: "Not Found\nNot Found\nNot Found"},
+		{name: "after a restart that found a route", handler: func(c Ctx) error { return errors.Join(restartTo(c, "/other/7"), c.Next()) }, want: "Not Found"},
+		{name: "a restart with another method", handler: func(c Ctx) error {
+			c.Method(MethodPost)
+			if c.RestartRouting() == nil {
+				return ErrTeapot
+			}
+			c.Method(MethodGet)
+			return c.Next()
+		}, want: "Not Found"},
+		{name: "a route behind", handler: fails, behind: func(app *App, look Handler) { app.Get("/api/:tenant", look) }, want: "Not Found\nran for acme"},
+	} {
+		for name, newApp := range map[string]func(...Config) *App{"default ctx": New, "custom ctx": ctxTestACustomApp} {
+			t.Run(tc.name+", "+name, func(t *testing.T) {
+				t.Parallel()
+				look := func(c Ctx) error { return errors.New("ran for " + strings.TrimPrefix(c.Params("tenant"), "prefix_")) } // customCtx adds it
+				app, runs := newApp(), 0
+				app.Use(func(c Ctx) error { return c.Next() })
+				app.Get("/api/:tenant", func(c Ctx) error {
+					runs++
+					if runs > 1 {
+						return ErrLoopDetected // it would go on forever
+					}
+					return tc.handler(c)
+				})
+				app.Get("/other/:id", testEmptyHandler)
+				if tc.behind != nil {
+					tc.behind(app, look)
+				}
+				resp := apptest.Do(t, app, "/api/acme")
+				require.Equal(t, tc.want, apptest.Body(t, resp))
+			})
+		}
+	}
+}
+
+// Test_Next_AfterRestartRouting_SameRoute pins that the next handler of the route runs after a restart, and reads the
+// parameters of its route instead of those the restart left.
+func Test_Next_AfterRestartRouting_SameRoute(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Use(func(c Ctx) error { return c.Next() })
+	app.Get("/api/:tenant", func(c Ctx) error {
+		c.Path("/other/7")
+		return errors.Join(c.RestartRouting(), c.Next())
+	}, func(c Ctx) error { return c.SendString(c.Params("tenant")) })
+	app.Get("/other/:id", testEmptyHandler)
+
+	apptest.ExpectBody(t, app, "/api/acme", StatusOK, "acme")
+}
+
 func Test_Next_SkipNonUseRoutesSkipsFallback(t *testing.T) {
 	t.Parallel()
 	app := New()

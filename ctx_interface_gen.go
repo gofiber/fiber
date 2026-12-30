@@ -105,9 +105,15 @@ type Ctx interface {
 	// if it turns out not to match, and so do the routes of other methods that are tried for a 405. If no route runs, c.route
 	// stays, so its parameters get their values back.
 	nextKeepingParams() error
+	// resumeRestarted takes the request back to where RestartRouting was called. This waits for Next, since the route the
+	// restart ended at is until then the one whose error or answer is handled.
+	resumeRestarted()
 	// RestartRouting instead of going to the next handler. This may be useful after
 	// changing the request path. Note that handlers might be executed again.
+	// Next goes on behind the handler that called RestartRouting afterwards.
 	RestartRouting() error
+	// setRestarted notes where Next goes on after a RestartRouting that was called at at.
+	setRestarted(at *restartPoint)
 	// ctxForHandlers returns the context user code is handed: the custom context
 	// when the app uses one, otherwise the DefaultCtx itself, as Next does.
 	ctxForHandlers() Ctx

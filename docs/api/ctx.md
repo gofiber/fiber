@@ -803,7 +803,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### RestartRouting
 
-Instead of executing the next method when calling [Next](ctx.md#next), **RestartRouting** restarts execution from the first method that matches the current route. This may be helpful after overriding the path, i.e., an internal redirect. Note that handlers might be executed again, which could result in an infinite loop.
+Instead of executing the next method when calling [Next](ctx.md#next), **RestartRouting** restarts execution from the first method that matches the current route. This may be helpful after overriding the path, i.e., an internal redirect. Note that handlers might be executed again, which could result in an infinite loop. After it, [Next](ctx.md#next) goes on behind the handler that called **RestartRouting**, with the routes that match the path the request has by then.
 
 ```go title="Signature"
 func (c fiber.Ctx) RestartRouting() error

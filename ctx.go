@@ -63,6 +63,7 @@ type DefaultCtx struct {
 	reclaim                atomic.Pointer[reclaimLatch] // Coordinates safe pool reclamation of an abandoned ctx; nil on the hot path
 	timeouts               *wiretarget.TimeoutWatch     // Tells of a timeout behind a handler; nil in a process without any
 	watched                *watchState                  // What the request keeps for the watcher of its app; nil without one
+	restarted              *restartPoint                // Where Next goes on if isRestarted; nil until a RestartRouting
 	viewBindMap            Map                          // Default view map to bind template engine
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
@@ -89,6 +90,7 @@ type DefaultCtx struct {
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
 	sentConnect            bool                         // The client sent CONNECT, whatever a Method override made of it
+	isRestarted            bool                         // RestartRouting has returned, and Next was not called since
 	pathSwapped            bool                         // A Path override took pathSpare in this request
 	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
 	isNextOK               bool                         // Next has returned without an error, or found no route
@@ -383,6 +385,9 @@ func (c *DefaultCtx) Next() error {
 	if c.watched != nil && c.watched.entersNext() {
 		return c.watchedNext()
 	}
+	if c.isRestarted {
+		c.resumeRestarted()
+	}
 	// Increment handler index
 	c.indexHandler++
 
@@ -443,8 +448,30 @@ func (c *DefaultCtx) nextKeepingParams() error {
 	return err
 }
 
+// restartPoint is where a request was when RestartRouting was called.
+type restartPoint struct {
+	route        *Route
+	values       [maxParams]string
+	indexRoute   int
+	indexHandler int
+}
+
+// resumeRestarted takes the request back to where RestartRouting was called. This waits for Next, since the route the
+// restart ended at is until then the one whose error or answer is handled.
+func (c *DefaultCtx) resumeRestarted() {
+	at := c.restarted
+	c.isRestarted = false
+	c.isNextDone, c.isNextOK = false, false
+	c.isMatched = c.isMatched || !at.route.use
+	c.route, c.indexHandler = at.route, at.indexHandler
+	copy(c.values[:], at.values[:len(at.route.Params)])
+	// The path or the method may be another one by now.
+	c.indexRoute = c.app.routeIndexInTree(c.methodInt, int(c.treePathHash), at.route, at.indexRoute)
+}
+
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again.
+// Next goes on behind the handler that called RestartRouting afterwards.
 func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
@@ -456,6 +483,14 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.watched != nil {
 		defer c.watchNextDone(c.watchNext())
 	}
+	if c.isRestarted {
+		c.resumeRestarted() // a second restart, called where the first one was
+	}
+	if c.route != nil {
+		at := restartPoint{route: c.route, indexRoute: c.indexRoute, indexHandler: c.indexHandler}
+		copy(at.values[:], c.values[:len(c.route.Params)])
+		defer c.setRestarted(&at)
+	}
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
@@ -464,6 +499,17 @@ func (c *DefaultCtx) RestartRouting() error {
 	}
 	_, err := c.nextRoute()
 	return err
+}
+
+// setRestarted notes where Next goes on after a RestartRouting that was called at at.
+func (c *DefaultCtx) setRestarted(at *restartPoint) {
+	if c.isAbandoned.Load() { // the handler a timeout gave up on may still call Next
+		return
+	}
+	if c.restarted == nil {
+		c.restarted = new(restartPoint)
+	}
+	*c.restarted, c.isRestarted = *at, true
 }
 
 // ctxForHandlers returns the context user code is handed: the custom context
@@ -1007,7 +1053,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
-	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
+	c.isNextDone, c.isNextOK, c.isChainOver, c.isRestarted = false, false, false, false
 	c.sentHead = false
 	c.pathSwapped = false
 	c.timeouts = wiretarget.WatchTimeouts(fctx, c.timeouts)
