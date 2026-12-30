@@ -3793,6 +3793,9 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 					// Old alice session ID was deleted by Regenerate and no active cookie was emitted.
 					oldWho := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+aliceID)))
 					require.Equal(t, "<nil>|<nil>", apptest.Body(t, oldWho))
+					// Regenerate itself stored the loaded data under newID, so only the write after it must be missing.
+					newWho := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)))
+					require.NotContains(t, apptest.Body(t, newWho), "bob")
 				} else {
 					who := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)))
 					require.Equal(t, tc.wantUser+"|"+tc.wantRole, apptest.Body(t, who))
