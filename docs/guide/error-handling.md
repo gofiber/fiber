@@ -141,6 +141,24 @@ Call `fiber.DefaultErrorHandler(c, err)` from your handler to fall back to the d
 
 The chain of handlers has ended when the error handler runs, so `c.Next()` returns `fiber.ErrNotFound` there and does not go on with the handlers behind the one that returned the error. The same holds for a middleware the error handler calls, such as [`static`](../middleware/static.md) for a file that does not exist. To answer with another route, set its path with [`c.Path`](../api/ctx.md#path) and call [`c.RestartRouting`](../api/ctx.md#restartrouting), which runs the middleware again as well.
 
+:::caution
+The restart can fail too: it keeps the request method, so after a failed `POST` it finds no page registered with `app.Get`. A middleware that calls the error handler itself, such as [`logger`](../middleware/logger.md), then runs it again for the new error. Check the path first, so that the handler does not restart to the page that has just failed:
+
+```go
+app := fiber.New(fiber.Config{
+    ErrorHandler: func(c fiber.Ctx, err error) error {
+        if c.Path() == "/error" {
+            return fiber.DefaultErrorHandler(c, err)
+        }
+        c.Path("/error")
+        return c.RestartRouting()
+    },
+})
+```
+
+After ten such runs for one error, Fiber does not call the handler again and hands the error back to the middleware. `logger` answers it with `500 Internal Server Error`.
+:::
+
 A sub-app mounted with `app.Use` can set its own `ErrorHandler`. It answers every error raised under the mount path, including the 404 for a path that matches none of the sub-app's routes. An app mounted inside it without a handler of its own uses it too, and any other request falls back to the parent's handler. When several sub-apps are mounted on the [same path](../api/app.md#mounting) this way, each handles the errors of its own routes and middleware. The one mounted last handles the 404. This needs a literal mount path, taken from the top-level app down: the lookup compares the request path with the mount path as text, so under a parameter, as in `app.Use("/t/:tenant", tenantApp)`, the sub-app's routes still match and run but its handler is not found, and neither is the handler of an app mounted inside it. The handler of the nearest enclosing mount with a literal path answers instead, or the top-level app's handler when there is none. A sub-app mounted through [`Domain`](../api/app.md#domain) matches a parameterized mount path as a pattern and keeps its own handler.
 
 ## Errors Before a Handler Runs

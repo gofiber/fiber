@@ -2070,6 +2070,10 @@ func (app *App) init() *App {
 //
 // While it runs, ctx.Next returns ErrNotFound instead of running the
 // handlers behind the one that returned err.
+//
+// An error handler that restarts the routing can end up here again, by a
+// middleware that calls ErrorHandler. After ten such runs, err is returned
+// instead of running it once more.
 func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	// Once fasthttp holds a timeout response, writes are ignored and the
 	// timed-out handler may still be writing: leave the context alone.
@@ -2077,7 +2081,11 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		return nil
 	}
 
-	defer ctx.setChainOver(ctx.setChainOver(true))
+	runs, wasOver, ok := ctx.enterErrorHandler()
+	if !ok {
+		return err
+	}
+	defer ctx.leaveErrorHandler(runs, wasOver)
 	if watching.Load() {
 		defer resumeWatch(ctx, pauseWatch(ctx))
 	}
