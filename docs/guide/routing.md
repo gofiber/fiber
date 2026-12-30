@@ -221,8 +221,6 @@ app.Use(func(c fiber.Ctx) error {
     return c.Next()
 })
 ```
-
-The [static](../middleware/static.md) and [proxy](../middleware/proxy.md) middleware and `net/http` handlers refuse them on their own.
 :::
 
 A request target that begins with `/` is a path ([RFC 9112 Section 3.2.1](https://www.rfc-editor.org/rfc/rfc9112#section-3.2.1)): the whole target is the path and the host is the `Host` header, whatever the query or fragment holds. `GET //internal.example.com/data?x=:// HTTP/1.1` with `Host: other.example` is matched as `//internal.example.com/data` and has the host `other.example`, so `c.Host()`, `c.Path()` and the middleware that read them agree with a plain request. Only an absolute-form target, which begins with a scheme (`GET http://internal.example.com/data`), carries its own host ([Section 3.2.2](https://www.rfc-editor.org/rfc/rfc9112#section-3.2.2)). A request without a `Host` header is read the same way. A `Host` header that names no valid host leaves the request without one: `c.Host()` is empty for it, and the first segment of the path is never taken for a host. The server itself answers `400 Bad Request`, before Fiber sees the request, when it cannot read the first segment of such a target as a host while the target holds `://` or the request has no `Host` header (`GET //a:b/x?q=://`): only a segment that is a valid host reaches Fiber as a path. A `Host` header that names no valid host is not answered with `400` for such a target, as it is for a plain one ([RFC 9112 Section 3.2](https://www.rfc-editor.org/rfc/rfc9112#section-3.2) asks for it): fasthttp takes the host from the target and never parses the header, so Fiber serves the request as one without a host, `c.Host()` is empty and the host checks refuse it.
