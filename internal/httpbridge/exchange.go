@@ -63,7 +63,7 @@ func Acquire() *Exchange {
 func (x *Exchange) Release() {
 	fctx := &x.Ctx
 	if x.stream != nil {
-		x.stream.end()
+		x.stream.detach()
 	}
 	switch {
 	case fctx.LastTimeoutErrorResponse() != nil || fctx.Hijacked():

@@ -231,10 +231,7 @@ func ShutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
 	if !Served(ctx) {
 		return nil
 	}
-	if ctx.ConnRequestNum() == 0 {
-		return app.ShutdownSignal() // ctx does not know the server of an HTTP/2 connection
-	}
-	done := ctx.Done()
+	done := ServerDone(ctx)
 	if isClosed(done) {
 		// A shutdown runs, or an earlier one gave up waiting, which leaves the channel closed although the app may serve
 		// again. The app's signal tells one from the other: it is open again once a shutdown gave up. A shutdown of the
@@ -244,15 +241,27 @@ func ShutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
 	return done
 }
 
+// streamConn is the connection of a request over HTTP/2 that net/http's server has read for the app (see
+// httpbridge.StreamConn).
+type streamConn interface{ ServerDone() <-chan struct{} }
+
 // Served reports whether a server of the app serves ctx, and not a net/http server that the app is mounted into, or
-// none. fasthttp's numbers the requests of a connection from one. A request over HTTP/2, which net/http's server has read
-// for the app, has a connection that tells (see httpbridge.StreamConn).
+// none. fasthttp's numbers the requests of a connection from one.
 func Served(ctx *fasthttp.RequestCtx) bool {
 	if ctx.ConnRequestNum() > 0 {
 		return true
 	}
-	_, ok := ctx.Conn().(interface{ OwnServer() })
+	_, ok := ctx.Conn().(streamConn)
 	return ok
+}
+
+// ServerDone returns the channel that the server of the app which serves ctx closes when it begins to shut down. For
+// fasthttp's that is ctx.Done(), which nothing closes for a request over HTTP/2.
+func ServerDone(ctx *fasthttp.RequestCtx) <-chan struct{} {
+	if conn, ok := ctx.Conn().(streamConn); ok {
+		return conn.ServerDone()
+	}
+	return ctx.Done()
 }
 
 // offerValues is Offer for a Context that no shutdown ends.

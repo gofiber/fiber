@@ -2125,6 +2125,9 @@ func (r *DefaultRes) End() error {
 	if finish.Needed(ctx.Response.StatusCode(), r.c.sentConnect) {
 		finish.Response(ctx, r.c.sentConnect)
 	}
+	if stream, ok := conn.(*httpbridge.StreamConn); ok {
+		return stream.End(&ctx.Response)
+	}
 	ctx.Response.SetConnectionClose()
 
 	// fasthttp arms the write deadline of a request only after its handler returns, so the one on

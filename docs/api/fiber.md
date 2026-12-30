@@ -404,6 +404,8 @@ app.Listen(":443", fiber.ListenConfig{
 Go's `net/http` server reads the HTTP/2 requests, and your handlers, limits and timeouts apply to them as usual. `c.Protocol()` returns `HTTP/2`. HTTP/1.1 stays on fasthttp and is as fast as without `HTTP2`; a request over HTTP/2 takes more CPU time.
 
 - WebSockets keep working, because browsers open them over HTTP/1.1. [`c.Hijack`](./ctx.md#hijack) does not work over HTTP/2.
+- `ContinueHandler`, `ExpectHandler`, `FormValueFunc` and `MaxRequestsPerConn`, set on [`app.Server()`](#server), hold for HTTP/1.1 only. Go answers `Expect: 100-continue` itself.
+- `c.RequestCtx().Done()` does not close when the server shuts down. Watch [`app.ShutdownSignal()`](#shutdownsignal), which closes for both protocols.
 - A client can run up to 250 requests at once on one connection, and [`Concurrency`](#concurrency) counts connections.
 - A panic that no [recover middleware](../middleware/recover.md) catches is logged and ends the request. Over HTTP/1.1 it ends the process.
 - Without TLS, `HTTP2` has no effect. Behind a proxy that terminates TLS, the [proxy serves HTTP/2](../guide/reverse-proxy.md#enabling-http2).

@@ -80,10 +80,10 @@ func New(config ...Config) fiber.Handler {
 		// Only on a connection that a server of the app serves: a deadline on the connection of a
 		// context built with Init panics, and Done panics on a context that no server set up.
 		if fctx := c.RequestCtx(); requesthold.Served(fctx) {
-			// fasthttp closes this channel when the shutdown of its server begins, which also
-			// covers app.Server().Shutdown. One already closed says nothing: fasthttp leaves it
+			// The server closes this channel when its shutdown begins, which also covers
+			// app.Server().Shutdown. One already closed says nothing: fasthttp leaves it
 			// closed after a shutdown that gave up waiting.
-			if done := fctx.Done(); !cfg.KeepOpenOnShutdown && !isClosed(done) {
+			if done := requesthold.ServerDone(fctx); !cfg.KeepOpenOnShutdown && !isClosed(done) {
 				serverShutdown = done
 			}
 			if cfg.WriteTimeout > 0 {

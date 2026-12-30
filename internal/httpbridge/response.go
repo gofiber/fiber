@@ -178,7 +178,14 @@ var contentLengthKey = []byte(fasthttp.HeaderContentLength)
 // Answer writes the response of the ctx to w. It panics with http.ErrAbortHandler to end the exchange without one.
 func (x *Exchange) Answer(w http.ResponseWriter, r *http.Request) {
 	if x.stream != nil {
-		x.stream.answer()
+		x.stream.sending.Lock()
+		defer x.stream.sending.Unlock()
+		if !x.stream.begin(true) { // End has sent it
+			if x.stream.isAborted {
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
 	}
 	// Convert fasthttp Ctx -> net/http
 	fctx := &x.Ctx
@@ -197,6 +204,19 @@ func (x *Exchange) Answer(w http.ResponseWriter, r *http.Request) {
 		_ = resp.CloseBodyStream() //nolint:errcheck // not needed
 		panic(http.ErrAbortHandler)
 	}
+	send(w, r, resp, x.stream)
+}
+
+// send writes resp to w. stream is that of a request over HTTP/2 which a server of the app itself has read, or nil.
+func send(w http.ResponseWriter, r *http.Request, resp *fasthttp.Response, stream *StreamConn) {
+	if stream != nil {
+		if stream.server.Name != "" {
+			w.Header().Set(fasthttp.HeaderServer, stream.server.Name) // unless resp has one
+		}
+		if stream.server.NoDefaultDate {
+			w.Header()[fasthttp.HeaderDate] = nil // unless resp has one
+		}
+	}
 	bodyStream := resp.BodyStream()
 	// A Content-Length the response stores is that of the body it was given first: the upstream's, when
 	// compress encodes what the proxy read, or a handler's, when a later middleware rewrites the body.
@@ -207,18 +227,23 @@ func (x *Exchange) Answer(w http.ResponseWriter, r *http.Request) {
 	// rule: beside the empty body of a HEAD, and with a 1xx, 204 or 304, which SetContentLength leaves alone.
 	// A stream declares its own, and a response that stores none is left to net/http, as before, unless the server is
 	// the app's own, which sends the length of every body it holds.
-	if bodyStream == nil && (x.stream != nil || len(resp.Header.PeekCanonical(contentLengthKey)) > 0) {
+	if bodyStream == nil && (stream != nil || len(resp.Header.PeekCanonical(contentLengthKey)) > 0) {
 		if n := len(resp.Body()); n > 0 || r.Method != http.MethodHead {
 			resp.Header.SetContentLength(n)
 		}
 	}
-	if x.stream != nil && resp.Header.ContentLength() == 0 {
+	if stream != nil && resp.Header.ContentLength() == 0 {
 		resp.Header.SetNoDefaultContentType(true) // fasthttp's server sends the default with a body only
 	}
 	copyResponseHeaders(w.Header(), &resp.Header)
+	status := resp.StatusCode()
 	// A 204 has none either (RFC 9110 Section 8.6), which net/http sees to on HTTP/1.1 only.
-	if resp.StatusCode() == fasthttp.StatusNoContent || (bodyStream == nil && trailersNeedChunks(r, resp)) {
+	if status == fasthttp.StatusNoContent || (bodyStream == nil && trailersNeedChunks(r, resp)) {
 		w.Header().Del("Content-Length")
+	}
+	// Nor has a 2xx to CONNECT (RFC 9110 Section 9.3.6). Without an entry, net/http's HTTP/2 server adds one.
+	if r.Method == http.MethodConnect && r.ProtoMajor >= 2 && status >= 200 && status < 300 {
+		w.Header()["Content-Length"] = nil
 	}
 	// net/http closes the connection for a first Connection line that is "close" and nothing else, and a server
 	// that sends the option has to close it (RFC 9112 Section 9.6).
@@ -226,10 +251,11 @@ func (x *Exchange) Answer(w http.ResponseWriter, r *http.Request) {
 		headerlist.ContainsFold(strings.Join(conn, ", "), "close") {
 		w.Header()[fasthttp.HeaderConnection] = append([]string{"close"}, conn...)
 	}
-	w.WriteHeader(resp.StatusCode())
+	w.WriteHeader(status)
 
-	if bodyStream != nil && r.Method == http.MethodHead {
-		// net/http discards a HEAD body, so as fasthttp's server does, close the stream unread.
+	if bodyStream != nil && (r.Method == http.MethodHead ||
+		status < http.StatusOK || status == http.StatusNoContent || status == http.StatusNotModified) {
+		// net/http discards such a body, so as fasthttp's server does, close the stream unread.
 		_ = resp.CloseBodyStream() //nolint:errcheck // not needed
 		return
 	}
@@ -263,7 +289,12 @@ func (x *Exchange) Answer(w http.ResponseWriter, r *http.Request) {
 	}
 	buf := bufPtr[:]
 	for {
+		stream.writes(false)
 		n, err := bodyStream.Read(buf)
+		stream.writes(true)
+		if stream != nil && stream.dropped() {
+			panic(http.ErrAbortHandler) // c.Drop closed the connection, to which fasthttp's server could write no more
+		}
 		if n > 0 {
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 				break

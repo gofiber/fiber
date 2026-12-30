@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -84,7 +85,10 @@ func exchange(t *testing.T, client *http.Client, method, url string, body io.Rea
 		resp.Header.Set(HeaderDate, "now")
 	}
 	resp.Header.Del(HeaderConnection)
-	return fmt.Sprintln(interim, resp.StatusCode, resp.Header, resp.ContentLength, apptest.Body(t, resp))
+	// conventions:ignore body-read: that the server cut it short is part of the answer
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, resp.Body.Close())
+	return fmt.Sprintln(interim, resp.StatusCode, resp.Header, string(got), "cut:", err != nil)
 }
 
 // manyFields returns a header with n short fields.
@@ -127,9 +131,39 @@ func Test_Listen_HTTP2(t *testing.T) {
 	app.Get("/file", func(c Ctx) error { return c.SendFile("./.github/testdata/fs/css/style.css") })
 	app.Get("/big", func(c Ctx) error { return c.Send(make([]byte, 1<<16)) })
 	app.Get("/empty", func(c Ctx) error { return c.SendStatus(StatusNoContent) })
+	app.Get("/silent", func(c Ctx) error {
+		r, _ := io.Pipe()
+		return c.Status(StatusNoContent).SendStream(r) // which the server does not read, as there is no body
+	})
+	app.Get("/end", func(c Ctx) error {
+		defer c.End() //nolint:errcheck // the client reads the answer
+		return errors.Join(c.SendString("ended"), errors.New("the ErrorHandler comes too late"))
+	})
+	app.Get("/end/cut", func(c Ctx) error {
+		body := io.MultiReader(strings.NewReader("cut "), iotest.ErrReader(io.ErrUnexpectedEOF))
+		return errors.Join(c.SendStream(body), c.End())
+	})
+	app.Get("/end/timed", func(c Ctx) error {
+		// As the timeout middleware runs a handler: on a context of its own, with the connection of the request.
+		own := &fasthttp.RequestCtx{}
+		own.Init2(c.RequestCtx().Conn(), nil, true)
+		c.Request().CopyTo(&own.Request)
+		timed := app.AcquireCtx(own)
+		defer app.ReleaseCtx(timed)
+		timed.Set(HeaderServer, "Fiber") // which only the server gives a response
+		return errors.Join(timed.SendString("ended"), timed.End(), c.SendString("not this"))
+	})
 	app.Get("/moved", func(c Ctx) error { return c.Redirect().To("/text/1") })
-	app.Get("/drop", func(c Ctx) error { return c.Drop() })
+	app.Get("/drop", func(c Ctx) error { return errors.Join(c.Drop(), c.End()) })
+	app.Get("/cut", func(c Ctx) error {
+		conn := c.RequestCtx().Conn()
+		return c.SendStream(io.MultiReader(strings.NewReader("cut "), readerFunc(func(p []byte) (int, error) {
+			_ = conn.Close() //nolint:errcheck // as c.Drop does
+			return copy(p, "short"), io.EOF
+		})))
+	})
 	app.Options("*", func(c Ctx) error { return c.SendString("options") })
+	app.Connect("*", func(c Ctx) error { return c.SendString("a tunnel has no content") })
 	url := listenHTTP2(t, app)
 
 	h1, h2 := protocolClient(t, false), protocolClient(t, true)
@@ -147,18 +181,25 @@ func Test_Listen_HTTP2(t *testing.T) {
 		{method: MethodGet, target: "/file", header: http.Header{"Range": {"bytes=0-3"}}},
 		{method: MethodGet, target: "/big"}, // net/http sets the length of a short body only
 		{method: MethodGet, target: "/empty"},
+		{method: MethodGet, target: "/silent"},
+		{method: MethodGet, target: "/end"},
+		{method: MethodHead, target: "/end"},
+		{method: MethodGet, target: "/end/cut"},
+		{method: MethodGet, target: "/end/timed"},
 		{method: MethodGet, target: "/moved"},
 		{method: MethodGet, target: "/drop"},
+		{method: MethodGet, target: "/cut"},
 		{method: MethodGet, target: "/missing"},
 		{method: MethodDelete, target: "/echo"},
 		{method: MethodOptions, target: "/any"},
+		{method: MethodConnect},
 		{method: MethodPost, target: "/echo", header: http.Header{"Content-Type": {"text/plain"}}, body: func() io.Reader { return strings.NewReader("sized") }},
 		{method: MethodPost, target: "/echo", body: func() io.Reader { return unsized{strings.NewReader("unsized")} }},
 		{method: MethodPost, target: "/echo", body: func() io.Reader { return bytes.NewReader(make([]byte, 1025)) }},
 		{method: MethodPost, target: "/echo", body: func() io.Reader { return unsized{bytes.NewReader(make([]byte, 1025))} }},
 		{method: MethodGet, target: "/", header: manyFields(60)}, // HTTP/2 counts 32 bytes more for each
 		{method: MethodGet, target: "/", header: manyFields(120)},
-		{method: MethodGet, target: "/", header: http.Header{"Host": {"a:b:c"}}},
+		{method: MethodPut, target: "/text/7", header: http.Header{"Host": {"a:b:c"}}},
 	} {
 		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
 			t.Parallel()
@@ -181,15 +222,6 @@ func Test_Listen_HTTP2_ServerSettings(t *testing.T) {
 		return errors.Join(err, c.SendString(strconv.FormatInt(n, 10)))
 	})
 	app.Get("/hello", func(c Ctx) error { return c.SendString(fmt.Sprint(c.Protocol(), " ", c.ClientHelloInfo() != nil)) })
-	endless, stopped := New(Config{WriteTimeout: time.Second}), make(chan struct{})
-	endless.Get("/", func(c Ctx) error {
-		return c.SendStreamWriter(func(w *bufio.Writer) {
-			defer close(stopped)
-			for w.Flush() == nil {
-				_, _ = w.Write(make([]byte, 1<<16)) //nolint:errcheck // Flush returns the error too
-			}
-		})
-	})
 	limited := New(Config{BodyLimit: 1024})
 	limited.Post("/", func(c Ctx) error { return c.SendString("ok") })
 	limited.Server().MaxConnsPerIP = 10 // which wraps the connections
@@ -208,10 +240,11 @@ func Test_Listen_HTTP2_ServerSettings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "HTTP/2 true", apptest.Body(t, resp))
 
-	resp, err = client.Get(listenHTTP2(t, endless)) //nolint:noctx // the client has a timeout
-	require.NoError(t, err)
-	apptest.Recv(t, stopped, 8*time.Second, "the server writes on to a client that does not read")
-	require.NoError(t, resp.Body.Close())
+	many := manyFields(501)
+	for name := range many {
+		many.Set(name, "") // so that they fit
+	}
+	require.Contains(t, exchange(t, client, MethodGet, url+"/hello", nil, many), "200", "net/http limits how many there are")
 
 	url = listenHTTP2(t, limited)
 	stalled, _ := io.Pipe() // its body never arrives
@@ -221,6 +254,59 @@ func Test_Listen_HTTP2_ServerSettings(t *testing.T) {
 	url = listenHTTP2(t, getOnly)
 	for _, method := range []string{MethodGet, MethodPost} {
 		require.Equal(t, exchange(t, protocolClient(t, false), method, url, nil, nil), exchange(t, client, method, url, nil, nil))
+	}
+}
+
+// Test_Listen_HTTP2_End pins that the client gets the response of c.End while the handler goes on, for as long as it may.
+func Test_Listen_HTTP2_End(t *testing.T) {
+	t.Parallel()
+	const writeTimeout = time.Second
+	app, received := New(Config{WriteTimeout: writeTimeout}), make(chan struct{})
+	app.Get("/", func(c Ctx) error {
+		err := errors.Join(c.SendString("ended"), c.End())
+		<-received
+		return err
+	})
+	resp, err := protocolClient(t, true).Get(listenHTTP2(t, app)) //nolint:noctx // the client has a timeout
+	require.NoError(t, err)
+	got := make([]byte, len("ended"))
+	_, err = io.ReadFull(resp.Body, got)
+	require.NoError(t, err)
+	require.Equal(t, "ended", string(got))
+	time.Sleep(writeTimeout + 200*time.Millisecond) // the server writes nothing meanwhile
+	close(received)
+	require.Empty(t, apptest.Body(t, resp))
+}
+
+// Test_Listen_HTTP2_WriteTimeout pins what cuts off a client that does not read.
+func Test_Listen_HTTP2_WriteTimeout(t *testing.T) {
+	t.Parallel()
+	ofRequest, setLater := New(), New()
+	ofRequest.Server().HeaderReceived = func(*fasthttp.RequestHeader) fasthttp.RequestConfig {
+		return fasthttp.RequestConfig{WriteTimeout: time.Second}
+	}
+	for name, app := range map[string]*App{
+		"of the app": New(Config{WriteTimeout: time.Second}), "of the request": ofRequest, "a deadline set during the write": setLater,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			stopped := make(chan struct{})
+			app.Get("/", func(c Ctx) error {
+				if conn := c.RequestCtx().Conn(); app == setLater {
+					time.AfterFunc(time.Second, func() { _ = conn.SetWriteDeadline(time.Now()) }) //nolint:errcheck // the test notices
+				}
+				return c.SendStreamWriter(func(w *bufio.Writer) {
+					defer close(stopped)
+					for w.Flush() == nil {
+						_, _ = w.Write(make([]byte, 1<<16)) //nolint:errcheck // Flush returns the error too
+					}
+				})
+			})
+			resp, err := protocolClient(t, true).Get(listenHTTP2(t, app)) //nolint:noctx // the client has a timeout
+			require.NoError(t, err)
+			apptest.Recv(t, stopped, 8*time.Second, "the server writes on")
+			require.NoError(t, resp.Body.Close())
+		})
 	}
 }
 

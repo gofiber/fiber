@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -48,7 +49,13 @@ type http2Server struct {
 	stop   sync.Once
 }
 
-// http2ConnKey is the context key of the connection a request over HTTP/2 arrived on.
+// http2Conn is the connection a request over HTTP/2 arrived on, and a channel that is closed when its server stops.
+type http2Conn struct {
+	net.Conn
+	serverDone <-chan struct{}
+}
+
+// http2ConnKey is the context key of an *http2Conn.
 type http2ConnKey struct{}
 
 // newHTTP2Server returns the server for a run that begins now, with the settings app.Server() has.
@@ -69,7 +76,7 @@ func (app *App) newHTTP2Server() *http2Server {
 			if wrapped, ok := conn.(wrappedConn); ok {
 				conn = wrapped.Conn
 			}
-			return context.WithValue(ctx, http2ConnKey{}, conn)
+			return context.WithValue(ctx, http2ConnKey{}, &http2Conn{conn, s.closed})
 		},
 		ConnState: func(conn net.Conn, state http.ConnState) {
 			if state == http.StateClosed {
@@ -78,6 +85,11 @@ func (app *App) newHTTP2Server() *http2Server {
 				}
 			}
 		},
+	}
+	// Go 1.27 also limits the number of fields, to 500 by default. A header that fits into ReadBufferSize has fewer fields
+	// than that has bytes, so this leaves the limit to answerHTTP2.
+	if count := reflect.ValueOf(s.server).Elem().FieldByName("MaxHeaderValueCount"); count.IsValid() {
+		count.SetInt(int64(app.server.ReadBufferSize))
 	}
 	s.server.SetKeepAlivesEnabled(!app.server.DisableKeepalive)
 	s.server.Protocols.SetHTTP2(true)
@@ -174,23 +186,25 @@ func (app *App) answerHTTP2(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 	}()
-	conn := r.Context().Value(http2ConnKey{}).(net.Conn) //nolint:forcetypeassert,errcheck // ConnContext has set it
+	conn := r.Context().Value(http2ConnKey{}).(*http2Conn) //nolint:forcetypeassert,errcheck // ConnContext has set it
 	x, server := httpbridge.Acquire(), app.server
 	defer x.Release()
-	x.BeginStream(w, r, conn, server.Logger)
+	x.BeginStream(w, r, conn.Conn, server, conn.serverDone)
 	fctx := &x.Ctx
-	fctx.Response.Header.SetNoDefaultContentType(server.NoDefaultContentType)
 
 	length := min(r.ContentLength, math.MaxInt) // one that an int cannot hold is past every limit
-	var config fasthttp.RequestConfig
 	switch {
-	case r.Host != "" && !x.ParsesHost(r.Host):
-		app.refuse(fctx, ErrBadRequest)
 	case !x.SetHeader(r, r.RequestURI, length) || (server.ReadBufferSize > 0 && x.HeaderLen(r) > server.ReadBufferSize):
 		app.refuse(fctx, fasthttp.ErrSmallReadBuffer)
+	case r.Host != "" && !x.ParsesHost(r.Host):
+		app.refuse(fctx, ErrBadRequest)
 	default:
+		var config fasthttp.RequestConfig
 		if server.HeaderReceived != nil {
 			config = server.HeaderReceived(&fctx.Request.Header)
+		}
+		if config.WriteTimeout > 0 {
+			x.LimitWrite(config.WriteTimeout)
 		}
 		if config.ReadTimeout > 0 {
 			_ = fctx.SetReadDeadline(time.Now().Add(config.ReadTimeout)) //nolint:errcheck // net/http's stream takes one
@@ -205,19 +219,6 @@ func (app *App) answerHTTP2(w http.ResponseWriter, r *http.Request) {
 			fctx.Request.SetBodyStream(&http2Body{r.Body}, int(length))
 		}
 		server.Handler(fctx)
-	}
-
-	if server.Name != "" {
-		w.Header().Set(HeaderServer, server.Name) // unless the response has one
-	}
-	if server.NoDefaultDate {
-		w.Header()[HeaderDate] = nil
-	}
-	if config.WriteTimeout <= 0 {
-		config.WriteTimeout = server.WriteTimeout
-	}
-	if config.WriteTimeout > 0 {
-		x.LimitWrite(config.WriteTimeout)
 	}
 	x.Answer(w, r)
 }
