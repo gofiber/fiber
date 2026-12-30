@@ -3367,10 +3367,13 @@ func routeFilterRejects(route *Route, path string) bool {
 		return true
 	}
 	for seg := range uint8(filterSegments) {
-		got, from := c.segmentKey(seg)
-		if key := keys.segs[seg]; key != segOpen && key != got {
-			return true
+		for end := seg + 1; end <= filterSegments; end++ {
+			got, _ := c.segmentKey(seg, end)
+			if key := route.routeParser.segmentKey(seg, end); key != segOpen && key != got {
+				return true
+			}
 		}
+		_, from := c.segmentKey(seg, seg+1)
 		if keys.part != 0 && seg == keys.partSeg && !keys.part.leads(c.detectionPath[from:cap(c.detectionPath)]) {
 			return true
 		}

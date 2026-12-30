@@ -51,7 +51,7 @@ func (key segKey) sig() uint32 {
 	return uint32(key>>8) | uint32(^key)&0xFF00
 }
 
-// with returns the key of two segments, or more, together.
+// with returns one key for key and next, in that order.
 func (key segKey) with(next segKey) segKey {
 	return segKey(uint32(key)*0x9E3779B1>>16) ^ next
 }
@@ -81,12 +81,18 @@ func (key segKey) with(next segKey) segKey {
 type bucketFilter struct {
 	routes   []filterRoute // parallel to the bucket, and one more for the end of it
 	slots    []listSlot    // the lists by key, open-addressed: a power of two of them, at most half in use
+	moreRuns []segmentRun  // the segments of the lists behind run
 	first    firstResource
-	moreSegs uint16 // the other segments of the lists, a bit for each
-	listSeg  uint8  // the first segment of the lists
-	sigSeg   uint8  // the segment in the signatures, or noSegment
-	leadSeg  uint8  // the segment of the leads
-	lead     uint8  // how many bytes of them, with the '/' ahead, the lists go by, or 0 for no such lists
+	run      segmentRun // the segments of the lists, or the first of them
+	sigSeg   uint8      // the segment in the signatures, or noSegment
+	leadSeg  uint8      // the segment of the leads
+	lead     uint8      // how many bytes of them, with the '/' ahead, the lists go by, or 0 for no such lists
+}
+
+// segmentRun is a run of neighboring path segments, from first to the one ahead of
+// end. To read them as one text takes hardly longer than to read one of them.
+type segmentRun struct {
+	first, end uint8
 }
 
 // firstResource stands for the first two endpoints of a bucket, which are often
@@ -212,12 +218,12 @@ func (f *bucketFilter) nextOpen(i int, at, mask uint32) int {
 func (c *DefaultCtx) askFilter(f *bucketFilter) (mask, first uint32) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
 	mask = uint32(1) << min(uint(c.slashes.count), filterMaxCount)
 	if f.sigSeg != noSegment {
-		key, _ := c.segmentKey(f.sigSeg)
+		key, _ := c.segmentKey(f.sigSeg, f.sigSeg+1)
 		mask |= ^key.sig() << 16
 	}
-	key, _ := c.segmentKey(f.listSeg)
-	for segs := f.moreSegs; segs != 0; segs &= segs - 1 {
-		next, _ := c.segmentKey(uint8(bits.TrailingZeros16(segs))) //nolint:gosec // G115 - a segment
+	key, _ := c.segmentKey(f.run.first, f.run.end)
+	for _, run := range f.moreRuns {
+		next, _ := c.segmentKey(run.first, run.end)
 		key = key.with(next)
 	}
 	first = f.slot(key).first
@@ -231,35 +237,45 @@ func (c *DefaultCtx) askFilter(f *bucketFilter) (mask, first uint32) { //nolint:
 // askLead is the part of askFilter for the routes listed by their lead.
 func (c *DefaultCtx) askLead(f *bucketFilter) {
 	first, n := uint32(len(f.routes)-1), len(c.detectionPath) //nolint:gosec // G115 - a position in the bucket
-	_, from := c.segmentKey(f.leadSeg)
+	_, from := c.segmentKey(f.leadSeg, f.leadSeg+1)
 	if to := from - 1 + int(f.lead); to <= n {
 		first = f.slot(hashSegment(c.detectionPath[:n+swar.WordLen], from-1, to)).first
 	}
 	c.scan.byLead, c.scan.leadAt = first, uint32(from) //nolint:gosec // G115 - a position in the path
 }
 
-// segmentKey returns the key of segment seg, counted from 0, of the detection
-// path, and where it starts: at the end of the path if there is none.
-func (c *DefaultCtx) segmentKey(seg uint8) (key segKey, from int) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
-	n := len(c.detectionPath)
-	if int(seg) >= c.slashes.count {
+// segmentKey returns the key of the segments of the detection path from first,
+// counted from 0, up to end or the end of the path, and where they start: at the
+// end of the path if there is none.
+func (c *DefaultCtx) segmentKey(first, end uint8) (key segKey, from int) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
+	n, count := len(c.detectionPath), c.slashes.count
+	if int(first) >= count {
 		return segAbsent, n
 	}
-	start := c.slashes.bits // its lowest bit is the '/' ahead of the segment
-	for range seg {
-		start &= start - 1
+	slash, to := c.slashes.bits, n // the lowest bit is the '/' ahead of the segments
+	for range first {
+		slash &= slash - 1
 	}
-	from = bits.TrailingZeros64(start) + 1
-	to := n
-	if end := start & (start - 1); end != 0 {
-		to = bits.TrailingZeros64(end)
-	} else if n > slashBits {
-		// The bitmap does not cover the whole path
+	from = bits.TrailingZeros64(slash) + 1
+	if int(end) < count {
+		for range end - first {
+			slash &= slash - 1
+		}
+		to = bits.TrailingZeros64(slash)
+	}
+	if slash == 0 {
+		// The bitmap does not go that far
 		path, at := utils.UnsafeString(c.detectionPath), 0
-		for range seg {
+		for range first {
 			at = c.slashes.next(path, at+1)
 		}
-		from, to = at+1, c.slashes.next(path, at+1)
+		from, to = at+1, n
+		if int(end) < count {
+			for range end - first {
+				at = c.slashes.next(path, at+1)
+			}
+			to = at
+		}
 	}
 	buf := c.detectionPath[:n+swar.WordLen]
 	if size := to - from; size <= swar.WordLen { // as in hashSegment, without the call
@@ -327,11 +343,12 @@ type routeKeys struct {
 	part    segPart
 }
 
-// key returns the key for the segments segs, a bit for each, or segOpen if the
-// route leaves one of them open.
-func (keys *routeKeys) key(segs uint16) segKey {
-	key := keys.segs[bits.TrailingZeros16(segs)&(filterSegments-1)]
-	for segs &= segs - 1; segs != 0 && key != segOpen; segs &= segs - 1 {
+// all returns a key for all segments in segs, a bit for each, or segOpen if the
+// route leaves one of them open. It tells routes apart as segmentKey does, but is
+// no key of a path.
+func (keys *routeKeys) all(segs uint16) segKey {
+	key := segOpen
+	for ; segs != 0; segs &= segs - 1 {
 		next := keys.segs[bits.TrailingZeros16(segs)&(filterSegments-1)]
 		if next == segOpen {
 			return segOpen
@@ -339,6 +356,35 @@ func (keys *routeKeys) key(segs uint16) segKey {
 		key = key.with(next)
 	}
 	return key
+}
+
+// segmentKey returns what DefaultCtx.segmentKey does for every path the route
+// matches, or segOpen if that is not the same.
+func (parser *routeParser) segmentKey(first, end uint8) segKey {
+	if end-first == 1 {
+		return parser.keys.segs[first]
+	}
+	if slices.Contains(parser.keys.segs[first:end], segOpen) {
+		return segOpen
+	}
+	text, at := make([]byte, 0, 64), -1 // the segments, with the '/' ahead of each
+	for i := range parser.segs {
+		if parser.segs[i].IsParam {
+			continue
+		}
+		for _, char := range []byte(parser.segs[i].Const) {
+			if char == slashDelimiter {
+				at++
+			}
+			if at >= int(first) && at < int(end) {
+				text = append(text, char)
+			}
+		}
+	}
+	if len(text) == 0 {
+		return segAbsent
+	}
+	return hashSegment(append(text, make([]byte, swar.WordLen)...), 1, len(text))
 }
 
 // computeKeys fills the keys of a route from its parser and, where it has no
@@ -418,11 +464,12 @@ func (parser *routeParser) computeKeys(path string, use bool) { //nolint:revive 
 // filterBuilder builds the filters of an app's route buckets. It keeps its
 // scratch space from one to the next.
 type filterBuilder struct {
-	keys  []segKey
-	group []*Route
-	leads []string
-	salts []uint16
-	cells [filterSegments + 1][256]uint32 // the number of routes with a key, by its upper half; all zero in between
+	keys   []segKey // of the lists, by route
+	sorted []segKey
+	group  []*Route
+	leads  []string
+	salts  []uint16
+	cells  [filterSegments + 1][256]uint32 // the number of routes with a key, by its upper half; all zero in between
 }
 
 // build returns the filter for routes, a bucket, or nil when there is less to
@@ -446,11 +493,20 @@ func (b *filterBuilder) build(routes []*Route, other *routeBucket) *bucketFilter
 		return other.filter
 	}
 	f := &bucketFilter{first: firstResourceOf(routes)}
-	if !b.choose(f, routes) {
+	segs := b.choose(f, routes)
+	if segs == 0 {
 		return nil
 	}
-	b.list(f, routes)
-	f.sigSeg = b.sigSegment(f, routes)
+	// What else the lists can go by shows once they are there.
+	var costs segmentCosts
+	for more := segs; more != 0; more = f.moreSegments(routes, segs, &costs) {
+		segs |= more
+		runs := segmentRuns(segs)
+		f.run, f.moreRuns = runs[0], runs[1:]
+		b.list(f, routes)
+		costs = b.listCosts(f, routes)
+	}
+	f.sigSeg = b.sigSegment(f, routes, &costs)
 	for i, route := range routes {
 		keys := &route.routeParser.keys
 		sig := uint32(keys.notCounts)
@@ -490,10 +546,45 @@ func resourcePart(route *Route) segPart {
 	return partOf([]byte(knownPrefix(route)))
 }
 
-// choose sets what the lists of f go by, so that a scan goes through the fewest of
-// routes, and reports whether that cuts it by half. It is the same segments for
-// all, or the leads in one, and those that suit the others.
-func (b *filterBuilder) choose(f *bucketFilter, routes []*Route) bool {
+// segmentRuns returns the runs in segs, which has a bit for each segment.
+func segmentRuns(segs uint16) []segmentRun {
+	var runs []segmentRun
+	for segs != 0 {
+		first := bits.TrailingZeros16(segs)
+		end := first + bits.TrailingZeros16(^(segs >> first))
+		runs = append(runs, segmentRun{first: uint8(first), end: uint8(end)}) //nolint:gosec // G115 - at most filterSegments
+		segs = segs >> end << end
+	}
+	return runs
+}
+
+// moreSegments returns the segments that the lists of f, which go by segs, can go
+// by as well, since all routes in them have these: the one that tells most of a
+// list apart, which would be read for the signatures otherwise, and those between
+// two runs, which makes one run of them.
+func (f *bucketFilter) moreSegments(routes []*Route, segs uint16, costs *segmentCosts) uint16 {
+	more := uint16(1)<<bits.Len16(segs) - 1<<f.run.first
+	if seg := costs.telling(len(routes)); seg != noSegment {
+		more |= 1 << seg
+	}
+	more &^= segs
+	for i := 0; i < len(routes) && more != 0; i++ {
+		if int(f.routes[i].open) == i {
+			continue // in no list
+		}
+		for rest := more; rest != 0; rest &= rest - 1 {
+			if seg := bits.TrailingZeros16(rest); routes[i].routeParser.keys.segs[seg] == segOpen {
+				more &^= 1 << seg
+			}
+		}
+	}
+	return more
+}
+
+// choose returns the segments for the lists of f, so that a scan goes through the
+// fewest of routes, or 0 if that does not cut it by half. It is the same ones for
+// all, or it sets the leads in one, and returns those that suit the others.
+func (b *filterBuilder) choose(f *bucketFilter, routes []*Route) uint16 {
 	n, withLead := int64(len(routes)), uint(0)
 	for _, route := range routes {
 		if keys := &route.routeParser.keys; keys.part != 0 {
@@ -517,14 +608,16 @@ func (b *filterBuilder) choose(f *bucketFilter, routes []*Route) bool {
 			segs, least, f.leadSeg, f.lead = others, cost, seg, lead
 		}
 	}
-	f.listSeg, f.moreSegs = uint8(bits.TrailingZeros16(segs)), segs&(segs-1) //nolint:gosec // G115 - less than filterSegments
-	return least < n*n/2
+	if least >= n*n/2 {
+		return 0
+	}
+	return segs
 }
 
 // listSegments returns the segments that the lists for routes, some of the n in a
-// bucket, go by best, and how many of them the requests go through then. To look
-// at another segment takes as long as to go past about four routes, so there is
-// more than one only if that saves more.
+// bucket, go by best, and how many of them the requests go through then. To read
+// one more takes as long as to go past about four routes, so there is more than
+// one only if that saves more. moreSegments adds those that come for free.
 func (b *filterBuilder) listSegments(routes []*Route, n int64) (segs uint16, least int64) { //nolint:nonamedreturns // gocritic's unnamedResult asks for names
 	var costs segmentCosts
 	b.addCosts(&costs, routes, n, 0, 0)
@@ -541,21 +634,29 @@ func (b *filterBuilder) listSegments(routes []*Route, n int64) (segs uint16, lea
 	return segs, least
 }
 
-// sigSegment returns the segment that rules out most of the routes on the way
-// through f, or noSegment when that would not save a request half a route.
-func (b *filterBuilder) sigSegment(f *bucketFilter, routes []*Route) uint8 {
-	const spread = 0x9E37 // the slash counts over the cells, as they rule out routes already
-	var costs, open segmentCosts
+// slashSpread spreads the slash counts over the cells of addCosts, as they rule
+// out routes on the way already.
+const slashSpread = 0x9E37
+
+// listCosts returns what addCosts does for the lists of f.
+func (b *filterBuilder) listCosts(f *bucketFilter, routes []*Route) segmentCosts {
+	var costs segmentCosts
 	for _, slot := range f.slots {
 		b.group = b.group[:0]
 		for at := slot.first; int(at) < len(routes); at = f.routes[at].next {
 			b.group = append(b.group, routes[at])
 		}
 		if len(b.group) > 1 {
-			b.addCosts(&costs, b.group, int64(len(b.group)), 0, spread)
+			b.addCosts(&costs, b.group, int64(len(b.group)), 0, slashSpread)
 		}
 	}
-	// Every request goes past those in no list. Most middleware tells nothing apart.
+	return costs
+}
+
+// sigSegment returns the segment for the signatures of f, whose lists have costs, or
+// noSegment.
+func (b *filterBuilder) sigSegment(f *bucketFilter, routes []*Route, costs *segmentCosts) uint8 {
+	// Every request goes past the routes in no list. Most middleware tells nothing apart.
 	b.group = b.group[:0]
 	for at := f.routes[0].open; int(at) < len(routes); at = f.routes[at+1].open {
 		if route := routes[at]; route.routeParser.keys.segs != [filterSegments]segKey{} {
@@ -563,17 +664,24 @@ func (b *filterBuilder) sigSegment(f *bucketFilter, routes []*Route) uint8 {
 		}
 	}
 	if n := int64(len(b.group)); n > 1 {
-		b.addCosts(&open, b.group, n, 0, spread)
+		var open segmentCosts
+		b.addCosts(&open, b.group, n, 0, slashSpread)
 		for seg, cost := range open {
 			costs[seg] += cost * int64(len(routes)) / n
 		}
 	}
-	return costs.cheapest(costs[filterSegments] - int64(len(routes)/2))
+	return costs.telling(len(routes))
 }
 
 // segmentCosts is how many routes the requests for a bucket go through, by the
 // path segment that tells these apart. The last one is for none.
 type segmentCosts [filterSegments + 1]int64
+
+// telling returns the segment that rules out most of the n routes in a bucket on
+// their way, or noSegment when that would not save a request half a route.
+func (costs *segmentCosts) telling(n int) uint8 {
+	return costs.cheapest(costs[filterSegments] - int64(n/2))
+}
 
 // cheapest returns the segment with the lowest cost, or noSegment when none is below limit.
 func (costs *segmentCosts) cheapest(limit int64) uint8 {
@@ -601,7 +709,7 @@ func (b *filterBuilder) addCosts(costs *segmentCosts, routes []*Route, n int64, 
 		keys := &route.routeParser.keys
 		salt := keys.notCounts * spread
 		if segs != 0 {
-			key := keys.key(segs)
+			key := keys.all(segs)
 			if salt = uint16(key) * 0x9E37; key == segOpen {
 				keys = &routeKeys{} // open in all of them
 			}
@@ -661,7 +769,15 @@ func (f *bucketFilter) listKey(route *Route) segKey {
 			return hashSegment(append([]byte(lead), make([]byte, swar.WordLen)...), 0, int(f.lead))
 		}
 	}
-	return parser.keys.key(1<<f.listSeg | f.moreSegs)
+	key := parser.segmentKey(f.run.first, f.run.end)
+	for _, run := range f.moreRuns {
+		next := parser.segmentKey(run.first, run.end)
+		if key == segOpen || next == segOpen {
+			return segOpen
+		}
+		key = key.with(next)
+	}
+	return key
 }
 
 // leadLength returns how many bytes of leads the lists of a bucket of n routes go
@@ -700,12 +816,14 @@ func leadLength(leads []string, n int64) (best uint8, least int64) { //nolint:no
 func (b *filterBuilder) list(f *bucketFilter, routes []*Route) {
 	b.keys = b.keys[:0]
 	for _, route := range routes {
-		if key := f.listKey(route); key != segOpen {
-			b.keys = append(b.keys, key)
-		}
+		b.keys = append(b.keys, f.listKey(route))
 	}
-	slices.Sort(b.keys)
-	size, distinct := 8, len(slices.Compact(b.keys))
+	b.sorted = append(b.sorted[:0], b.keys...)
+	slices.Sort(b.sorted)
+	size, distinct := 8, len(slices.Compact(b.sorted))
+	if b.sorted[0] == segOpen {
+		distinct-- // these are in no list
+	}
 	for size < 2*distinct && size < 1<<16 { // as many as there are keys, one of which marks a free slot
 		size *= 2
 	}
@@ -715,8 +833,8 @@ func (b *filterBuilder) list(f *bucketFilter, routes []*Route) {
 	f.slots = slices.Repeat([]listSlot{{first: end}}, size)
 
 	// Each route goes to the front of its list, so the last one goes first.
-	for i, route := range slices.Backward(routes) {
-		at, key := uint32(i), f.listKey(route) //nolint:gosec // G115 - a position in the bucket
+	for i, key := range slices.Backward(b.keys) {
+		at := uint32(i) //nolint:gosec // G115 - a position in the bucket
 		f.routes[i].open = f.routes[i+1].open
 		if key == segOpen {
 			f.routes[i].open = at

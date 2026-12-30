@@ -6,7 +6,6 @@ package fiber
 
 import (
 	"math"
-	"math/bits"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -87,7 +86,7 @@ func Test_RouteTree_LeadsToEveryMatch(t *testing.T) {
 			stops := bucket.routes
 			if bucket.filter != nil {
 				listed++
-				if bits.OnesCount16(bucket.filter.moreSegs) > 1 {
+				if run := bucket.filter.run; run.end-run.first > 2 {
 					bySeveral++
 				}
 				if bucket.filter.lead != 0 {
@@ -143,24 +142,32 @@ func Test_RouteTree_LeadsToEveryMatch(t *testing.T) {
 	require.Greater(t, guessed, 500, "the corpus must do without a scan at times")
 }
 
-// Test_SegmentKey compares the keys of a path's segments with those of the segments it splits into, with slashes ahead of,
-// at and behind the last byte whose slashes are known up front.
+// Test_SegmentKey compares the keys of a path's segments, and of a route for just that path, with those of the segments
+// it splits into, with slashes ahead of, at and behind the last byte whose slashes are known up front.
 func Test_SegmentKey(t *testing.T) {
 	t.Parallel()
 	for n := range slashBits * 2 {
 		for _, tail := range []string{"", "/", "/x", "/x/", "//y"} {
 			path := "/api/" + strings.Repeat("z", n) + tail
 			c := &DefaultCtx{slashes: slashesOf(path), detectionPath: append([]byte(path), make([]byte, swar.WordLen)...)[:len(path)]}
+			parser := parseRoute(path, nil)
+			parser.computeKeys(path, false)
 			segments, start := strings.Split(path, "/")[1:], 1
 			for seg := range filterSegments {
-				want, wantFrom := segAbsent, len(path)
-				if seg < len(segments) {
-					want = hashSegment(append([]byte(segments[seg]), make([]byte, swar.WordLen)...), 0, len(segments[seg]))
-					wantFrom, start = start, start+len(segments[seg])+1
+				for end := seg + 1; end <= filterSegments; end++ {
+					want, wantFrom := segAbsent, len(path)
+					if seg < len(segments) {
+						text := strings.Join(segments[seg:min(end, len(segments))], "/")
+						want, wantFrom = hashSegment(append([]byte(text), make([]byte, swar.WordLen)...), 0, len(text)), start
+					}
+					key, from := c.segmentKey(uint8(seg), uint8(end))
+					require.Equal(t, want, key, "segments %d to %d of %q", seg, end, path)
+					require.Equal(t, wantFrom, from, "segments %d to %d of %q", seg, end, path)
+					require.Equal(t, want, parser.segmentKey(uint8(seg), uint8(end)), "segments %d to %d of route %q", seg, end, path)
 				}
-				key, from := c.segmentKey(uint8(seg))
-				require.Equal(t, want, key, "segment %d of %q", seg, path)
-				require.Equal(t, wantFrom, from, "segment %d of %q", seg, path)
+				if seg < len(segments) {
+					start += len(segments[seg]) + 1
+				}
 			}
 		}
 	}
@@ -250,20 +257,20 @@ func Test_BucketFilter_Narrows(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name     string
-		path     string   // of a request for each resource, which "#" stands for, or "@" and "$" for one in groups of 20
-		patterns []string // the routes of each resource
-		n        int      // the number of resources
-		through  int      // the number of routes the filter lets through for a path at most, the middleware included
+		path     string       // of a request for each resource, which "#" stands for, or "@" and "$" for one in groups of 20
+		patterns []string     // the routes of each resource
+		runs     []segmentRun // of the lists, if they go by more than listSeg
+		n        int          // the number of resources
+		through  int          // the number of routes the filter lets through for a path at most, the middleware included
 		listSeg  uint8
 		sigSeg   uint8
 		leadSeg  uint8
 		lead     uint8
-		moreSegs uint16
 	}{
 		{name: "FirstSegments", path: "/api/v1/#/42", patterns: []string{"/api/v1/#", "/api/v1/#/:id"}, n: 50, through: 2, listSeg: 2, sigSeg: noSegment},
 		{name: "BehindParameters", path: "/orgs/x/7/#/42", patterns: []string{"/orgs/:org/:id/#", "/orgs/:org/:id/#/:sub"}, n: 50, through: 2, listSeg: 3, sigSeg: noSegment},
 		{name: "SomeDeeper", path: "/api/x/#/y", patterns: []string{"/api/:x", "/api/:x/#/:y", "/api/:x/#/:y/:z"}, n: 25, through: 2, listSeg: 2, sigSeg: noSegment},
-		{name: "TwoSegments", path: "/api/x/#/b", patterns: []string{"/api/:x/#/a", "/api/:x/#/b", "/api/:x/#/c"}, n: 25, through: 2, listSeg: 2, sigSeg: 3},
+		{name: "TwoSegments", path: "/api/x/#/b", patterns: []string{"/api/:x/#/a", "/api/:x/#/b", "/api/:x/#/c"}, n: 25, through: 2, runs: []segmentRun{{2, 4}}, sigSeg: noSegment},
 		{
 			name: "DeeperInOneList", path: "/api/x/res0/7/@a",
 			patterns: []string{"/api/:x/#", "/api/:x/#/*", "/api/:x/res0/:id/@a", "/api/:x/res0/:id/@b", "/api/:x/res0/:id/@c", "/api/:x/res0/:id/@d", "/api/:x/res0/:id/@e", "/api/:x/res0/:id/@f"},
@@ -277,9 +284,11 @@ func Test_BucketFilter_Narrows(t *testing.T) {
 		{name: "DeeperBesideLead", path: "/api/v1/x/#", patterns: []string{"/api/v1/#-:id", "/api/v1/x/#"}, n: 50, through: 2, listSeg: 3, sigSeg: noSegment, leadSeg: 2, lead: 6},
 		{name: "BehindALead", path: "/api/v1/img-7/#", patterns: []string{"/api/v1/img-:id/#"}, n: 50, through: 2, listSeg: 3, sigSeg: noSegment},
 		{name: "AheadOfAPart", path: "/api/#/res-42", patterns: []string{"/api/#/res-:id"}, n: 50, through: 2, listSeg: 1, sigSeg: noSegment},
-		{name: "InGroups", path: "/api/@/$", patterns: []string{"/api/@/$"}, n: 160, through: 2, listSeg: 1, sigSeg: noSegment, moreSegs: 1 << 2},
-		{name: "InGroupsBehindAParameter", path: "/orgs/x/@/y/$", patterns: []string{"/orgs/:org/@/:id/$"}, n: 160, through: 2, listSeg: 2, sigSeg: noSegment, moreSegs: 1 << 4},
-		{name: "InGroupsAndOpen", path: "/api/@/$", patterns: []string{"/api/@/$", "/api/@/:id"}, n: 160, through: 3, listSeg: 1, sigSeg: 1, moreSegs: 1 << 2},
+		{name: "InGroups", path: "/api/@/$", patterns: []string{"/api/@/$"}, n: 160, through: 2, runs: []segmentRun{{1, 3}}, sigSeg: noSegment},
+		{name: "InGroupsAroundAConstant", path: "/api/@/v2/$", patterns: []string{"/api/@/v2/$"}, n: 160, through: 2, runs: []segmentRun{{1, 4}}, sigSeg: noSegment},
+		{name: "InGroupsBehindAParameter", path: "/orgs/x/@/y/$", patterns: []string{"/orgs/:org/@/:id/$"}, n: 160, through: 2, runs: []segmentRun{{2, 3}, {4, 5}}, sigSeg: noSegment},
+		{name: "InGroupsAndOpen", path: "/api/@/$", patterns: []string{"/api/@/$", "/api/@/:id"}, n: 160, through: 3, runs: []segmentRun{{1, 3}}, sigSeg: 1},
+		{name: "BesideOpen", path: "/api/#", patterns: []string{"/api/#", "/api/:x/@"}, n: 160, through: 2, listSeg: 1, sigSeg: 2},
 		{name: "ManyInAList", path: "/api/x/users", patterns: []string{"/api/:x/users", "/api/:x/#"}, n: 50, through: 51, listSeg: 2, sigSeg: noSegment},
 		{name: "BehindTheBitmap", path: "/api/" + strings.Repeat("x", slashBits) + "/#", patterns: []string{"/api/:x/#"}, n: 50, through: 2, listSeg: 2, sigSeg: noSegment},
 	} {
@@ -299,8 +308,11 @@ func Test_BucketFilter_Narrows(t *testing.T) {
 			}
 			app.startupProcess()
 			routes, filter := routerTestBucket(app, MethodGet, tc.path[:3])
-			require.Equal(t, []uint8{tc.listSeg, tc.sigSeg, tc.leadSeg, tc.lead}, []uint8{filter.listSeg, filter.sigSeg, filter.leadSeg, filter.lead})
-			require.Equal(t, tc.moreSegs, filter.moreSegs)
+			require.Equal(t, []uint8{tc.sigSeg, tc.leadSeg, tc.lead}, []uint8{filter.sigSeg, filter.leadSeg, filter.lead})
+			if tc.runs == nil {
+				tc.runs = []segmentRun{{tc.listSeg, tc.listSeg + 1}}
+			}
+			require.Equal(t, tc.runs, append([]segmentRun{filter.run}, filter.moreRuns...))
 
 			run, longest := 0, 0
 			for _, slot := range filter.slots {
@@ -478,7 +490,7 @@ func Test_BucketFilter_DeepPrefix(t *testing.T) {
 	app.startupProcess()
 	_, filter := routerTestBucket(app, MethodGet, "/ap")
 	require.NotNil(t, filter)
-	require.Equal(t, uint8(8), filter.listSeg)
+	require.Equal(t, segmentRun{8, 9}, filter.run)
 }
 
 // countingConstraint refuses every value and counts how often it is asked.
