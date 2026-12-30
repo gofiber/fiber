@@ -245,10 +245,14 @@ func Test_Listen_HTTP2_ServerSettings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "HTTP/2 true", apptest.Body(t, resp))
 
-	// As many fields as ReadBufferSize has room for. Each takes 5 bytes of it, and 33 as HTTP/2 counts them.
-	many := http.Header{"X": make([]string, (DefaultReadBufferSize-200)/5)}
-	for _, http2 := range []bool{false, true} {
-		require.Contains(t, exchange(t, protocolClient(t, http2), MethodGet, url+"/hello", nil, many), "200")
+	// As many fields as ReadBufferSize has room for, and as many cookies, which the client sends in a field each. They take
+	// 5 and 2 bytes of it, and 33 and 38 as HTTP/2 counts them.
+	for _, many := range []http.Header{
+		{"X": make([]string, (DefaultReadBufferSize-200)/5)}, {HeaderCookie: {strings.Repeat("; ", (DefaultReadBufferSize-200)/2)}},
+	} {
+		for _, http2 := range []bool{false, true} {
+			require.Contains(t, exchange(t, protocolClient(t, http2), MethodGet, url+"/hello", nil, many), "200")
+		}
 	}
 
 	url = listenHTTP2(t, limited)

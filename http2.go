@@ -97,7 +97,7 @@ func (app *App) newHTTP2Server() *http2Server {
 		Handler:        http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { app.answerHTTP2(s, w, r) }),
 		ReadTimeout:    app.server.ReadTimeout,
 		IdleTimeout:    app.server.IdleTimeout,
-		MaxHeaderBytes: 7 * app.server.ReadBufferSize, // never less than answerHTTP2 allows: 5 bytes there can be 33 here
+		MaxHeaderBytes: 19 * app.server.ReadBufferSize, // never less than answerHTTP2 allows: 2 bytes there can be 38 here
 		// The write timeout of net/http begins with the request. The one of fasthttp begins with the response, see
 		// answerHTTP2. This one ends a connection that takes nothing at all.
 		HTTP2:                        &http.HTTP2Config{WriteByteTimeout: app.server.WriteTimeout},
