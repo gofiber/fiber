@@ -2117,6 +2117,7 @@ type chainPosition struct {
 // restore has Next go on behind p. The route is looked up again, since the path and the method can have changed.
 func (p *chainPosition) restore(c *DefaultCtx) {
 	c.resume = nil
+	c.isNextDone, c.isNextOK = false, false // the handlers of p.route run again, so an error is one of its app
 	c.route, c.indexHandler = p.route, p.indexHandler
 	copy(c.values[:], p.params)
 	if !p.route.use {

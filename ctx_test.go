@@ -9673,6 +9673,9 @@ func Test_Ctx_RestartRouting_NextGoesOn(t *testing.T) {
 			app.Get("/fails/:id", func(Ctx) error { return ErrNotFound })
 			app.Get("/a/:id", tryFirst("/fails/x"), show)
 		}},
+		{name: "an abandoned context", register: func(app *App) {
+			app.Get("/a/:id", func(c Ctx) error { c.Abandon(); return tryFirst("/missing/x")(c) }, show)
+		}},
 		{name: "another method", register: func(app *App) {
 			app.Get("/a/:id", func(c Ctx) error { c.Method(MethodPost); return tryFirst("/missing/x")(c) })
 			app.Post("/a/:id", show)
