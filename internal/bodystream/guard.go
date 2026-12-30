@@ -104,10 +104,21 @@ func (g *Guard) Leave() {
 		limited.N >= 0 && limited.N <= math.MaxInt {
 		g.fctx.Response.Header.SetContentLength(int(limited.N)) // fasthttp only finds it on a stream of this very type
 	}
-	_, file := g.fctx.Response.BodyStream().(*os.File)
-	if (!g.fctx.Response.IsBodyStream() || file || requesthold.SendsNoBody(g.fctx)) && g.end() {
+	stream := g.fctx.Response.BodyStream()
+	if (stream == nil || isRegularFile(stream) || requesthold.SendsNoBody(g.fctx)) && g.end() {
 		g.fctx.SetConnectionClose()
 	}
+}
+
+// isRegularFile reports whether stream is a file that needs nothing of the upload. A pipe is an *os.File too, and a
+// goroutine may copy the upload into it.
+func isRegularFile(stream io.Reader) bool {
+	file, ok := stream.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := file.Stat()
+	return err == nil && info.Mode().IsRegular()
 }
 
 // end has every read from now on fail, and interrupts one that is under way, which may be waiting for the client. It
@@ -150,7 +161,7 @@ func Until(ctx *fasthttp.RequestCtx, stream io.Reader) io.Reader {
 		return stream
 	}
 	if _, file := stream.(*os.File); file {
-		return stream // fasthttp treats a file by its type, and Leave ends the reads
+		return stream // fasthttp treats a file by its type, and Leave ends the reads for a regular one
 	}
 	return &response{Reader: stream, guard: g}
 }

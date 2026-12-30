@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
@@ -233,4 +234,27 @@ func Test_Until_KeepsWhatTheStreamDeclares(t *testing.T) {
 	req = apptest.Req(fiber.MethodPost, "/file")
 	req.Body = io.NopCloser(strings.NewReader("a"))
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, "package")
+}
+
+// A pipe is an *os.File like the file of a handler, but it can bring the upload, which is read once the handler returned.
+func Test_Guard_LastsForAPipe(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Post("/", func(c fiber.Ctx) error {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return err //nolint:wrapcheck // the test needs none
+		}
+		upload := c.BodyStream()
+		go func() {
+			_, copyErr := io.Copy(w, upload)
+			assert.NoError(t, copyErr)
+			assert.NoError(t, w.Close())
+		}()
+		return c.SendStream(r)
+	})
+	upload := strings.Repeat("a", 1<<20)
+	req := apptest.Req(fiber.MethodPost, "/")
+	req.Body = io.NopCloser(strings.NewReader(upload))
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, upload)
 }
