@@ -330,12 +330,18 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 		}
 	}
 
-	if cfg.HTTP2 {
-		if tlsConfig == nil {
-			log.Warn("[Listen] HTTP2 is ignored: it needs TLS.")
-		} else {
-			offerHTTP2(tlsConfig)
+	switch {
+	case !cfg.HTTP2:
+		if tlsConfig != nil && slices.Contains(tlsConfig.NextProtos, alpnHTTP2) {
+			log.Warn(`[Listen] the TLS config offers "h2", but HTTP2 is not set: a client that selects it gets no answer.`)
 		}
+	case tlsConfig == nil:
+		log.Warn("[Listen] HTTP2 is ignored: it needs TLS.")
+	case !hasHTTP2Cipher(tlsConfig):
+		log.Warn("[Listen] HTTP2 is ignored: with TLS 1.2, it needs TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 or " +
+			"TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 in CipherSuites.")
+	default:
+		offerHTTP2(tlsConfig)
 	}
 
 	// Start prefork

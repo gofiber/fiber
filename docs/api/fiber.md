@@ -409,6 +409,7 @@ Go's `net/http` server reads the HTTP/2 requests, and your handlers, limits and 
 - A response does not close the connection, which the client's other requests share, so `Connection: close` has no effect. Clients are told to open another one when the server stops, after any [`ShutdownDelay`](#shutdown-behind-a-load-balancer).
 - A client can run up to 250 requests at once on one connection, and [`Concurrency`](#concurrency) counts connections.
 - A panic that no [recover middleware](../middleware/recover.md) catches is logged and ends the request. Over HTTP/1.1 it ends the process.
+- `CipherSuites` that you set yourself need `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` or `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, unless `MinVersion` is TLS 1.3. Otherwise `HTTP2` has no effect.
 - Without TLS, `HTTP2` has no effect. Behind a proxy that terminates TLS, the [proxy serves HTTP/2](../guide/reverse-proxy.md#enabling-http2).
 - A listener passed to [`Listener`](#listener) has to offer HTTP/2 itself, with `NextProtos: []string{"h2", "http/1.1"}` in its `tls.Config`.
 

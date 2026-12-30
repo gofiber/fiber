@@ -335,16 +335,41 @@ func Test_Listener_HTTP2(t *testing.T) {
 	}
 }
 
-// Test_answerHTTP2_NoHost pins that a request without a host is refused, as over HTTP/1.1 (RFC 9113 Section 8.3.1).
-func Test_answerHTTP2_NoHost(t *testing.T) {
+// Test_answerHTTP2_Malformed pins that a request whose host or length is missing, invalid or ambiguous is refused, as over
+// HTTP/1.1. net/http's client does not send one.
+func Test_answerHTTP2_Malformed(t *testing.T) {
 	t.Parallel()
 	app := New()
-	conn, other := net.Pipe()
-	w, r := httptest.NewRecorder(), httptest.NewRequest(MethodGet, "/", http.NoBody)
-	r.Host = ""
-	app.answerHTTP2(app.newHTTP2Server(), w, r.WithContext(context.WithValue(t.Context(), http2ConnKey{}, conn)))
-	require.Equal(t, StatusBadRequest, w.Code)
-	require.NoError(t, errors.Join(conn.Close(), other.Close()))
+	app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+	app.Handler() // builds the routes
+	for name, tc := range map[string]struct {
+		header http.Header
+		host   string
+		want   int
+	}{
+		"no host":                    {want: StatusBadRequest},
+		"host":                       {host: "a.com", want: StatusOK},
+		"same host twice":            {host: "a.com", header: http.Header{"Host": {"A.com"}}, want: StatusOK},
+		"another host":               {host: "a.com", header: http.Header{"Host": {"b.com"}}, want: StatusBadRequest},
+		"two host fields":            {host: "a.com", header: http.Header{"Host": {"a.com", "b.com"}}, want: StatusBadRequest},
+		"length":                     {host: "a.com", header: http.Header{"Content-Length": {"0"}}, want: StatusOK},
+		"two lengths":                {host: "a.com", header: http.Header{"Content-Length": {"0", "5"}}, want: StatusBadRequest},
+		"a length that is no number": {host: "a.com", header: http.Header{"Content-Length": {"abc"}}, want: StatusBadRequest},
+		"a length with a sign":       {host: "a.com", header: http.Header{"Content-Length": {"+5"}}, want: StatusBadRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conn, other := net.Pipe()
+			w, r := httptest.NewRecorder(), httptest.NewRequest(MethodGet, "/", http.NoBody)
+			r.Host = tc.host
+			if tc.header != nil {
+				r.Header = tc.header
+			}
+			app.answerHTTP2(app.newHTTP2Server(), w, r.WithContext(context.WithValue(t.Context(), http2ConnKey{}, conn)))
+			require.Equal(t, tc.want, w.Code)
+			require.NoError(t, errors.Join(conn.Close(), other.Close()))
+		})
+	}
 }
 
 // Test_http2Server_Stopped pins that a connection which negotiates HTTP/2 while the server stops is not kept waiting.

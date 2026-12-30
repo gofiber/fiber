@@ -13,9 +13,11 @@ import (
 	"reflect"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/httpbridge"
@@ -35,6 +37,31 @@ func offerHTTP2(config *tls.Config) {
 		protocols = append(protocols, alpnHTTP11)
 	}
 	config.NextProtos = append(protocols, config.NextProtos...)
+}
+
+// hasHTTP2Cipher reports whether a client that negotiates HTTP/2 over TLS 1.2 finds a cipher suite that is allowed there
+// (RFC 9113 Section 9.2.2). Without one it breaks off, and does not fall back to HTTP/1.1.
+func hasHTTP2Cipher(config *tls.Config) bool {
+	return config.CipherSuites == nil || config.MinVersion >= tls.VersionTLS13 ||
+		slices.Contains(config.CipherSuites, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256) ||
+		slices.Contains(config.CipherSuites, tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+}
+
+// hasAmbiguousFields reports whether r has a Host or Content-Length that HTTP/1.1 refuses, and of which net/http takes
+// the first or none at all.
+func hasAmbiguousFields(r *http.Request) bool {
+	hosts, lengths := r.Header[HeaderHost], r.Header[HeaderContentLength]
+	if len(hosts) > 1 || len(lengths) > 1 {
+		return true
+	}
+	if len(hosts) == 1 && !utils.EqualFold(hosts[0], r.Host) { // Host differs from :authority (RFC 9113 Section 8.3.1)
+		return true
+	}
+	if len(lengths) == 1 {
+		_, err := strconv.ParseUint(lengths[0], 10, 63)
+		return err != nil
+	}
+	return false
 }
 
 // http2Server serves the HTTP/2 connections of a run of the app. fasthttp speaks HTTP/1.x only, so it hands over a
@@ -190,7 +217,7 @@ func (app *App) answerHTTP2(s *http2Server, w http.ResponseWriter, r *http.Reque
 	switch {
 	case !x.SetHeader(r, r.RequestURI, length) || (server.ReadBufferSize > 0 && x.HeaderLen(r) > server.ReadBufferSize):
 		app.refuse(fctx, fasthttp.ErrSmallReadBuffer)
-	case r.Host == "" || !x.ParsesHost(r.Host): // a request has to name a host (RFC 9113 Section 8.3.1)
+	case r.Host == "" || !x.ParsesHost(r.Host) || hasAmbiguousFields(r): // a request has to name a host (RFC 9113 Section 8.3.1)
 		app.refuse(fctx, ErrBadRequest)
 	default:
 		var config fasthttp.RequestConfig

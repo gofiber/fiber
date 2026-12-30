@@ -756,10 +756,34 @@ func Test_Listen_TLSConfig_NoWarningWhenAlone(t *testing.T) {
 }
 
 // conventions:ignore parallel: it captures the package-level log output
-func Test_Listen_WarnsHTTP2WithoutTLS(t *testing.T) {
-	buf := loggertest.CaptureContextLog(t, "")
-	rootrestListenFor(t, New(), 100*time.Millisecond, ListenConfig{DisableStartupMessage: true, HTTP2: true})
-	require.Contains(t, buf.String(), "HTTP2 is ignored: it needs TLS")
+func Test_Listen_WarnsHTTP2(t *testing.T) {
+	cert := rootMiscBTestCert(t)
+	cbc := []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA}
+	for name, tc := range map[string]struct {
+		tls   *tls.Config
+		want  string // no warning if empty
+		http2 bool
+	}{
+		"without TLS":            {http2: true, want: "HTTP2 is ignored: it needs TLS"},
+		"without a cipher suite": {http2: true, tls: &tls.Config{CipherSuites: cbc}, want: "HTTP2 is ignored: with TLS 1.2"},
+		"with TLS 1.3 only":      {http2: true, tls: &tls.Config{CipherSuites: cbc, MinVersion: tls.VersionTLS13}},
+		"with a cipher suite":    {http2: true, tls: &tls.Config{CipherSuites: append(cbc, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256)}},
+		"offered but not set":    {tls: &tls.Config{NextProtos: []string{"h2", "http/1.1"}}, want: "HTTP2 is not set"},
+		"neither":                {tls: &tls.Config{NextProtos: []string{"http/1.1"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			buf := loggertest.CaptureContextLog(t, "")
+			if tc.tls != nil {
+				tc.tls.Certificates = []tls.Certificate{cert}
+			}
+			rootrestListenFor(t, New(), 100*time.Millisecond, ListenConfig{DisableStartupMessage: true, HTTP2: tc.http2, TLSConfig: tc.tls})
+			if tc.want == "" {
+				require.NotContains(t, buf.String(), "HTTP2")
+				return
+			}
+			require.Contains(t, buf.String(), tc.want)
+		})
+	}
 }
 
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
