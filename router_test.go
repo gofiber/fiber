@@ -2062,6 +2062,25 @@ func Test_Next_AfterRestartRouting_SameRoute(t *testing.T) {
 	apptest.ExpectBody(t, app, "/api/acme", StatusOK, "acme")
 }
 
+// Test_RestartRouting_AbandonedContext pins that a restart leaves a context alone that was abandoned behind it, since the
+// handler a timeout gave up on may still use it.
+func Test_RestartRouting_AbandonedContext(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		c.Path("/slow")
+		err := c.RestartRouting()
+		ctx, ok := c.(*DefaultCtx)
+		require.True(t, ok)
+		require.False(t, ctx.isRestarted)
+		require.Nil(t, ctx.restarted)
+		return err
+	})
+	app.Get("/slow", func(c Ctx) error { c.Abandon(); return c.SendString("slow") })
+
+	apptest.ExpectBody(t, app, "/", StatusOK, "slow")
+}
+
 func Test_Next_SkipNonUseRoutesSkipsFallback(t *testing.T) {
 	t.Parallel()
 	app := New()
