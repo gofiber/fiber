@@ -284,9 +284,9 @@ func resetDate(header *fasthttp.ResponseHeader, appDate string) {
 }
 
 // serveSibling answers with the copy of the file that the app made, or with the listing compressed. It reports whether
-// it answered and whether the response was sent compressed. It reports false, false, with the file as it is stored, if
+// it answered and whether the response was sent compressed. It reports false for both, with the file as it is stored, if
 // there is neither, or only a copy that is older than the file.
-func (s *server) serveSibling(ctx *fasthttp.RequestCtx, appDate string) (bool, bool) {
+func (s *server) serveSibling(ctx *fasthttp.RequestCtx, appDate string) (answered, coded bool) { //nolint:nonamedreturns // gocritic unnamedResult requires naming the pair
 	resp := &ctx.Response
 	resetDate(&resp.Header, appDate) // before the header is kept: a file asked for again has its own date, or none
 	before := fasthttp.AcquireResponse()
@@ -296,7 +296,7 @@ func (s *server) serveSibling(ctx *fasthttp.RequestCtx, appDate string) (bool, b
 	resp.Header.Del(fasthttp.HeaderContentEncoding)
 	s.siblings(ctx)
 	if status := resp.StatusCode(); status == fasthttp.StatusOK || status == fasthttp.StatusNotModified {
-		coded := status == fasthttp.StatusOK && len(resp.Header.ContentEncoding()) > 0
+		coded = status == fasthttp.StatusOK && len(resp.Header.ContentEncoding()) > 0
 		if len(resp.Header.ContentEncoding()) == 0 && appEncoding != "" {
 			resp.Header.SetContentEncoding(appEncoding)
 		}
