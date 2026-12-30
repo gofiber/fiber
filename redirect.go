@@ -630,16 +630,13 @@ func trimOldInput(msgs redirectionMsgs) redirectionMsgs {
 		}
 		needed := len(msg.key) + len(msg.value)
 		if size+needed <= maxPayload {
-			if buf, err = msg.MarshalMsg(buf[:0]); err != nil {
-				leftOut[msg.key] = struct{}{}
-				continue
-			}
+			buf, err = msg.MarshalMsg(buf[:0])
 			needed = len(buf)
 			if len(kept) == maxShortArray {
 				needed += longArrayExtra
 			}
 		}
-		if size+needed > maxPayload {
+		if err != nil || size+needed > maxPayload {
 			leftOut[msg.key] = struct{}{}
 			continue
 		}
