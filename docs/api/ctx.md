@@ -820,6 +820,23 @@ app.Get("/old", func(c fiber.Ctx) error {
 })
 ```
 
+Once `RestartRouting` has returned, `c.Next()` goes on behind the handler that called it, with the route and parameters of that handler, whether the restart found a route or not. Until then, `c.Route()` and `c.Params()` are those of the last route that ran, as after `c.Next()`; that can be a middleware. The path and the method stay as they were set, so set them back before going on:
+
+```go title="Example"
+app.Get("/page", func(c fiber.Ctx) error {
+  c.Path("/custom/page")
+  if err := c.RestartRouting(); err == nil {
+    return nil
+  }
+  c.Path("/page")
+  return c.Next() // runs the handler below
+})
+
+app.Get("/page", func(c fiber.Ctx) error {
+  return c.SendString("default page")
+})
+```
+
 ### Route
 
 Returns the matched [Route](https://pkg.go.dev/github.com/gofiber/fiber/v3#Route) struct.

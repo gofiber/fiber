@@ -9618,6 +9618,128 @@ func Test_Ctx_RestartRoutingWithChangedPathAndCatchAll(t *testing.T) {
 	apptest.Expect(t, app, "http://example.com/old", StatusOK)
 }
 
+// Test_Ctx_RestartRouting_NextGoesOn pins that Next goes on behind the handler that restarted once the restart has
+// returned, with the route and parameters of that handler. A middleware in front, which the restart runs again, must not
+// lead back to the handler.
+func Test_Ctx_RestartRouting_NextGoesOn(t *testing.T) {
+	t.Parallel()
+	// tryFirst sends the request to each path and goes on where it was if all of them fail.
+	tryFirst := func(paths ...string) Handler {
+		return func(c Ctx) error {
+			// Without a limit, a test that fails would overflow the stack and end the process.
+			if runs := Locals[int](c, "runs"); runs > 0 {
+				return fmt.Errorf("run %d of the handler", runs+1)
+			}
+			Locals(c, "runs", 1)
+			path := c.Path()
+			for _, to := range paths {
+				c.Path(to)
+				if c.RestartRouting() == nil {
+					return nil
+				}
+			}
+			c.Path(path)
+			return c.Next()
+		}
+	}
+	show := func(c Ctx) error {
+		return c.SendString(c.Route().Path + " " + c.Params("id") + " " + strconv.FormatBool(c.Matched()))
+	}
+	for _, tc := range []struct {
+		register func(app *App)
+		name     string
+	}{
+		{name: "a route behind", register: func(app *App) {
+			app.Get("/a/:id", tryFirst("/missing/x"))
+			app.Get("/between", testEmptyHandler) // else the next line adds its handler to the route above
+			app.Get("/a/:id", show)
+		}},
+		{name: "a handler of the same route", register: func(app *App) {
+			app.Get("/a/:id", tryFirst("/missing/x"), show)
+			app.Get("/a/:id", testEmptyHandler)
+		}},
+		{name: "a middleware", register: func(app *App) {
+			app.Use("/a", tryFirst("/missing/x"))
+			app.Get("/a/:id", show)
+		}},
+		{name: "several restarts", register: func(app *App) {
+			app.Get("/a/:id", tryFirst("/missing/x", "/missing/y", "/missing/z"), show)
+		}},
+		{name: "a restart inside of the restart", register: func(app *App) {
+			app.Get("/a/:id", tryFirst("/inner/x"), show)
+			app.Get("/inner/:id", func(c Ctx) error { c.Path("/missing/y"); return c.RestartRouting() })
+		}},
+		{name: "a restart that ran a route", register: func(app *App) {
+			app.Get("/fails/:id", func(Ctx) error { return ErrNotFound })
+			app.Get("/a/:id", tryFirst("/fails/x"), show)
+		}},
+		{name: "another method", register: func(app *App) {
+			app.Get("/a/:id", func(c Ctx) error { c.Method(MethodPost); return tryFirst("/missing/x")(c) })
+			app.Post("/a/:id", show)
+		}},
+		{name: "a group", register: func(app *App) {
+			group := app.Group("/a", func(c Ctx) error { return c.Next() })
+			group.Get("/:id", tryFirst("/missing/x"))
+			group.Get("/:id", show)
+		}},
+		{name: "a mounted app", register: func(app *App) {
+			sub := New()
+			sub.Get("/:id", tryFirst("/missing/x"))
+			sub.Get("/:id", show)
+			app.Use("/a", sub)
+		}},
+	} {
+		for name, newApp := range map[string]func(...Config) *App{"default ctx": New, "custom ctx": ctxTestACustomApp} {
+			t.Run(tc.name+", "+name, func(t *testing.T) {
+				t.Parallel()
+				app := newApp()
+				app.Use("/:mw", func(c Ctx) error { return c.Next() })
+				tc.register(app)
+				want := "/a/:id 1 true"
+				if name == "custom ctx" {
+					want = "/a/:id prefix_1 true" // customCtx adds it
+				}
+				apptest.ExpectBody(t, app, "/a/1", StatusOK, want)
+			})
+		}
+	}
+}
+
+// Test_Ctx_RestartRouting_LastRoute pins that a handler, and the ErrorHandler, see the route that ran last once a restart
+// has returned, as after Next, and that a restart that ran none leaves them their own.
+func Test_Ctx_RestartRouting_LastRoute(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, to, want string }{
+		{name: "nothing", to: "/missing/x", want: "/a/:id 1 false"},
+		{name: "a middleware", to: "/mw/2", want: "/mw/:id 2 true"},
+		{name: "a route", to: "/fails/3", want: "/fails/:id 3 false"},
+	} {
+		for _, isErrorHandler := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, ErrorHandler %t", tc.name, isErrorHandler), func(t *testing.T) {
+				t.Parallel()
+				var seen string
+				restart := func(c Ctx) error {
+					c.Path(tc.to)
+					err := c.RestartRouting()
+					seen = fmt.Sprintf("%s %s %t", c.FullPath(), c.Params("id"), c.IsMiddleware())
+					return err
+				}
+				handler, config := restart, Config{}
+				if isErrorHandler {
+					handler = func(Ctx) error { return ErrTeapot }
+					config.ErrorHandler = func(c Ctx, _ error) error { return restart(c) }
+				}
+				app := New(config)
+				app.Use("/mw/:id", func(c Ctx) error { return c.Next() })
+				app.Get("/a/:id", handler)
+				app.Get("/fails/:id", func(Ctx) error { return ErrConflict })
+				apptest.Do(t, app, "/a/1")
+				require.Equal(t, tc.want, seen)
+			})
+		}
+	}
+}
+
 type testTemplateEngine struct {
 	templates *template.Template
 	path      string

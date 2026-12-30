@@ -106,7 +106,8 @@ type Ctx interface {
 	// stays, so its parameters get their values back.
 	nextKeepingParams() error
 	// RestartRouting instead of going to the next handler. This may be useful after
-	// changing the request path. Note that handlers might be executed again.
+	// changing the request path. Note that handlers might be executed again. Next
+	// goes on behind the handler that restarted once RestartRouting has returned.
 	RestartRouting() error
 	// ctxForHandlers returns the context user code is handed: the custom context
 	// when the app uses one, otherwise the DefaultCtx itself, as Next does.
