@@ -1297,16 +1297,16 @@ func Test_Compress_BrokenStream(t *testing.T) {
 		"ends early":     func() io.Reader { return bytes.NewReader(half) },
 		"runs past size": func() io.Reader { return io.MultiReader(bytes.NewReader(filedata), bytes.NewReader(half)) },
 	}
-	for name, behind := range map[string]fiber.Handler{
-		"etag":        etag.New(),
-		"cache":       cache.New(),
-		"idempotency": idempotency.New(),
+	for name, behind := range map[string]func() fiber.Handler{
+		"etag":        func() fiber.Handler { return etag.New() },
+		"cache":       func() fiber.Handler { return cache.New() },
+		"idempotency": func() fiber.Handler { return idempotency.New() },
 	} {
 		for how, stream := range streams {
 			t.Run(name+"/"+how, func(t *testing.T) {
 				t.Parallel()
 				app := fiber.New()
-				app.Use(New(), behind)
+				app.Use(New(), behind())
 				app.All("/", func(c fiber.Ctx) error {
 					c.Set(fiber.HeaderContentType, fiber.MIMETextPlain)
 					return c.SendStream(stream(), len(filedata))
