@@ -1,6 +1,7 @@
 package compress
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"compress/gzip"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"testing/iotest"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -24,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/etag"
+	"github.com/gofiber/fiber/v3/middleware/idempotency"
 	"github.com/gofiber/fiber/v3/middleware/static"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
@@ -1280,6 +1283,52 @@ func Test_Compress_Streaming_With_Compression(t *testing.T) {
 
 	resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/stream", acceptGzip), testConfig)
 	compressTestExpectEncoding(t, resp, "gzip")
+}
+
+// etag, cache and idempotency read a stream of known length into memory. A client has to notice that such a stream broke
+// off, although the encoded body has no length that would tell.
+func Test_Compress_BrokenStream(t *testing.T) {
+	t.Parallel()
+	half := filedata[:len(filedata)/2]
+	streams := map[string]func() io.Reader{
+		"fails": func() io.Reader {
+			return io.MultiReader(bytes.NewReader(half), iotest.ErrReader(errors.New("connection reset")))
+		},
+		"ends early":     func() io.Reader { return bytes.NewReader(half) },
+		"runs past size": func() io.Reader { return io.MultiReader(bytes.NewReader(filedata), bytes.NewReader(half)) },
+	}
+	for name, behind := range map[string]fiber.Handler{
+		"etag":        etag.New(),
+		"cache":       cache.New(),
+		"idempotency": idempotency.New(),
+	} {
+		for how, stream := range streams {
+			t.Run(name+"/"+how, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Use(New(), behind)
+				app.All("/", func(c fiber.Ctx) error {
+					c.Set(fiber.HeaderContentType, fiber.MIMETextPlain)
+					return c.SendStream(stream(), len(filedata))
+				})
+				method := fiber.MethodGet
+				if name == "idempotency" {
+					method = fiber.MethodPost
+				}
+				conn := apptest.Dial(t, apptest.Serve(t, app))
+				_, err := io.WriteString(conn, method+" / HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip\r\nContent-Length: 0\r\n"+
+					"X-Idempotency-Key: 00000000-0000-0000-0000-000000000000\r\nConnection: close\r\n\r\n")
+				require.NoError(t, err)
+
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				require.NoError(t, err)
+				require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding))
+				_, err = io.Copy(io.Discard, resp.Body)
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				require.ErrorIs(t, resp.Body.Close(), io.ErrUnexpectedEOF)
+			})
+		}
+	}
 }
 
 // fasthttp would hold the encoder of an event stream until the client is noticed gone.
