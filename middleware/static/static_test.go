@@ -525,12 +525,13 @@ func Test_Static_FS_SkipUnmatchedRoutes(t *testing.T) {
 		skip   bool
 		use    bool
 		target string
+		body   string
 		status int
 	}{
-		{name: "route serves embedded file", skip: true, target: "/static.go", status: fiber.StatusOK},
-		{name: "route serves another embedded file", skip: true, target: "/config.go", status: fiber.StatusOK},
+		{name: "route serves embedded file", skip: true, target: "/static.go", body: "package static", status: fiber.StatusOK},
+		{name: "route serves another embedded file", skip: true, target: "/config.go", body: "package static", status: fiber.StatusOK},
 		{name: "middleware skips unmatched file", skip: true, use: true, target: "/static.go", status: fiber.StatusNotFound},
-		{name: "middleware serves when lookahead is off", use: true, target: "/static.go", status: fiber.StatusOK},
+		{name: "middleware serves when lookahead is off", use: true, target: "/static.go", body: "package static", status: fiber.StatusOK},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -541,7 +542,10 @@ func Test_Static_FS_SkipUnmatchedRoutes(t *testing.T) {
 			} else {
 				app.Get("/*", handler)
 			}
-			apptest.Expect(t, app, tc.target, tc.status)
+			resp := apptest.Expect(t, app, tc.target, tc.status)
+			if tc.body != "" {
+				require.Contains(t, apptest.Body(t, resp), tc.body, tc.target)
+			}
 		})
 	}
 }
