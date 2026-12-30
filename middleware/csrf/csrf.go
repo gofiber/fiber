@@ -109,6 +109,11 @@ func New(config ...Config) fiber.Handler {
 		storageManager = newStorageManager(cfg.Storage, redactKeys)
 	}
 
+	var singleUse *singleUse
+	if cfg.SingleUseToken {
+		singleUse = newSingleUse()
+	}
+
 	trusted := parseTrustedOrigins(cfg.TrustedOrigins, maskValue)
 
 	// Create the handler outside of the returned function
@@ -195,24 +200,30 @@ func New(config ...Config) fiber.Handler {
 				return cfg.ErrorHandler(c, ErrTokenInvalid)
 			}
 
-			raw, err := getRawFromStorage(c, extractedToken, &cfg, sessionManager, storageManager)
-			if err != nil {
-				return cfg.ErrorHandler(c, err)
+			var valid bool
+			if cfg.SingleUseToken {
+				used, err := singleUse.take(c, extractedToken, &cfg, sessionManager, storageManager)
+				if err != nil {
+					return cfg.ErrorHandler(c, err)
+				}
+				if valid = used != ""; valid {
+					defer singleUse.done(used)
+				}
+			} else {
+				raw, err := getRawFromStorage(c, extractedToken, &cfg, sessionManager, storageManager)
+				if err != nil {
+					return cfg.ErrorHandler(c, err)
+				}
+				if valid = raw != nil; valid {
+					token = extractedToken // Token is valid, safe to set it
+				}
 			}
 
-			if raw == nil {
+			if !valid {
 				// If token is not in storage, expire the cookie
 				expireCSRFCookie(c, &cfg)
 				// and return an error
 				return cfg.ErrorHandler(c, ErrTokenNotFound)
-			}
-			if cfg.SingleUseToken {
-				// If token is single use, delete it from storage
-				if err := deleteTokenFromStorage(c, extractedToken, &cfg, sessionManager, storageManager); err != nil {
-					return cfg.ErrorHandler(c, err)
-				}
-			} else {
-				token = extractedToken // Token is valid, safe to set it
 			}
 		}
 
