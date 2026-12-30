@@ -4123,11 +4123,7 @@ func Test_Route_URL_ParamBeforeWildcard(t *testing.T) {
 		require.NoError(t, err, "%+v", tc)
 		require.Equal(t, tc.want, got)
 
-		resp, err := app.Test(httptest.NewRequest(MethodGet, got, http.NoBody))
-		require.NoError(t, err)
-		body, err := io.ReadAll(resp.Body)
-		require.NoError(t, err)
-		require.Equal(t, tc.param+","+tc.wildcard, string(body))
+		apptest.ExpectBody(t, app, got, StatusOK, tc.param+","+tc.wildcard)
 	}
 }
 
