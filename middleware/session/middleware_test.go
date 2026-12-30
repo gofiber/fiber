@@ -3794,7 +3794,7 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 					oldWho := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+aliceID)))
 					require.Equal(t, "<nil>|<nil>", apptest.Body(t, oldWho))
 					// Regenerate itself stored the loaded data under newID, so only the write after it must be missing.
-					newWho := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)))
+					newWho := apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)), fiber.StatusOK)
 					require.NotContains(t, apptest.Body(t, newWho), "bob")
 				} else {
 					who := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)))
