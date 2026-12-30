@@ -1867,7 +1867,7 @@ func (r *DefaultRes) SendStream(stream io.Reader, size ...int) error {
 	if len(size) > 0 && size[0] >= 0 {
 		length = size[0]
 	}
-	r.c.fasthttp.Response.SetBodyStream(bodystream.Until(r.c.fasthttp, stream, length))
+	r.c.fasthttp.Response.SetBodyStream(bodystream.Until(r.c.fasthttp, stream), length)
 
 	return nil
 }
@@ -1876,7 +1876,7 @@ func (r *DefaultRes) SendStream(stream io.Reader, size ...int) error {
 func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 	filestream.StartWriter(r.c.fasthttp)
 	stream := fasthttp.NewStreamReader(streamWriter)
-	r.c.fasthttp.Response.SetBodyStream(bodystream.Until(r.c.fasthttp, stream, -1))
+	r.c.fasthttp.Response.SetBodyStream(bodystream.Until(r.c.fasthttp, stream), -1)
 
 	return nil
 }

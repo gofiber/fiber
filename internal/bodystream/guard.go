@@ -99,6 +99,10 @@ func (g *Guard) Leave() {
 		return
 	}
 	g.left.Store(true)
+	if limited, ok := Sent(g.fctx.Response.BodyStream()).(*io.LimitedReader); ok && g.fctx.Response.Header.ContentLength() < 0 &&
+		limited.N >= 0 && limited.N <= math.MaxInt {
+		g.fctx.Response.Header.SetContentLength(int(limited.N)) // fasthttp only finds it on a stream of this very type
+	}
 	if (!g.fctx.Response.IsBodyStream() || requesthold.SendsNoBody(g.fctx)) && g.end() {
 		g.fctx.SetConnectionClose()
 	}
@@ -135,18 +139,15 @@ func (c closer) Close() error {
 // CtxCopyOmits leaves the guard out of a copy of the request (see fiber.CopyCtx), which has no body.
 func (closer) CtxCopyOmits() bool { return true }
 
-// Until returns the stream and the size to give SetBodyStream for the response to ctx, in place of stream and size: its
-// Close also ends the reads of the upload once the handlers have returned. Without a Guard on ctx, or for the Guard
-// itself, which is read as the response, they stay as they are.
-func Until(ctx *fasthttp.RequestCtx, stream io.Reader, size int) (body io.Reader, length int) { //nolint:nonamedreturns // gocritic asks for names
+// Until returns the body stream to set on the response to ctx for stream: its Close also ends the reads of the upload
+// once the handlers have returned. Without a Guard on ctx that is stream itself, as it is for the Guard, which is read as
+// the response.
+func Until(ctx *fasthttp.RequestCtx, stream io.Reader) io.Reader {
 	g := guardOf(ctx)
 	if g == nil || stream == nil || stream == io.Reader(g) {
-		return stream, size
+		return stream
 	}
-	if limited, ok := stream.(*io.LimitedReader); ok && size < 0 && limited.N <= math.MaxInt {
-		size = int(max(limited.N, -1)) // fasthttp reads it off this type alone
-	}
-	return &response{Reader: stream, guard: g}, size
+	return &response{Reader: stream, guard: g}
 }
 
 // Sent returns the stream that a handler has sent, given the body stream of the response.

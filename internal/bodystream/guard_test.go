@@ -194,14 +194,21 @@ func Test_Until_KeepsWhatTheStreamDeclares(t *testing.T) {
 	t.Parallel()
 	closed := make(chan error, 1)
 	app := fiber.New(fiber.Config{StreamRequestBody: true})
-	app.Post("/limited", func(c fiber.Ctx) error { return c.SendStream(io.LimitReader(strings.NewReader("hello"), 2)) })
+	app.Post("/limited", func(c fiber.Ctx) error {
+		stream := io.LimitReader(strings.NewReader("hello"), 4)
+		if err := c.SendStream(stream); err != nil {
+			return err
+		}
+		_, err := stream.Read(make([]byte, 1)) // the length is that of the rest
+		return err                             //nolint:wrapcheck // the test needs none
+	})
 	app.Post("/closed", func(c fiber.Ctx) error {
 		return c.SendStream(sentStream{Reader: strings.NewReader("hello"), closed: closed})
 	})
 	req := apptest.Req(fiber.MethodPost, "/limited")
 	req.Body = io.NopCloser(strings.NewReader("a"))
-	resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, "he")
-	require.Equal(t, "2", resp.Header.Get(fiber.HeaderContentLength))
+	resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, "ell")
+	require.Equal(t, "3", resp.Header.Get(fiber.HeaderContentLength))
 
 	req = apptest.Req(fiber.MethodPost, "/closed")
 	req.Body = io.NopCloser(strings.NewReader("a"))
