@@ -93,6 +93,7 @@ type DefaultCtx struct {
 	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
 	isNextOK               bool                         // Next has returned without an error, or found no route
 	isChainOver            bool                         // An ErrorHandler runs, for which Next finds no handler
+	isErrorRestart         bool                         // RestartRouting is running from an ErrorHandler; skip 405 scans and preserve isMatched
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -450,8 +451,20 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.methodInt == -1 {
 		return ErrNotImplemented
 	}
-	if c.isChainOver {
-		defer c.setChainOver(c.setChainOver(false))
+	if c.isChainOver || c.isErrorRestart {
+		if c.isChainOver {
+			defer c.setChainOver(c.setChainOver(false))
+		}
+		if !c.isErrorRestart {
+			c.isErrorRestart = true
+			defer func() {
+				if !c.isAbandoned.Load() {
+					c.isErrorRestart = false
+				}
+			}()
+		}
+	} else {
+		c.isMatched = false
 	}
 	if c.watched != nil {
 		defer c.watchNextDone(c.watchNext())
@@ -459,7 +472,6 @@ func (c *DefaultCtx) RestartRouting() error {
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
-	c.isMatched = false
 	if c.route != nil && len(c.route.Params) > 0 {
 		return c.nextKeepingParams()
 	}
@@ -1009,6 +1021,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
 	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
+	c.isErrorRestart = false
 	c.sentHead = false
 	c.pathSwapped = false
 	c.timeouts = wiretarget.WatchTimeouts(fctx, c.timeouts)
@@ -1361,6 +1374,10 @@ func (c *DefaultCtx) getValues() *[maxParams]string {
 
 func (c *DefaultCtx) getMatched() bool {
 	return c.isMatched
+}
+
+func (c *DefaultCtx) getErrorRestart() bool {
+	return c.isErrorRestart
 }
 
 // nextDone notes that Next is over for a middleware, which may go on.

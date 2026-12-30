@@ -2107,3 +2107,47 @@ func Test_Timeout_ParamsAfterLateNext(t *testing.T) {
 	app.Handler()(fctx)
 	require.True(t, finished.Load())
 }
+
+// Test_Timeout_ErrorHandlerRestart_LateNestedRestart pins that a late nested
+// RestartRouting from a timed-out handler inside an ErrorHandler restart does
+// not race with the outer RestartRouting's deferred cleanup of isErrorRestart.
+func Test_Timeout_ErrorHandlerRestart_LateNestedRestart(t *testing.T) {
+	t.Parallel()
+	lateRestartErr := make(chan error, 1)
+	app := fiber.New(fiber.Config{
+		ErrorHandler: func(c fiber.Ctx, err error) error {
+			if c.Path() == "/submit" {
+				c.Path("/render-error")
+				if c.RestartRouting() == nil {
+					return nil
+				}
+			}
+			return fiber.DefaultErrorHandler(c, err)
+		},
+	})
+	app.Use("/render-error", New(func(c fiber.Ctx) error {
+		c.Path("/slow")
+		return c.RestartRouting()
+	}, Config{Timeout: 10 * time.Millisecond}))
+	app.Post("/slow", func(c fiber.Ctx) error {
+		for !c.IsAbandoned() {
+			time.Sleep(time.Millisecond)
+		}
+		c.Path("/error")
+		err := c.RestartRouting()
+		lateRestartErr <- err
+		return err
+	})
+	app.Post("/submit", func(fiber.Ctx) error { return fiber.ErrInternalServerError })
+	app.Get("/error", func(c fiber.Ctx) error { return c.SendString("error page") })
+
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Request.Header.SetMethod(fiber.MethodPost)
+	fctx.Request.SetRequestURI("/submit")
+	app.Handler()(fctx)
+
+	require.ErrorIs(t, apptest.Recv(t, lateRestartErr, time.Second, "late nested restart did not execute"), fiber.ErrNotFound)
+	timeoutResp := fctx.LastTimeoutErrorResponse()
+	require.NotNil(t, timeoutResp)
+	require.Equal(t, fiber.StatusServiceUnavailable, timeoutResp.StatusCode())
+}

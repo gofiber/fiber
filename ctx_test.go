@@ -9322,6 +9322,8 @@ func Test_Ctx_RestartRouting_ResetsMatched(t *testing.T) {
 	type customCtx struct{ DefaultCtx }
 	for _, tc := range []struct {
 		name        string
+		sourcePath  string
+		reqPath     string
 		targetPath  string
 		targetMeth  string
 		wantAllow   string
@@ -9331,6 +9333,7 @@ func Test_Ctx_RestartRouting_ResetsMatched(t *testing.T) {
 	}{
 		{name: "path_rewrite_to_405", targetPath: "/only-post", wantStatus: StatusMethodNotAllowed, wantAllow: MethodPost, wantMatched: false},
 		{name: "path_rewrite_to_405_custom_ctx", targetPath: "/only-post", wantStatus: StatusMethodNotAllowed, wantAllow: MethodPost, useCustom: true, wantMatched: false},
+		{name: "param_route_rewrite_to_405", sourcePath: "/old/:id", reqPath: "/old/42", targetPath: "/only-post", wantStatus: StatusMethodNotAllowed, wantAllow: MethodPost, wantMatched: false},
 		{name: "method_rewrite_to_405", targetPath: "/items", targetMeth: MethodDelete, wantStatus: StatusMethodNotAllowed, wantAllow: MethodPost, wantMatched: false},
 		{name: "path_rewrite_to_404", targetPath: "/missing", wantStatus: StatusNotFound, wantMatched: false},
 		{name: "path_rewrite_to_404_custom_ctx", targetPath: "/missing", wantStatus: StatusNotFound, useCustom: true, wantMatched: false},
@@ -9338,6 +9341,14 @@ func Test_Ctx_RestartRouting_ResetsMatched(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			sourcePath := tc.sourcePath
+			if sourcePath == "" {
+				sourcePath = "/old"
+			}
+			reqPath := tc.reqPath
+			if reqPath == "" {
+				reqPath = sourcePath
+			}
 			setMatchedHeader := func(c Ctx) {
 				if c.Matched() {
 					c.Set("X-Matched", "true")
@@ -9364,7 +9375,7 @@ func Test_Ctx_RestartRouting_ResetsMatched(t *testing.T) {
 				}
 				return err
 			})
-			app.Get("/old", func(c Ctx) error {
+			app.Get(sourcePath, func(c Ctx) error {
 				if tc.targetPath != "" {
 					c.Path(tc.targetPath)
 				}
@@ -9377,18 +9388,188 @@ func Test_Ctx_RestartRouting_ResetsMatched(t *testing.T) {
 			app.Post("/items", func(c Ctx) error { return c.SendString("items") })
 			app.Get("/ok", func(c Ctx) error { return c.SendString("ok") })
 
-			resp := apptest.Do(t, app, "/old")
+			resp := apptest.Do(t, app, reqPath)
 			require.Equal(t, tc.wantStatus, resp.StatusCode)
 			if tc.wantMatched {
 				require.Equal(t, "true", resp.Header.Get("X-Matched"))
 			} else {
 				require.Equal(t, "false", resp.Header.Get("X-Matched"))
 			}
-			if tc.wantAllow != "" {
-				require.Equal(t, tc.wantAllow, resp.Header.Get(HeaderAllow))
+			require.Equal(t, tc.wantAllow, resp.Header.Get(HeaderAllow))
+		})
+	}
+
+	for _, tc := range []struct {
+		name                string
+		reqMethod           string
+		submitTarget        string
+		errorStartPath      string
+		wantAllow           string
+		wantStatus          int
+		wantMatched         bool
+		useCustom           bool
+		withErrorHandlingMW bool
+	}{
+		{name: "error_handler_restart_keeps_matched_without_allow", wantStatus: StatusInternalServerError, wantMatched: true},
+		{name: "error_handler_restart_custom_ctx_keeps_matched_without_allow", wantStatus: StatusInternalServerError, wantMatched: true, useCustom: true},
+		{name: "error_handler_restart_with_mw_returns_404_without_allow", withErrorHandlingMW: true, wantStatus: StatusNotFound, wantMatched: true},
+		{name: "error_handler_restart_matching_error_page_sets_matched", reqMethod: MethodGet, submitTarget: "/missing", wantStatus: StatusOK, wantMatched: true},
+		{name: "error_handler_restart_after_404_rewrite_without_allow", submitTarget: "/missing", wantStatus: StatusNotFound, wantMatched: false},
+		{name: "error_handler_restart_after_404_rewrite_with_mw_without_allow", submitTarget: "/missing", withErrorHandlingMW: true, wantStatus: StatusNotFound, wantMatched: false},
+		{name: "error_handler_restart_after_405_rewrite_preserves_allow", submitTarget: "/only-put", wantStatus: StatusMethodNotAllowed, wantAllow: MethodPut, wantMatched: false},
+		{name: "error_handler_restart_after_405_rewrite_custom_ctx_preserves_allow", submitTarget: "/only-put", wantStatus: StatusMethodNotAllowed, wantAllow: MethodPut, wantMatched: false, useCustom: true},
+		{name: "error_handler_nested_restart_without_allow", errorStartPath: "/render-error", wantStatus: StatusInternalServerError, wantMatched: true},
+		{name: "error_handler_nested_restart_custom_ctx_without_allow", errorStartPath: "/render-error", wantStatus: StatusInternalServerError, wantMatched: true, useCustom: true},
+		{name: "error_handler_nested_restart_with_mw_returns_404_without_allow", errorStartPath: "/render-error", withErrorHandlingMW: true, wantStatus: StatusNotFound, wantMatched: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reqMethod := tc.reqMethod
+			if reqMethod == "" {
+				reqMethod = MethodPost
+			}
+			errorStart := tc.errorStartPath
+			if errorStart == "" {
+				errorStart = "/error"
+			}
+			setMatchedHeader := func(c Ctx) {
+				if c.Matched() {
+					c.Set("X-Matched", "true")
+				} else {
+					c.Set("X-Matched", "false")
+				}
+			}
+			cfg := Config{
+				ErrorHandler: func(c Ctx, err error) error {
+					if c.Path() != "/error" && c.Path() != errorStart {
+						c.Path(errorStart)
+						if c.RestartRouting() == nil {
+							return nil
+						}
+					}
+					setMatchedHeader(c)
+					return DefaultErrorHandler(c, err)
+				},
+			}
+			var app *App
+			if tc.useCustom {
+				app = NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} }, cfg)
+			} else {
+				app = New(cfg)
+			}
+			if tc.withErrorHandlingMW {
+				app.Use(func(c Ctx) error {
+					if err := c.Next(); err != nil {
+						return c.App().ErrorHandler(c, err)
+					}
+					return nil
+				})
+			} else {
+				app.Use(func(c Ctx) error {
+					err := c.Next()
+					if err == nil {
+						setMatchedHeader(c)
+					}
+					return err
+				})
+			}
+			app.Use("/render-error", func(c Ctx) error {
+				c.Path("/error")
+				return c.RestartRouting()
+			})
+			submitHandler := func(c Ctx) error {
+				if tc.submitTarget != "" {
+					c.Path(tc.submitTarget)
+					return c.RestartRouting()
+				}
+				return ErrInternalServerError
+			}
+			app.Post("/submit", submitHandler)
+			app.Get("/submit", submitHandler)
+			app.Put("/only-put", func(c Ctx) error { return c.SendString("put") })
+			app.Get("/error", func(c Ctx) error { return c.SendString("error page") })
+
+			resp := apptest.Do(t, app, apptest.Req(reqMethod, "/submit"))
+			require.Equal(t, tc.wantStatus, resp.StatusCode)
+			require.Equal(t, tc.wantAllow, resp.Header.Get(HeaderAllow))
+			if tc.wantMatched {
+				require.Equal(t, "true", resp.Header.Get("X-Matched"))
+			} else {
+				require.Equal(t, "false", resp.Header.Get("X-Matched"))
 			}
 		})
 	}
+
+	t.Run("error_handler_restart_restores_flag_and_allows_subsequent_405_restart", func(t *testing.T) {
+		t.Parallel()
+		app := New(Config{
+			ErrorHandler: func(c Ctx, err error) error {
+				if c.Path() == "/submit" {
+					c.Path("/error")
+					if c.RestartRouting() == nil {
+						return nil
+					}
+				}
+				return DefaultErrorHandler(c, err)
+			},
+		})
+		app.Use(func(c Ctx) error {
+			err := c.Next()
+			if err != nil && c.Path() == "/submit" {
+				if handleErr := c.App().ErrorHandler(c, err); handleErr != nil {
+					return handleErr
+				}
+				c.Path("/only-put")
+				return c.RestartRouting()
+			}
+			return err
+		})
+		app.Post("/submit", func(Ctx) error { return ErrInternalServerError })
+		app.Get("/error", func(c Ctx) error { return c.SendString("error page") })
+		app.Put("/only-put", func(c Ctx) error { return c.SendString("put") })
+
+		resp := apptest.Do(t, app, apptest.Req(MethodPost, "/submit"))
+		require.Equal(t, StatusMethodNotAllowed, resp.StatusCode)
+		require.Equal(t, MethodPut, resp.Header.Get(HeaderAllow))
+	})
+
+	t.Run("error_handler_restart_abandoned_ctx_skips_cleanup_and_reset_clears_flag", func(t *testing.T) {
+		t.Parallel()
+		var captured *DefaultCtx
+		app := New(Config{
+			ErrorHandler: func(c Ctx, err error) error {
+				if c.Path() == "/submit" {
+					c.Path("/render-error")
+					if c.RestartRouting() == nil {
+						return nil
+					}
+				}
+				return DefaultErrorHandler(c, err)
+			},
+		})
+		app.Use("/render-error", func(c Ctx) error {
+			if dc, ok := c.(*DefaultCtx); ok {
+				captured = dc
+			}
+			c.Abandon()
+			return nil
+		})
+		app.Post("/submit", func(Ctx) error { return ErrInternalServerError })
+
+		var fctx fasthttp.RequestCtx
+		fctx.Request.Header.SetMethod(MethodPost)
+		fctx.Request.SetRequestURI("/submit")
+		app.Handler()(&fctx)
+		require.NotNil(t, captured)
+		require.True(t, captured.getErrorRestart(), "abandoned context must not have isErrorRestart written on unwind")
+
+		// Verify DefaultCtx.Reset clears a lingering isErrorRestart before pooling reuse.
+		var fctx2 fasthttp.RequestCtx
+		fctx2.Request.Header.SetMethod(MethodPost)
+		fctx2.Request.SetRequestURI("/only-put")
+		captured.Reset(&fctx2)
+		require.False(t, captured.getErrorRestart())
+	})
 }
 
 func Test_Ctx_IsMiddleware(t *testing.T) {
