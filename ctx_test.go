@@ -809,6 +809,34 @@ func Test_Ctx_Append(t *testing.T) {
 	require.Empty(t, string(c.Response().Header.Peek("x-custom-header")))
 }
 
+// Set-Cookie is not a list: a client reads one cookie out of each line
+// (RFC 6265 Section 3, RFC 9110 Section 5.3).
+func Test_Ctx_Append_SetCookie(t *testing.T) {
+	t.Parallel()
+	for _, disableNormalizing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("DisableHeaderNormalizing=%t", disableNormalizing), func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New(Config{DisableHeaderNormalizing: disableNormalizing}))
+
+			c.Cookie(&Cookie{Name: "session", Value: "s1", HTTPOnly: true})
+			c.Append(HeaderSetCookie, "lang=ru; Path=/", "", "theme=dark; Expires=Wed, 30 Dec 2099 10:00:00 GMT")
+			c.Append("set-cookie", "lang=ru; Path=/", "lang=ru; Path=/admin", "bad=a\x00b")
+
+			var lines []string
+			for _, line := range c.Response().Header.Cookies() {
+				lines = append(lines, string(line))
+			}
+			require.Equal(t, []string{
+				"session=s1; path=/; HttpOnly; SameSite=Lax",
+				"lang=ru; Path=/",
+				"theme=dark; Expires=Wed, 30 Dec 2099 10:00:00 GMT",
+				"lang=ru; Path=/admin",
+				"bad=a b",
+			}, lines)
+		})
+	}
+}
+
 func Benchmark_Ctx_Append(b *testing.B) {
 	app := New()
 	c := apptest.CtxAs[*DefaultCtx](b, app)

@@ -2979,6 +2979,8 @@ Empty values are skipped, since a sender must not generate empty list elements (
 
 Members are compared byte-exactly. Some lists (`Link`, `Cache-Control`) are not all field names, so case folding would be the wrong default. For `Vary` field names, use [`Vary()`](#vary), which compares case-insensitively.
 
+`Set-Cookie` is not a list, so each value becomes a line of its own, as [`Add`](#add) writes it, unless the response has the same line already.
+
 ```go title="Signature"
 func (c fiber.Ctx) Append(field string, values ...string)
 func (r fiber.Res) Append(field string, values ...string)

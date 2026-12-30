@@ -277,8 +277,14 @@ func (r *DefaultRes) App() *App {
 // (RFC 9110 Section 5.6.1.2).
 // Members are compared byte-exactly, because some lists (Link, Cache-Control)
 // are not all field names. For Vary field names, use Vary, which folds case.
+// Set-Cookie is not a list: each value is written as a line of its own
+// (RFC 9110 Section 5.3), unless the response has that line already.
 func (r *DefaultRes) Append(field string, values ...string) {
 	if len(values) == 0 {
+		return
+	}
+	if utils.EqualFold(field, HeaderSetCookie) {
+		appendSetCookie(&r.c.fasthttp.Response.Header, values)
 		return
 	}
 	// Consider all existing field lines combined (RFC 9110 Section 5.2) so
@@ -295,6 +301,19 @@ func (r *DefaultRes) Append(field string, values ...string) {
 		r.Del(field)
 	}
 	r.Set(field, updated)
+}
+
+// appendSetCookie adds a Set-Cookie line to header for each value that is not empty and that no line holds yet.
+func appendSetCookie(header *fasthttp.ResponseHeader, values []string) {
+	for _, line := range listMembers(values) {
+		sent := line == ""
+		for _, value := range header.Cookies() {
+			sent = sent || string(value) == line
+		}
+		if !sent {
+			header.Add(HeaderSetCookie, line)
+		}
+	}
 }
 
 // listMembers returns values as Set would write them, so that Append finds the ones already listed. A value left with
