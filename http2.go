@@ -174,10 +174,7 @@ func (app *App) answerHTTP2(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 	}()
-	conn, ok := r.Context().Value(http2ConnKey{}).(net.Conn)
-	if !ok {
-		panic("fiber: a request over HTTP/2 without its connection")
-	}
+	conn := r.Context().Value(http2ConnKey{}).(net.Conn) //nolint:forcetypeassert,errcheck // ConnContext has set it
 	x, server := httpbridge.Acquire(), app.server
 	defer x.Release()
 	x.BeginStream(w, r, conn, server.Logger)

@@ -3,6 +3,7 @@ package fiber
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -64,6 +65,28 @@ func protocolClient(t *testing.T, http2 bool) *http.Client { //nolint:revive // 
 // unsized hides the length of a body, which then goes out without one.
 type unsized struct{ io.Reader }
 
+// exchange sends a request and returns its answer, but for what depends on the time or the protocol.
+func exchange(t *testing.T, client *http.Client, method, url string, body io.Reader, header http.Header) string {
+	t.Helper()
+	var interim []string
+	ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+		interim = append(interim, fmt.Sprint(code, header))
+		return nil
+	}})
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	require.NoError(t, err)
+	req.Header, req.Host = header.Clone(), cmp.Or(header.Get(HeaderHost), req.Host)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "no response"
+	}
+	if resp.Header.Get(HeaderDate) != "" {
+		resp.Header.Set(HeaderDate, "now")
+	}
+	resp.Header.Del(HeaderConnection)
+	return fmt.Sprintln(interim, resp.StatusCode, resp.Header, resp.ContentLength, apptest.Body(t, resp))
+}
+
 // manyFields returns a header with n short fields.
 func manyFields(n int) http.Header {
 	header := make(http.Header)
@@ -76,7 +99,7 @@ func manyFields(n int) http.Header {
 // Test_Listen_HTTP2 pins that a request over HTTP/2 gets the answer it gets over HTTP/1.1.
 func Test_Listen_HTTP2(t *testing.T) {
 	t.Parallel()
-	app := New(Config{BodyLimit: 1024, ReadBufferSize: 2048, ReadTimeout: 500 * time.Millisecond, ServerHeader: "Fiber", ErrorHandler: func(c Ctx, err error) error {
+	app := New(Config{BodyLimit: 1024, ReadBufferSize: 2048, ServerHeader: "Fiber", ErrorHandler: func(c Ctx, err error) error {
 		var e *Error
 		if !errors.As(err, &e) {
 			e = ErrInternalServerError
@@ -109,23 +132,6 @@ func Test_Listen_HTTP2(t *testing.T) {
 	app.Options("*", func(c Ctx) error { return c.SendString("options") })
 	url := listenHTTP2(t, app)
 
-	send := func(client *http.Client, method, target string, body io.Reader, header http.Header) string {
-		var interim []string
-		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
-			interim = append(interim, fmt.Sprint(code, header))
-			return nil
-		}})
-		req, err := http.NewRequestWithContext(ctx, method, url+target, body)
-		require.NoError(t, err)
-		req.Header = header.Clone()
-		resp, err := client.Do(req)
-		if err != nil {
-			return "no response"
-		}
-		resp.Header.Del(HeaderDate)
-		resp.Header.Del(HeaderConnection)
-		return fmt.Sprintln(interim, resp.StatusCode, resp.Header, resp.ContentLength, apptest.Body(t, resp))
-	}
 	h1, h2 := protocolClient(t, false), protocolClient(t, true)
 	for _, tc := range []struct {
 		body           func() io.Reader
@@ -150,9 +156,9 @@ func Test_Listen_HTTP2(t *testing.T) {
 		{method: MethodPost, target: "/echo", body: func() io.Reader { return unsized{strings.NewReader("unsized")} }},
 		{method: MethodPost, target: "/echo", body: func() io.Reader { return bytes.NewReader(make([]byte, 1025)) }},
 		{method: MethodPost, target: "/echo", body: func() io.Reader { return unsized{bytes.NewReader(make([]byte, 1025))} }},
-		{method: MethodPost, target: "/echo", body: func() io.Reader { r, _ := io.Pipe(); return r }}, // never arrives
-		{method: MethodGet, target: "/", header: manyFields(60)},                                      // HTTP/2 counts 32 bytes more for each
+		{method: MethodGet, target: "/", header: manyFields(60)}, // HTTP/2 counts 32 bytes more for each
 		{method: MethodGet, target: "/", header: manyFields(120)},
+		{method: MethodGet, target: "/", header: http.Header{"Host": {"a:b:c"}}},
 	} {
 		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
 			t.Parallel()
@@ -160,8 +166,8 @@ func Test_Listen_HTTP2(t *testing.T) {
 			if tc.body != nil {
 				body = tc.body
 			}
-			want := send(h1, tc.method, tc.target, body(), tc.header)
-			require.Equal(t, want, send(h2, tc.method, tc.target, body(), tc.header))
+			want := exchange(t, h1, tc.method, url+tc.target, body(), tc.header)
+			require.Equal(t, want, exchange(t, h2, tc.method, url+tc.target, body(), tc.header))
 		})
 	}
 }
@@ -169,12 +175,14 @@ func Test_Listen_HTTP2(t *testing.T) {
 // Test_Listen_HTTP2_ServerSettings pins that what is set on the server, and not on the app, holds for HTTP/2 as well.
 func Test_Listen_HTTP2_ServerSettings(t *testing.T) {
 	t.Parallel()
-	app, stopped := New(Config{BodyLimit: 1024, StreamRequestBody: true, WriteTimeout: 500 * time.Millisecond}), make(chan struct{})
+	app := New(Config{BodyLimit: 1024, StreamRequestBody: true})
 	app.Post("/upload", func(c Ctx) error {
 		n, err := io.Copy(io.Discard, c.Request().BodyStream())
 		return errors.Join(err, c.SendString(strconv.FormatInt(n, 10)))
 	})
-	app.Get("/endless", func(c Ctx) error {
+	app.Get("/hello", func(c Ctx) error { return c.SendString(fmt.Sprint(c.Protocol(), " ", c.ClientHelloInfo() != nil)) })
+	endless, stopped := New(Config{WriteTimeout: time.Second}), make(chan struct{})
+	endless.Get("/", func(c Ctx) error {
 		return c.SendStreamWriter(func(w *bufio.Writer) {
 			defer close(stopped)
 			for w.Flush() == nil {
@@ -182,13 +190,14 @@ func Test_Listen_HTTP2_ServerSettings(t *testing.T) {
 			}
 		})
 	})
-	app.Get("/hello", func(c Ctx) error { return c.SendString(fmt.Sprint(c.Protocol(), " ", c.ClientHelloInfo() != nil)) })
 	limited := New(Config{BodyLimit: 1024})
 	limited.Post("/", func(c Ctx) error { return c.SendString("ok") })
 	limited.Server().MaxConnsPerIP = 10 // which wraps the connections
 	limited.Server().HeaderReceived = func(*fasthttp.RequestHeader) fasthttp.RequestConfig {
-		return fasthttp.RequestConfig{MaxRequestBodySize: 4}
+		return fasthttp.RequestConfig{MaxRequestBodySize: 4, ReadTimeout: 300 * time.Millisecond}
 	}
+	getOnly := New(Config{GETOnly: true, DisableDefaultDate: true})
+	getOnly.Get("/", func(c Ctx) error { return c.SendString("ok") })
 	client, url := protocolClient(t, true), listenHTTP2(t, app)
 
 	resp, err := client.Post(url+"/upload", "text/plain", bytes.NewReader(make([]byte, 1<<20))) //nolint:noctx // the client has a timeout
@@ -199,15 +208,46 @@ func Test_Listen_HTTP2_ServerSettings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "HTTP/2 true", apptest.Body(t, resp))
 
-	resp, err = client.Get(url + "/endless") //nolint:noctx // the client has a timeout
+	resp, err = client.Get(listenHTTP2(t, endless)) //nolint:noctx // the client has a timeout
 	require.NoError(t, err)
-	apptest.Recv(t, stopped, 5*time.Second, "the server writes on to a client that does not read")
+	apptest.Recv(t, stopped, 8*time.Second, "the server writes on to a client that does not read")
 	require.NoError(t, resp.Body.Close())
 
-	resp, err = client.Post(listenHTTP2(t, limited), "text/plain", strings.NewReader("12345")) //nolint:noctx // the client has a timeout
+	url = listenHTTP2(t, limited)
+	stalled, _ := io.Pipe() // its body never arrives
+	require.Contains(t, exchange(t, client, MethodPost, url, strings.NewReader("12345"), nil), "413")
+	require.Contains(t, exchange(t, client, MethodPost, url, stalled, nil), "408")
+
+	url = listenHTTP2(t, getOnly)
+	for _, method := range []string{MethodGet, MethodPost} {
+		require.Equal(t, exchange(t, protocolClient(t, false), method, url, nil, nil), exchange(t, client, method, url, nil, nil))
+	}
+}
+
+// Test_Listener_HTTP2 pins that a listener which offers HTTP/2 itself gets it with HTTP2 only.
+func Test_Listener_HTTP2(t *testing.T) {
+	t.Parallel()
+	cert, err := tls.LoadX509KeyPair("./.github/testdata/ssl.pem", "./.github/testdata/ssl.key")
 	require.NoError(t, err)
-	require.Equal(t, StatusRequestEntityTooLarge, resp.StatusCode)
-	require.NoError(t, resp.Body.Close())
+	for isOn, want := range map[bool]string{true: "HTTP/2", false: "no response"} {
+		app, served := New(), make(chan error, 1)
+		app.Get("/", func(c Ctx) error { return c.SendString(c.Protocol()) })
+		ln := tls.NewListener(newLocalListener(t), &tls.Config{NextProtos: []string{"h2", "http/1.1"}, Certificates: []tls.Certificate{cert}})
+		go func() { served <- app.Listener(ln, ListenConfig{HTTP2: isOn, DisableStartupMessage: true}) }()
+		require.Contains(t, exchange(t, protocolClient(t, true), MethodGet, "https://"+ln.Addr().String(), nil, nil), want)
+		require.NoError(t, app.ShutdownWithTimeout(5*time.Second))
+		require.NoError(t, apptest.Recv(t, served, 5*time.Second, "Listener did not return"))
+	}
+}
+
+// Test_http2Server_Stopped pins that a connection which negotiates HTTP/2 while the server stops is not kept waiting.
+func Test_http2Server_Stopped(t *testing.T) {
+	t.Parallel()
+	server := New().newHTTP2Server()
+	server.shutdown()
+	conn, other := net.Pipe()
+	require.False(t, server.serve(conn))
+	require.NoError(t, errors.Join(conn.Close(), other.Close()))
 }
 
 // Test_Listen_HTTP2_OneConnection pins that a request that fails leaves the connection to the others of the client.
