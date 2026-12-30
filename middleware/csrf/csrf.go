@@ -242,8 +242,15 @@ func New(config ...Config) fiber.Handler {
 		if err != nil {
 			return cfg.ErrorHandler(c, err)
 		}
-		if cfg.SingleUseToken {
-			if err := singleUse.dropReturned(c, token, &cfg, sessionManager, storageManager); err != nil {
+		if cfg.SingleUseToken && singleUse.takenMeanwhile(c, token, &cfg, sessionManager) {
+			// A session holds one token, which the new one replaces.
+			if cfg.Session == nil {
+				if err = deleteTokenFromStorage(c, token, &cfg, sessionManager, storageManager); err != nil {
+					return cfg.ErrorHandler(c, err)
+				}
+			}
+			token = cfg.KeyGenerator()
+			if expires, err = createOrExtendTokenInStorage(c, token, &cfg, sessionManager, storageManager); err != nil {
 				return cfg.ErrorHandler(c, err)
 			}
 		}

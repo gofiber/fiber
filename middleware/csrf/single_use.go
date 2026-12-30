@@ -41,7 +41,7 @@ func (s *singleUse) take(c fiber.Ctx, token string, cfg *Config, sessionManager 
 	if err != nil || raw == nil {
 		return "", err
 	}
-	// Before the removal: dropReturned finds it for a token stored again after that.
+	// Before the removal: takenMeanwhile finds it for a token stored again after that.
 	s.used.Set(key, true, cfg.IdleTimeout)
 	if err := deleteTokenFromStorage(c, key, cfg, sessionManager, storageManager); err != nil {
 		s.used.Delete(key)
@@ -50,13 +50,10 @@ func (s *singleUse) take(c fiber.Ctx, token string, cfg *Config, sessionManager 
 	return key, nil
 }
 
-// dropReturned removes the token a safe request has just renewed when another request took it meanwhile.
-// Behind the session middleware nothing is stored yet, and a removal would make a reader of the session its writer.
-func (s *singleUse) dropReturned(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) error {
-	if s.used.Get(token) == nil || cfg.Session != nil && sessionManager.middleware(c) != nil {
-		return nil
-	}
-	return deleteTokenFromStorage(c, token, cfg, sessionManager, storageManager)
+// takenMeanwhile reports whether another request took the token a safe request has just stored again.
+// Behind the session middleware nothing is stored yet, and a new token would make a reader of the session its writer.
+func (s *singleUse) takenMeanwhile(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager) bool {
+	return s.used.Get(token) != nil && (cfg.Session == nil || sessionManager.middleware(c) == nil)
 }
 
 // done ends the request that took the token.

@@ -2,6 +2,7 @@ package csrf
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -88,53 +89,91 @@ func Test_CSRF_SingleUseToken_Concurrent(t *testing.T) {
 	}
 }
 
-// heldSetStorage holds back the write of a token until released.
-type heldSetStorage struct {
+// heldGetStorage holds back the result of a read until released.
+type heldGetStorage struct {
 	*storagetest.Memory
 	entered chan struct{}
 	release chan struct{}
 	hold    atomic.Bool
 }
 
-func (s *heldSetStorage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+func (s *heldGetStorage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
+	val, err := s.Memory.GetWithContext(ctx, key)
 	if s.hold.CompareAndSwap(true, false) {
 		close(s.entered)
 		<-s.release
 	}
-	return s.Memory.SetWithContext(ctx, key, val, exp)
+	return val, err
 }
 
-// Test_CSRF_SingleUseToken_Renewal: a safe request that renews a token does not bring back one used meanwhile.
+// Test_CSRF_SingleUseToken_Renewal: a safe request that renews a token does not bring back one used meanwhile,
+// and hands out one that works.
 func Test_CSRF_SingleUseToken_Renewal(t *testing.T) {
 	t.Parallel()
-	storage := &heldSetStorage{Memory: storagetest.New(), entered: make(chan struct{}), release: make(chan struct{})}
-	app := fiber.New()
-	app.Use(New(Config{Storage: storage, SingleUseToken: true}))
-	app.All("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	for _, tc := range []struct {
+		name    string
+		failing string // the storage operation that fails once the token is used
+		session bool
+		want    int
+	}{
+		{name: "storage", want: fiber.StatusOK},
+		{name: "session store", session: true, want: fiber.StatusOK},
+		{name: "failing removal", failing: storagetest.OpDelete, want: fiber.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			storage := &heldGetStorage{Memory: storagetest.New(), entered: make(chan struct{}), release: make(chan struct{})}
+			cfg := Config{SingleUseToken: true}
+			if tc.session {
+				cfg.Session = session.NewStore(session.Config{Storage: storage})
+			} else {
+				cfg.Storage = storage
+			}
+			app := fiber.New()
+			app.Use(New(cfg))
+			app.All("/", func(c fiber.Ctx) error { return c.SendString(TokenFromContext(c)) })
 
-	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
-	cookies := cookieHeaderOf(resp)
-	token := responseCookie(t, resp, ConfigDefault.CookieName).Value
-	request := func(method string) *http.Request {
-		req := apptest.Req(method, "/")
-		req.Header.Set(fiber.HeaderCookie, cookies)
-		req.Header.Set(HeaderName, token)
-		return req
+			resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+			sessionCookie := ""
+			if tc.session {
+				sessionCookie = "session_id=" + responseCookie(t, resp, "session_id").Value + "; "
+			}
+			request := func(method, token string) *http.Request {
+				req := apptest.Req(method, "/")
+				req.Header.Set(fiber.HeaderCookie, sessionCookie+ConfigDefault.CookieName+"="+token)
+				req.Header.Set(HeaderName, token)
+				return req
+			}
+			token := responseCookie(t, resp, ConfigDefault.CookieName).Value
+
+			storage.hold.Store(true)
+			renewed := make(chan *http.Response, 1)
+			go func() {
+				res, err := app.Test(request(fiber.MethodGet, token), fiber.TestConfig{Timeout: 0})
+				if err != nil {
+					t.Error(err)
+				}
+				renewed <- res
+			}()
+			<-storage.entered
+			apptest.Expect(t, app, request(fiber.MethodPost, token), fiber.StatusOK)
+			if tc.failing != "" {
+				storage.SetErr(tc.failing, "*", errors.New("boom"))
+			}
+			close(storage.release)
+			resp = <-renewed
+			require.NotNil(t, resp)
+			require.Equal(t, tc.want, resp.StatusCode)
+			storage.ClearErrs()
+
+			apptest.Expect(t, app, request(fiber.MethodPost, token), fiber.StatusForbidden)
+			if tc.want == fiber.StatusOK {
+				fresh := responseCookie(t, resp, ConfigDefault.CookieName).Value
+				require.NotEqual(t, token, fresh)
+				apptest.Expect(t, app, request(fiber.MethodPost, fresh), fiber.StatusOK)
+			}
+		})
 	}
-
-	storage.hold.Store(true)
-	renewed := make(chan error, 1)
-	go func() {
-		_, err := app.Test(request(fiber.MethodGet), fiber.TestConfig{Timeout: 0})
-		renewed <- err
-	}()
-	<-storage.entered
-	apptest.Expect(t, app, request(fiber.MethodPost), fiber.StatusOK)
-	close(storage.release)
-	require.NoError(t, <-renewed)
-
-	require.False(t, storage.Holds(storagePrefix+token))
-	apptest.Expect(t, app, request(fiber.MethodPost), fiber.StatusForbidden)
 }
 
 func Test_CSRF_SingleUseToken_LateAnswer(t *testing.T) {
