@@ -245,34 +245,47 @@ func Test_HTTPHandler_ReverseProxyAborts(t *testing.T) {
 }
 
 // Test_HTTPHandler_ServerContextKey pins that the context of a handler holds a value for the server only while there is
-// a response to cut off: not after the flush of one without a body, nor once the handler returned.
+// a response to cut off, whether the app shuts down or not: not after the flush of one without a body, nor once the
+// handler returned.
 func Test_HTTPHandler_ServerContextKey(t *testing.T) {
 	t.Parallel()
 	for name, register := range adaptedRegistrations {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			var (
-				ctx    context.Context
-				values []any
-			)
+			contexts, atEnd := make(chan context.Context, 1), make(chan any, 1)
 			app := fiber.New()
 			register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				ctx = r.Context()
-				values = []any{ctx.Value(http.ServerContextKey)}
-				if r.Method == http.MethodHead {
+				ctx := r.Context()
+				assert.NotNil(t, ctx.Value(http.ServerContextKey))
+				contexts <- ctx
+				switch {
+				case r.Method == http.MethodHead:
 					assert.NoError(t, http.NewResponseController(w).Flush())
+				case r.URL.Path == "/stream/shutdown":
 					<-ctx.Done()
-					values = append(values, ctx.Value(http.ServerContextKey))
+				default:
+					return
 				}
+				atEnd <- ctx.Value(http.ServerContextKey)
 			}))
-			apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/stream/"), fiber.StatusOK)
-			require.NotNil(t, values[0])
-			<-ctx.Done()
-			require.Nil(t, ctx.Value(http.ServerContextKey))
+			ln := apptest.Serve(t, app)
+			request := func(line string) context.Context {
+				_, err := io.WriteString(apptest.Dial(t, ln), line+" HTTP/1.1\r\nHost: example.com\r\n\r\n")
+				require.NoError(t, err)
+				return apptest.Recv(t, contexts, 10*time.Second)
+			}
 
-			apptest.Expect(t, app, apptest.Req(fiber.MethodHead, "/stream/"), fiber.StatusOK)
-			require.NotNil(t, values[0])
-			require.Nil(t, values[1])
+			returned := request("GET /stream/")
+			<-returned.Done()
+			require.Nil(t, returned.Value(http.ServerContextKey))
+			flushed := request("HEAD /stream/")
+			require.Nil(t, apptest.Recv(t, atEnd, 10*time.Second))
+
+			request("GET /stream/shutdown")
+			require.NoError(t, app.Shutdown())
+			require.NotNil(t, apptest.Recv(t, atEnd, 10*time.Second))
+			require.Nil(t, returned.Value(http.ServerContextKey))
+			require.Nil(t, flushed.Value(http.ServerContextKey))
 		})
 	}
 }
