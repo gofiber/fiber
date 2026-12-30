@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -2104,6 +2105,9 @@ func (r *DefaultRes) Drop() error {
 //
 // Note: End does not work when using streaming (e.g. fasthttp's HijackConn or SendStream),
 // because in streaming mode the connection is managed asynchronously and ctx.Conn() may return nil.
+//
+// Once the response is being sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
+// sse middleware, and in a handler that goes on after its request timed out.
 func (r *DefaultRes) End() error {
 	ctx := r.c.fasthttp
 	if ctx == nil {
@@ -2114,6 +2118,13 @@ func (r *DefaultRes) End() error {
 	if conn == nil {
 		return nil
 	}
+
+	// The response that is sent already ends without this End, and its body may come from the very handler that calls it,
+	// as in a stream of the sse middleware.
+	if r.c.isReleased.Load() || !r.c.isEnding.CompareAndSwap(false, true) {
+		return net.ErrClosed
+	}
+	defer r.c.isEnding.Store(false)
 
 	// fasthttp marks the answer to HEAD body-less only after the handler returns, and the
 	// connection is closed below, so both are announced here.
