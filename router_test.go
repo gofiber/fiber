@@ -837,6 +837,18 @@ func Test_Route_Match_Middleware_ParamBeforeConst(t *testing.T) {
 			guarded: []string{"/admin/a./x", "/admin/a.b./x", "/admin/a/b./x"},
 			open:    []string{"/admin/a.b/x", "/admin/./x"},
 		},
+		{
+			prefix:  "/t/:team<alpha>s",
+			below:   "/t/:team<alpha>s/settings",
+			guarded: []string{"/t/cats", "/t/cats/settings", "/t/boss/settings", "/t/bosses/settings"},
+			open:    []string{"/t/cat/settings", "/t/s/settings"},
+		},
+		{
+			prefix:  "/i/:w<int>x:team<alpha>s",
+			below:   "/i/:w<int>x:team<alpha>s/settings",
+			guarded: []string{"/i/10xcats/settings", "/i/10xboss/settings"},
+			open:    []string{"/i/10xcat/settings", "/i/10boss/settings"},
+		},
 	}
 	for name, guard := range guards {
 		for _, strict := range []bool{false, true} {

@@ -226,7 +226,7 @@ An optional parameter makes only its value optional, never the text around it: l
 
 If an optional parameter sits directly before another parameter and the value it consumed makes the rest of the pattern fail, Fiber retries it as empty: `/:a?:b` matches `/x` with `a` empty and `b` set to `x`. Matching allows at most 16 such retries per route to bound the work for adjacent optional parameters. A route that needs more retries does not match, even if a valid assignment exists. Greedy wildcards do not participate in these retries, and a value that fails its constraint is not retried as empty.
 
-A `Use`, `Group` or mount prefix whose only wildcard is followed only by literal text, such as `/api/*/admin`, covers every path in which that text ends a path segment, such as `/api/acme/admin/admins`, and so does a prefix without wildcards whose last segment holds one named parameter, without a constraint or `?`, followed by literal text, such as `/files/:name.json` for `/files/a.json.json/raw`; an optional or constrained parameter, or two parameters in one segment, still end at the first copy of the text. On every route, not only in a prefix, such a named parameter also ends where its literal text ends the path segment when a `/` and another parameter or wildcard follow the text, as in `/files/:name.json/*` or `/files/:name.json/:part`, so a guard of that shape, or one on `/*` in a `Group` or sub-app on `/files/:name.json`, covers every path that `/files/:name.json/raw` answers. In other prefix shapes, such as `/api/*/admin/:id` or `/*/+/admin`, a wildcard ends where the router guesses and can miss paths that a route below the prefix answers, and with `StrictRouting` such a prefix keeps its trailing slash. Use a named parameter there, in the prefix and in the routes below it, as in `/api/:tenant/admin/:id`.
+A `Use`, `Group` or mount prefix whose only wildcard is followed only by literal text, such as `/api/*/admin`, covers every path in which that text ends a path segment, such as `/api/acme/admin/admins`, and so does a prefix without wildcards whose last segment holds one named parameter, without a constraint or `?`, followed by literal text, such as `/files/:name.json` for `/files/a.json.json/raw`; an optional or constrained parameter, or two parameters in one segment, still end at the first copy of the text. Text directly after a constraint that does not start with `-`, `.` or `:` is an exception: a prefix on `/t/:team<alpha>s` covers `/t/boss/settings`. On every route, not only in a prefix, such a named parameter also ends where its literal text ends the path segment when a `/` and another parameter or wildcard follow the text, as in `/files/:name.json/*` or `/files/:name.json/:part`, so a guard of that shape, or one on `/*` in a `Group` or sub-app on `/files/:name.json`, covers every path that `/files/:name.json/raw` answers. In other prefix shapes, such as `/api/*/admin/:id` or `/*/+/admin`, a wildcard ends where the router guesses and can miss paths that a route below the prefix answers, and with `StrictRouting` such a prefix keeps its trailing slash. Use a named parameter there, in the prefix and in the routes below it, as in `/api/:tenant/admin/:id`.
 
 <Tabs>
 <TabItem value="named" label="Named, optional, greedy">
@@ -277,6 +277,16 @@ app.Get("/flights/:from-:to", func(c fiber.Ctx) error {
 app.Get("/shop/product/color::color/size::size", func(c fiber.Ctx) error {
     fmt.Fprintf(c, "%s:%s\n", c.Params("color"), c.Params("size"))
     return nil // blue:xs
+})
+```
+
+After a [constraint](#constraints), any other text is literal too:
+
+```go
+// http://localhost:3000/image/10x20
+app.Get("/image/:width<int>x:height<int>", func(c fiber.Ctx) error {
+    fmt.Fprintf(c, "%s x %s\n", c.Params("width"), c.Params("height"))
+    return nil // 10 x 20
 })
 ```
 

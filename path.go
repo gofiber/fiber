@@ -69,6 +69,7 @@ type routeSegment struct {
 	HasOptionalSlash bool // segment has the possibility of an optional slash
 	GreedyTail       bool // a prefix's only greedy parameter, right before its last constant; see findGreedyTailLen
 	ParamTail        bool // a plain parameter that ends where the constant after it ends the segment; see markTail, markParamTails
+	BeforeWildcard   bool // a required parameter directly before a wildcard, as in "/:id<int>*"; it never leaves its path segment
 }
 
 // different special routing signs
@@ -843,8 +844,8 @@ func (parser *routeParser) markParamTails() {
 	for i := 1; i+2 < len(parser.segs); i++ {
 		c, p, text := parser.segs[i-1], parser.segs[i], parser.segs[i+1]
 		tail := utils.TrimRight(text.Const, slashDelimiter)
-		p.ParamTail = strings.IndexByte(c.Const, slashDelimiter) != -1 && p.IsParam && !p.IsGreedy && !p.IsOptional &&
-			len(p.Constraints) == 0 && tail != "" && tail != text.Const && strings.IndexByte(tail, slashDelimiter) == -1
+		p.ParamTail = p.IsParam && !p.IsGreedy && !p.IsOptional && tail != "" && tail != text.Const &&
+			strings.IndexByte(tail, slashDelimiter) == -1 && endsAtTail(c, p, tail)
 	}
 }
 
@@ -1123,11 +1124,7 @@ func addParameterMetaInfo(segs []*routeSegment) []*routeSegment {
 			if segLen > i+1 && !segs[i].IsGreedy && segs[i+1].IsParam && !segs[i+1].IsGreedy {
 				segs[i].Length = 1
 			}
-			// a required parameter right before a wildcard, as in "/:id<int>*/x", ends with its
-			// path segment, the constant after the wildcard does not limit it
-			if segLen > i+1 && !segs[i].IsGreedy && !segs[i].IsOptional && segs[i+1].IsGreedy {
-				segs[i].ComparePart = ""
-			}
+			segs[i].BeforeWildcard = segLen > i+1 && !segs[i].IsGreedy && !segs[i].IsOptional && segs[i+1].IsGreedy
 			if segs[i].ComparePart == "" {
 				continue
 			}
@@ -1605,9 +1602,13 @@ func findParamLen(s string, segment *routeSegment) int {
 		}
 	}
 
-	if segment.ComparePart == "" && !segment.IsGreedy && !segment.IsOptional {
-		// a parameter right before a wildcard, as in "/:id<int>*", ends with its path segment
-		return findParamLenForLastSegment(s, segment)
+	if segment.BeforeWildcard {
+		// ends with its path segment, or before that at the constant after the wildcard, as in "/:id<int>*z"
+		n := findParamLenForLastSegment(s, segment)
+		if i := strings.Index(s[:n], segment.ComparePart); i > 0 {
+			return i
+		}
+		return n
 	}
 
 	if len(segment.ComparePart) == 1 {
@@ -1725,10 +1726,20 @@ func (parser *routeParser) markTail() {
 		return
 	}
 	c, p, last := parser.segs[n-3], parser.segs[n-2], parser.segs[n-1]
-	if strings.IndexByte(c.Const, slashDelimiter) != -1 && p.IsParam && !p.IsOptional && len(p.Constraints) == 0 &&
-		last.Const != "" && strings.IndexByte(last.Const, slashDelimiter) == -1 {
+	if p.IsParam && !p.IsOptional && last.Const != "" && strings.IndexByte(last.Const, slashDelimiter) == -1 &&
+		endsAtTail(c, p, last.Const) {
 		p.ParamTail = true
 	}
+}
+
+// endsAtTail reports whether p, which follows c, may end where the text after it ends the path segment: a parameter
+// without a constraint that starts its segment, or one with a constraint and text that needs no delimiter, as in
+// "/:id<int>s".
+func endsAtTail(c, p *routeSegment, text string) bool {
+	if len(p.Constraints) == 0 {
+		return strings.IndexByte(c.Const, slashDelimiter) != -1
+	}
+	return !parameterEndChars[text[0]]
 }
 
 // keepsSlash reports whether a StrictRouting prefix keeps its trailing '/', as in v3.6.1: a
