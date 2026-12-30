@@ -1277,6 +1277,67 @@ func Test_WeakenETag_StoredEncoding(t *testing.T) {
 	}
 }
 
+// A second file sent for the same request drops the Content-Encoding that an earlier compressed file set, while keeping
+// an encoding that the app set itself.
+func Test_Handler_SecondFile(t *testing.T) {
+	t.Parallel()
+	img := photo(len(testPage))
+	root := testRoot(t, map[string]string{
+		"page.html": testPage,
+		"photo.jpg": img,
+	})
+	handler := newHandler(testFS(t, root), newCopies(maxKept))
+
+	for _, tc := range []struct {
+		name         string
+		appEncoding  string
+		etag         string
+		wantEncoding string
+		wantETag     string
+	}{
+		{
+			name: "stored file after compressed file drops stale Content-Encoding",
+		},
+		{
+			name:         "app-set Content-Encoding is preserved on second file",
+			appEncoding:  "br",
+			wantEncoding: "br",
+		},
+		{
+			name:     "stored file after compressed file keeps strong ETag",
+			etag:     `"v2"`,
+			wantETag: `"v2"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resp := serve(func(ctx *fasthttp.RequestCtx) {
+				handler(ctx)
+				require.Equal(t, "gzip", string(ctx.Response.Header.ContentEncoding()))
+				require.NoError(t, ctx.Response.CloseBodyStream())
+
+				ctx.Request.SetRequestURI("/photo.jpg")
+				if tc.appEncoding != "" {
+					ctx.Response.Header.Set(fasthttp.HeaderContentEncoding, tc.appEncoding)
+				}
+				if tc.etag != "" {
+					ctx.Response.Header.Set(fasthttp.HeaderETag, tc.etag)
+				}
+				handler(ctx)
+				if tc.etag != "" {
+					WeakenETag(ctx)
+				}
+			}, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")
+			t.Cleanup(func() { require.NoError(t, resp.CloseBodyStream()) })
+
+			require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
+			require.Equal(t, tc.wantEncoding, string(resp.Header.ContentEncoding()))
+			require.Equal(t, tc.wantETag, string(resp.Header.Peek(fasthttp.HeaderETag)))
+			require.Equal(t, img, string(resp.Body()))
+		})
+	}
+}
+
 func Benchmark_Handler(b *testing.B) {
 	root := testRoot(b, map[string]string{
 		"page.html": testPage, "photo.jpg": photo(len(testPage)), "large.csv": strings.Repeat("1,2,3\n", maxFile/6),
