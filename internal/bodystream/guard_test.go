@@ -2,6 +2,7 @@ package bodystream_test
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -71,6 +72,16 @@ func Test_Guard_ReadAfterRequest(t *testing.T) {
 				return err //nolint:wrapcheck // the test needs none
 			}
 			return c.SendStream(f)
+		}, request: declared + whole, stays: true},
+		"goroutine of a pipe": {stream: bodyStream, answer: func(c fiber.Ctx) error {
+			r, w, err := os.Pipe()
+			if err != nil {
+				return err //nolint:wrapcheck // the test needs none
+			}
+			if _, err := w.WriteString("ok"); err != nil {
+				return err //nolint:wrapcheck // the test needs none
+			}
+			return errors.Join(w.Close(), c.SendStream(r))
 		}, request: declared + whole, stays: true},
 		"answer without a body": {stream: bodyStream, answer: func(c fiber.Ctx) error {
 			c.Status(fiber.StatusNoContent).Response().SetBodyStreamWriter(untilClientLeaves)
@@ -221,6 +232,14 @@ func Test_Until_KeepsWhatTheStreamDeclares(t *testing.T) {
 		}
 		return c.SendStream(f, 7)
 	})
+	app.Post("/pipe", func(c fiber.Ctx) error {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return err //nolint:wrapcheck // the test needs none
+		}
+		_, err = w.WriteString("package bodystream")
+		return errors.Join(err, w.Close(), c.SendStream(r, 7))
+	})
 	req := apptest.Req(fiber.MethodPost, "/limited")
 	req.Body = io.NopCloser(strings.NewReader("a"))
 	resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, "ell")
@@ -231,9 +250,11 @@ func Test_Until_KeepsWhatTheStreamDeclares(t *testing.T) {
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, "hello")
 	require.NoError(t, apptest.Recv(t, closed, 10*time.Second))
 
-	req = apptest.Req(fiber.MethodPost, "/file")
-	req.Body = io.NopCloser(strings.NewReader("a"))
-	apptest.ExpectBody(t, app, req, fiber.StatusOK, "package")
+	for _, path := range []string{"/file", "/pipe"} {
+		req = apptest.Req(fiber.MethodPost, path)
+		req.Body = io.NopCloser(strings.NewReader("a"))
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, "package")
+	}
 }
 
 // A pipe is an *os.File like the file of a handler, but it can bring the upload, which is read once the handler returned.

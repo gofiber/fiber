@@ -152,16 +152,16 @@ func (c closer) Close() error {
 // CtxCopyOmits leaves the guard out of a copy of the request (see fiber.CopyCtx), which has no body.
 func (closer) CtxCopyOmits() bool { return true }
 
-// Until returns the body stream to set on the response to ctx for stream: its Close also ends the reads of the upload
-// once the handlers have returned. Without a Guard on ctx that is stream itself, as it is for the Guard, which is read as
-// the response.
-func Until(ctx *fasthttp.RequestCtx, stream io.Reader) io.Reader {
+// Until returns the body stream to set on the response to ctx, with size, for stream: its Close also ends the reads of
+// the upload once the handlers have returned. Without a Guard on ctx that is stream itself, as it is for the Guard, which
+// is read as the response, and for some files.
+func Until(ctx *fasthttp.RequestCtx, stream io.Reader, size int) io.Reader {
 	g := guardOf(ctx)
 	if g == nil || stream == nil || stream == io.Reader(g) {
 		return stream
 	}
-	if _, file := stream.(*os.File); file {
-		return stream // fasthttp treats a file by its type, and Leave ends the reads for a regular one
+	if _, file := stream.(*os.File); file && (size >= 0 || isRegularFile(stream)) {
+		return stream // fasthttp sends size bytes of a longer file, which it knows by its type; Leave handles a regular one
 	}
 	return &response{Reader: stream, guard: g}
 }
