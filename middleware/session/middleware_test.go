@@ -3659,22 +3659,32 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 	for _, tc := range []struct {
 		recoverOp         func(*Middleware) error
 		name              string
+		setBeforeRecover  string
 		setUser           string
 		wantUser          string
+		wantRole          string
 		failDestroy       bool
+		retryDestroy      bool
+		resetBeforeRegen  bool
 		corruptStored     bool
 		failRecover       bool
+		concurrentEnd     bool
 		skipEmptySessions bool
 		wantSaved         bool
 	}{
-		{name: "destroy_then_reset_saves_new_session", recoverOp: (*Middleware).Reset, setUser: "bob", wantUser: "bob", wantSaved: true},
-		{name: "destroy_then_regenerate_saves_new_session", recoverOp: (*Middleware).Regenerate, setUser: "bob", wantUser: "bob", wantSaved: true},
-		{name: "failed_destroy_then_regenerate_saves_new_session", recoverOp: (*Middleware).Regenerate, failDestroy: true, setUser: "bob", wantUser: "bob", wantSaved: true},
-		{name: "failed_destroy_then_corrupt_regenerate_saves_new_session", recoverOp: (*Middleware).Regenerate, failDestroy: true, corruptStored: true, setUser: "bob", wantUser: "bob", wantSaved: true},
-		{name: "destroy_then_failed_reset_keeps_destroyed", recoverOp: (*Middleware).Reset, failRecover: true, setUser: "bob", wantUser: "<nil>", wantSaved: false},
-		{name: "destroy_then_failed_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failRecover: true, setUser: "bob", wantUser: "<nil>", wantSaved: false},
-		{name: "failed_destroy_then_failed_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failDestroy: true, failRecover: true, setUser: "bob", wantUser: "alice", wantSaved: false},
-		{name: "destroy_then_reset_respects_skip_empty_sessions", recoverOp: (*Middleware).Reset, skipEmptySessions: true, wantUser: "<nil>", wantSaved: false},
+		{name: "destroy_then_reset_saves_new_session", recoverOp: (*Middleware).Reset, setUser: "bob", wantUser: "bob", wantRole: "<nil>", wantSaved: true},
+		{name: "destroy_then_regenerate_saves_new_session", recoverOp: (*Middleware).Regenerate, setBeforeRecover: "pre", setUser: "bob", wantUser: "bob", wantRole: "<nil>", wantSaved: true},
+		{name: "failed_destroy_then_reset_saves_clean_session", recoverOp: (*Middleware).Reset, failDestroy: true, setUser: "bob", wantUser: "bob", wantRole: "<nil>", wantSaved: true},
+		{name: "failed_destroy_then_reset_then_regenerate_saves_clean_session", recoverOp: (*Middleware).Regenerate, failDestroy: true, resetBeforeRegen: true, setBeforeRecover: "bob", wantUser: "bob", wantRole: "<nil>", wantSaved: true},
+		{name: "failed_destroy_then_retry_destroy_then_regenerate_preserves_new_data", recoverOp: (*Middleware).Regenerate, failDestroy: true, retryDestroy: true, setBeforeRecover: "bob", wantUser: "bob", wantRole: "<nil>", wantSaved: true},
+		{name: "failed_destroy_then_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failDestroy: true, wantUser: "<nil>", wantRole: "<nil>", wantSaved: false},
+		{name: "failed_destroy_then_regenerate_and_set_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failDestroy: true, setUser: "bob", wantUser: "<nil>", wantRole: "<nil>", wantSaved: false},
+		{name: "failed_destroy_then_corrupt_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failDestroy: true, corruptStored: true, setUser: "bob", wantUser: "<nil>", wantRole: "<nil>", wantSaved: false},
+		{name: "failed_destroy_then_concurrent_logout_then_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failDestroy: true, concurrentEnd: true, setUser: "bob", wantUser: "<nil>", wantRole: "<nil>", wantSaved: false},
+		{name: "destroy_then_failed_reset_keeps_destroyed", recoverOp: (*Middleware).Reset, failRecover: true, setUser: "bob", wantUser: "<nil>", wantRole: "<nil>", wantSaved: false},
+		{name: "destroy_then_failed_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failRecover: true, setUser: "bob", wantUser: "<nil>", wantRole: "<nil>", wantSaved: false},
+		{name: "failed_destroy_then_failed_regenerate_keeps_destroyed", recoverOp: (*Middleware).Regenerate, failDestroy: true, failRecover: true, setUser: "bob", wantUser: "alice", wantRole: "admin", wantSaved: false},
+		{name: "destroy_then_reset_respects_skip_empty_sessions", recoverOp: (*Middleware).Reset, skipEmptySessions: true, wantUser: "<nil>", wantRole: "<nil>", wantSaved: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -3683,46 +3693,82 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 			sessHandler, store := NewWithStore(Config{Storage: mem, SkipEmptySessions: tc.skipEmptySessions})
 			app := fiber.New()
 			app.Use(sessHandler)
+
+			var (
+				destroyErr      error
+				retryDestroyErr error
+				resetErr        error
+				corruptErr      error
+				concurrentErr   error
+				recoverErr      error
+			)
 			app.Post("/switch", func(c fiber.Ctx) error {
 				sess := FromContext(c)
 				if tc.failDestroy {
 					mem.SetErr(storagetest.OpDelete, "*", errBoom)
 				}
-				destroyErr := sess.Destroy()
+				destroyErr = sess.Destroy()
 				if tc.failDestroy {
-					require.ErrorIs(t, destroyErr, errBoom)
 					mem.ClearErrs()
-				} else {
-					require.NoError(t, destroyErr)
+				}
+				if tc.retryDestroy {
+					retryDestroyErr = sess.Destroy()
+				}
+				if tc.resetBeforeRegen {
+					resetErr = sess.Reset()
 				}
 				if tc.corruptStored {
-					require.NoError(t, mem.Set(string(store.storageKey(sess.ID())), []byte("not-a-valid-session-record"), time.Minute))
+					corruptErr = mem.Set(string(store.storageKey(sess.ID())), []byte("not-a-valid-session-record"), time.Minute)
+				}
+				if tc.concurrentEnd {
+					concurrentErr = store.Delete(c.Context(), sess.ID())
+				}
+				if tc.setBeforeRecover != "" {
+					sess.Set("user", tc.setBeforeRecover)
 				}
 				if tc.failRecover {
 					mem.SetErr(storagetest.OpDelete, "*", errBoom)
 				}
-				recoverErr := tc.recoverOp(sess)
-				switch {
-				case tc.failRecover:
-					require.ErrorIs(t, recoverErr, errBoom)
+				recoverErr = tc.recoverOp(sess)
+				if tc.failRecover {
 					mem.ClearErrs()
-				case tc.corruptStored:
-					require.Error(t, recoverErr)
-					require.NotErrorIs(t, recoverErr, errBoom)
-				default:
-					require.NoError(t, recoverErr)
 				}
 				if tc.setUser != "" {
 					sess.Set("user", tc.setUser)
 				}
 				return c.SendString(sess.ID())
 			})
-			app.Get("/who", func(c fiber.Ctx) error { return c.SendString(fmt.Sprint(FromContext(c).Get("user"))) })
+			app.Get("/who", func(c fiber.Ctx) error {
+				sess := FromContext(c)
+				return c.SendString(fmt.Sprintf("%v|%v", sess.Get("user"), sess.Get("role")))
+			})
 
-			aliceID := seedSession(t, app, store, func(sess *Session) { sess.Set("user", "alice") })
+			aliceID := seedSession(t, app, store, func(sess *Session) {
+				sess.Set("user", "alice")
+				sess.Set("role", "admin")
+			})
 			resp := apptest.Do(t, app, apptest.Req(fiber.MethodPost, "/switch", apptest.WithHeader(fiber.HeaderCookie, "session_id="+aliceID)))
 			require.Equal(t, fiber.StatusOK, resp.StatusCode)
 			newID := apptest.Body(t, resp)
+
+			if tc.failDestroy {
+				require.ErrorIs(t, destroyErr, errBoom)
+			} else {
+				require.NoError(t, destroyErr)
+			}
+			require.NoError(t, retryDestroyErr)
+			require.NoError(t, resetErr)
+			require.NoError(t, corruptErr)
+			require.NoError(t, concurrentErr)
+			switch {
+			case tc.failRecover:
+				require.ErrorIs(t, recoverErr, errBoom)
+			case tc.corruptStored:
+				require.Error(t, recoverErr)
+				require.NotErrorIs(t, recoverErr, errBoom)
+			default:
+				require.NoError(t, recoverErr)
+			}
 
 			if tc.wantSaved {
 				require.NotEqual(t, aliceID, newID)
@@ -3735,7 +3781,7 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 				require.NotNil(t, activeCookie, "expected Set-Cookie for regenerated/reset session")
 				require.GreaterOrEqual(t, activeCookie.MaxAge, 0)
 				who := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)))
-				require.Equal(t, tc.wantUser, apptest.Body(t, who))
+				require.Equal(t, tc.wantUser+"|"+tc.wantRole, apptest.Body(t, who))
 			} else {
 				for _, ck := range resp.Cookies() {
 					if ck.Name == "session_id" {
@@ -3743,8 +3789,14 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 						require.Negative(t, ck.MaxAge)
 					}
 				}
-				who := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)))
-				require.Equal(t, tc.wantUser, apptest.Body(t, who))
+				if !tc.failRecover && !tc.concurrentEnd && tc.failDestroy {
+					// Old alice session ID was deleted by Regenerate and no active cookie was emitted.
+					oldWho := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+aliceID)))
+					require.Equal(t, "<nil>|<nil>", apptest.Body(t, oldWho))
+				} else {
+					who := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/who", apptest.WithHeader(fiber.HeaderCookie, "session_id="+newID)))
+					require.Equal(t, tc.wantUser+"|"+tc.wantRole, apptest.Body(t, who))
+				}
 			}
 		})
 	}

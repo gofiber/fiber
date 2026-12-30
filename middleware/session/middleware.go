@@ -79,6 +79,9 @@ const (
 	lifeUnwound
 	// lifeDestroyed is set when the session was destroyed: it is not saved.
 	lifeDestroyed
+	// lifeDestroyFailed is set when the last Destroy failed, so Regenerate does
+	// not clear lifeDestroyed and resurrect the undestroyed session.
+	lifeDestroyFailed
 	// lifeEscaped marks a middleware the request context holds, which
 	// releaseMiddleware must not recycle.
 	lifeEscaped
@@ -427,7 +430,7 @@ func releaseMiddleware(m *Middleware) {
 		m.Session = nil
 		m.ctx = nil
 		m.outer = nil
-		m.unmark(lifeDestroyed | lifeUnwound)
+		m.unmark(lifeDestroyed | lifeDestroyFailed | lifeUnwound)
 	}()
 
 	// Outside the lock of m: the walk from an inner middleware takes the locks the
@@ -610,6 +613,11 @@ func (m *Middleware) DestroyWithContext(ctx context.Context) error {
 
 	err := m.Session.DestroyWithContext(ctx)
 	m.mark(lifeDestroyed)
+	if err != nil {
+		m.mark(lifeDestroyFailed)
+	} else {
+		m.unmark(lifeDestroyFailed)
+	}
 	return err
 }
 
@@ -678,7 +686,7 @@ func (m *Middleware) ResetWithContext(ctx context.Context) error {
 
 	err := m.Session.ResetWithContext(ctx)
 	if err == nil {
-		m.unmark(lifeDestroyed)
+		m.unmark(lifeDestroyed | lifeDestroyFailed)
 	}
 	return err
 }
@@ -717,8 +725,8 @@ func (m *Middleware) RegenerateWithContext(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	rotated, err := m.Session.rotateWithContext(ctx)
-	if rotated {
+	err := m.Session.RegenerateWithContext(ctx)
+	if err == nil && !m.is(lifeDestroyFailed) {
 		m.unmark(lifeDestroyed)
 	}
 	return err
