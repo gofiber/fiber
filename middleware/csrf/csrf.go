@@ -237,12 +237,15 @@ func New(config ...Config) fiber.Handler {
 			token = cfg.KeyGenerator()
 		}
 
+		// A new token would make a request that leaves the token of the session as it is a writer of the session.
+		replaceable := cfg.SingleUseToken && (cfg.Session == nil || sessionManager.keptKey(c, dummyValue, cfg.IdleTimeout) != token)
+
 		// Create or extend the token in the storage
 		expires, err := createOrExtendTokenInStorage(c, token, &cfg, sessionManager, storageManager)
 		if err != nil {
 			return cfg.ErrorHandler(c, err)
 		}
-		if cfg.SingleUseToken && singleUse.takenMeanwhile(c, token, &cfg, sessionManager) {
+		if replaceable && singleUse.takenMeanwhile(token) {
 			// A session holds one token, which the new one replaces.
 			if cfg.Session == nil {
 				if err = deleteTokenFromStorage(c, token, &cfg, sessionManager, storageManager); err != nil {

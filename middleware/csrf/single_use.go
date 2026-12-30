@@ -51,9 +51,8 @@ func (s *singleUse) take(c fiber.Ctx, token string, cfg *Config, sessionManager 
 }
 
 // takenMeanwhile reports whether another request took the token a safe request has just stored again.
-// Behind the session middleware nothing is stored yet, and a new token would make a reader of the session its writer.
-func (s *singleUse) takenMeanwhile(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager) bool {
-	return s.used.Get(token) != nil && (cfg.Session == nil || sessionManager.middleware(c) == nil)
+func (s *singleUse) takenMeanwhile(token string) bool {
+	return s.used.Get(token) != nil
 }
 
 // done ends the request that took the token.
