@@ -95,10 +95,13 @@ func (e *ExponentialBackoff) next(current time.Duration) (sleep, following time.
 	if err != nil {
 		return e.MaxBackoffTime, e.MaxBackoffTime
 	}
-	t := current + (time.Duration(n.Int64()) * time.Millisecond)
-	following = time.Duration(float64(current) * e.Multiplier)
-	if t >= e.MaxBackoffTime {
-		return e.MaxBackoffTime, e.MaxBackoffTime
+	// The jitter belongs to this sleep alone: one that takes it to the cap must not
+	// end the exponential growth, so each of the two is capped on its own.
+	sleep = min(current+time.Duration(n.Int64())*time.Millisecond, e.MaxBackoffTime)
+	following = e.MaxBackoffTime
+	// Compared as floats, since the product may not fit a time.Duration.
+	if grown := float64(current) * e.Multiplier; grown < float64(e.MaxBackoffTime) {
+		following = time.Duration(grown)
 	}
-	return t, following
+	return sleep, following
 }

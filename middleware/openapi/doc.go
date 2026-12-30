@@ -846,6 +846,9 @@ type RouteParameter struct {
 	schemaDefaulted bool
 	// fromModel marks a parameter a field of a parameter model declares, whose name a binder matches in any case.
 	fromModel bool
+	// conditional marks a parameter of middleware that only some of the requests pass. It is optional, unless one
+	// declared before it for every request is required.
+	conditional bool
 }
 
 // RouteParameterModel declares parameters through a Go struct, expanded by the OpenAPI middleware.

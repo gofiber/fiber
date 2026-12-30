@@ -5,12 +5,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/handlergroup"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/utils/v2"
 )
@@ -48,6 +48,9 @@ const (
 
 // maxCustomMiddleware is how many entries of Config.Middleware a middlewareSet can hold.
 const maxCustomMiddleware = 64 - int(kindCustom)
+
+// kindGroup is the kind of a combine.Any group. It is no kind of middleware, so a middlewareSet has no room for it.
+const kindGroup middlewareKind = 64
 
 // middlewareNames are the names Config.InferMiddleware receives, by kind.
 var middlewareNames = [...]string{
@@ -159,7 +162,8 @@ func middlewareInFile(file string) (middlewareKind, bool) {
 
 // handlerMiddleware lists the recognized middleware among handlers, in order. Fiber's own middleware is recognized by
 // the file it was compiled from and comes with the settings that its constructor recorded. The middleware of
-// Config.Middleware is recognized by the code of its constructor.
+// Config.Middleware is recognized by the code of its constructor. The handlers in a combine.All group are listed as if
+// they were on the route themselves, since every request passes them. A combine.Any group is one link.
 func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareKind) []chainLink {
 	var links []chainLink
 	for _, handler := range handlers {
@@ -171,7 +175,20 @@ func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareK
 			continue
 		}
 		file, line := fn.FileLine(fn.Entry())
-		if kind, ok := custom[codeSite{file: filepath.ToSlash(file), line: line}]; ok {
+		file = filepath.ToSlash(file)
+		if group, ok := groupOf(handler, file); ok {
+			if !group.Any {
+				links = append(links, handlerMiddleware(group.Handlers, custom)...)
+				continue
+			}
+			link := chainLink{kind: kindGroup}
+			for i := range group.Handlers {
+				link.ways = append(link.ways, handlerMiddleware(group.Handlers[i:i+1], custom))
+			}
+			links = append(links, link)
+			continue
+		}
+		if kind, ok := custom[codeSite{file: file, line: line}]; ok {
 			links = append(links, chainLink{kind: kind})
 			continue
 		}
@@ -183,6 +200,17 @@ func handlerMiddleware(handlers []fiber.Handler, custom map[codeSite]middlewareK
 		}
 	}
 	return links
+}
+
+// groupOf returns the group of middleware/combine that handler is, going by the file it was compiled from. It returns
+// false for any other handler.
+func groupOf(handler fiber.Handler, file string) (*handlergroup.Group, bool) {
+	root := fiberRoot()
+	if root == "" || file != root+"/middleware/combine/combine.go" {
+		return nil, false
+	}
+	group := new(handlergroup.Group)
+	return group, handler(group) == nil
 }
 
 // codeSite is where a function was written. A handler is identified by it rather than by its code pointer,
@@ -401,7 +429,7 @@ func literalSatisfies(constraint, literal string) bool {
 }
 
 // middlewareOn lists the recognized middleware that every request to a route passes through, outermost first: that of
-// the Use routes that cover it, then its own. Middleware that Config.InferMiddleware rejects for the route is left out.
+// the Use routes that cover it, then its own.
 func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *routePolicy) []chainLink {
 	var links []chainLink
 	host, _ := effectiveHost(route.Domains())
@@ -410,18 +438,20 @@ func middlewareOn(covering []coveringMiddleware, route *fiber.Route, policy *rou
 			links = append(links, cover.links...)
 		}
 	}
-	links = append(links, handlerMiddleware(route.InnerHandlers(), policy.custom)...)
-	if policy.infer == nil {
-		return links
+	return append(links, handlerMiddleware(route.InnerHandlers(), policy.custom)...)
+}
+
+// documented returns set without the middleware that Config.InferMiddleware rejects for the route.
+func (p *routePolicy) documented(route *fiber.Route, set middlewareSet) middlewareSet {
+	if p.infer == nil {
+		return set
 	}
-	var left middlewareSet
-	set := setOf(links)
 	for kind := range middlewareKind(64) {
-		if name := policy.middlewareName(kind); set.has(kind) && name != "" && !policy.infer(route, name) {
-			left.add(kind)
+		if name := p.middlewareName(kind); set.has(kind) && name != "" && !p.infer(route, name) {
+			set &^= 1 << kind
 		}
 	}
-	return slices.DeleteFunc(links, func(link chainLink) bool { return left.has(link.kind) })
+	return set
 }
 
 func isSafeMethod(method string) bool {

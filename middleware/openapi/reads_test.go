@@ -11,6 +11,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/combine"
 	"github.com/gofiber/fiber/v3/middleware/csrf"
 	"github.com/gofiber/fiber/v3/middleware/logger"
 	"github.com/gofiber/fiber/v3/middleware/paginate"
@@ -398,6 +399,16 @@ func Test_OpenAPI_LearnReadsOfWhom(t *testing.T) {
 			app.Use(skip.New(tenant, func(fiber.Ctx) bool { return false }))
 			app.Get("/api/x", page)
 		}, want: map[string][]string{"/api/x": {"header:X-Tenant", "query:page"}}},
+		{name: "handlers in combine", register: func(app *fiber.App) {
+			parses := func(c fiber.Ctx) error {
+				fiber.GetReqHeader[int](c, "X-Number")
+				fiber.Query[int](c, "size")
+				return c.Next()
+			}
+			refuses := func(c fiber.Ctx) error { c.Get("X-Key"); return c.SendStatus(fiber.StatusUnauthorized) }
+			app.Use("/api", combine.Any(refuses, combine.All(requestid.New(), tenant, parses)))
+			app.Get("/api/x", combine.All(requestid.New(requestid.Config{Next: func(c fiber.Ctx) bool { return c.Get("X-Debug") != "" }})), page)
+		}, want: map[string][]string{"/api/x": {"header:X-Key", "header:X-Tenant", "header:X-Number", "query:size", "query:page"}}},
 		{name: "a handler of events", register: func(app *fiber.App) {
 			app.Use(passThrough)
 			app.Get("/api/x", streams)

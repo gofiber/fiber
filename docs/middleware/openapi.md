@@ -1254,7 +1254,8 @@ These reads are not learned:
 
 - reads after `c.Next()` has returned, and reads in the app's `ErrorHandler`;
 - reads by Fiber's own middleware, such as the logger. A handler of yours that
-  runs inside `timeout`, `skip`, `sse` or `adaptor` is learned as usual;
+  runs inside `timeout`, `skip`, `sse`, `adaptor` or `combine` is learned as
+  usual;
 - the header extractors of the [`extractors`](../guide/extractors.md) package,
   and methods that return every value, such as `c.Queries()`;
 - form values that a `Use` handler reads, such as a method override, because
@@ -1903,6 +1904,19 @@ on a prefix that covers its path, documents itself:
   }}
   ```
 
+- Groups: the handlers in a [`combine`](./combine.md) group are recognized too.
+  Those in `All` are documented as if the route listed them itself, and those in
+  `Any` as alternatives, each with its own requirement. So
+  `combine.Any(apiKey, jwt)`, where `apiKey` is a `keyauth` that reads a header,
+  asks for `apiKeyAuth` or `bearerAuth`. An alternative that gives no
+  requirement, such as an `ipfilter`, is left out. If it lets clients in without
+  credentials, document that with an explicit `Security(...)` that has an empty
+  requirement. A parameter that only some of the alternatives need, such as the
+  CSRF token, is optional. Input that a
+  handler in the group [binds](#learned-at-run-time) is the exception: it is
+  documented as if every request needed it, unless the route declares it. A
+  `Middleware` entry can describe a handler in a group, but `New` panics if you
+  give it the group itself.
 - Precedence: an explicit `Security(...)` replaces every inferred
   authentication detail, the `401` included. For a `Middleware` entry that sets
   `Security`, that means its requirement, its `SecuritySchemes` and its `401` and

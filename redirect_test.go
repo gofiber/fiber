@@ -728,13 +728,14 @@ func Test_Redirect_release_ZeroesMessages(t *testing.T) {
 	r := AcquireRedirect()
 	r.With("password", "hunter2")
 	r.With("token", "s3cr3t")
-	r.seen, r.parsed = "sealed", true
+	r.seen, r.parsed = []byte("a longer cookie before")[:6], true
 	require.Len(t, r.messages, 2)
 
-	full := r.messages[:cap(r.messages)]
+	full, seen := r.messages[:cap(r.messages)], r.seen[:cap(r.seen)]
 	r.release()
 
 	require.Empty(t, r.seen)
+	require.Equal(t, make([]byte, len(seen)), seen, "the cookie survived release")
 	require.False(t, r.parsed)
 	for i := range full {
 		require.Equal(t, redirectionMsg{}, full[i], "index %d survived release", i)

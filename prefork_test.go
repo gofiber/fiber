@@ -221,6 +221,8 @@ type preforkApp struct {
 	clean int
 	late  int
 	ended int
+	// either is the number of those that may shut down in time or not: a child without a request that is given no time.
+	either int
 	// needsSIGTERM is set for an app whose children end only on the signal, which Windows does not have.
 	needsSIGTERM bool
 	// signalsAll makes the signal reach the children too, as Ctrl+C and systemd do.
@@ -358,7 +360,7 @@ func Test_Prefork_Shutdown(t *testing.T) {
 				_ = app.Listen(addr, cfg) //nolint:errcheck // main ends in any case
 			},
 			cfg:  ListenConfig{ShutdownDelay: time.Hour},
-			path: "/stuck", answer: "cut off", clean: 1, late: 2, ended: 3,
+			path: "/stuck", answer: "cut off", late: 2, either: 1, ended: 3,
 		},
 		{
 			name: "children that never shut down",
@@ -445,8 +447,10 @@ func Test_Prefork_Shutdown(t *testing.T) {
 
 			require.Equal(t, tc.answer, apptest.Recv(t, answer, listenWait), output.String())
 			require.Equal(t, 3, strings.Count(output.String(), " pre\n"), output.String())
-			require.Equal(t, tc.clean, strings.Count(output.String(), " post: <nil>\n"), output.String())
-			require.Equal(t, tc.late, strings.Count(output.String(), " post: context deadline exceeded\n"), output.String())
+			clean, late := strings.Count(output.String(), " post: <nil>\n"), strings.Count(output.String(), " post: context deadline exceeded\n")
+			require.Equal(t, tc.clean+tc.late+tc.either, clean+late, output.String())
+			require.GreaterOrEqual(t, clean, tc.clean, output.String())
+			require.GreaterOrEqual(t, late, tc.late, output.String())
 			require.Equal(t, tc.ended, strings.Count(output.String(), " ends\n"), output.String())
 			require.Equal(t, 2, strings.Count(output.String(), " forks\n"), "the master replaced a child")
 			require.NotContains(t, output.String(), "second signal")

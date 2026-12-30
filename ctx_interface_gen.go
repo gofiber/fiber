@@ -106,7 +106,8 @@ type Ctx interface {
 	// stays, so its parameters get their values back.
 	nextKeepingParams() error
 	// RestartRouting instead of going to the next handler. This may be useful after
-	// changing the request path. Note that handlers might be executed again.
+	// changing the request path. Note that handlers might be executed again. Next
+	// goes on behind the handler that restarted once RestartRouting has returned.
 	RestartRouting() error
 	// ctxForHandlers returns the context user code is handed: the custom context
 	// when the app uses one, otherwise the DefaultCtx itself, as Next does.
@@ -270,8 +271,8 @@ type Ctx interface {
 	// separately. Calling Abandon before ScheduleReclaim is still safe (idempotent).
 	ScheduleReclaim(handlerDone <-chan struct{}, cancel context.CancelFunc)
 	// signalReleased records that the request handler is done touching an abandoned,
-	// reclaim-armed context (event b). Without an armed reclamation it only tells the
-	// contexts that share the request with c. It is safe to call multiple times.
+	// reclaim-armed context (event b). Without an armed reclamation it only tells End and
+	// the contexts that share the request with c. It is safe to call multiple times.
 	signalReleased()
 	renderExtensions(bind any)
 	// Bind You can bind body, cookie, headers etc. into the map, map slice, struct easily by using Binding method.
@@ -302,6 +303,12 @@ type Ctx interface {
 	// setChainOver says whether the chain of handlers has ended, as it has with the error that an ErrorHandler runs for. It
 	// returns what was said before.
 	setChainOver(over bool) bool
+	// enterErrorHandler notes that an ErrorHandler is about to run, unless ok is false: then its restarts have led to
+	// maxErrorHandlerRuns runs, and one more would likely restart as well. Both other results are for leaveErrorHandler.
+	enterErrorHandler() (runs uint8, wasOver, ok bool)
+	// leaveErrorHandler notes that the ErrorHandler is done. The runs count until the first one is over, so that a handler
+	// that restarts more than once does not multiply them.
+	leaveErrorHandler(runs uint8, wasOver bool)
 	// timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).
 	timeoutWatch() *wiretarget.TimeoutWatch
 	// leaveTimedOut abandons c if a handler that one of c's called on the request, such as the one of a nested app, was given
@@ -666,6 +673,8 @@ type Ctx interface {
 	// (RFC 9110 Section 5.6.1.2).
 	// Members are compared byte-exactly, because some lists (Link, Cache-Control)
 	// are not all field names. For Vary field names, use Vary, which folds case.
+	// Set-Cookie is not a list: each value is written as a line of its own
+	// (RFC 9110 Section 5.3), unless the response has that line already.
 	Append(field string, values ...string)
 	// storedUnderOtherSpelling reports whether the field line Append or Vary read
 	// for key (existing) is stored under a spelling other than the one Set writes,
@@ -815,8 +824,8 @@ type Ctx interface {
 	//
 	// NOTE: Older HTTP/1.1 non-browser clients may face compatibility issues.
 	//
-	// Once the timeout middleware has answered for the handler, no hints are sent for an HTTP/1.1 request, and a call
-	// with a hint to send returns fasthttp.ErrTimeout. A blank string does not count as a hint.
+	// Once the timeout middleware has answered for the handler, no hints are sent, and a call with a hint to send returns
+	// fasthttp.ErrTimeout. A blank string does not count as a hint.
 	//
 	// See: https://developer.chrome.com/docs/web-platform/early-hints and
 	// https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
@@ -883,5 +892,8 @@ type Ctx interface {
 	//
 	// Note: End does not work when using streaming (e.g. fasthttp's HijackConn or SendStream),
 	// because in streaming mode the connection is managed asynchronously and ctx.Conn() may return nil.
+	//
+	// Once the response is being sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
+	// sse middleware, and in a handler that goes on after its request timed out.
 	End() error
 }

@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
 // uploadBound ends the read of a request body the server streams (StreamRequestBody) when the exchange it is
@@ -32,13 +34,13 @@ type uploadBound struct {
 
 // holdUpload holds the read of the body of fctx's request to bound, the time its exchange with the upstream has
 // from now on, until release is called. It returns nil, which release takes, for a body that is not a stream, for
-// an exchange without a bound and for a context fasthttp's server is not serving on a connection.
+// an exchange without a bound and for a context that no server of the app serves.
 func holdUpload(fctx *fasthttp.RequestCtx, bound time.Duration) *uploadBound {
-	// fasthttp's server numbers the requests of a connection from one, and what such a connection brings next is
-	// the body of the request being served. A context it does not serve, as one built with Init or Init2, has no
-	// number: what its connection carries is not known, and it need not have one at all. Setting a deadline on the
-	// one Init leaves panics, and expire would do so on the timer's goroutine, where it takes the process down.
-	if bound <= 0 || !fctx.Request.IsBodyStream() || fctx.ConnRequestNum() == 0 {
+	// What the connection of a request that a server of the app serves brings next is the body of that request. Of
+	// any other context, as one built with Init or Init2, it is not known what its connection carries, and it need
+	// not have one at all. Setting a deadline on the one Init leaves panics, and expire would do so on the timer's
+	// goroutine, where it takes the process down.
+	if bound <= 0 || !fctx.Request.IsBodyStream() || !requesthold.Served(fctx) {
 		return nil
 	}
 	b := &uploadBound{fctx: fctx}

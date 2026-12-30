@@ -23,7 +23,7 @@ This is the recommended pattern for cooperative cancellation.
 
 The timeout response to a `HEAD` request carries no body, on the default path and the `OnTimeout` path alike.
 
-The timeout response is sent with `Connection: close`, and the connection is closed after it: the timed-out handler still holds the connection and may write to it, as `c.End()` or a hijacking `net/http` handler does, which must not answer the next request on it. Behind `adaptor.FiberHandler`, `FiberHandlerFunc` or `FiberApp`, `net/http` closes an HTTP/1.x connection and shuts an HTTP/2 connection down gracefully.
+The timeout response is sent with `Connection: close`, and the connection is closed after it: the timed-out handler still holds the connection and may write to it, as `c.End()` or a hijacking `net/http` handler does, which must not answer the next request on it. Behind `adaptor.FiberHandler`, `FiberHandlerFunc` or `FiberApp`, `net/http` closes an HTTP/1.x connection and shuts an HTTP/2 connection down gracefully. An [HTTP/2](../api/fiber.md#http2) connection that Fiber serves itself stays open.
 
 If a handler panics, the middleware catches it and returns `500 Internal Server Error`. So does a panic in `OnTimeout` once the deadline has passed.
 

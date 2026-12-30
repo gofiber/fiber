@@ -64,6 +64,7 @@ type DefaultCtx struct {
 	timeouts               *wiretarget.TimeoutWatch     // Tells of a timeout behind a handler; nil in a process without any
 	watched                *watchState                  // What the request keeps for the watcher of its app; nil without one
 	viewBindMap            Map                          // Default view map to bind template engine
+	resume                 *chainPosition               // Handler that Next goes on behind after its RestartRouting; nil for the one of route
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
 	pathOriginal           string                       // Original HTTP path
@@ -79,6 +80,8 @@ type DefaultCtx struct {
 	treePathHash           uint32                       // Hash of the path for the search in the tree
 	pathSlashes            int32                        // Number of '/' in the detection path, used to quick-reject routes
 	isAbandoned            atomic.Bool                  // If true, ctx won't be pooled until ForceRelease is called
+	isReleased             atomic.Bool                  // The request handler is done with an abandoned ctx, so the server sends the response
+	isEnding               atomic.Bool                  // End writes the response
 	isIPAsked              atomic.Bool                  // DefaultReq.IP was called for this request
 	isBodyStreamed         atomic.Bool                  // The body came as a stream, and nobody has asked for it since
 	bodyMutex              sync.Mutex                   // Held while a body that came as a stream is read, see DefaultReq.streamedBody
@@ -93,6 +96,7 @@ type DefaultCtx struct {
 	isNextDone             bool                         // Next has returned, so the handler that runs may not be one of route
 	isNextOK               bool                         // Next has returned without an error, or found no route
 	isChainOver            bool                         // An ErrorHandler runs, for which Next finds no handler
+	errorHandlerRuns       uint8                        // The ErrorHandler that runs, and the runs its restarts have led to
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -383,6 +387,9 @@ func (c *DefaultCtx) Next() error {
 	if c.watched != nil && c.watched.entersNext() {
 		return c.watchedNext()
 	}
+	if c.resume != nil {
+		c.resume.restore(c)
+	}
 	// Increment handler index
 	c.indexHandler++
 
@@ -444,7 +451,8 @@ func (c *DefaultCtx) nextKeepingParams() error {
 }
 
 // RestartRouting instead of going to the next handler. This may be useful after
-// changing the request path. Note that handlers might be executed again.
+// changing the request path. Note that handlers might be executed again. Next
+// goes on behind the handler that restarted once RestartRouting has returned.
 func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
@@ -456,6 +464,10 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.watched != nil {
 		defer c.watchNextDone(c.watchNext())
 	}
+	if c.route != nil { // nil for a request the server refused before any handler ran
+		defer c.resumeAt(c.handlerPosition(), c.isAbandoned.Load())
+	}
+	c.resume = nil
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
@@ -1004,12 +1016,14 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
+	c.resume = nil
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
 	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
 	c.sentHead = false
 	c.pathSwapped = false
+	c.errorHandlerRuns = 0
 	c.timeouts = wiretarget.WatchTimeouts(fctx, c.timeouts)
 	if c.isIPAsked.Load() {
 		c.isIPAsked.Store(false)
@@ -1143,6 +1157,7 @@ func (c *DefaultCtx) ForceRelease() {
 }
 
 func (c *DefaultCtx) releaseAbandoned() {
+	c.isReleased.Store(false)
 	if c.timeouts != nil {
 		c.timeouts.Leave(nil)
 		c.timeouts = nil
@@ -1267,9 +1282,10 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 }
 
 // signalReleased records that the request handler is done touching an abandoned,
-// reclaim-armed context (event b). Without an armed reclamation it only tells the
-// contexts that share the request with c. It is safe to call multiple times.
+// reclaim-armed context (event b). Without an armed reclamation it only tells End and
+// the contexts that share the request with c. It is safe to call multiple times.
 func (c *DefaultCtx) signalReleased() {
+	c.isReleased.Store(true)
 	if c.watched != nil {
 		c.watched.isReleased.Store(true)
 	}
@@ -1385,6 +1401,30 @@ func (c *DefaultCtx) setChainOver(over bool) bool {
 	before := c.isChainOver
 	c.isChainOver = over
 	return before
+}
+
+// maxErrorHandlerRuns is how often App.ErrorHandler runs a handler before the first of these runs is over. Only a handler
+// that restarts the routing leads to another run, one for each error page that fails.
+const maxErrorHandlerRuns = 10
+
+// enterErrorHandler notes that an ErrorHandler is about to run, unless ok is false: then its restarts have led to
+// maxErrorHandlerRuns runs, and one more would likely restart as well. Both other results are for leaveErrorHandler.
+func (c *DefaultCtx) enterErrorHandler() (runs uint8, wasOver, ok bool) { //nolint:nonamedreturns // they read better named
+	runs = c.errorHandlerRuns
+	if runs >= maxErrorHandlerRuns {
+		return runs, false, false
+	}
+	c.errorHandlerRuns = runs + 1
+	return runs, c.setChainOver(true), true
+}
+
+// leaveErrorHandler notes that the ErrorHandler is done. The runs count until the first one is over, so that a handler
+// that restarts more than once does not multiply them.
+func (c *DefaultCtx) leaveErrorHandler(runs uint8, wasOver bool) { //nolint:revive // flag-parameter: it is what enterErrorHandler returned
+	c.setChainOver(wasOver)
+	if runs == 0 && !c.isAbandoned.Load() { // the handler a timeout gave up on may still count its own, until Reset
+		c.errorHandlerRuns = 0
+	}
 }
 
 // timeoutWatch returns what tells c and the contexts in front of it of a timeout, or nil (see wiretarget.TimeoutWatch).

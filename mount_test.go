@@ -1186,6 +1186,7 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 		},
 		{name: "is a route that restarts the routing", target: "/restart", views: "root"},
 		{name: "is a route that restarts the routing to a 404", target: "/api/a/restart", handler: "root", views: "root"},
+		{name: "is a route that goes on after a restart", target: "/api/a/resume", handler: "a", views: "a"},
 		{name: "is a handler of the route itself", target: "/api/a/two", views: "a"},
 		{name: "restarts the routing after a 404", target: "/api/none?to=/api/a/view", views: "a", middleware: restart},
 		{name: "restarts the routing after an answer", target: "/api/a/ok?to=/api/a/fail", handler: "a", views: "a", middleware: restart},
@@ -1256,6 +1257,14 @@ func Test_App_Mount_SharedPath_AfterNext(t *testing.T) {
 					c.Path("/api/none")
 					return c.RestartRouting()
 				})
+				a.Get("/a/resume", func(c Ctx) error {
+					c.Path("/api/none")
+					if c.RestartRouting() == nil {
+						return nil
+					}
+					c.Path("/api/a/resume")
+					return c.Next()
+				}, domainTestBoom)
 				a.Get("/a/again/:to", testEmptyHandler)
 				a.Get("/a/again/fail", domainTestBoom)
 				a.Get("/a/again/view", page)

@@ -227,11 +227,11 @@ func Offer(c Ctx, app App, pattern string, names []string, unescape bool) *Conte
 // that time, which it drops once the shutdown is done, and with it the error of ctx. The context package panics over a
 // parent that is done and has no error, on a goroutine of its own, where nothing can recover it.
 func ShutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
-	// A server numbers the requests of a connection from one. Without a server a ctx never ends, or panics when asked.
-	if ctx.ConnRequestNum() == 0 {
+	// Without a server a ctx never ends, or panics when asked.
+	if !Served(ctx) {
 		return nil
 	}
-	done := ctx.Done()
+	done := ServerDone(ctx)
 	if isClosed(done) {
 		// A shutdown runs, or an earlier one gave up waiting, which leaves the channel closed although the app may serve
 		// again. The app's signal tells one from the other: it is open again once a shutdown gave up. A shutdown of the
@@ -239,6 +239,29 @@ func ShutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
 		return app.ShutdownSignal()
 	}
 	return done
+}
+
+// streamConn is the connection of a request over HTTP/2 that net/http's server has read for the app (see
+// httpbridge.StreamConn).
+type streamConn interface{ ServerDone() <-chan struct{} }
+
+// Served reports whether a server of the app serves ctx, and not a net/http server that the app is mounted into, or
+// none. fasthttp's numbers the requests of a connection from one.
+func Served(ctx *fasthttp.RequestCtx) bool {
+	if ctx.ConnRequestNum() > 0 {
+		return true
+	}
+	_, ok := ctx.Conn().(streamConn)
+	return ok
+}
+
+// ServerDone returns the channel that the server of the app which serves ctx closes when it begins to shut down. For
+// fasthttp's that is ctx.Done(), which nothing closes for a request over HTTP/2.
+func ServerDone(ctx *fasthttp.RequestCtx) <-chan struct{} {
+	if conn, ok := ctx.Conn().(streamConn); ok {
+		return conn.ServerDone()
+	}
+	return ctx.Done()
 }
 
 // offerValues is Offer for a Context that no shutdown ends.
@@ -447,6 +470,10 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 
 // handedKey is the user value that marks a request whose user values the context of a net/http request holds.
 type handedKey struct{}
+
+// CombineKeeps makes middleware/combine leave the mark on the request when it undoes the changes of a handler that
+// refused it, since the context can still be in use.
+func (handedKey) CombineKeeps() {}
 
 // Handed reports whether the context of a net/http request holds the user values of the request on ctx. The handler can
 // keep it past the end of the request, so a value that went back to a pool then would be found in it once it belongs to

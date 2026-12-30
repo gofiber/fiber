@@ -1,6 +1,7 @@
 package answer_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -108,6 +109,44 @@ func Test_Result_BehindTimeout(t *testing.T) {
 			require.Equal(t, tc.unfinished, after.Unfinished())
 		})
 	}
+}
+
+// Whether a handler was given up on can take a while to find out. The client may wait for the caller of GiveUpIf, so the
+// middleware that asks does it, unless that started after the timeout.
+func Test_Run_GiveUpIf(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		before, after bool // the timeout.New times out before or after the middleware started
+		atOnce        bool
+	}{
+		"in time":                       {atOnce: true},
+		"timed out behind a middleware": {after: true},
+		"timed out in front of one":     {before: true, atOnce: true},
+	} {
+		for _, runs := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, runs %t", name, runs), func(t *testing.T) {
+				t.Parallel()
+				ctx, run, asked := &fasthttp.RequestCtx{}, new(answer.Run), 0
+				ctx.SetUserValue(answer.RunKey, run)
+				if tc.before {
+					run.Leave()
+				}
+				before := answer.Before(ctx)
+				if tc.after {
+					run.Leave()
+				}
+				run.GiveUpIf(func() bool { asked++; return runs })
+				require.Equal(t, tc.atOnce, asked == 1)
+				if tc.after { // one that starts later does not find out for a handler that is not behind it
+					require.False(t, answer.Before(ctx).After(false).Unfinished())
+					require.Zero(t, asked)
+				}
+				require.Equal(t, runs, before.After(false).Unfinished())
+				require.Equal(t, 1, asked)
+			})
+		}
+	}
+	(*answer.Run)(nil).GiveUpIf(func() bool { t.Error("nobody asks"); return true })
 }
 
 // A middleware that goes on after c.Next() may find a response that is not its to use. Its tests run answertest.Run,
