@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -134,24 +135,48 @@ func (c closer) Close() error {
 // CtxCopyOmits leaves the guard out of a copy of the request (see fiber.CopyCtx), which has no body.
 func (closer) CtxCopyOmits() bool { return true }
 
-// Until returns stream, which is about to become the body of the response to ctx, so that its Close ends the reads of
-// the upload once the handlers have returned.
-func Until(ctx *fasthttp.RequestCtx, stream io.ReadCloser) io.ReadCloser {
-	if g := guardOf(ctx); g != nil {
-		return &response{ReadCloser: stream, guard: g}
+// Until returns the stream and the size to give SetBodyStream for the response to ctx, in place of stream and size: its
+// Close also ends the reads of the upload once the handlers have returned. Without a Guard on ctx, or for the Guard
+// itself, which is read as the response, they stay as they are.
+func Until(ctx *fasthttp.RequestCtx, stream io.Reader, size int) (body io.Reader, length int) { //nolint:nonamedreturns // gocritic asks for names
+	g := guardOf(ctx)
+	if g == nil || stream == nil || stream == io.Reader(g) {
+		return stream, size
+	}
+	if limited, ok := stream.(*io.LimitedReader); ok && size < 0 && limited.N <= math.MaxInt {
+		size = int(max(limited.N, -1)) // fasthttp reads it off this type alone
+	}
+	return &response{Reader: stream, guard: g}, size
+}
+
+// Sent returns the stream that a handler has sent, given the body stream of the response.
+func Sent(stream io.Reader) io.Reader {
+	if r, ok := stream.(*response); ok {
+		return r.Reader
 	}
 	return stream
 }
 
 type response struct {
-	io.ReadCloser
+	io.Reader
 	guard *Guard
 }
 
 func (r *response) Close() error {
-	err := r.ReadCloser.Close()
+	var err error
+	if stream, ok := r.Reader.(io.Closer); ok {
+		err = stream.Close()
+	}
 	if r.guard.left.Load() { // else a handler has replaced the response, and the next one may read the upload
 		r.guard.end()
 	}
 	return err //nolint:wrapcheck // the stream's own
+}
+
+// CloseWithError hands the error that stopped the response on to a stream that takes it, which fasthttp asks for.
+func (r *response) CloseWithError(err error) error {
+	if stream, ok := r.Reader.(fasthttp.ReadCloserWithError); ok {
+		return stream.CloseWithError(err)
+	}
+	return nil
 }

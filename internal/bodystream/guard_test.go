@@ -10,12 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 )
 
 // readByte reads a byte from upload, which has to be an io.Reader, and returns a panic as an error.
@@ -60,6 +60,9 @@ func Test_Guard_ReadAfterRequest(t *testing.T) {
 		"goroutine of a writer": {stream: bodyStream, answer: func(c fiber.Ctx) error {
 			return c.SendStreamWriter(func(*bufio.Writer) {})
 		}, request: declared + whole, stays: true},
+		"goroutine of a stream": {stream: bodyStream, answer: func(c fiber.Ctx) error {
+			return c.SendStream(strings.NewReader("ok"))
+		}, request: declared + whole, stays: true},
 		"answer without a body": {stream: bodyStream, answer: func(c fiber.Ctx) error {
 			c.Status(fiber.StatusNoContent).Response().SetBodyStreamWriter(untilClientLeaves)
 			return nil
@@ -96,31 +99,135 @@ func Test_Guard_ReadAfterRequest(t *testing.T) {
 	}
 }
 
-// A goroutine that a handler leaves behind can wait for the rest of an upload the client does not send. The answer does
+// waitingConn closes waits when the server reads on after the left bytes that the client sends. It takes no read
+// deadline if refuses is set.
+type waitingConn struct {
+	net.Conn
+	waits   chan struct{}
+	left    int
+	refuses bool
+}
+
+func (c *waitingConn) Read(p []byte) (int, error) {
+	if c.left == 0 {
+		close(c.waits)
+	}
+	n, err := c.Conn.Read(p)
+	c.left -= n
+	return n, err //nolint:wrapcheck // the connection's own
+}
+
+func (c *waitingConn) SetReadDeadline(deadline time.Time) error {
+	if c.refuses {
+		return net.ErrClosed
+	}
+	return c.Conn.SetReadDeadline(deadline) //nolint:wrapcheck // the connection's own
+}
+
+// A handler or a goroutine it leaves behind can wait for the rest of an upload the client does not send. The answer does
 // not wait for it, and the read fails.
 func Test_Guard_EndsWaitingRead(t *testing.T) {
 	t.Parallel()
-	read := make(chan error, 1)
+	const request = "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10000\r\n\r\n"
+	for name, tc := range map[string]struct {
+		answer  string
+		refuses bool
+		timeout bool
+	}{
+		"goroutine":               {answer: "\r\n\r\nok"},
+		"timeout":                 {answer: "\r\n\r\nService Unavailable", timeout: true},
+		"goroutine, no deadlines": {refuses: true}, // only the end of the connection ends the read
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			server, client := net.Pipe()
+			require.NoError(t, client.SetDeadline(time.Now().Add(10*time.Second)))
+			sent := request + strings.Repeat("a", 9000)
+			conn := &waitingConn{Conn: server, waits: make(chan struct{}), left: len(sent), refuses: tc.refuses}
+			done := make(chan error, 1)
+			read := func(upload io.Reader) {
+				_, err := io.Copy(io.Discard, upload)
+				done <- err
+			}
+			handler := func(c fiber.Ctx) error {
+				go read(c.BodyStream())
+				<-conn.waits
+				return c.SendString("ok")
+			}
+			if tc.timeout {
+				handler = timeout.New(func(c fiber.Ctx) error {
+					read(c.BodyStream())
+					return nil
+				}, timeout.Config{Timeout: 20 * time.Millisecond})
+			}
+			app := fiber.New(fiber.Config{StreamRequestBody: true})
+			app.Post("/", handler)
+			app.Handler() // builds the routes, as Listener would
+			go func() {
+				_ = app.Server().ServeConn(conn) //nolint:errcheck // that of a connection that was closed
+				_ = server.Close()               //nolint:errcheck // closed already in one case
+			}()
+			_, err := io.WriteString(client, sent)
+			require.NoError(t, err)
+			answer, err := io.ReadAll(client)
+			require.NoError(t, err)
+			require.True(t, strings.HasSuffix(string(answer), tc.answer), string(answer))
+			require.Equal(t, !tc.refuses, strings.Contains(string(answer), "Connection: close"))
+			require.Error(t, apptest.Recv(t, done, 10*time.Second))
+		})
+	}
+}
+
+// A handler can call another app on its request, and read the upload once that app has returned.
+func Test_Guard_LastsForTheOuterApp(t *testing.T) {
+	t.Parallel()
+	inner := fiber.New()
+	inner.Post("/", func(c fiber.Ctx) error {
+		_, err := io.CopyN(io.Discard, c.BodyStream(), 1)
+		return err //nolint:wrapcheck // the test needs none
+	})
 	app := fiber.New(fiber.Config{StreamRequestBody: true})
 	app.Post("/", func(c fiber.Ctx) error {
-		upload, reading := c.BodyStream(), make(chan struct{})
-		go func() {
-			_, err := io.CopyN(io.Discard, upload, 9000)
-			assert.NoError(t, err)
-			close(reading)
-			_, err = io.Copy(io.Discard, upload)
-			read <- err
-		}()
-		<-reading
-		time.Sleep(20 * time.Millisecond) // for the read to wait, though it fails either way
-		return c.SendString("ok")
+		upload := c.BodyStream()
+		inner.Handler()(c.RequestCtx())
+		rest, err := io.ReadAll(upload)
+		if err != nil {
+			return err //nolint:wrapcheck // the test needs none
+		}
+		return c.Send(rest)
 	})
-	conn := apptest.Dial(t, apptest.Serve(t, app))
-	_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10000\r\n\r\n"+strings.Repeat("a", 9000))
-	require.NoError(t, err)
-	answer, err := io.ReadAll(conn)
-	require.NoError(t, err)
-	require.Contains(t, string(answer), "Connection: close")
-	require.True(t, strings.HasSuffix(string(answer), "\r\n\r\nok"))
-	require.Error(t, apptest.Recv(t, read, 10*time.Second))
+	req := apptest.Req(fiber.MethodPost, "/")
+	req.Body, req.ContentLength = io.NopCloser(strings.NewReader("hello")), -1
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "ello")
+}
+
+// sentStream records how the response was closed.
+type sentStream struct {
+	io.Reader
+	closed chan error
+}
+
+func (s sentStream) CloseWithError(err error) error {
+	s.closed <- err
+	return nil
+}
+
+// SendStream sends a stream with a streamed upload on the request as it does without one.
+func Test_Until_KeepsWhatTheStreamDeclares(t *testing.T) {
+	t.Parallel()
+	closed := make(chan error, 1)
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Post("/limited", func(c fiber.Ctx) error { return c.SendStream(io.LimitReader(strings.NewReader("hello"), 2)) })
+	app.Post("/closed", func(c fiber.Ctx) error {
+		return c.SendStream(sentStream{Reader: strings.NewReader("hello"), closed: closed})
+	})
+	req := apptest.Req(fiber.MethodPost, "/limited")
+	req.Body = io.NopCloser(strings.NewReader("a"))
+	resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, "he")
+	require.Equal(t, "2", resp.Header.Get(fiber.HeaderContentLength))
+
+	req = apptest.Req(fiber.MethodPost, "/closed")
+	req.Body = io.NopCloser(strings.NewReader("a"))
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "hello")
+	require.NoError(t, apptest.Recv(t, closed, 10*time.Second))
 }

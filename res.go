@@ -1863,11 +1863,11 @@ func (r *DefaultRes) SendString(body string) error {
 
 // SendStream sets response body stream and optional body size.
 func (r *DefaultRes) SendStream(stream io.Reader, size ...int) error {
+	length := -1
 	if len(size) > 0 && size[0] >= 0 {
-		r.c.fasthttp.Response.SetBodyStream(stream, size[0])
-	} else {
-		r.c.fasthttp.Response.SetBodyStream(stream, -1)
+		length = size[0]
 	}
+	r.c.fasthttp.Response.SetBodyStream(bodystream.Until(r.c.fasthttp, stream, length))
 
 	return nil
 }
@@ -1876,7 +1876,7 @@ func (r *DefaultRes) SendStream(stream io.Reader, size ...int) error {
 func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 	filestream.StartWriter(r.c.fasthttp)
 	stream := fasthttp.NewStreamReader(streamWriter)
-	r.c.fasthttp.Response.SetBodyStream(bodystream.Until(r.c.fasthttp, stream), -1)
+	r.c.fasthttp.Response.SetBodyStream(bodystream.Until(r.c.fasthttp, stream, -1))
 
 	return nil
 }
