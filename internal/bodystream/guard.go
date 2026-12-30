@@ -154,14 +154,21 @@ func (closer) CtxCopyOmits() bool { return true }
 
 // Until returns the body stream to set on the response to ctx, with size, for stream: its Close also ends the reads of
 // the upload once the handlers have returned. Without a Guard on ctx that is stream itself, as it is for the Guard, which
-// is read as the response, and for some files.
+// is read as the response, and for a regular file, which fasthttp treats by its type.
 func Until(ctx *fasthttp.RequestCtx, stream io.Reader, size int) io.Reader {
 	g := guardOf(ctx)
 	if g == nil || stream == nil || stream == io.Reader(g) {
 		return stream
 	}
-	if _, file := stream.(*os.File); file && (size >= 0 || isRegularFile(stream)) {
-		return stream // fasthttp sends size bytes of a longer file, which it knows by its type; Leave handles a regular one
+	if isRegularFile(stream) {
+		return stream // Leave ends the reads
+	}
+	if file, ok := stream.(*os.File); ok && size >= 0 {
+		// Of a file that is longer, fasthttp sends size bytes. It refuses any other stream that is.
+		stream = struct {
+			io.Reader
+			io.Closer
+		}{io.LimitReader(file, int64(size)), file}
 	}
 	return &response{Reader: stream, guard: g}
 }

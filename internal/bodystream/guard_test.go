@@ -32,6 +32,18 @@ func readByte(upload any) (err error) { //nolint:nonamedreturns // recover sets 
 	return err                                        //nolint:wrapcheck // the test looks at the reader's own
 }
 
+// sendPipe returns a handler that sends size bytes of a pipe that holds two, or all with -1.
+func sendPipe(size int) fiber.Handler {
+	return func(c fiber.Ctx) error {
+		r, w, err := os.Pipe()
+		if err != nil {
+			return err //nolint:wrapcheck // the test needs none
+		}
+		_, err = w.WriteString("ok")
+		return errors.Join(err, w.Close(), c.SendStream(r, size))
+	}
+}
+
 // The server takes the stream of an upload back once it is done with the request. A stream writer or a goroutine that
 // reads on by then gets an error, also if the client has left, and however the handler got the stream.
 func Test_Guard_ReadAfterRequest(t *testing.T) {
@@ -73,16 +85,8 @@ func Test_Guard_ReadAfterRequest(t *testing.T) {
 			}
 			return c.SendStream(f)
 		}, request: declared + whole, stays: true},
-		"goroutine of a pipe": {stream: bodyStream, answer: func(c fiber.Ctx) error {
-			r, w, err := os.Pipe()
-			if err != nil {
-				return err //nolint:wrapcheck // the test needs none
-			}
-			if _, err := w.WriteString("ok"); err != nil {
-				return err //nolint:wrapcheck // the test needs none
-			}
-			return errors.Join(w.Close(), c.SendStream(r))
-		}, request: declared + whole, stays: true},
+		"goroutine of a pipe":             {stream: bodyStream, answer: sendPipe(-1), request: declared + whole, stays: true},
+		"goroutine of a pipe with a size": {stream: bodyStream, answer: sendPipe(1), request: declared + whole, stays: true},
 		"answer without a body": {stream: bodyStream, answer: func(c fiber.Ctx) error {
 			c.Status(fiber.StatusNoContent).Response().SetBodyStreamWriter(untilClientLeaves)
 			return nil
@@ -232,14 +236,7 @@ func Test_Until_KeepsWhatTheStreamDeclares(t *testing.T) {
 		}
 		return c.SendStream(f, 7)
 	})
-	app.Post("/pipe", func(c fiber.Ctx) error {
-		r, w, err := os.Pipe()
-		if err != nil {
-			return err //nolint:wrapcheck // the test needs none
-		}
-		_, err = w.WriteString("package bodystream")
-		return errors.Join(err, w.Close(), c.SendStream(r, 7))
-	})
+	app.Post("/pipe", sendPipe(1))
 	req := apptest.Req(fiber.MethodPost, "/limited")
 	req.Body = io.NopCloser(strings.NewReader("a"))
 	resp := apptest.ExpectBody(t, app, req, fiber.StatusOK, "ell")
@@ -250,10 +247,10 @@ func Test_Until_KeepsWhatTheStreamDeclares(t *testing.T) {
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, "hello")
 	require.NoError(t, apptest.Recv(t, closed, 10*time.Second))
 
-	for _, path := range []string{"/file", "/pipe"} {
+	for path, body := range map[string]string{"/file": "package", "/pipe": "o"} {
 		req = apptest.Req(fiber.MethodPost, path)
 		req.Body = io.NopCloser(strings.NewReader("a"))
-		apptest.ExpectBody(t, app, req, fiber.StatusOK, "package")
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, body)
 	}
 }
 
