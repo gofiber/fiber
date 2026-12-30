@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"net/textproto"
 	"slices"
@@ -281,20 +282,28 @@ func Test_Listen_HTTP2_End(t *testing.T) {
 // Test_Listen_HTTP2_WriteTimeout pins what cuts off a client that does not read.
 func Test_Listen_HTTP2_WriteTimeout(t *testing.T) {
 	t.Parallel()
-	ofRequest, setLater := New(), New()
+	ofRequest, setLater, closeLater := New(), New(), New()
 	ofRequest.Server().HeaderReceived = func(*fasthttp.RequestHeader) fasthttp.RequestConfig {
 		return fasthttp.RequestConfig{WriteTimeout: time.Second}
 	}
 	for name, app := range map[string]*App{
-		"of the app": New(Config{WriteTimeout: time.Second}), "of the request": ofRequest, "a deadline set during the write": setLater,
+		"of the app": New(Config{WriteTimeout: time.Second}), "of the request": ofRequest,
+		"a deadline set during the write": setLater, "a close during the write": closeLater,
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			stopped := make(chan struct{})
 			app.Get("/", func(c Ctx) error {
-				if conn := c.RequestCtx().Conn(); app == setLater {
-					time.AfterFunc(time.Second, func() { _ = conn.SetWriteDeadline(time.Now()) }) //nolint:errcheck // the test notices
-				}
+				conn := c.RequestCtx().Conn()
+				time.AfterFunc(time.Second, func() {
+					switch app {
+					case setLater:
+						_ = conn.SetWriteDeadline(time.Now()) //nolint:errcheck // the test notices
+					case closeLater:
+						_ = conn.Close() //nolint:errcheck // as c.Drop does
+					default:
+					}
+				})
 				return c.SendStreamWriter(func(w *bufio.Writer) {
 					defer close(stopped)
 					for w.Flush() == nil {
@@ -324,6 +333,18 @@ func Test_Listener_HTTP2(t *testing.T) {
 		require.NoError(t, app.ShutdownWithTimeout(5*time.Second))
 		require.NoError(t, apptest.Recv(t, served, 5*time.Second, "Listener did not return"))
 	}
+}
+
+// Test_answerHTTP2_NoHost pins that a request without a host is refused, as over HTTP/1.1 (RFC 9113 Section 8.3.1).
+func Test_answerHTTP2_NoHost(t *testing.T) {
+	t.Parallel()
+	app := New()
+	conn, other := net.Pipe()
+	w, r := httptest.NewRecorder(), httptest.NewRequest(MethodGet, "/", http.NoBody)
+	r.Host = ""
+	app.answerHTTP2(app.newHTTP2Server(), w, r.WithContext(context.WithValue(t.Context(), http2ConnKey{}, conn)))
+	require.Equal(t, StatusBadRequest, w.Code)
+	require.NoError(t, errors.Join(conn.Close(), other.Close()))
 }
 
 // Test_http2Server_Stopped pins that a connection which negotiates HTTP/2 while the server stops is not kept waiting.

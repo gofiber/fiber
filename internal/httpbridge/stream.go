@@ -13,7 +13,7 @@ import (
 
 // StreamConn is the connection handed to fasthttp's RequestCtx for a request over HTTP/2 that a server of the app itself
 // has read. It stands for the stream of the request: it has the addresses and the TLS state of the connection, which the
-// stream shares with others, and the deadlines of the stream alone. Reads, writes and Close are those of a noopConn.
+// stream shares with others, and the deadlines of the stream alone. Reads and writes are those of a noopConn.
 //
 // Each request gets one of its own, and none is used again: a handler that timed out can still ask it, and the sse
 // middleware closes it from another goroutine, which must not reach a later request.
@@ -50,11 +50,24 @@ func (c *StreamConn) ConnectionState() tls.ConnectionState {
 	if conn, ok := c.conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
 		return conn.ConnectionState()
 	}
-	return tls.ConnectionState{}
+	return tls.ConnectionState{HandshakeComplete: true} // it has negotiated HTTP/2
 }
 
 // Handshake does nothing: the connection has negotiated HTTP/2 in it.
 func (*StreamConn) Handshake() error { return nil }
+
+// Close drops the request, as closing the connection does over HTTP/1.1: the client gets no response, or no more of the
+// one that is being sent.
+func (c *StreamConn) Close() error {
+	c.closed.Store(true)
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.writer != nil && c.isWriting {
+		// net/http then resets the stream, which frees a write that waits for the client.
+		_ = http.NewResponseController(c.writer).SetWriteDeadline(time.Unix(1, 0)) //nolint:errcheck // its stream takes one
+	}
+	return nil
+}
 
 // SetDeadline sets both deadlines of the stream.
 func (c *StreamConn) SetDeadline(deadline time.Time) error {

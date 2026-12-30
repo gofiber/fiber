@@ -190,7 +190,7 @@ func (app *App) answerHTTP2(s *http2Server, w http.ResponseWriter, r *http.Reque
 	switch {
 	case !x.SetHeader(r, r.RequestURI, length) || (server.ReadBufferSize > 0 && x.HeaderLen(r) > server.ReadBufferSize):
 		app.refuse(fctx, fasthttp.ErrSmallReadBuffer)
-	case r.Host != "" && !x.ParsesHost(r.Host):
+	case r.Host == "" || !x.ParsesHost(r.Host): // a request has to name a host (RFC 9113 Section 8.3.1)
 		app.refuse(fctx, ErrBadRequest)
 	default:
 		var config fasthttp.RequestConfig

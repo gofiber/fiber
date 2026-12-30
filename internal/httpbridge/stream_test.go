@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
+
+	"github.com/gofiber/fiber/v3/internal/apptest"
 )
 
 // beginStream begins a request over HTTP/2 on x, and returns what the response is written to.
@@ -44,7 +46,7 @@ func Test_Answer_LateEnd(t *testing.T) {
 		go func() { ended <- late.End(new(fasthttp.Response)) }()
 		x.Answer(w, late.request)
 		late.detach()
-		if err := <-ended; err != nil {
+		if err := apptest.Recv(t, ended, 5*time.Second, "End did not return"); err != nil {
 			require.ErrorIs(t, err, net.ErrClosed)
 		}
 	}
