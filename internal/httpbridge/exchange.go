@@ -22,7 +22,8 @@ import (
 // to bound the request body, the URI the host is checked with), so a single pool entry serves them all and the request
 // path stays allocation-free.
 type Exchange struct {
-	used     *noopConn // the one of the two below that Ctx has
+	used     *noopConn   // the one of the three below that Ctx has
+	stream   *StreamConn // of a request that BeginStream has begun
 	conn     noopConn
 	tlsConn  tlsNoopConn
 	lr       io.LimitedReader
@@ -61,6 +62,9 @@ func Acquire() *Exchange {
 // Release gives x back to the pool, unless its ctx may still be in use.
 func (x *Exchange) Release() {
 	fctx := &x.Ctx
+	if x.stream != nil {
+		x.stream.end()
+	}
 	switch {
 	case fctx.LastTimeoutErrorResponse() != nil || fctx.Hijacked():
 		// As fasthttp's server does, a timed-out ctx is left to the handler that may still run on it. A hijack
@@ -91,6 +95,7 @@ func (x *Exchange) reset() {
 	x.Ctx.Request.Reset()
 	x.Ctx.Response.Reset()
 	// After the values, which may still read the addresses and the TLS state as they are closed.
+	x.stream, x.used = nil, nil
 	x.conn.remoteAddr, x.conn.localAddr = nil, nil
 	x.tlsConn.remoteAddr, x.tlsConn.localAddr = nil, nil
 	x.tlsConn.state = tls.ConnectionState{}

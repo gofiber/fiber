@@ -2040,6 +2040,10 @@ func (app *App) init() *App {
 		// fasthttp pre-parses a streamed multipart body of any length before the
 		// handler runs; MultipartForm parses it on demand within BodyLimit instead.
 		app.server.DisablePreParseMultipartForm = app.config.DisablePreParseMultipartForm || app.config.StreamRequestBody
+		// Registered before the server serves, as fasthttp asks for: a Listen with HTTP2 can come while another one
+		// serves. NextProto also has the server's own TLSConfig offer it, which is for ListenConfig.HTTP2 to decide.
+		app.server.NextProto(alpnHTTP2, app.serveHTTP2)
+		app.server.TLSConfig = nil
 	}()
 
 	// Register the Services shutdown handler once the app is initialized and unlocked.
@@ -2260,7 +2264,7 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		err = ErrBadRequest
 	case matchedNetOP && errNetOP == nil:
 		err = ErrBadGateway
-	case errors.As(err, new(*fasthttp.ErrSmallBuffer)):
+	case errors.As(err, new(*fasthttp.ErrSmallBuffer)), errors.Is(err, fasthttp.ErrSmallReadBuffer):
 		err = ErrRequestHeaderFieldsTooLarge
 	case matchedNetOP && errNetOP.Timeout():
 		err = ErrRequestTimeout

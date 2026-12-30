@@ -402,7 +402,7 @@ holds a `?` or `#`, and such a route returns `ErrRouteNotRepresentable`.
 
 ### Hijack
 
-Registers a handler that takes over the connection once the current response is sent, for protocols Fiber does not speak itself. The handler runs on a goroutine of its own once the response has been written, after which the connection is closed unless the server has `KeepHijackedConns` set. It is not called for a response that closes the connection, one with `Connection: close`, as every response written while the server [shuts down](./fiber.md#server-shutdown) is.
+Registers a handler that takes over the connection once the current response is sent, for protocols Fiber does not speak itself. The handler runs on a goroutine of its own once the response has been written, after which the connection is closed unless the server has `KeepHijackedConns` set. It is not called for a response that closes the connection, one with `Connection: close`, as every response written while the server [shuts down](./fiber.md#server-shutdown) is. Over [HTTP/2](./fiber.md#http2), whose connection other requests share, it is not called either, and the request ends without a response.
 
 :::caution
 The `Ctx` is pooled and reused, so the hijack handler must not touch it.
@@ -3911,13 +3911,12 @@ resources while the server prepares the full response.
 
 :::caution
 Browsers use Early Hints (`103` responses) most reliably over HTTP/2 or newer. Some legacy HTTP/1.1 clients may not support `SendEarlyHints`: they may ignore these interim responses or misbehave when receiving them.
-See [Enabling HTTP/2](../guide/reverse-proxy#enabling-http2) for instructions on how to use a reverse proxy (e.g. Nginx or Traefik) to enable HTTP/2 support.
+Fiber serves HTTP/2 with [`ListenConfig.HTTP2`](./fiber.md#http2), and so does a [reverse proxy](../guide/reverse-proxy#enabling-http2) such as Nginx or Traefik.
 :::
 
-For requests that are not HTTP/1.1 (e.g. HTTP/1.0), no interim `103` response is
-sent (RFC 9110 forbids sending 1xx responses to HTTP/1.0 clients), but the
-`Link` headers are still included in the final response. For an HTTP/1.1 request
-that the [timeout middleware](../middleware/timeout.md) has answered for the
+For an HTTP/1.0 request, no interim `103` response is sent (RFC 9110 forbids
+sending 1xx responses to HTTP/1.0 clients), but the `Link` headers are still
+included in the final response. For a request that the [timeout middleware](../middleware/timeout.md) has answered for the
 handler, hints are not sent either, and a call with a hint to send returns
 `fasthttp.ErrTimeout`. A blank string does not count as a hint.
 

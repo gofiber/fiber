@@ -36,6 +36,9 @@ var headerScratchPool = sync.Pool{
 //
 // What net/http code in front set in dst goes out next to the fields of src, except for a field that holds a single
 // value, which src replaces as a net/http handler would: a sender must not send one twice (RFC 9110 Section 5.3).
+//
+// White space around a value is left out. net/http leaves it out itself on HTTP/1.1, but not over HTTP/2, where a client
+// may take the response for malformed (RFC 9113 Section 8.2.1).
 func copyResponseHeaders(dst http.Header, src *fasthttp.ResponseHeader) {
 	if len(dst[fasthttp.HeaderContentType]) > 0 {
 		src.SetNoDefaultContentType(true) // the default is none the app chose, so the type set in front stays
@@ -50,7 +53,7 @@ func copyResponseHeaders(dst http.Header, src *fasthttp.ResponseHeader) {
 	count := 0
 	for k, v := range src.All() {
 		buf = append(buf, k...)
-		buf = append(buf, v...)
+		buf = append(buf, textproto.TrimBytes(v)...)
 		count++
 	}
 
@@ -78,6 +81,7 @@ func copyResponseHeaders(dst http.Header, src *fasthttp.ResponseHeader) {
 
 	off := 0
 	for k, v := range src.All() {
+		v = textproto.TrimBytes(v)
 		// Defensive: both passes always see the same headers, but never
 		// slice out of range if that assumption is ever broken.
 		if off+len(k)+len(v) > len(packed) {
@@ -148,7 +152,7 @@ func copyResponseTrailers(dst http.Header, src *fasthttp.ResponseHeader) {
 		}
 		owned := make([]string, len(values))
 		for i, v := range values {
-			owned[i] = string(v)
+			owned[i] = string(textproto.TrimBytes(v))
 		}
 		dst[http.TrailerPrefix+textproto.CanonicalMIMEHeaderKey(string(key))] = owned
 	}
@@ -173,6 +177,9 @@ var contentLengthKey = []byte(fasthttp.HeaderContentLength)
 
 // Answer writes the response of the ctx to w. It panics with http.ErrAbortHandler to end the exchange without one.
 func (x *Exchange) Answer(w http.ResponseWriter, r *http.Request) {
+	if x.stream != nil {
+		x.stream.answer()
+	}
 	// Convert fasthttp Ctx -> net/http
 	fctx := &x.Ctx
 	resp := &fctx.Response
@@ -198,11 +205,15 @@ func (x *Exchange) Answer(w http.ResponseWriter, r *http.Request) {
 	// sender MUST NOT forward a Content-Length known to be incorrect (RFC 9110 Section 8.6), so a stored one
 	// becomes the length of the body written below. As in fasthttp's writer, it stays where no body is sent by
 	// rule: beside the empty body of a HEAD, and with a 1xx, 204 or 304, which SetContentLength leaves alone.
-	// A stream declares its own, and a response that stores none is left to net/http, as before.
-	if bodyStream == nil && len(resp.Header.PeekCanonical(contentLengthKey)) > 0 {
+	// A stream declares its own, and a response that stores none is left to net/http, as before, unless the server is
+	// the app's own, which sends the length of every body it holds.
+	if bodyStream == nil && (x.stream != nil || len(resp.Header.PeekCanonical(contentLengthKey)) > 0) {
 		if n := len(resp.Body()); n > 0 || r.Method != http.MethodHead {
 			resp.Header.SetContentLength(n)
 		}
+	}
+	if x.stream != nil && resp.Header.ContentLength() == 0 {
+		resp.Header.SetNoDefaultContentType(true) // fasthttp's server sends the default with a body only
 	}
 	copyResponseHeaders(w.Header(), &resp.Header)
 	// A 204 has none either (RFC 9110 Section 8.6), which net/http sees to on HTTP/1.1 only.

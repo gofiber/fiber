@@ -755,6 +755,13 @@ func Test_Listen_TLSConfig_NoWarningWhenAlone(t *testing.T) {
 	require.NotContains(t, buf.String(), "supersedes")
 }
 
+// conventions:ignore parallel: it captures the package-level log output
+func Test_Listen_WarnsHTTP2WithoutTLS(t *testing.T) {
+	buf := loggertest.CaptureContextLog(t, "")
+	rootrestListenFor(t, New(), 100*time.Millisecond, ListenConfig{DisableStartupMessage: true, HTTP2: true})
+	require.Contains(t, buf.String(), "HTTP2 is ignored: it needs TLS")
+}
+
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Listener_WarnsIgnoredTLSFields(t *testing.T) {
 	// Not parallel: captures the package-level log output.
@@ -1440,6 +1447,8 @@ func Test_WarnIgnoredTLSFieldsOnListener_Branches(t *testing.T) {
 	tlsLn := tls.NewListener(secure, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}})
 	t.Cleanup(func() { _ = tlsLn.Close() }) //nolint:errcheck // closing a test listener
 
+	http2Ln := tls.NewListener(secure, &tls.Config{NextProtos: []string{"h2", "http/1.1"}, Certificates: []tls.Certificate{cert}})
+
 	tests := []struct {
 		listener net.Listener
 		contains []string
@@ -1492,6 +1501,13 @@ func Test_WarnIgnoredTLSFieldsOnListener_Branches(t *testing.T) {
 			listener: plain,
 			absent:   []string{"ignored"},
 		},
+		{
+			name:     "HTTP2 needs a listener that offers it",
+			cfg:      ListenConfig{HTTP2: true},
+			listener: tlsLn,
+			contains: []string{"HTTP2", "NextProtos", "is ignored."},
+		},
+		{name: "a listener that offers HTTP2", cfg: ListenConfig{HTTP2: true}, listener: http2Ln, absent: []string{"ignored"}},
 	}
 
 	for _, tc := range tests {

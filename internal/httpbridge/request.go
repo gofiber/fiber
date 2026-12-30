@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/textproto"
 	"slices"
 	"strings"
 	"sync"
@@ -163,8 +164,8 @@ func announcesTooMany(vals []string) bool {
 	return false
 }
 
-// SetHeader fills in the request line, target included, the header of r and the values of its context. bodyLength is that
-// of the body once it was read, or -1. It reports false for a request that is to be refused with a 431.
+// SetHeader fills in the request line, target included, and the header of r. bodyLength is that of the body once it was
+// read, or -1. It reports false for a request that is to be refused with a 431.
 func (x *Exchange) SetHeader(r *http.Request, target string, bodyLength int64) bool {
 	req := &x.Ctx.Request
 	// net/http reads no fragment in a request line, where fasthttp would end the path or the query.
@@ -229,7 +230,7 @@ func (x *Exchange) SetHeader(r *http.Request, target string, bodyLength int64) b
 		// Add keeps its own singleton semantics for them, which can only hold one value by design.
 		// Repeated values of the other names survive instead of collapsing to the last value.
 		for _, v := range vals {
-			req.Header.Add(key, v)
+			req.Header.Add(key, textproto.TrimString(v)) // as every HTTP/1.1 parser does, and net/http's for HTTP/2 does not
 		}
 		// A single line as well: only this block tells it from one a handler adds.
 		received = appendReceived(received, key, vals)
@@ -254,7 +255,11 @@ func (x *Exchange) SetHeader(r *http.Request, target string, bodyLength int64) b
 		// A removed line moves the store's last one into its slot; c.IP() and the proxy read this order instead.
 		fieldname.SetReceived(req, &x.received)
 	}
+	return true
+}
 
+// SetContext has c.Context() hold the values of the context of r.
+func (x *Exchange) SetContext(r *http.Request) {
 	// c.Context() holds the values of the net/http request's context, as a context SetContext stored, but not its
 	// cancellation: Fiber's handlers and middleware are written for a context that is not canceled while they run,
 	// as c.Context() is not under Fiber's own server. timeout.New would take a client that left for a timeout of
@@ -266,5 +271,4 @@ func (x *Exchange) SetHeader(r *http.Request, target string, bodyLength int64) b
 		reqCtx = context.WithoutCancel(reqCtx)
 	}
 	x.Ctx.SetUserValue(requesthold.UserContextKey{}, reqCtx)
-	return true
 }

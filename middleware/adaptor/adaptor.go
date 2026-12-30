@@ -838,6 +838,7 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			http.Error(w, utils.StatusMessage(fiber.StatusRequestHeaderFieldsTooLarge), fiber.StatusRequestHeaderFieldsTooLarge)
 			return
 		}
+		x.SetContext(r)
 
 		switch {
 		case methodRefused:

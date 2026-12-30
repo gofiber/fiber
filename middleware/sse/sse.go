@@ -77,10 +77,9 @@ func New(config ...Config) fiber.Handler {
 
 		var serverShutdown <-chan struct{}
 		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
-		// Only on a connection fasthttp's server serves, which numbers its requests from one:
-		// a deadline on the connection of a context built with Init panics, and Done panics on
-		// a context that no server set up.
-		if fctx := c.RequestCtx(); fctx.ConnRequestNum() > 0 {
+		// Only on a connection that a server of the app serves: a deadline on the connection of a
+		// context built with Init panics, and Done panics on a context that no server set up.
+		if fctx := c.RequestCtx(); requesthold.Served(fctx) {
 			// fasthttp closes this channel when the shutdown of its server begins, which also
 			// covers app.Server().Shutdown. One already closed says nothing: fasthttp leaves it
 			// closed after a shutdown that gave up waiting.

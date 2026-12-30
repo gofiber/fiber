@@ -20,7 +20,7 @@ Reverse proxies can handle:
 - Caching and compression
 - Security features (rate limiting, WAF, DDoS mitigation)
 
-Some Fiber features (like [`SendEarlyHints`](../api/ctx.md#sendearlyhints)) work best with HTTP/2 or newer, which is easiest to enable using a reverse proxy.
+Some Fiber features (like [`SendEarlyHints`](../api/ctx.md#sendearlyhints)) work best with HTTP/2 or newer. Without a proxy, Fiber serves HTTP/2 itself with [`ListenConfig.HTTP2`](../api/fiber.md#http2).
 
 ### Popular Reverse Proxies
 
@@ -213,7 +213,7 @@ app.Get("/debug", func(c fiber.Ctx) error {
 
 ## Enabling HTTP/2
 
-Popular choices include Nginx and Traefik.
+Popular choices include Nginx and Traefik. They speak HTTP/2 to the client and HTTP/1.1 to Fiber.
 
 <details>
 <summary>Nginx Example</summary>

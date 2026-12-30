@@ -28,6 +28,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
@@ -1578,8 +1579,8 @@ func (r *DefaultRes) Send(body []byte) error {
 //
 // NOTE: Older HTTP/1.1 non-browser clients may face compatibility issues.
 //
-// Once the timeout middleware has answered for the handler, no hints are sent for an HTTP/1.1 request, and a call
-// with a hint to send returns fasthttp.ErrTimeout. A blank string does not count as a hint.
+// Once the timeout middleware has answered for the handler, no hints are sent, and a call with a hint to send returns
+// fasthttp.ErrTimeout. A blank string does not count as a hint.
 //
 // See: https://developer.chrome.com/docs/web-platform/early-hints and
 // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Link#syntax
@@ -1590,10 +1591,13 @@ func (r *DefaultRes) SendEarlyHints(hints []string) error {
 	for _, h := range hints {
 		r.c.fasthttp.Response.Header.Add("Link", h)
 	}
+	if stream, ok := r.c.fasthttp.Conn().(*httpbridge.StreamConn); ok {
+		return stream.EarlyHints(r.c.fasthttp.Response.Header.PeekAll(HeaderLink))
+	}
 	// A server MUST NOT send a 1xx response to an HTTP/1.0 (or earlier)
 	// client (RFC 9110 Section 15.2), and fasthttp can only write interim
 	// responses on real HTTP/1.1 connections, so send the 103 exclusively
-	// for HTTP/1.1 requests. The Link headers above still go out on the
+	// for HTTP/1.1 requests, and HTTP/2 above. The Link headers still go out on the
 	// final response; only the interim 103 is skipped.
 	if !r.c.fasthttp.Request.Header.IsHTTP11() {
 		return nil

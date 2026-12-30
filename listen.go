@@ -169,6 +169,13 @@ type ListenConfig struct {
 	// Default: 5 * time.Second
 	PreforkShutdownGracePeriod time.Duration `json:"prefork_shutdown_grace_period"`
 
+	// PreforkRecoverThreshold defines the maximum number of times a child process
+	// can be restarted after crashing before the master process exits with an error.
+	// This only applies when EnablePrefork is true.
+	//
+	// Default: max(1, runtime.GOMAXPROCS(0) / 2)
+	PreforkRecoverThreshold int `json:"prefork_recover_threshold"`
+
 	// FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix").
 	// It has no effect on a Linux abstract socket, an address that starts with "@", which has no file.
 	//
@@ -190,17 +197,20 @@ type ListenConfig struct {
 	// Default: false
 	DisableStartupMessage bool `json:"disable_startup_message"`
 
+	// HTTP2 serves HTTP/2 as well, to clients that ask for it over TLS. net/http's server reads
+	// their requests, and the handlers answer them as usual. HTTP/1.1, which WebSockets use, stays
+	// on fasthttp. c.Hijack does not work over HTTP/2. Without TLS, HTTP2 has no effect.
+	//
+	// A listener passed to Listener has to offer HTTP/2 itself, with "h2" in the NextProtos of its
+	// tls.Config.
+	//
+	// Default: false
+	HTTP2 bool `json:"http2"`
+
 	// When set to true, this will spawn multiple Go processes listening on the same port.
 	//
 	// Default: false
 	EnablePrefork bool `json:"enable_prefork"`
-
-	// PreforkRecoverThreshold defines the maximum number of times a child process
-	// can be restarted after crashing before the master process exits with an error.
-	// This only applies when EnablePrefork is true.
-	//
-	// Default: max(1, runtime.GOMAXPROCS(0) / 2)
-	PreforkRecoverThreshold int `json:"prefork_recover_threshold"`
 
 	// If set to true, will print all routes with their method, path and handler.
 	//
@@ -320,6 +330,14 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 		}
 	}
 
+	if cfg.HTTP2 {
+		if tlsConfig == nil {
+			log.Warn("[Listen] HTTP2 is ignored: it needs TLS.")
+		} else {
+			offerHTTP2(tlsConfig)
+		}
+	}
+
 	// Start prefork
 	if cfg.EnablePrefork {
 		return app.prefork(addr, tlsConfig, &cfg)
@@ -431,12 +449,16 @@ func warnIgnoredTLSFieldsOnListener(cfg *ListenConfig, ln net.Listener) {
 	if cfg.TLSConfigFunc != nil {
 		ignored = append(ignored, "TLSConfigFunc")
 	}
+	tlsConfig := getTLSConfig(ln)
+	if cfg.HTTP2 && (tlsConfig == nil || !slices.Contains(tlsConfig.NextProtos, alpnHTTP2)) {
+		ignored = append(ignored, `HTTP2 (there is no "h2" in its NextProtos)`)
+	}
 	if len(ignored) == 0 {
 		return
 	}
 
 	suffix := "."
-	if getTLSConfig(ln) == nil {
+	if tlsConfig == nil {
 		suffix = "; this listener is not serving TLS."
 	}
 	log.Warnf("[Listener] serves the supplied listener as-is, so %s %s ignored%s",
@@ -837,6 +859,16 @@ func (app *App) printRoutesMessage() {
 // goes through here: without run.wrap, a shutdown that ran before Serve registered ln would
 // leave Serve running for ever.
 func (app *App) serve(run *gracefulRun, ln net.Listener) error {
+	if run.servesHTTP2 {
+		server := app.newHTTP2Server()
+		go func() { _ = server.server.Serve(server) }() //nolint:errcheck // it ends with the shutdown below
+		// Serve returns once ln is closed, whatever shuts the server down, and does not wait for the connections.
+		defer server.shutdown()
+
+		app.mutex.Lock()
+		run.http2 = server
+		app.mutex.Unlock()
+	}
 	return app.server.Serve(run.wrap(ln))
 }
 
@@ -860,6 +892,8 @@ type gracefulRun struct {
 	listener atomic.Pointer[gracefulListener]
 	// master is set in the run of a prefork master. A shutdown of the app stops its children.
 	master *preforkMaster
+	// http2 serves the HTTP/2 connections, from when the run serves. Guarded by app.mutex.
+	http2 *http2Server
 	// draining is set once a shutdown begins to stop the server from accepting: after the
 	// OnPreShutdown hooks and the ShutdownDelay, right before fasthttp is told to close its
 	// listeners. A run that takes the shutdown an earlier one left for it starts with it set.
@@ -867,6 +901,8 @@ type gracefulRun struct {
 	// keptShutdown tells whether the run took, in startRun, a shutdown kept for it. Unlike draining,
 	// no later shutdown sets it, so the prefork master can tell that it was stopped before it started.
 	keptShutdown bool
+	// servesHTTP2 is the HTTP2 of its ListenConfig.
+	servesHTTP2 bool
 	// delay is the ShutdownDelay of its ListenConfig.
 	delay time.Duration
 }
@@ -903,7 +939,7 @@ func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
 
 func (g *gracefulRun) start(cfg *ListenConfig) {
 	app := g.app
-	g.delay = cfg.ShutdownDelay
+	g.delay, g.servesHTTP2 = cfg.ShutdownDelay, cfg.HTTP2
 
 	app.mutex.Lock()
 	if app.runs == nil {

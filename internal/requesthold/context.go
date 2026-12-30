@@ -227,9 +227,12 @@ func Offer(c Ctx, app App, pattern string, names []string, unescape bool) *Conte
 // that time, which it drops once the shutdown is done, and with it the error of ctx. The context package panics over a
 // parent that is done and has no error, on a goroutine of its own, where nothing can recover it.
 func ShutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
-	// A server numbers the requests of a connection from one. Without a server a ctx never ends, or panics when asked.
-	if ctx.ConnRequestNum() == 0 {
+	// Without a server a ctx never ends, or panics when asked.
+	if !Served(ctx) {
 		return nil
+	}
+	if ctx.ConnRequestNum() == 0 {
+		return app.ShutdownSignal() // ctx does not know the server of an HTTP/2 connection
 	}
 	done := ctx.Done()
 	if isClosed(done) {
@@ -239,6 +242,17 @@ func ShutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
 		return app.ShutdownSignal()
 	}
 	return done
+}
+
+// Served reports whether a server of the app serves ctx, and not a net/http server that the app is mounted into, or
+// none. fasthttp's numbers the requests of a connection from one. A request over HTTP/2, which net/http's server has read
+// for the app, has a connection that tells (see httpbridge.StreamConn).
+func Served(ctx *fasthttp.RequestCtx) bool {
+	if ctx.ConnRequestNum() > 0 {
+		return true
+	}
+	_, ok := ctx.Conn().(interface{ OwnServer() })
+	return ok
 }
 
 // offerValues is Offer for a Context that no shutdown ends.
