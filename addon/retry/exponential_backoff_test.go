@@ -231,6 +231,39 @@ func Test_ExponentialBackoff_Next(t *testing.T) {
 	}
 }
 
+// Test_ExponentialBackoff_Next_JitterKeepsInterval covers a sleep that only its jitter takes to
+// MaxBackoffTime. The jitter is up to a second, so with a cap in that range it used to end the
+// exponential growth on the first attempts: every later sleep was MaxBackoffTime.
+func Test_ExponentialBackoff_Next_JitterKeepsInterval(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		interval   time.Duration
+		maxBackoff time.Duration
+		multiplier float64
+		following  time.Duration
+	}{
+		{name: "below the cap", interval: time.Millisecond, maxBackoff: 3 * time.Millisecond, multiplier: 2, following: 2 * time.Millisecond},
+		{name: "reaches the cap", interval: 2 * time.Millisecond, maxBackoff: 3 * time.Millisecond, multiplier: 2, following: 3 * time.Millisecond},
+		{name: "at the cap", interval: 3 * time.Millisecond, maxBackoff: 3 * time.Millisecond, multiplier: 2, following: 3 * time.Millisecond},
+		{name: "does not fit a duration", interval: time.Second, maxBackoff: 32 * time.Second, multiplier: 1e12, following: 32 * time.Second},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			backoff := &ExponentialBackoff{MaxBackoffTime: tt.maxBackoff, Multiplier: tt.multiplier}
+			// The jitter is random, and what follows must not depend on it.
+			for range 100 {
+				sleep, following := backoff.next(tt.interval)
+				require.Equal(t, tt.following, following)
+				require.GreaterOrEqual(t, sleep, tt.interval)
+				require.LessOrEqual(t, sleep, tt.maxBackoff)
+			}
+		})
+	}
+}
+
 // conventions:ignore parallel: swaps crypto/rand.Reader, which the parallel tests read
 func Test_ExponentialBackoff_NextRandFailure(t *testing.T) {
 	// Not parallel: it swaps crypto/rand.Reader, which the parallel tests read.
