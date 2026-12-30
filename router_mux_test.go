@@ -699,6 +699,43 @@ func Test_ServeMux_MethodOverrideKeepsGuards(t *testing.T) {
 	apptest.Expect(t, restart, apptest.Req(MethodPost, "/public"), StatusUnauthorized)
 }
 
+// Test_ServeMux_RebuiltOnTheWay pins that a request goes on with the new routes once a handler rebuilt the app, as with
+// Fiber's own router, and that no guard is missed because one in front of it is gone.
+func Test_ServeMux_RebuiltOnTheWay(t *testing.T) {
+	t.Parallel()
+	answer := func(c Ctx) error { return c.SendString("answer") }
+	for name, tc := range map[string]struct {
+		change func(app *App)
+		goOn   func(c Ctx) error
+		target string
+		status int
+	}{
+		"added":               {target: "/new", status: StatusOK, goOn: Ctx.Next, change: func(app *App) { app.Get("/new", answer) }},
+		"added and restarted": {target: "/new", status: StatusOK, goOn: Ctx.RestartRouting, change: func(app *App) { app.Get("/new", answer) }},
+		"no redirect left":    {target: "/dir", status: StatusOK, goOn: Ctx.Next, change: func(app *App) { app.Get("/dir", answer) }},
+		"removed":             {target: "/old", status: StatusNotFound, goOn: Ctx.Next, change: func(app *App) { app.RemoveRoute("/old", MethodGet) }},
+		"guard moved":         {target: "/guarded", status: StatusUnauthorized, goOn: Ctx.Next, change: func(app *App) { app.RemoveRouteByName("first") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, isRebuilt := New(Config{Router: RouterServeMux}), false
+			app.Use(func(c Ctx) error {
+				if isRebuilt {
+					return c.Next()
+				}
+				isRebuilt = true
+				tc.change(app)
+				app.RebuildTree()
+				return tc.goOn(c)
+			}).Name("first")
+			app.Use("/guarded", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+			app.Get("/old", answer).Get("/dir/", answer).Get("/guarded", answer)
+			app.Use(func(c Ctx) error { return c.Next() })
+			apptest.Expect(t, app, tc.target, tc.status)
+		})
+	}
+}
+
 // Test_ServeMux_RefusedRequest pins that only the Use routes run for a request the server refuses, as for one with a
 // body past the limit, and that the mux adds nothing to its answer.
 func Test_ServeMux_RefusedRequest(t *testing.T) {
@@ -784,7 +821,7 @@ func Test_ServeMux_RoutePatternMatch(t *testing.T) {
 // UnescapePath, and any number of methods.
 func Test_ServeMux_MethodNotAllowed(t *testing.T) {
 	t.Parallel()
-	methods := append([]string{}, DefaultMethods...)
+	methods := append([]string{"CONNECT-"}, DefaultMethods...) // a name the mux could know CONNECT by
 	for i := range 64 {
 		methods = append(methods, fmt.Sprintf("X%d", i))
 	}
@@ -793,17 +830,21 @@ func Test_ServeMux_MethodNotAllowed(t *testing.T) {
 	app.Domain("api.example.com").Post("/host", ok)
 	app.Post("/a%2541", ok)
 	app.Add([]string{"X63"}, "/many", ok)
-	for _, tc := range []struct{ target, host, allow string }{
-		{target: "/host", host: "example.com"},
-		{target: "/host", host: "api.example.com", allow: MethodPost},
-		{target: "/a%2541", host: "example.com", allow: MethodPost},
-		{target: "/many", host: "example.com", allow: "X63"},
+	app.Connect("/connect", ok)
+	app.Connect("/both", ok).Add([]string{"CONNECT-"}, "/both", ok)
+	for _, tc := range []struct{ method, target, host, allow string }{
+		{method: MethodGet, target: "/host", host: "example.com"},
+		{method: MethodGet, target: "/host", host: "api.example.com", allow: MethodPost},
+		{method: MethodGet, target: "/a%2541", host: "example.com", allow: MethodPost},
+		{method: MethodGet, target: "/many", host: "example.com", allow: "X63"},
+		{method: "CONNECT-", target: "/connect", host: "example.com", allow: MethodConnect},
+		{method: MethodGet, target: "/both", host: "example.com", allow: "CONNECT, CONNECT-"},
 	} {
 		status := StatusMethodNotAllowed
 		if tc.allow == "" {
 			status = StatusNotFound
 		}
-		resp := apptest.Expect(t, app, apptest.Req(MethodGet, tc.target, apptest.WithHost(tc.host)), status)
+		resp := apptest.Expect(t, app, apptest.Req(tc.method, tc.target, apptest.WithHost(tc.host)), status)
 		require.Equal(t, tc.allow, resp.Header.Get(HeaderAllow), "%s of %s", tc.target, tc.host)
 	}
 

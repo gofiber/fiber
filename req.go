@@ -1435,7 +1435,7 @@ func (r *DefaultReq) Path(override ...string) string {
 		// The detection path/tree hash changed; invalidate the lookahead index.
 		r.c.firstMatchIndex = -1
 		if r.c.mux != nil {
-			r.c.mux.isResolved = false
+			r.c.mux.router = nil
 		}
 		// The new path may live in another bucket, so place this route there for
 		// Next to resume after it.
