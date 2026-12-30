@@ -92,8 +92,10 @@ func Run(t *testing.T, tc *Case) {
 		})
 	}
 
-	t.Run("timeout in front", func(t *testing.T) {
-		t.Parallel()
+	// inFront returns the response of a handler that outlives a timeout in front of the middleware, as the handler left it,
+	// nil if it did not run, and as the middleware did.
+	inFront := func(t *testing.T, limit time.Duration) [2][]string {
+		t.Helper()
 		release, found := make(chan struct{}), make(chan [2][]string, 1)
 		finish := sync.OnceFunc(func() { close(release) })
 		defer finish()
@@ -104,7 +106,7 @@ func Run(t *testing.T, tc *Case) {
 			err := mw(c)
 			found <- [2][]string{left, lines(c.Response())}
 			return err
-		}, timeout.Config{Timeout: deadline}))
+		}, timeout.Config{Timeout: limit}))
 		app.Add([]string{method}, "/", func(c fiber.Ctx) error {
 			<-release
 			err := write(c)
@@ -114,7 +116,16 @@ func Run(t *testing.T, tc *Case) {
 
 		apptest.Expect(t, app, apptest.Req(method, "/", opts...), fiber.StatusServiceUnavailable)
 		finish()
-		responses := apptest.Recv(t, found, wait)
+		return apptest.Recv(t, found, wait)
+	}
+	t.Run("timeout in front", func(t *testing.T) {
+		t.Parallel()
+		responses := inFront(t, deadline)
+		// On a busy machine, the deadline can pass before the middleware calls c.Next(), and combine does not call it then.
+		for longer := 2 * deadline; responses[0] == nil; longer *= 2 {
+			require.Less(t, longer, 32*deadline, "the middleware does not run the handler")
+			responses = inFront(t, longer)
+		}
 		if tc.Changes == "" {
 			require.Equal(t, responses[0], responses[1])
 			return
