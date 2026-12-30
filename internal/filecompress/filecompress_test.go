@@ -1157,8 +1157,14 @@ func Test_WeakenETag_StoredEncoding(t *testing.T) {
 	root := testRoot(t, map[string]string{
 		"photo.jpg": photo(len(testPage)),
 		"page.html": testPage,
+		"app.js":    testPage,
+		"app.js.gz": string(fasthttp.AppendGzipBytes(nil, []byte(testPage))),
 	})
 	handler := newHandler(testFS(t, root), newCopies(maxKept))
+	siblingFiles := testFS(t, root)
+	siblingFiles.CompressedFileSuffixes = map[string]string{"gzip": ".gz"}
+	siblingHandler := newHandler(siblingFiles, newCopies(maxKept))
+	ims := time.Now().Add(time.Hour).UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")
 
 	t.Run("keeps strong ETag when app sets Content-Encoding and file is served as stored", func(t *testing.T) {
 		t.Parallel()
@@ -1168,6 +1174,7 @@ func Test_WeakenETag_StoredEncoding(t *testing.T) {
 			handler(ctx)
 			WeakenETag(ctx)
 		}, fasthttp.MethodGet, "/photo.jpg", testEncoding, "gzip")
+		t.Cleanup(func() { require.NoError(t, resp.CloseBodyStream()) })
 
 		require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
 		require.Equal(t, "gzip", string(resp.Header.ContentEncoding()))
@@ -1181,7 +1188,8 @@ func Test_WeakenETag_StoredEncoding(t *testing.T) {
 			ctx.Response.Header.Set(fasthttp.HeaderETag, `"v1"`)
 			handler(ctx)
 			WeakenETag(ctx)
-		}, fasthttp.MethodGet, "/photo.jpg", testEncoding, "gzip", fasthttp.HeaderIfModifiedSince, time.Now().Add(time.Hour).UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT"))
+		}, fasthttp.MethodGet, "/photo.jpg", testEncoding, "gzip", fasthttp.HeaderIfModifiedSince, ims)
+		t.Cleanup(func() { require.NoError(t, resp.CloseBodyStream()) })
 
 		require.Equal(t, fasthttp.StatusNotModified, resp.StatusCode())
 		require.Equal(t, `"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
@@ -1194,9 +1202,93 @@ func Test_WeakenETag_StoredEncoding(t *testing.T) {
 			handler(ctx)
 			WeakenETag(ctx)
 		}, fasthttp.MethodGet, "/page.html", testEncoding, "gzip")
+		t.Cleanup(func() { require.NoError(t, resp.CloseBodyStream()) })
 
 		require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
 		require.Equal(t, "gzip", string(resp.Header.ContentEncoding()))
+		require.Equal(t, `W/"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
+	})
+
+	t.Run("keeps strong ETag for stored file with compressed suffix without app Content-Encoding", func(t *testing.T) {
+		t.Parallel()
+		resp := serve(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set(fasthttp.HeaderETag, `"v1"`)
+			siblingHandler(ctx)
+			WeakenETag(ctx)
+		}, fasthttp.MethodGet, "/app.js.gz", testEncoding, "gzip")
+		t.Cleanup(func() { require.NoError(t, resp.CloseBodyStream()) })
+
+		require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
+		require.Empty(t, resp.Header.ContentEncoding())
+		require.Equal(t, `"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
+	})
+
+	t.Run("keeps strong ETag on 304 for stored file with compressed suffix without app Content-Encoding", func(t *testing.T) {
+		t.Parallel()
+		resp := serve(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set(fasthttp.HeaderETag, `"v1"`)
+			siblingHandler(ctx)
+			WeakenETag(ctx)
+		}, fasthttp.MethodGet, "/app.js.gz", testEncoding, "gzip", fasthttp.HeaderIfModifiedSince, ims)
+		t.Cleanup(func() { require.NoError(t, resp.CloseBodyStream()) })
+
+		require.Equal(t, fasthttp.StatusNotModified, resp.StatusCode())
+		require.Equal(t, `"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
+	})
+
+	t.Run("keeps strong ETag for stored file with compressed suffix with app Content-Encoding", func(t *testing.T) {
+		t.Parallel()
+		resp := serve(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set(fasthttp.HeaderContentEncoding, "gzip")
+			ctx.Response.Header.Set(fasthttp.HeaderETag, `"v1"`)
+			siblingHandler(ctx)
+			WeakenETag(ctx)
+		}, fasthttp.MethodGet, "/app.js.gz", testEncoding, "gzip")
+		t.Cleanup(func() { require.NoError(t, resp.CloseBodyStream()) })
+
+		require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
+		require.Equal(t, "gzip", string(resp.Header.ContentEncoding()))
+		require.Equal(t, `"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
+	})
+
+	t.Run("keeps strong ETag on 304 for stored file with compressed suffix with app Content-Encoding", func(t *testing.T) {
+		t.Parallel()
+		resp := serve(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set(fasthttp.HeaderContentEncoding, "gzip")
+			ctx.Response.Header.Set(fasthttp.HeaderETag, `"v1"`)
+			siblingHandler(ctx)
+			WeakenETag(ctx)
+		}, fasthttp.MethodGet, "/app.js.gz", testEncoding, "gzip", fasthttp.HeaderIfModifiedSince, ims)
+		t.Cleanup(func() { require.NoError(t, resp.CloseBodyStream()) })
+
+		require.Equal(t, fasthttp.StatusNotModified, resp.StatusCode())
+		require.Equal(t, `"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
+	})
+
+	t.Run("weakens strong ETag when compressed sibling is served", func(t *testing.T) {
+		t.Parallel()
+		resp := serve(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set(fasthttp.HeaderETag, `"v1"`)
+			siblingHandler(ctx)
+			WeakenETag(ctx)
+		}, fasthttp.MethodGet, "/app.js", testEncoding, "gzip")
+		t.Cleanup(func() { require.NoError(t, resp.CloseBodyStream()) })
+
+		require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
+		require.Equal(t, "gzip", string(resp.Header.ContentEncoding()))
+		require.Equal(t, `W/"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
+	})
+
+	t.Run("weakens strong ETag on 304 when compressed sibling is served", func(t *testing.T) {
+		t.Parallel()
+		resp := serve(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set(fasthttp.HeaderETag, `"v1"`)
+			siblingHandler(ctx)
+			WeakenETag(ctx)
+		}, fasthttp.MethodGet, "/app.js", testEncoding, "gzip", fasthttp.HeaderIfModifiedSince, ims)
+		t.Cleanup(func() { require.NoError(t, resp.CloseBodyStream()) })
+
+		require.Equal(t, fasthttp.StatusNotModified, resp.StatusCode())
 		require.Equal(t, `W/"v1"`, string(resp.Header.Peek(fasthttp.HeaderETag)))
 	})
 }

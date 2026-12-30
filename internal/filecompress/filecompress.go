@@ -229,14 +229,17 @@ func (s *server) answer(ctx *fasthttp.RequestCtx) bool {
 	e := s.copies.entry(key{path: utils.UnsafeString(s.path(ctx)), suffix: s.suffixes[to], server: s.id, encoding: to})
 	v, since := e.version.Load(), time.Now().Add(-s.lifetime)
 	if !v.current(header, since) {
-		if s.suffixes[to] != "" && s.serveSibling(ctx, date) {
-			return true
+		if s.suffixes[to] != "" {
+			if answered, coded := s.serveSibling(ctx, date); answered {
+				return coded
+			}
 		}
 		v = s.refresh(header, e, since)
 	}
 	switch {
 	case v == nil && s.siblings != nil:
-		return s.serveSibling(ctx, date) // a listing
+		_, coded := s.serveSibling(ctx, date) // a listing
+		return coded
 	case v != nil && v.body != nil:
 		return s.send(ctx, v, encodings[to].name, date)
 	}
@@ -280,17 +283,24 @@ func resetDate(header *fasthttp.ResponseHeader, appDate string) {
 	}
 }
 
-// serveSibling answers with the copy of the file that the app made, or with the listing compressed. It reports false,
-// with the file as it is stored, if there is neither, or only a copy that is older than the file.
-func (s *server) serveSibling(ctx *fasthttp.RequestCtx, appDate string) bool {
+// serveSibling answers with the copy of the file that the app made, or with the listing compressed. It reports whether
+// it answered and whether the response was sent compressed. It reports false, false, with the file as it is stored, if
+// there is neither, or only a copy that is older than the file.
+func (s *server) serveSibling(ctx *fasthttp.RequestCtx, appDate string) (bool, bool) {
 	resp := &ctx.Response
 	resetDate(&resp.Header, appDate) // before the header is kept: a file asked for again has its own date, or none
 	before := fasthttp.AcquireResponse()
 	defer fasthttp.ReleaseResponse(before)
 	resp.Header.CopyTo(&before.Header)
+	appEncoding := string(before.Header.ContentEncoding())
+	resp.Header.Del(fasthttp.HeaderContentEncoding)
 	s.siblings(ctx)
 	if status := resp.StatusCode(); status == fasthttp.StatusOK || status == fasthttp.StatusNotModified {
-		return true
+		coded := status == fasthttp.StatusOK && len(resp.Header.ContentEncoding()) > 0
+		if len(resp.Header.ContentEncoding()) == 0 && appEncoding != "" {
+			resp.Header.SetContentEncoding(appEncoding)
+		}
+		return true, coded
 	}
 	before.Header.CopyTo(&resp.Header) // the refusal took it away
 	s.stored(ctx)
@@ -299,7 +309,7 @@ func (s *server) serveSibling(ctx *fasthttp.RequestCtx, appDate string) bool {
 		resp.ResetBody()
 		filestream.DropBodyFields(&resp.Header)
 	}
-	return false
+	return false, false
 }
 
 // refresh returns what the file of e holds now, for a request that the file server answered with header. It returns nil
