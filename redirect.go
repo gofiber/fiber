@@ -601,7 +601,59 @@ func (r *Redirect) expireFlashCookie() {
 	})
 }
 
-// processFlashMessages sets the flash messages and old input data as cookies, unless they take more than a cookie may.
+func trimOldInput(msgs redirectionMsgs) redirectionMsgs {
+	const (
+		maxPayload     = 1500
+		maxShortArray  = 15
+		longArrayExtra = 2
+	)
+
+	var kept redirectionMsgs
+	for _, msg := range msgs {
+		if !msg.isOldInput {
+			kept = append(kept, msg)
+		}
+	}
+	buf, err := kept.MarshalMsg(nil)
+	if err != nil {
+		return nil
+	}
+
+	size := len(buf)
+	firstInput := len(kept)
+	leftOut := make(map[string]struct{})
+	for _, msg := range slices.Backward(msgs) {
+		if !msg.isOldInput {
+			continue
+		}
+		if _, ok := leftOut[msg.key]; ok {
+			continue
+		}
+		needed := len(msg.key) + len(msg.value)
+		if size+needed <= maxPayload {
+			buf, err = msg.MarshalMsg(buf[:0])
+			needed = len(buf)
+			if len(kept) == maxShortArray {
+				needed += longArrayExtra
+			}
+		}
+		if err != nil || size+needed > maxPayload {
+			leftOut[msg.key] = struct{}{}
+			continue
+		}
+		size += needed
+		kept = append(kept, msg)
+	}
+	slices.Reverse(kept[firstInput:])
+	return kept
+}
+
+func flashCookieFits(payload []byte) bool {
+	return len(FlashCookieName)+hex.EncodedLen(len(payload)) <= maxFlashCookie
+}
+
+// processFlashMessages sets the flash messages and old input data as cookies. Old input data that
+// does not fit in a cookie with the messages is left out, and no cookie is set if the messages alone do not fit.
 //
 // The payload is hex-encoded, not signed, and WithInput copies the whole form
 // into it — so the cookie is HTTPOnly, and Secure whenever the request was TLS.
@@ -611,7 +663,12 @@ func (r *Redirect) processFlashMessages() {
 	}
 
 	val, err := r.messages.MarshalMsg(nil)
-	if err != nil || len(FlashCookieName)+hex.EncodedLen(len(val)) > maxFlashCookie {
+	if err != nil || !flashCookieFits(val) {
+		if msgs := trimOldInput(r.messages); len(msgs) > 0 {
+			val, err = msgs.MarshalMsg(nil)
+		}
+	}
+	if err != nil || !flashCookieFits(val) {
 		if len(r.c.fasthttp.Response.Header.PeekCookie(FlashCookieName)) > 0 {
 			r.expireFlashCookie() // the messages of a redirect before this one
 		}
