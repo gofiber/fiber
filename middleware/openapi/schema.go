@@ -1266,12 +1266,15 @@ func (t *validateTarget) apply(key, value string) {
 		t.equal(value)
 	case "ne":
 		if enum := t.single(value); enum != nil {
+			excluded := map[string]any{schemaKeyEnum: enum}
 			if not, ok := t.schema[schemaKeyNot].(map[string]any); ok {
-				if earlier, isEnum := not[schemaKeyEnum].([]any); isEnum {
-					enum = slices.Concat(earlier, enum)
+				if earlier, isEnum := not[schemaKeyEnum].([]any); isEnum && len(not) == 1 {
+					excluded[schemaKeyEnum] = slices.Concat(earlier, enum)
+				} else {
+					excluded = map[string]any{schemaKeyAnyOf: []any{not, excluded}}
 				}
 			}
-			t.schema[schemaKeyNot] = map[string]any{schemaKeyEnum: enum}
+			t.schema[schemaKeyNot] = excluded
 		}
 	case "unique":
 		// A parameter names the field of the elements that must differ, which a schema cannot say.

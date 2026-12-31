@@ -1467,6 +1467,25 @@ func Test_SchemaOf_ValidateSeveralNe(t *testing.T) {
 	}, SchemaOf(model{})["properties"])
 }
 
+func Test_OpenAPI_ValidateNeKeepsTheNotOfTypeSchemas(t *testing.T) {
+	t.Parallel()
+	type name string
+	type notModel struct {
+		Name name `json:"name" validate:"ne=root,ne=admin"`
+	}
+	custom := map[string]any{"enum": []any{"a", "bb"}, "minLength": 2}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(notModel{}) },
+		Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[name](): map[string]any{"type": "string", "not": custom}}})
+	property := requireMap(t, requireMap(t, requireMap(t, modelSchemas(t, spec)["notModel"])["properties"])["name"])
+	require.Equal(t, map[string]any{"anyOf": []any{
+		map[string]any{"anyOf": []any{
+			map[string]any{"enum": []any{"a", "bb"}, "minLength": float64(2)},
+			map[string]any{"enum": []any{"root"}},
+		}},
+		map[string]any{"enum": []any{"admin"}},
+	}}, property["not"])
+}
+
 func Test_SchemaOf_ValidateSyntax(t *testing.T) {
 	t.Parallel()
 	str := rfM{"type": "string"}
