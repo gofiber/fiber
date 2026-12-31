@@ -517,6 +517,40 @@ func Test_Static_FS_Browse(t *testing.T) {
 	}
 }
 
+func Test_Static_FS_SkipUnmatchedRoutes(t *testing.T) {
+	t.Parallel()
+	handler := New("", Config{FS: fsTestFilesystem})
+	tests := []struct {
+		name   string
+		target string
+		body   string
+		status int
+		skip   bool
+		use    bool
+	}{
+		{name: "route serves embedded file", skip: true, target: "/static.go", body: "package static", status: fiber.StatusOK},
+		{name: "route serves another embedded file", skip: true, target: "/config.go", body: "package static", status: fiber.StatusOK},
+		{name: "middleware skips unmatched file", skip: true, use: true, target: "/static.go", status: fiber.StatusNotFound},
+		{name: "middleware serves when lookahead is off", use: true, target: "/static.go", body: "package static", status: fiber.StatusOK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{SkipUnmatchedRoutes: tc.skip})
+			if tc.use {
+				app.Use("/", handler)
+			} else {
+				app.Use(func(c fiber.Ctx) error { return c.Next() })
+				app.Get("/*", handler)
+			}
+			resp := apptest.Expect(t, app, tc.target, tc.status)
+			if tc.body != "" {
+				require.Contains(t, apptest.Body(t, resp), tc.body, tc.target)
+			}
+		})
+	}
+}
+
 func Test_Static_FS_RootDirectoryEnforced(t *testing.T) {
 	t.Parallel()
 	expectedIndexBody := staticTestRead(t, "../../.github/testdata/fs/index.html")
