@@ -1353,6 +1353,40 @@ func Test_Timeout_OnTimeoutSeesCtxAsHandlerGotIt(t *testing.T) {
 	require.Equal(t, "POST /items 1 r1 42 true", apptest.Body(t, resp))
 }
 
+// Test_Timeout_OnTimeoutRoutesByDomain pins that OnTimeout can send the request to the page of another domain, which the
+// timed-out handler asked already, while that handler asks more of them. If they share what the domains answered, the
+// status is 404 and the race detector fails the test.
+func Test_Timeout_OnTimeoutRoutesByDomain(t *testing.T) {
+	t.Parallel()
+	const slow, status = "api.example.com", "status.example.com"
+	app := fiber.New()
+	page := func(c fiber.Ctx) error { return c.SendString(c.Hostname()) }
+	app.Domain("www.example.com").Get("/", page) // answers before the locals are copied for OnTimeout
+	asked, timedOut := make(chan struct{}), make(chan struct{})
+	guard := New(func(c fiber.Ctx) error { return c.Next() }, Config{Timeout: time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+		<-asked
+		close(timedOut)
+		c.Request().SetHost(status)
+		return c.RestartRouting()
+	}})
+	app.Use(func(c fiber.Ctx) error {
+		if c.Hostname() == slow {
+			return guard(c)
+		}
+		return c.Next()
+	})
+	app.Domain(status).Get("/", page)
+	app.Domain(slow).Use(func(c fiber.Ctx) error {
+		close(asked)
+		<-timedOut
+		return c.Next()
+	})
+	for i := range 100 {
+		app.Domain("shop"+strconv.Itoa(i)+".example.com").Get("/", page)
+	}
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHost(slow)), fiber.StatusOK, status)
+}
+
 // Test_Timeout_NestedOuterDeadlineFirst covers a route timeout under a shorter one
 // on app.Use: only the outer middleware times the request out and abandons the ctx.
 func Test_Timeout_NestedOuterDeadlineFirst(t *testing.T) {
