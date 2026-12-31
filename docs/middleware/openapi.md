@@ -2440,6 +2440,9 @@ with a value the validator could not compare with the Go value, such as
 its type, so a `[]byte` element gets base64 counts and `omitempty` keeps every
 rule on a pointer element.
 
+On a `time.Duration`, which JSON holds as a number of nanoseconds, a limit such
+as `min=1s` is documented in nanoseconds: `minimum: 1000000000`.
+
 The tag is read with the validator's syntax. A rule with alternatives, such as
 `eq=red|eq=blue`, is one the schema leaves out, as any of them may hold, and
 `0x2C` and `0x7C` in a rule's parameter stand for a comma and a pipe:

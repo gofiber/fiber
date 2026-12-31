@@ -1455,6 +1455,22 @@ type validateSyntax struct {
 	Padded int      `json:"padded" validate:"oneof=01 +3 -0 4"`
 }
 
+func Test_SchemaOf_ValidateDuration(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Fixed  time.Duration `json:"fixed" validate:"eq=1s"`
+		Not    time.Duration `json:"not" validate:"ne=0s"`
+		Within time.Duration `json:"within" validate:"min=1s,max=1m"`
+		Number time.Duration `json:"number" validate:"min=5"`
+	}
+	require.Equal(t, map[string]any{
+		"fixed":  map[string]any{"type": "integer", "enum": []any{int64(time.Second)}},
+		"not":    map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(0)}}},
+		"within": map[string]any{"type": "integer", "minimum": int64(time.Second), "maximum": int64(time.Minute)},
+		"number": map[string]any{"type": "integer", "minimum": int64(5)},
+	}, SchemaOf(model{})["properties"])
+}
+
 func Test_SchemaOf_ValidateSyntax(t *testing.T) {
 	t.Parallel()
 	str := rfM{"type": "string"}

@@ -1229,6 +1229,11 @@ func (t *validateTarget) apply(key, value string) {
 			return
 		}
 	}
+	if key != ruleOneOf && t.typ != nil && derefType(t.typ) == reflect.TypeFor[time.Duration]() && t.schema[schemaKeyType] == schemaTypeInteger {
+		if d, err := time.ParseDuration(value); err == nil {
+			value = strconv.FormatInt(int64(d), 10)
+		}
+	}
 	switch key {
 	case ruleMin, ruleGTE:
 		t.bound(value, lowerBound)
