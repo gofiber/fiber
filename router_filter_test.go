@@ -480,6 +480,35 @@ func Test_BucketFilter_CountsWhatItCanRuleOut(t *testing.T) {
 	}
 }
 
+// Two methods share a filter if their routes have the same patterns. The same hash of each segment is not enough, as the
+// lists can go by a hash of several.
+func Test_BucketFilter_SharedByPattern(t *testing.T) {
+	t.Parallel()
+	key := func(segment string) segKey {
+		return hashSegment(append([]byte(segment), make([]byte, swar.WordLen)...), 0, len(segment))
+	}
+	twin := ""
+	for i := 0; key(twin) != key("act9"); i++ {
+		twin = "twin" + strconv.Itoa(i)
+	}
+	app := New()
+	for i := range 100 {
+		path := "/api/v" + strconv.Itoa(i/10) + "/act" + strconv.Itoa(i%10)
+		app.Get(path, testEmptyHandler)
+		if i == 99 {
+			path = "/api/v9/" + twin
+		}
+		app.Post(path, testEmptyHandler)
+		app.Put(path, testEmptyHandler)
+	}
+	apptest.Expect(t, app, apptest.Req(MethodPost, "/api/v9/"+twin), StatusOK)
+	_, get := routerTestBucket(app, MethodGet, "/ap")
+	_, post := routerTestBucket(app, MethodPost, "/ap")
+	_, put := routerTestBucket(app, MethodPut, "/ap")
+	require.NotSame(t, get, post)
+	require.Same(t, post, put)
+}
+
 // Routes behind a long shared prefix are told apart as well.
 func Test_BucketFilter_DeepPrefix(t *testing.T) {
 	t.Parallel()

@@ -487,8 +487,8 @@ func (b *filterBuilder) build(routes []*Route, other *routeBucket) *bucketFilter
 		return nil
 	}
 	if other != nil && slices.EqualFunc(routes, other.routes, func(x, y *Route) bool {
-		return x.use == y.use && x.routeParser.keys == y.routeParser.keys &&
-			(x.routeParser.keys.part == 0 || x.routeParser.lead() == y.routeParser.lead())
+		// All that is in a filter follows from these. The keys could be the same for other segments, too.
+		return x.use == y.use && (x.routeParser == y.routeParser || slices.Equal(x.routeParser.segs, y.routeParser.segs))
 	}) {
 		return other.filter
 	}
