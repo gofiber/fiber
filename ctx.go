@@ -720,8 +720,8 @@ func (c *DefaultCtx) IsFinal() bool {
 // OverrideParam overwrites a route parameter value by name.
 // If the parameter name does not exist in the route, this method does nothing.
 func (c *DefaultCtx) OverrideParam(name, value string) {
-	// If no route is matched, there are no parameters to update
-	if !c.Matched() {
+	// If no route is set, there are no parameters to update
+	if c.route == nil {
 		return
 	}
 
