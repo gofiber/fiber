@@ -392,7 +392,7 @@ func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding stri
 		}
 	}
 	if vary != "" {
-		fieldname.Del(respHeader, fiber.HeaderVary, false)
+		fieldname.Del(respHeader, fiber.HeaderVary, canonical)
 		respHeader.Set(fiber.HeaderVary, vary)
 	}
 }
