@@ -1455,6 +1455,26 @@ type validateSyntax struct {
 	Padded int      `json:"padded" validate:"oneof=01 +3 -0 4"`
 }
 
+func Test_SchemaOf_ValidateOmitZero(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Pointer *string  `json:"pointer" validate:"omitzero,min=3"`
+		Name    string   `json:"name" validate:"omitzero,min=3"`
+		Code    string   `json:"code" validate:"omitzero,len=4,alpha"`
+		Color   string   `json:"color" validate:"omitzero,oneof=red blue"`
+		Tags    []string `json:"tags" validate:"omitzero,min=1,dive,min=2"`
+		Age     int      `json:"age" validate:"omitzero,gte=18,max=99"`
+	}
+	require.Equal(t, map[string]any{
+		"name":    map[string]any{"type": "string"},
+		"code":    map[string]any{"type": "string"},
+		"color":   map[string]any{"type": "string"},
+		"age":     map[string]any{"type": "integer", "maximum": int64(99)},
+		"pointer": map[string]any{"type": "string"},
+		"tags":    map[string]any{"type": "array", "items": map[string]any{"type": "string", "minLength": int64(2)}},
+	}, SchemaOf(model{})["properties"])
+}
+
 func Test_SchemaOf_ValidateSyntax(t *testing.T) {
 	t.Parallel()
 	str := rfM{"type": "string"}
@@ -1535,6 +1555,16 @@ func Test_OpenAPI_ConditionalRequiredRules(t *testing.T) {
 		"if":   map[string]any{"allOf": []any{map[string]any{"required": []any{"express"}, "properties": map[string]any{"express": map[string]any{"const": true}}}}},
 		"then": filledString("rush"),
 	})
+}
+
+func Test_OpenAPI_ConditionalRulesAfterOmitZero(t *testing.T) {
+	t.Parallel()
+	type omitZeroModel struct {
+		City   string `json:"city"`
+		Street string `json:"street" validate:"omitzero,required_with=City"`
+	}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(omitZeroModel{}) }, Config{OpenAPIVersion: "3.1.0"})
+	require.NotContains(t, requireMap(t, modelSchemas(t, spec)["omitZeroModel"]), "allOf")
 }
 
 func Test_OpenAPI_ConditionalRulesFollowGoEmptiness(t *testing.T) {

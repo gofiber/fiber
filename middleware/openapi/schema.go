@@ -841,7 +841,7 @@ func parseJSONTag(field *reflect.StructField, key string) jsonTagInfo {
 		switch opt {
 		case tagOmitEmpty:
 			info.omitEmpty = true
-		case "omitzero":
+		case tagOmitZero:
 			info.omitZero = key != tagMsgPack // github.com/shamaton/msgpack has no such option
 		case "string":
 			info.asString = key == tagJSON
@@ -1215,11 +1215,15 @@ func (t *validateTarget) marshalsBinary() bool {
 }
 
 func (t *validateTarget) apply(key, value string) {
-	if key == tagOmitEmpty {
+	switch key {
+	case tagOmitEmpty:
 		t.omitted = !t.pointer
 		return
+	case tagOmitZero:
+		t.omitted = true
+		return
 	}
-	// An empty value is allowed after omitempty.
+	// An empty value is allowed after omitempty and omitzero.
 	if t.omitted {
 		switch key {
 		case ruleMin, ruleGTE, "gt", ruleLen, ruleOneOf, "eq", "port", "startswith", "endswith", ruleContains:
@@ -1575,8 +1579,8 @@ func conditionalRules(field *reflect.StructField) []conditionalRule {
 	}
 	var rules []conditionalRule
 	for key, value := range validateRules(tag) {
-		// The validator stops at omitempty for an empty value, the only one these rules refuse.
-		if key == ruleDive || key == "keys" || key == tagOmitEmpty {
+		// The validator stops at omitempty and omitzero for an empty value, the only one these rules refuse.
+		if key == ruleDive || key == "keys" || key == tagOmitEmpty || key == tagOmitZero {
 			break
 		}
 		switch key {
