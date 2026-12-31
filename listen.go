@@ -521,6 +521,12 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 	// prepare the server for the start
 	app.startupProcess()
 
+	// Prefork is not supported for custom listeners
+	if cfg.EnablePrefork {
+		log.Warn("Prefork isn't supported for custom listeners.")
+		cfg.EnablePrefork = false
+	}
+
 	listenData := app.prepareListenData(ln.Addr().String(), getTLSConfig(ln) != nil, &cfg, nil)
 
 	// run hooks
@@ -536,10 +542,6 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 		}
 	}
 
-	// Prefork is not supported for custom listeners
-	if cfg.EnablePrefork {
-		log.Warn("Prefork isn't supported for custom listeners.")
-	}
 	app.hookServer()
 
 	return app.serve(run, ln)
