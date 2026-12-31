@@ -337,7 +337,7 @@ func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
 		}
 		found.res = res
 		if s.mayBeStored(cached, found.handed.id, res.Value) {
-			if found.unreadable, err = s.readSession(c, res.Value, &found); err != nil {
+			if found.unreadable, err = s.readSession(c.Context(), res.Value, &found); err != nil {
 				return nil, err
 			}
 			// The other way round: the record that the session of a middleware s runs
@@ -443,7 +443,7 @@ func (s *Store) cachedSession(c fiber.Ctx, outer *Middleware, cached *cachedID, 
 	if outer != nil {
 		if ident, ok := outer.sharedID(s); ok {
 			found.handed = handover{id: ident.id, unreadable: ident.unreadable}
-			if _, err := s.readSession(c, ident.id, found); err != nil || found.raw != nil {
+			if _, err := s.readSession(c.Context(), ident.id, found); err != nil || found.raw != nil {
 				found.res = s.places().adopt(ident.res)
 				return err
 			}
@@ -453,7 +453,7 @@ func (s *Store) cachedSession(c fiber.Ctx, outer *Middleware, cached *cachedID, 
 		if !s.sharesSource(cached.store) {
 			continue
 		}
-		if _, err := s.readSession(c, cached.id, found); err != nil || found.raw != nil {
+		if _, err := s.readSession(c.Context(), cached.id, found); err != nil || found.raw != nil {
 			found.res = s.places().adopt(cached.res)
 			return err
 		}

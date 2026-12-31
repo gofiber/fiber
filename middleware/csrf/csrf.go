@@ -311,7 +311,7 @@ func getRawFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *s
 	if cfg.Session != nil {
 		raw, err = sessionManager.getRaw(c, token, dummyValue)
 	} else {
-		raw, err = storageManager.getRaw(c, token)
+		raw, err = storageManager.getRaw(c.Context(), token)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("csrf: failed to fetch token from storage: %w", err)
@@ -328,7 +328,7 @@ func createOrExtendTokenInStorage(c fiber.Ctx, token string, cfg *Config, sessio
 		}
 		return expires, nil
 	}
-	if err := storageManager.setRaw(c, token, dummyValue, cfg.IdleTimeout); err != nil {
+	if err := storageManager.setRaw(c.Context(), token, dummyValue, cfg.IdleTimeout); err != nil {
 		return time.Time{}, fmt.Errorf("csrf: failed to store token in storage: %w", err)
 	}
 	return time.Now().Add(cfg.IdleTimeout), nil
@@ -339,7 +339,7 @@ func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManag
 	if cfg.Session != nil {
 		err = sessionManager.delRaw(c)
 	} else {
-		err = storageManager.delRaw(c, token)
+		err = storageManager.delRaw(c.Context(), token)
 	}
 	if err != nil {
 		return fmt.Errorf("csrf: failed to delete token from storage: %w", err)
