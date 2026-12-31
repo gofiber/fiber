@@ -1094,8 +1094,7 @@ func Test_Timeout_RandomStacks(t *testing.T) {
 				return nil
 			})
 			for range cap(requests) {
-				// On a busy machine, a request can take longer than the second that app.Test gives it by default.
-				apptest.Do(t, served, "/", fiber.TestConfig{Timeout: 10 * time.Second, FailOnTimeout: true})
+				apptest.Do(t, served, "/")
 			}
 			close(requests)
 			for r := range requests {
