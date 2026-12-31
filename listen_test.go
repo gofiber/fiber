@@ -1406,6 +1406,43 @@ func Test_Listen_Print_Route(t *testing.T) {
 	app.Get("/", emptyHandler).Name("routeName")
 	printRoutesMessage := captureOutput(func() { app.printRoutesMessage() })
 	rootMiscBRequireContains(t, printRoutesMessage, MethodGet, "/", "emptyHandler", "routeName")
+
+	t.Run("same path keeps the registration order", func(t *testing.T) {
+		app := New()
+		var want []string
+		for i := range 4 {
+			path := fmt.Sprintf("/p%d", i)
+			app.Use(path, emptyHandler).Name("first")
+			app.Get(path, emptyHandler).Name("second")
+			want = append(want, path+" first", path+" second")
+		}
+
+		var got []string
+		for line := range strings.Lines(captureOutput(app.printRoutesMessage)) {
+			columns := strings.Split(line, "|")
+			if len(columns) == 4 && strings.TrimSpace(columns[0]) == MethodGet {
+				got = append(got, strings.TrimSpace(columns[1])+" "+strings.TrimSpace(columns[2]))
+			}
+		}
+		require.Equal(t, want, got)
+	})
+}
+
+func Test_printStartupEntries_EqualPriorityKeepsOrder(t *testing.T) {
+	t.Parallel()
+	var want strings.Builder
+	fmt.Fprint(&want, "INFO top: \tv\n")
+	entries := make([]startupMessageEntry, 0, 21)
+	for i := range 20 {
+		title := fmt.Sprintf("entry%d", i)
+		entries = append(entries, startupMessageEntry{title: title, value: "v"})
+		fmt.Fprintf(&want, "INFO %s: \tv\n", title)
+	}
+	entries = append(entries, startupMessageEntry{title: "top", value: "v", priority: 1})
+
+	var out bytes.Buffer
+	printStartupEntries(&out, &Colors{}, entries)
+	require.Equal(t, want.String(), out.String())
 }
 
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line

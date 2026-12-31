@@ -794,7 +794,7 @@ func (app *App) startupMessage(listenData *ListenData, cfg *ListenConfig) {
 
 func printStartupEntries(out io.Writer, colors *Colors, entries []startupMessageEntry) {
 	// Sort entries by priority (higher priority first)
-	sort.Slice(entries, func(i, j int) bool {
+	sort.SliceStable(entries, func(i, j int) bool {
 		return entries[i].priority > entries[j].priority
 	})
 
@@ -849,7 +849,7 @@ func (app *App) printRoutesMessage() {
 
 	w := tabwriter.NewWriter(out, 1, 1, 1, ' ', 0)
 	// Sort routes by path
-	sort.Slice(routes, func(i, j int) bool {
+	sort.SliceStable(routes, func(i, j int) bool {
 		return routes[i].path < routes[j].path
 	})
 
