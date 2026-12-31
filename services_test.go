@@ -342,7 +342,7 @@ func Test_ShutdownServices(t *testing.T) {
 		t.Run("cancellation", func(t *testing.T) {
 			t.Parallel()
 			// The service takes longer to terminate than the context lasts.
-			app := rootMiscAStartedServicesApp(&mockService{name: "slow-dep", terminateDelay: time.Hour})
+			app := rootMiscAStartedServicesApp(&mockService{name: "slow-dep", terminateDelay: 5 * time.Second})
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
 
@@ -366,7 +366,8 @@ func Test_ShutdownServices_MountedApps(t *testing.T) {
 	}
 	app, sub, nested, group, domain := newApp("app"), newApp("sub"), newApp("nested"), newApp("group"), newApp("domain")
 	sub.Use("/nested", nested)
-	app.Use("/sub", sub)
+	domain.Use("/sub", sub)
+	app.Use("/nested", nested)
 	app.Group("/group").Use(group)
 	app.Domain("api.example.com").Use(domain)
 
@@ -374,8 +375,27 @@ func Test_ShutdownServices_MountedApps(t *testing.T) {
 	for _, a := range []*App{app, sub, nested, group, domain} {
 		require.Zero(t, a.state.ServicesLen())
 	}
-	require.Len(t, order, 5)
-	require.Equal(t, "app", order[4], "a mounted app may use the services of the app it is mounted on")
+	// Each app comes after the apps mounted on it.
+	require.Equal(t, []string{"nested", "sub", "domain", "group", "app"}, order)
+}
+
+func Test_ShutdownServices_MountedAppWithoutProvider(t *testing.T) {
+	t.Parallel()
+	own := &mockService{name: "own"}
+	app := New(Config{
+		Services: []Service{own},
+		ServicesShutdownContextProvider: func() context.Context {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			context.AfterFunc(ctx, cancel)
+			return ctx
+		},
+	})
+	sub := New(Config{Services: []Service{&mockService{name: "slow", terminateDelay: 5 * time.Second}}})
+	app.Use("/sub", sub)
+
+	require.NoError(t, app.Shutdown())
+	require.True(t, own.terminated)
+	require.Equal(t, 1, sub.state.ServicesLen())
 }
 
 func Test_LogServices(t *testing.T) {

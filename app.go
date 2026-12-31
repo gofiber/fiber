@@ -19,7 +19,6 @@ import (
 	"net/http"
 	"os"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2049,8 +2048,12 @@ func (app *App) init() *App {
 
 	// Register the Services shutdown handler once the app is initialized and unlocked.
 	app.Hooks().OnPostShutdown(func(_ error) error {
-		for _, target := range slices.Backward(app.mountedApps()) {
-			if err := target.shutdownServices(target.servicesShutdownCtx()); err != nil {
+		for _, target := range app.appsInnermostFirst() {
+			owner := target
+			if target.configured.ServicesShutdownContextProvider == nil {
+				owner = app
+			}
+			if err := target.shutdownServices(owner.servicesShutdownCtx()); err != nil {
 				log.Errorf("failed to shutdown services: %v", err)
 			}
 		}
