@@ -209,6 +209,7 @@ func New(config ...Config) fiber.Handler {
 					return cfg.ErrorHandler(c, err)
 				}
 				if valid = used != ""; valid {
+					consumedToken = true
 					defer singleUse.done(used)
 				}
 			} else {
