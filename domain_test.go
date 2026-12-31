@@ -638,6 +638,8 @@ func Test_domainMatcher_match(t *testing.T) {
 	}{
 		{name: "exact match", pattern: "api.example.com", hostname: "api.example.com", matched: true},
 		{name: "case mismatch", pattern: "api.example.com", hostname: "API.EXAMPLE.COM", matched: true},
+		{name: "literal FQDN", pattern: "API-2.Example.", hostname: "aPi-2.EXAMPLE.", matched: true},
+		{name: "non-ASCII fold", pattern: "k.example", hostname: "K.example"},
 		{name: "wrong subdomain", pattern: "api.example.com", hostname: "www.example.com"},
 		{name: "wrong part count", pattern: "api.example.com", hostname: "example.com"},
 		{name: "with param", pattern: ":sub.example.com", hostname: "api.example.com", matched: true, values: []string{"api"}},
