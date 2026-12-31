@@ -2406,7 +2406,7 @@ rather than its shape.
 | `min`, `max`, `len`, `gte`, `lte` | `minimum`/`maximum` for numbers, `minLength`/`maxLength` for strings, `minItems`/`maxItems` for lists, `minProperties`/`maxProperties` for maps |
 | `gt`, `lt` | the same, one step inside the limit (ignored on floats) |
 | `oneof=a b` | `enum`; `'two words'` is one value |
-| `eq=v`, `ne=v` | a one-value `enum`, a `not` |
+| `eq=v`, `ne=v` | a one-value `enum`, a `not` with the value of every `ne` |
 | `unique` | `uniqueItems` on a list |
 | `port` | an integer from 1 to 65535 |
 | `email`, `uuid`, `url`, `uri`, `ipv4`, `ipv6`, `hostname`, `base64`, RFC 3339 `datetime` | `format`, unless the `openapi` tag set one |

@@ -1455,6 +1455,18 @@ type validateSyntax struct {
 	Padded int      `json:"padded" validate:"oneof=01 +3 -0 4"`
 }
 
+func Test_SchemaOf_ValidateSeveralNe(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Name string `json:"name" validate:"ne=root,ne=admin"`
+		Port int    `json:"port" validate:"ne=0,ne=22"`
+	}
+	require.Equal(t, map[string]any{
+		"name": map[string]any{"type": "string", "not": map[string]any{"enum": []any{"root", "admin"}}},
+		"port": map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(0), int64(22)}}},
+	}, SchemaOf(model{})["properties"])
+}
+
 func Test_SchemaOf_ValidateSyntax(t *testing.T) {
 	t.Parallel()
 	str := rfM{"type": "string"}
