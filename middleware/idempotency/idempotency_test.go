@@ -2301,6 +2301,7 @@ func Test_Idempotency_TimedOutRequest(t *testing.T) {
 		}
 		<-resume
 		held <- c.RequestCtx().UserValue(localsKeyHeld)
+		c.SetContext(context.Background())
 		err := c.Next()
 		resumed <- err
 		return err
