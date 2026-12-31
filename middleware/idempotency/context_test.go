@@ -29,7 +29,7 @@ func Test_Idempotency_PreHandlerStorageReceivesRequestContext(t *testing.T) {
 	apptest.Expect(t, app, req, fiber.StatusInternalServerError)
 	require.False(t, called)
 
-	calls := store.Calls()
+	calls := store.Calls(storagetest.OpGet)
 	require.NotEmpty(t, calls)
 	require.Equal(t, storagetest.OpGet, calls[0].Op)
 	require.Equal(t, "req", calls[0].Marker)

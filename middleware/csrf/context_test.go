@@ -28,7 +28,7 @@ func Test_CSRF_StorageReceivesRequestContext(t *testing.T) {
 	apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
 	require.False(t, called)
 
-	calls := store.Calls()
+	calls := store.Calls(storagetest.OpSet)
 	require.NotEmpty(t, calls)
 	require.Equal(t, "req", calls[0].Marker)
 	require.True(t, calls[0].Canceled)

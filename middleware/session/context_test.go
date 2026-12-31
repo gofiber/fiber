@@ -30,7 +30,7 @@ func Test_Session_ReadReceivesRequestContext(t *testing.T) {
 	apptest.Expect(t, app, req, fiber.StatusInternalServerError)
 	require.ErrorIs(t, gotErr, context.Canceled)
 
-	calls := mem.Calls()
+	calls := mem.Calls(storagetest.OpGet)
 	require.NotEmpty(t, calls)
 	require.Equal(t, storagetest.OpGet, calls[0].Op)
 	require.Equal(t, "req", calls[0].Marker)
