@@ -60,7 +60,7 @@ curl http://localhost:3000/css/style.css
 </details>
 
 :::note
-With [`SkipUnmatchedRoutes`](../api/fiber.md#skipunmatchedroutes) enabled, a request that matches no route is answered before any middleware runs, so files behind `app.Use` return `404`. Register the middleware as a route instead: `app.Get("/*", static.New("./public"))`, or `app.Get("/static*", ...)` for a prefix.
+With [`SkipUnmatchedRoutes`](../api/fiber.md#skipunmatchedroutes) enabled, a request that matches no route is answered before any middleware runs, so files behind `app.Use` return `404` or `405` by default. Register the middleware as a route instead: `app.Get("/*", static.New("./public"))`, or `app.Get("/static*", ...)` for a prefix.
 :::
 
 ### Serving a single file
