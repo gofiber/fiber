@@ -693,7 +693,7 @@ func headerValue(header any) map[string]any {
 // passes and 503 when it fails, written in the configured format.
 func healthResponses(mediaType string) map[string]response {
 	schema := map[string]any{schemaKeyType: schemaTypeString}
-	if !strings.HasPrefix(strings.ToLower(mediaType), "text/") {
+	if !strings.HasPrefix(utils.ToLower(mediaType), "text/") {
 		schema = map[string]any{
 			schemaKeyType:       schemaTypeObject,
 			schemaKeyProperties: map[string]any{"status": map[string]any{schemaKeyType: schemaTypeString}},
