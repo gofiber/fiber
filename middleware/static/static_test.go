@@ -522,11 +522,11 @@ func Test_Static_FS_SkipUnmatchedRoutes(t *testing.T) {
 	handler := New("", Config{FS: fsTestFilesystem})
 	tests := []struct {
 		name   string
-		skip   bool
-		use    bool
 		target string
 		body   string
 		status int
+		skip   bool
+		use    bool
 	}{
 		{name: "route serves embedded file", skip: true, target: "/static.go", body: "package static", status: fiber.StatusOK},
 		{name: "route serves another embedded file", skip: true, target: "/config.go", body: "package static", status: fiber.StatusOK},
@@ -540,6 +540,7 @@ func Test_Static_FS_SkipUnmatchedRoutes(t *testing.T) {
 			if tc.use {
 				app.Use("/", handler)
 			} else {
+				app.Use(func(c fiber.Ctx) error { return c.Next() })
 				app.Get("/*", handler)
 			}
 			resp := apptest.Expect(t, app, tc.target, tc.status)
