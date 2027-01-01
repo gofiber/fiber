@@ -113,14 +113,18 @@ app.Use(hostauthorization.New(hostauthorization.Config{
 
 ### Custom Error Response
 
-The default response is 403 Forbidden. 421 Misdirected Request ([RFC 9110 §15.5.20](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20)) is semantically closer for "wrong host for this server", and CDNs like Cloudflare and Fastly use it for this case. Either is reasonable; pick one via `ErrorHandler`:
+The default response is 403 Forbidden, and 421 Misdirected Request ([RFC 9110 §15.5.20](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20)) [over HTTP/2 and HTTP/3](#proxy-support). 421 is semantically closer for "wrong host for this server", and CDNs like Cloudflare and Fastly use it for this case. Over HTTP/1.1 either is reasonable. Over HTTP/2 and HTTP/3, a browser asks the right server only after a 421:
 
 ```go
-// 403 with a JSON body
+// The default status with a JSON body
 app.Use(hostauthorization.New(hostauthorization.Config{
     AllowedHosts: []string{"myapp.com"},
     ErrorHandler: func(c fiber.Ctx, err error) error {
-        return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
+        status := fiber.StatusForbidden
+        if c.Protocol() == "HTTP/2" {
+            status = fiber.StatusMisdirectedRequest
+        }
+        return c.Status(status).JSON(fiber.Map{
             "error": "unauthorized host",
         })
     },
@@ -161,7 +165,7 @@ app.Get("/healthz", healthCheck)
 | Next             | `func(fiber.Ctx) bool`        | Defines a function to skip this middleware when returned true.                                     | `nil`   |
 | AllowedHosts     | `[]string`                    | List of permitted hosts. Supports exact match and subdomain wildcard (`*.example.com`).            | `nil`   |
 | AllowedHostsFunc | `func(string) bool`           | Dynamic validator called only when no static AllowedHosts rule matches. Receives the normalized hostname: port stripped, trailing dot removed, IPv6 brackets removed, lowercased, IPv6 written in its canonical form. The string is only valid during the call; copy it to keep it.  | `nil`   |
-| ErrorHandler     | `fiber.ErrorHandler`          | Called when a request is rejected. Receives `ErrForbiddenHost` as the error.                      | 403     |
+| ErrorHandler     | `fiber.ErrorHandler`          | Called when a request is rejected. Receives `ErrForbiddenHost` as the error.                      | 403, or 421 over HTTP/2 and HTTP/3 |
 
 Either `AllowedHosts` or `AllowedHostsFunc` (or both) must be provided. The middleware panics at startup if neither is set.
 
@@ -217,7 +221,9 @@ This middleware filters by the `Host` *header*, not by the client's source IP. [
 
 The middleware reads the host with `c.Host()`, which uses the first non-empty value of `X-Forwarded-Host` when [`TrustProxy`](https://docs.gofiber.io/api/fiber#trustproxy) is enabled and the request comes from a proxy listed in `TrustProxyConfig`. When `TrustProxy` is disabled (the default), `X-Forwarded-Host` is ignored and the raw `Host` header is used. Either value goes through the same validation, so a malformed `X-Forwarded-Host` is rejected too.
 
-Over [HTTP/2](../api/fiber.md#http2), the host is the `:authority` pseudo-header, which `c.Host()` returns, so the middleware works unchanged.
+Over [HTTP/2](../api/fiber.md#http2), the host is the `:authority` pseudo-header, which `c.Host()` returns. A browser uses one HTTP/2 connection for all hosts that the certificate names and that resolve to the same address, so a request can reach an app that does not serve its host. The default answer over HTTP/2 is therefore `421 Misdirected Request`: the browser then asks again on a connection of its own. The same holds for HTTP/3 behind [`adaptor.FiberApp`](./adaptor.md). With [`SkipUnmatchedRoutes`](../api/fiber.md#skipunmatchedroutes) or [`GETOnly`](../api/fiber.md#getonly), the app answers some of these requests with `404` or `405` before the middleware runs, and the browser asks nobody else.
+
+Register the middleware in front of [CORS](./cors.md), which otherwise answers a preflight request for the other app, and the browser takes the policy of this app for the one of that app. Behind CORS, the default answer to a request that the policy has let through stays `403`: the browser would send it to the other app without asking for a policy again.
 
 ## RFC Compliance
 
@@ -225,10 +231,10 @@ Over [HTTP/2](../api/fiber.md#http2), the host is the `:authority` pseudo-header
 - RFC 9110 Section 7.4: a server decides whether it is configured to process requests for the target URI, and may reject a misdirected one
 - RFC 9112 Section 3.2: an HTTP/1.1 request without a Host header is answered with `400 Bad Request`; fasthttp does this before the middleware's response is sent
 - RFC 1035: `AllowedHosts` entries are validated against the 253-char total / 63-char per-label limits
-- Returns 403 Forbidden (not 400) for a host that is not allowed, because the request is syntactically valid but semantically unauthorized. The same `403` is the default for an HTTP/1.0 request without `Host` and for a malformed host that fasthttp and Fiber accept. An HTTP/1.1 request with a missing or empty `Host`, or with a `Host` fasthttp cannot parse, gets `400 Bad Request` from fasthttp before routing, which is what RFC 9112 Section 3.2 asks for (a `Host` it cannot parse is ignored for an absolute-form target, see above). The middleware's `ErrorHandler` runs for it, but the app's `ErrorHandler` decides the final response (see [Host Normalization](#host-normalization))
+- Returns 403 Forbidden (not 400), or 421 over HTTP/2 and HTTP/3, for a host that is not allowed, because the request is syntactically valid but semantically unauthorized. The same `403` is the default for an HTTP/1.0 request without `Host` and for a malformed host that fasthttp and Fiber accept. An HTTP/1.1 request with a missing or empty `Host`, or with a `Host` fasthttp cannot parse, gets `400 Bad Request` from fasthttp before routing, which is what RFC 9112 Section 3.2 asks for (a `Host` it cannot parse is ignored for an absolute-form target, see above). The middleware's `ErrorHandler` runs for it, but the app's `ErrorHandler` decides the final response (see [Host Normalization](#host-normalization))
 
 :::note
-RFC 9110 §15.5.20 defines 421 Misdirected Request as a semantically closer response for host mismatches ("the request was directed at a server unable or unwilling to produce an authoritative response for the target URI"). CDNs like Cloudflare and Fastly use 421 for this case. To use 421 instead of 403, set a custom `ErrorHandler`:
+RFC 9110 §15.5.20 defines 421 Misdirected Request as a semantically closer response for host mismatches ("the request was directed at a server unable or unwilling to produce an authoritative response for the target URI"). CDNs like Cloudflare and Fastly use 421 for this case. To use 421 instead of 403 over HTTP/1.1 too, set a custom `ErrorHandler`:
 
 ```go
 ErrorHandler: func(c fiber.Ctx, err error) error {

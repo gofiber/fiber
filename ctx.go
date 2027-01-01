@@ -1006,8 +1006,12 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Only written where it differs, so that goroutines that share one RequestCtx, as the parallel benchmarks of the router
 	// do, go on without waiting for each other.
 	streamed := fctx.Request.IsBodyStream()
-	if fctx.Request.KeepBodyBuffer == streamed {
-		fctx.Request.KeepBodyBuffer = !streamed
+	keeps := !streamed
+	if streamed {
+		_, keeps = fctx.Request.BodyStream().(*http2Body) // which reads from no buffer of the request
+	}
+	if fctx.Request.KeepBodyBuffer != keeps {
+		fctx.Request.KeepBodyBuffer = keeps
 	}
 	if !fctx.Response.KeepBodyBuffer {
 		fctx.Response.KeepBodyBuffer = true

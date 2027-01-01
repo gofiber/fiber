@@ -8,6 +8,8 @@ Pprof middleware exposes runtime profiling data for analysis with the Go `pprof`
 
 The middleware claims a request only when the path is the prefix plus `/debug/pprof` itself or continues it at a segment boundary, so an application route such as `/debug/pprof-old` still reaches its own handler. Within its paths, `303 See Other` redirects settle the spelling: `/debug/pprof` goes to `/debug/pprof/`, a trailing slash after a profile name (`/debug/pprof/heap/`) is dropped, and a name that is not a profile (`/debug/pprof/nope`) goes to the index. A profile the application registers with `runtime/pprof.NewProfile` is served under its name, as the index links it.
 
+A profile is held in memory until it has ended, and then sent. A shutdown of the app's server ends a running CPU profile or trace, and the client gets what was collected until then. A delta, such as `heap?seconds=30`, is answered with `500 Internal Server Error`. Over [HTTP/2](../api/fiber.md#http2), all of these also end when the client leaves.
+
 ## Signatures
 
 ```go

@@ -2203,6 +2203,32 @@ func Test_Logger_UnsentResponseLogs444(t *testing.T) {
 	}
 }
 
+// Test_Logger_NetHTTPSendsNothingLogs444 pins that a hijack is logged as a request without a response if net/http's server has the
+// connection, which nobody can take over then, and over HTTP/2 a response with an interim status, for which it is reset.
+func Test_Logger_NetHTTPSendsNothingLogs444(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		handler fiber.Handler
+		major   int
+	}{
+		"hijack": {major: 1, handler: func(c fiber.Ctx) error {
+			c.Hijack(func(net.Conn) {})
+			return c.SendStatus(fiber.StatusCreated)
+		}},
+		"interim status": {major: 2, handler: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusSwitchingProtocols) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, logged := loggerTestApp(t, &Config{Format: "${status}"})
+			app.Get("/", tc.handler)
+			r := apptest.Req(fiber.MethodGet, "/")
+			r.ProtoMajor = tc.major
+			require.PanicsWithValue(t, http.ErrAbortHandler, func() { adaptor.FiberApp(app)(httptest.NewRecorder(), r) })
+			require.Equal(t, "444", logged.String())
+		})
+	}
+}
+
 func Test_Logger_HijackAfterResponseKeepsStatus(t *testing.T) {
 	t.Parallel()
 	for _, status := range []int{fiber.StatusSwitchingProtocols, fiber.StatusCreated} {

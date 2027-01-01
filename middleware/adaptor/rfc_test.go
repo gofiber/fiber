@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,7 +64,8 @@ func Test_FiberApp_ReplacesSingleValueFieldsSetInFront(t *testing.T) {
 	require.Equal(t, []string{`"front"`}, unset.Values(fiber.HeaderETag))
 }
 
-// RFC 9110 Section 8.6: a 204 has no Content-Length. net/http takes it off on HTTP/1.1, but not on HTTP/2.
+// RFC 9110 Section 8.6: a 204 has no Content-Length. net/http takes it off on HTTP/1.1, but not on HTTP/2. Neither has it a
+// type of fasthttp's, which net/http takes off a 304 on HTTP/1.1 only.
 func Test_FiberApp_NoContentWithoutLength(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewUnstartedServer(FiberHandler(func(c fiber.Ctx) error {
@@ -82,6 +84,91 @@ func Test_FiberApp_NoContentWithoutLength(t *testing.T) {
 	require.Equal(t, 2, resp.ProtoMajor)
 	require.Equal(t, fiber.StatusNoContent, resp.StatusCode)
 	require.Empty(t, resp.Header.Values(fiber.HeaderContentLength))
+	require.Empty(t, resp.Header.Values(fiber.HeaderContentType))
+}
+
+// The type that a response has by default is that of its content: without any there is none, as on Fiber's own server.
+func Test_FiberApp_NoTypeWithoutContent(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		handler fiber.Handler
+		want    []string
+	}{
+		"status":       {handler: func(c fiber.Ctx) error { c.Status(fiber.StatusPreconditionFailed); return nil }},
+		"empty string": {handler: func(c fiber.Ctx) error { return c.SendString("") }},
+		"empty stream": {handler: func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(""), 0) }},
+		"content":      {handler: func(c fiber.Ctx) error { return c.SendString("a") }, want: []string{fiber.MIMETextPlainCharsetUTF8}},
+		"set":          {handler: func(c fiber.Ctx) error { c.Type("json"); return nil }, want: []string{fiber.MIMEApplicationJSONCharsetUTF8}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rec := adaptorTestServe(FiberHandler(tc.handler), apptest.Req(fiber.MethodGet, "/"))
+			require.Equal(t, tc.want, rec.Header()[fiber.HeaderContentType])
+		})
+	}
+}
+
+// Test_FiberApp_ResponseSettings pins that what an app sets for all its responses holds behind a net/http server too. A
+// response without a type leaves that to the client (RFC 9110 Section 8.3): net/http guesses one from the content, "text/html"
+// for an uploaded page, also in spite of nosniff.
+func Test_FiberApp_ResponseSettings(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{DisableDefaultContentType: true, DisableDefaultDate: true, ServerHeader: "app"})
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("<html>") })
+	for protocol, http2 := range map[string]bool{"HTTP/1.1": false, "HTTP/2.0": true} {
+		t.Run(protocol, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewUnstartedServer(FiberApp(app))
+			srv.EnableHTTP2 = http2
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+			resp, err := srv.Client().Get(srv.URL) //nolint:noctx // the server is local
+			require.NoError(t, err)
+			require.Equal(t, protocol+" <html>", resp.Proto+" "+apptest.Body(t, resp))
+			require.Equal(t, http.Header{"Content-Length": {"6"}, "Server": {"app"}}, resp.Header)
+		})
+	}
+}
+
+// Test_FiberApp_DisableHeaderNormalizing pins that the names of the response fields go out as the handler has written them. A
+// field that holds a single value still replaces the one that net/http code in front has set, and any other is added to it.
+func Test_FiberApp_DisableHeaderNormalizing(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{DisableHeaderNormalizing: true, DisableDefaultDate: true})
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Set("x-request-ID", "1")
+		c.Response().Header.Add("x-request-ID", "2")
+		c.Set("etag", `"app"`)
+		c.Set("date", "Thu, 31 Dec 2026 00:00:00 GMT")
+		c.Set("vary", "Accept")
+		return c.SendStatus(fiber.StatusNoContent)
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Etag", `"front"`)
+		w.Header().Set("Vary", "Origin")
+		FiberApp(app)(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String()) //nolint:noctx // the server is local
+	require.NoError(t, err)
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: app.example\r\nConnection: close\r\n\r\n")
+	require.NoError(t, err)
+	sent, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	lines := strings.Split(strings.TrimSpace(string(sent)), "\r\n")
+	require.ElementsMatch(t, []string{
+		"HTTP/1.1 204 No Content", "Connection: close", `etag: "app"`, "x-request-ID: 1", "x-request-ID: 2",
+		"Vary: Origin", "Vary: Accept", "Date: Thu, 31 Dec 2026 00:00:00 GMT",
+	}, lines)
+}
+
+// RFC 9112 Section 3.2: a request target has no space. net/http refuses one on HTTP/1.1, but over HTTP/2 it lets it through
+// in the query, and a proxy behind the app would write it into the request line it sends.
+func Test_FiberApp_SpaceInTarget(t *testing.T) {
+	t.Parallel()
+	r := apptest.Req(fiber.MethodGet, "/")
+	r.RequestURI, r.URL.RawQuery, r.ProtoMajor = "/?a HTTP/1.1", "a HTTP/1.1", 2
+	require.Equal(t, fiber.StatusBadRequest, adaptorTestServe(FiberApp(fiber.New()), r).Code)
 }
 
 // RFC 9112 Section 9.6: a server that sends "close" closes the connection, whatever else the Connection field lists.

@@ -1088,7 +1088,7 @@ func Test_App_RefusedRequest_ChainBodyIsNotSent(t *testing.T) {
 	})
 
 	app.All("/admin/*", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
-	app.Use(func(c Ctx) error { return c.SendString("TOP-SECRET") })
+	app.Use(func(c Ctx) error { return c.JSON("TOP-SECRET") })
 	ln := startRawServer(t, app)
 
 	const get = "GET /admin/secret.txt HTTP/1.1\r\nHost: example.com\r\n"
@@ -1096,6 +1096,7 @@ func Test_App_RefusedRequest_ChainBodyIsNotSent(t *testing.T) {
 
 	resp := rawExpectStatus(t, ln, get+"Content-Length: 99999\r\n\r\n", StatusRequestEntityTooLarge)
 	require.Equal(t, "Request Entity Too Large", resp.body)
+	require.Equal(t, MIMETextPlainCharsetUTF8, resp.header.Get(HeaderContentType), "it has the type of the other body")
 }
 
 func Test_App_RefusedRequest_ResetContent(t *testing.T) {
@@ -1154,6 +1155,14 @@ func Test_App_RefusedRequest_ChainTimesOut(t *testing.T) {
 	}
 	resp := rawExpectStatus(t, ln, "POST /"+tooLarge, StatusRequestEntityTooLarge)
 	require.Equal(t, "ran", resp.header.Get("X-Chain"))
+
+	base, client := apptest.ServeHTTP2(t, app, ListenConfig{HTTP2: true, DisableStartupMessage: true})
+	for _, path := range []string{"/slow", "/restart"} {
+		resp, err := client.Post(base+path, MIMEOctetStream, strings.NewReader(strings.Repeat("a", 17))) //nolint:noctx // the client has a timeout
+		require.NoError(t, err)
+		require.Equal(t, "late", apptest.Body(t, resp), path)
+		require.Equal(t, StatusRequestTimeout, resp.StatusCode, path)
+	}
 }
 
 // Route handlers stay skipped for a refused request when the ErrorHandler restarts routing, also without a Use chain.

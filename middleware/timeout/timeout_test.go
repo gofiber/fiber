@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 )
 
@@ -609,13 +611,6 @@ func TestTimeout_AbandonedCtxReclaimed(t *testing.T) {
 	}
 }
 
-type closerFunc func()
-
-func (f closerFunc) Close() error {
-	f()
-	return nil
-}
-
 // fasthttp never resets the request of a timed-out handler, so the reclaim closes what that request holds.
 func Test_Timeout_ClosesWhatTheTimedOutRequestLeftOpen(t *testing.T) {
 	t.Parallel()
@@ -627,7 +622,7 @@ func Test_Timeout_ClosesWhatTheTimedOutRequestLeftOpen(t *testing.T) {
 			release, writerDone := make(chan struct{}), make(chan struct{})
 			app.Get("/", New(func(c fiber.Ctx) error {
 				ctxCh <- c
-				c.Locals("resource", closerFunc(func() { localClosed.Store(true) }))
+				c.Locals("resource", apptest.Closer(func() { localClosed.Store(true) }))
 				<-release
 				return c.SendStreamWriter(func(w *bufio.Writer) {
 					defer close(writerDone)
@@ -681,7 +676,7 @@ func Test_Timeout_CalledApp_ClosesTheRequestOnce(t *testing.T) {
 				if tc.front > 0 {
 					contexts <- c
 				}
-				c.Locals("resource", closerFunc(func() { closed.Add(1) }))
+				c.Locals("resource", apptest.Closer(func() { closed.Add(1) }))
 				called.Handler()(c.RequestCtx())
 				close(returned)
 				<-front
@@ -757,7 +752,7 @@ func Test_Timeout_CalledApp_BehindTimeoutHandler(t *testing.T) {
 			}, New(func(c fiber.Ctx) error { contexts <- c; <-release; return nil }, Config{Timeout: tc.timeout}))
 			app := fiber.New()
 			app.Use(outerTimeout(Config{Timeout: time.Hour}), func(c fiber.Ctx) error {
-				c.Locals("resource", closerFunc(func() { closed.Add(1) }))
+				c.Locals("resource", apptest.Closer(func() { closed.Add(1) }))
 				before := answer.Before(c.RequestCtx())
 				err := c.Next()
 				gaveUp = before.After(c.IsAbandoned()).Unfinished()
@@ -789,7 +784,7 @@ func Test_Timeout_CalledApp_ReleaseEndsTheRequest(t *testing.T) {
 	app, fctx := fiber.New(), new(fasthttp.RequestCtx)
 	fctx.Request.SetRequestURI("/")
 	c := app.AcquireCtx(fctx)
-	c.Locals("resource", closerFunc(func() { close(closed) }))
+	c.Locals("resource", apptest.Closer(func() { close(closed) }))
 	called.Handler()(fctx)
 	require.False(t, c.IsAbandoned())
 	close(inner)
@@ -817,7 +812,7 @@ func Test_Timeout_LeavesRequestToFastHTTPHandlerThatGaveUp(t *testing.T) {
 			release, kept := make(chan struct{}), make(chan bool, 1)
 			app := fiber.New()
 			app.Use(func(c fiber.Ctx) error {
-				c.Locals("resource", closerFunc(func() { closed.Store(true) }))
+				c.Locals("resource", apptest.Closer(func() { closed.Store(true) }))
 				return c.Next()
 			})
 			// Returns after its own deadline, so timeout.New answers rather than the handler.
@@ -843,7 +838,7 @@ func Test_Timeout_LeavesRequestToFastHTTPHandlerThatGaveUp(t *testing.T) {
 					return c.Status(fiber.StatusGatewayTimeout).SendStream(struct {
 						io.Reader
 						io.Closer
-					}{strings.NewReader(""), closerFunc(untilGivenUp)})
+					}{strings.NewReader(""), apptest.Closer(untilGivenUp)})
 				}
 			default:
 			}
@@ -921,7 +916,7 @@ func Test_Timeout_FrontOfTimeoutHandler(t *testing.T) {
 				defer time.Sleep(tc.answer)
 				return c.Next()
 			}, outerTimeout(Config{Timeout: tc.timeout}), func(c fiber.Ctx) error {
-				c.Locals("resource", closerFunc(func() { closed.Add(1) }))
+				c.Locals("resource", apptest.Closer(func() { closed.Add(1) }))
 				before := answer.Before(c.RequestCtx())
 				time.Sleep(tc.late)
 				err := c.Next()
@@ -1089,7 +1084,7 @@ func Test_Timeout_RandomStacks(t *testing.T) {
 				r := new(request)
 				requests <- r
 				c.Locals("request", r)
-				c.Locals("resource", closerFunc(func() { r.early.Add(r.running.Load()); r.closed.Add(1) }))
+				c.Locals("resource", apptest.Closer(func() { r.early.Add(r.running.Load()); r.closed.Add(1) }))
 				app.Handler()(c.RequestCtx())
 				return nil
 			})
@@ -1943,6 +1938,58 @@ func Test_Timeout_ClosesConnection(t *testing.T) {
 			close(answered)
 			require.Error(t, apptest.Recv(t, wrote, 5*time.Second, "the handler did not use the connection"))
 		})
+	}
+}
+
+// Test_Timeout_EndsResponse pins that a timeout breaks off the stream that c.End is sending, also while that has nothing to send, and
+// that the client gets the timeout response if nothing of the stream was sent yet.
+func Test_Timeout_EndsResponse(t *testing.T) {
+	t.Parallel()
+	behind := func(http2 bool) func(*testing.T, *fiber.App) (string, *http.Client) {
+		return func(t *testing.T, app *fiber.App) (string, *http.Client) {
+			t.Helper()
+			srv := httptest.NewUnstartedServer(adaptor.FiberApp(app))
+			srv.EnableHTTP2 = http2
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+			return srv.URL, srv.Client()
+		}
+	}
+	for name, serve := range map[string]func(*testing.T, *fiber.App) (string, *http.Client){
+		"HTTP/2": func(t *testing.T, app *fiber.App) (string, *http.Client) {
+			t.Helper()
+			return apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
+		},
+		"FiberApp, HTTP/1.1": behind(false),
+		"FiberApp, HTTP/2":   behind(true),
+	} {
+		for _, sent := range []string{"sent", ""} {
+			t.Run(name+", "+sent, func(t *testing.T) {
+				t.Parallel()
+				quiet, stream := io.Pipe()
+				ended, app := make(chan error, 1), fiber.New()
+				app.Get("/", New(func(c fiber.Ctx) error {
+					ended <- errors.Join(c.SendStream(io.MultiReader(strings.NewReader(sent), quiet)), c.End())
+					return nil
+				}, Config{Timeout: 100 * time.Millisecond}))
+				url, client := serve(t, app)
+				client.Timeout = 5 * time.Second
+				resp, err := client.Get(url) //nolint:noctx // the client has a timeout
+				require.NoError(t, err)
+				// conventions:ignore body-read: that the server cut it short is what the test is about
+				body, err := io.ReadAll(resp.Body)
+				if sent == "" {
+					require.NoError(t, err)
+					require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+				} else {
+					require.Error(t, err)
+					require.NotErrorIs(t, err, context.DeadlineExceeded, "the stream went on")
+					require.Equal(t, sent, string(body))
+				}
+				require.NoError(t, errors.Join(resp.Body.Close(), stream.Close()))
+				require.ErrorIs(t, apptest.Recv(t, ended, 5*time.Second, "End did not return"), net.ErrClosed)
+			})
+		}
 	}
 }
 

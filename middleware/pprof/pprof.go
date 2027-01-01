@@ -10,11 +10,11 @@ import (
 
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
-	"github.com/valyala/fasthttp/fasthttpadaptor"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
@@ -26,23 +26,24 @@ func New(config ...Config) fiber.Handler {
 	// Set default config
 	cfg := configDefault(config...)
 
-	// Set pprof adaptors
+	// Set pprof adaptors. They go by the name of a profile alone: the adaptor middleware would refuse a path in another
+	// spelling than net/http's, which a Prefix can have, or a name that the index links with an escape for "(".
 	var (
-		pprofIndex        = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Index)
-		pprofCmdline      = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Cmdline)
-		pprofProfile      = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Profile)
-		pprofSymbol       = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Symbol)
-		pprofTrace        = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Trace)
-		pprofAllocs       = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Handler("allocs").ServeHTTP)
-		pprofBlock        = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Handler("block").ServeHTTP)
-		pprofGoroutine    = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Handler("goroutine").ServeHTTP)
-		pprofHeap         = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Handler("heap").ServeHTTP)
-		pprofMutex        = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Handler("mutex").ServeHTTP)
-		pprofThreadcreate = fasthttpadaptor.NewFastHTTPHandlerFunc(pprof.Handler("threadcreate").ServeHTTP)
-		pprofCustom       = fasthttpadaptor.NewFastHTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pprofIndex        = requesthold.NewEndpointHandler(http.HandlerFunc(pprof.Index))
+		pprofCmdline      = requesthold.NewEndpointHandler(http.HandlerFunc(pprof.Cmdline))
+		pprofProfile      = requesthold.NewEndpointHandler(http.HandlerFunc(pprof.Profile))
+		pprofSymbol       = requesthold.NewEndpointHandler(http.HandlerFunc(pprof.Symbol))
+		pprofTrace        = requesthold.NewEndpointHandler(http.HandlerFunc(pprof.Trace))
+		pprofAllocs       = requesthold.NewEndpointHandler(pprof.Handler("allocs"))
+		pprofBlock        = requesthold.NewEndpointHandler(pprof.Handler("block"))
+		pprofGoroutine    = requesthold.NewEndpointHandler(pprof.Handler("goroutine"))
+		pprofHeap         = requesthold.NewEndpointHandler(pprof.Handler("heap"))
+		pprofMutex        = requesthold.NewEndpointHandler(pprof.Handler("mutex"))
+		pprofThreadcreate = requesthold.NewEndpointHandler(pprof.Handler("threadcreate"))
+		pprofCustom       = requesthold.NewEndpointHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			name, _ := r.Context().Value(profileNameKey{}).(string) //nolint:errcheck // set by the handler below
 			pprof.Handler(name).ServeHTTP(w, r)
-		})
+		}))
 	)
 
 	// Construct actual prefix
@@ -74,27 +75,27 @@ func New(config ...Config) fiber.Handler {
 		// Switch on trimmed path against constant strings
 		switch path {
 		case "/":
-			pprofIndex(c.RequestCtx())
+			return serve(c, pprofIndex)
 		case "/cmdline":
-			pprofCmdline(c.RequestCtx())
+			return serve(c, pprofCmdline)
 		case "/profile":
-			pprofProfile(c.RequestCtx())
+			return serve(c, pprofProfile)
 		case "/symbol":
-			pprofSymbol(c.RequestCtx())
+			return serve(c, pprofSymbol)
 		case "/trace":
-			pprofTrace(c.RequestCtx())
+			return serve(c, pprofTrace)
 		case "/allocs":
-			pprofAllocs(c.RequestCtx())
+			return serve(c, pprofAllocs)
 		case "/block":
-			pprofBlock(c.RequestCtx())
+			return serve(c, pprofBlock)
 		case "/goroutine":
-			pprofGoroutine(c.RequestCtx())
+			return serve(c, pprofGoroutine)
 		case "/heap":
-			pprofHeap(c.RequestCtx())
+			return serve(c, pprofHeap)
 		case "/mutex":
-			pprofMutex(c.RequestCtx())
+			return serve(c, pprofMutex)
 		case "/threadcreate":
-			pprofThreadcreate(c.RequestCtx())
+			return serve(c, pprofThreadcreate)
 		default:
 			// The index also links profiles registered with runtime/pprof.NewProfile,
 			// escaped; c.Path() keeps the escapes unless UnescapePath decoded them.
@@ -106,8 +107,7 @@ func New(config ...Config) fiber.Handler {
 			}
 			if name != "" && runtimepprof.Lookup(name) != nil {
 				c.RequestCtx().SetUserValue(profileNameKey{}, name)
-				pprofCustom(c.RequestCtx())
-				return nil
+				return serve(c, pprofCustom)
 			}
 			// pprof index only works with trailing slash
 			if strings.HasSuffix(path, "/") {
@@ -127,8 +127,16 @@ func New(config ...Config) fiber.Handler {
 
 			return c.Redirect().To(path)
 		}
-		return nil
 	}
+}
+
+// serve runs handler, and sends what it writes once it has returned. Go writes a trace, or a large CPU profile, while it runs:
+// a client that stops reading would hold the tracer or the profiler, which is one for the process, and a write deadline would
+// cut it off.
+func serve(c fiber.Ctx, handler fasthttp.RequestHandler) error {
+	requesthold.Everything.Ask(c.RequestCtx())
+	offer := requesthold.Offer(c, c.App(), "", nil, false) // tells it when the server shuts down
+	return offer.Run(c.RequestCtx(), handler)
 }
 
 // bufferBodyStream holds a streamed body to BodyLimit, since fasthttpadaptor reads it whole into the http.Request.
