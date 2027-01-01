@@ -688,7 +688,7 @@ curl "http://localhost:3000/api?colors[]=red&colors[]=blue&colors[]=green"
 ```
 
 :::note
-The struct field tag stays `query:"colors"` (without brackets). Fiber strips the `[]` automatically.
+The struct field tag stays `query:"colors"` (without brackets). Fiber strips a `[]` at the end of the key. Anywhere else it stays, so `col[]ors` matches no field.
 :::
 
 ##### Comma-Separated Values

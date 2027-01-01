@@ -1324,6 +1324,8 @@ A key bound into a struct can have at most 64 segments (`items[0][sku]` has thre
 
 With `EnableSplittingOnParsers`, a value whose key is longer than 1,024 bytes is not split at its commas: a slice of strings or a map of them gets it as one element.
 
+`Bind().Query` and `Bind().Form`, and with them `Bind().Body` and `Bind().All`, drop an empty `[]` only at the end of a key, where it marks a list: `colors[]` still fills `Colors`. It was dropped anywhere in a key, so `col[]ors` filled the field as well; such a key now matches nothing. [Learn more](./api/bind.md#bracket-notation).
+
 `Bind().Form`, `Bind().Body` and `Bind().All` read a `Content-Type` with a tab before its parameters, such as `multipart/form-data<TAB>; boundary=x`, as the form readers do; a multipart form sent that way used to bind nothing.
 
 `Bind().Cookie` and `Bind().All` bind a tagged field from the cookie `c.Cookies` returns for its tag: the first value of a repeated name instead of the last, and only the exact spelling. A cookie that matches the tag only ignoring case, or reaches a promoted field through its embedded struct (`Auth.token`), is no longer bound (with `IgnoreUnknownKeys` off it fails the bind as an unknown key), and the dotted name of a nested field (`auth.token`, `items.0.token`) has to spell every tag as written, with an index in plain digits. A slice field gets the elements of that one cookie. [Learn more](./api/bind.md#cookie).
