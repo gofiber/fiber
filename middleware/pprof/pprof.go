@@ -68,6 +68,22 @@ func New(config ...Config) fiber.Handler {
 		if path != "" && path[0] != '/' {
 			return c.Next()
 		}
+		// A refused request's error handler keeps the headers set here, and its client gets no profile.
+		if c.Refusal() != nil {
+			return c.Next()
+		}
+		// A profile is live, and maybe meant for this client only: no cache may replay it.
+		c.Set(fiber.HeaderCacheControl, "no-store")
+		// Mounted with app.Use, this runs for every method. go tool pprof posts the addresses it wants the symbols of.
+		isSymbol := path == "/symbol"
+		if method := c.Method(); method != fiber.MethodGet && method != fiber.MethodHead && (!isSymbol || method != fiber.MethodPost) {
+			allow := fiber.MethodGet + ", " + fiber.MethodHead
+			if isSymbol {
+				allow += ", " + fiber.MethodPost
+			}
+			c.Set(fiber.HeaderAllow, allow)
+			return fiber.ErrMethodNotAllowed
+		}
 		if err := bufferBodyStream(c); err != nil {
 			return err
 		}

@@ -2230,6 +2230,10 @@ An icon is served with its own media type instead of always `image/x-icon`: the 
 
 The `ExcludeVars` field has been removed from the EnvVar middleware configuration. When upgrading, remove any references to this field and explicitly list the variables you wish to expose using `ExportVars`.
 
+### ExpVar and Pprof
+
+Both middlewares answer `GET` and `HEAD` only and refuse any other method with `405 Method Not Allowed`; they used to answer every method. `POST` still works for `/debug/pprof/symbol`, which `go tool pprof` uses. What they serve carries `Cache-Control: no-store`, so a cache in front no longer replays it, and a request the server refused while reading it, such as one over `BodyLimit`, no longer takes a profile or gets its headers.
+
 ### Filesystem
 
 The filesystem middleware was removed to reduce confusion with the static middleware.

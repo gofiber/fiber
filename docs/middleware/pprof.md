@@ -8,6 +8,8 @@ Pprof middleware exposes runtime profiling data for analysis with the Go `pprof`
 
 The middleware claims a request only when the path is the prefix plus `/debug/pprof` itself or continues it at a segment boundary, so an application route such as `/debug/pprof-old` still reaches its own handler. Within its paths, `303 See Other` redirects settle the spelling: `/debug/pprof` goes to `/debug/pprof/`, a trailing slash after a profile name (`/debug/pprof/heap/`) is dropped, and a name that is not a profile (`/debug/pprof/nope`) goes to the index. A profile the application registers with `runtime/pprof.NewProfile` is served under its name, as the index links it.
 
+Only `GET` and `HEAD` are answered, and `POST` for `/debug/pprof/symbol`, which `go tool pprof` uses. Any other method gets `405 Method Not Allowed`. Every answer carries `Cache-Control: no-store`, so a cache in front does not replay a profile.
+
 ## Signatures
 
 ```go

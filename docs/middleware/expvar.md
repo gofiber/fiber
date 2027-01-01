@@ -43,7 +43,7 @@ app.Get("/", func(c fiber.Ctx) error {
 `/debug/vars` is served to anyone who can reach the app, and it includes the process's command line (`cmdline`) and memory statistics. Put authentication in front of it, registered first on the same path, as in `app.Use("/debug/vars", basicauth.New(basicauth.Config{Users: admins}))`, or serve it only on an internal listener.
 :::
 
-Visit `/debug/vars` to see all variables, and append `?r=<regexp>` to keep only the variables whose names match the regular expression; an invalid expression is answered with `400 Bad Request`. Any path beneath `/debug/vars/` is redirected to `/debug/vars` with `303 See Other`, and every other path continues down the handler chain.
+Visit `/debug/vars` to see all variables, and append `?r=<regexp>` to keep only the variables whose names match the regular expression; an invalid expression is answered with `400 Bad Request`. Any path beneath `/debug/vars/` is redirected to `/debug/vars` with `303 See Other`, and every other path continues down the handler chain. Only `GET` and `HEAD` are answered, any other method gets `405 Method Not Allowed`. The variables are sent with `Cache-Control: no-store`, so a cache in front does not replay them.
 
 ```bash
 curl 127.0.0.1:3000
