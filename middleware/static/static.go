@@ -123,6 +123,10 @@ func (s *fileServer) prefixEnd(c fiber.Ctx, p string) int {
 			return -1
 		}
 		if at := s.overriddenEnd(req, value); at < 0 {
+			// a file root needs no name, only a path that is still on the route
+			if s.rootIsFile && fiber.RoutePatternMatch(p, c.Route().Path, *s.config) {
+				return -1
+			}
 			return at
 		}
 	}

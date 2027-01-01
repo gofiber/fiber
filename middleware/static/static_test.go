@@ -2885,6 +2885,8 @@ func Test_Static_OverriddenWildcard(t *testing.T) {
 		{name: "absolute-form", route: "/:dir/*/*", target: "http://example.com/x/a/b/c.txt", value: "b/d.txt", want: fiber.StatusNotFound},
 		{name: "moved path", route: "/:dir/*/*", target: "/x/a/d.txt", move: "/x/a/b/c.txt", value: "b/d.txt", want: fiber.StatusNotFound},
 		{name: "file root", route: "/:dir/*", target: "/x/a/b/c.txt", value: "c", root: file, want: fiber.StatusOK, body: "d.txt"},
+		{name: "file root, moved path", route: "/:dir/*", target: "/x/a.txt", move: "/y/c.txt", value: "b", root: file, want: fiber.StatusOK, body: "d.txt"},
+		{name: "file root, off the route", route: "/a/:dir/*", target: "/a/x/a.txt", move: "/b/x/c.txt", value: "b", root: file, want: fiber.StatusNotFound},
 		{name: "constant prefix", route: "/x/*", target: "/x/b/c.txt", value: "d.txt", want: fiber.StatusOK, body: "b/c.txt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2919,13 +2921,16 @@ func Test_Static_OverriddenWildcard(t *testing.T) {
 		"/x/%2525%20a": {UnescapePath: true},
 		"/x//////":     {StrictRouting: true},
 	} {
-		app := fiber.New(cfg)
-		app.Get("/:dir/*", func(c fiber.Ctx) error {
-			c.Path("/x/d.txt")
-			return c.Next()
-		}, New(root))
-		resp := staticTestExpectRaw(t, app.Handler(), target, fiber.StatusOK, "target=%s", target)
-		require.Equal(t, "d.txt", string(resp.Body()), "target=%s", target)
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(cfg)
+			app.Get("/:dir/*", func(c fiber.Ctx) error {
+				c.Path("/x/d.txt")
+				return c.Next()
+			}, New(root))
+			resp := staticTestExpectRaw(t, app.Handler(), target, fiber.StatusOK)
+			require.Equal(t, "d.txt", string(resp.Body()))
+		})
 	}
 }
 
