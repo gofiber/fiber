@@ -135,7 +135,11 @@ func New(config ...Config) fiber.Handler {
 		fiber.StoreInContext(c, handlerKey, handler)
 
 		var token string
-		consumedToken := false
+		// detached is set when SingleUseToken renews or replaces the token of the client. The request then waits for the
+		// storage even past its deadline, and fails after that instead of running the handler. A renewal that is cut short
+		// could still reach the storage after another request used the token and took it out, and a replacement that is cut
+		// short would leave the client without a token.
+		detached := false
 
 		// Action depends on the HTTP method
 		switch c.Method() {
@@ -150,6 +154,8 @@ func New(config ...Config) fiber.Handler {
 
 				if raw != nil {
 					token = cookieToken // Token is valid, safe to set it
+					// A context that has ended already is left to the storage, which refuses or ignores it.
+					detached = cfg.SingleUseToken && c.Context().Err() == nil
 				}
 			}
 		default:
@@ -209,7 +215,7 @@ func New(config ...Config) fiber.Handler {
 					return cfg.ErrorHandler(c, err)
 				}
 				if valid = used != ""; valid {
-					consumedToken = true
+					detached = true
 					defer singleUse.done(used)
 				}
 			} else {
@@ -248,25 +254,26 @@ func New(config ...Config) fiber.Handler {
 			expires time.Time
 			err     error
 		)
-		if consumedToken {
+		if detached {
 			expires, err = createOrExtendTokenInStorageDetached(c, token, &cfg, sessionManager, storageManager)
 		} else {
 			expires, err = createOrExtendTokenInStorage(c, token, &cfg, sessionManager, storageManager)
 		}
-		if err != nil {
-			return cfg.ErrorHandler(c, err)
-		}
+		// Checked after an error too, as a driver can report one for a write that reached its server.
 		if replaceable && singleUse.takenMeanwhile(token) {
 			// A session holds one token, which the new one replaces.
 			if cfg.Session == nil {
-				if err = deleteTokenFromStorage(c, token, &cfg, sessionManager, storageManager); err != nil {
-					return cfg.ErrorHandler(c, err)
+				if delErr := deleteTokenFromStorage(c, token, &cfg, sessionManager, storageManager); delErr != nil {
+					return cfg.ErrorHandler(c, delErr)
 				}
 			}
-			token = cfg.KeyGenerator()
-			if expires, err = createOrExtendTokenInStorage(c, token, &cfg, sessionManager, storageManager); err != nil {
-				return cfg.ErrorHandler(c, err)
+			if err == nil {
+				token = cfg.KeyGenerator()
+				expires, err = createOrExtendTokenInStorageDetached(c, token, &cfg, sessionManager, storageManager)
 			}
+		}
+		if err != nil {
+			return cfg.ErrorHandler(c, err)
 		}
 
 		// Update the CSRF cookie
@@ -278,10 +285,9 @@ func New(config ...Config) fiber.Handler {
 		// Store the token in the context
 		fiber.StoreInContext(c, tokenKey, token)
 
-		// A single-use replacement write may finish after the request context ended;
-		// keep the replacement but do not run the handler after the deadline. Other
-		// requests only fail when the storage itself reports the context error.
-		if consumedToken {
+		// The client keeps the token that was stored for it. Other requests only fail when the storage itself reports
+		// the end of the context.
+		if detached {
 			if err := c.Context().Err(); err != nil {
 				return cfg.ErrorHandler(c, err)
 			}
@@ -354,7 +360,18 @@ func createOrExtendTokenInStorage(c fiber.Ctx, token string, cfg *Config, sessio
 	return time.Now().Add(cfg.IdleTimeout), nil
 }
 
+// createOrExtendTokenInStorageDetached is createOrExtendTokenInStorage that goes on when the request ends.
+func createOrExtendTokenInStorageDetached(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) (time.Time, error) {
+	restore := detach(c)
+	defer restore()
+	return createOrExtendTokenInStorage(c, token, cfg, sessionManager, storageManager)
+}
+
+// deleteTokenFromStorage removes the token. It goes on when the request ends: cut short, it could leave the token valid,
+// or fail although the token is gone, as a driver can report the end of the context for a delete that reached its server.
 func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) error {
+	restore := detach(c)
+	defer restore()
 	var err error
 	if cfg.Session != nil {
 		err = sessionManager.delRaw(c)
@@ -367,20 +384,14 @@ func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManag
 	return nil
 }
 
-// createOrExtendTokenInStorageDetached stores the replacement token after a single-use token was deleted without request cancellation, so an expired request deadline does not consume the old token without leaving a replacement.
-func createOrExtendTokenInStorageDetached(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) (time.Time, error) {
+// detach has c.Context() go on without the end of the request, until the returned function is called.
+func detach(c fiber.Ctx) func() {
 	original := c.Context()
+	if original.Done() == nil {
+		return func() {}
+	}
 	c.SetContext(context.WithoutCancel(original))
-	defer c.SetContext(original)
-	return createOrExtendTokenInStorage(c, token, cfg, sessionManager, storageManager)
-}
-
-// deleteTokenFromStorageDetached runs a handler-triggered DeleteToken cleanup without request cancellation, so an expired request deadline does not leave the stored token behind.
-func deleteTokenFromStorageDetached(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) error {
-	original := c.Context()
-	c.SetContext(context.WithoutCancel(original))
-	defer c.SetContext(original)
-	return deleteTokenFromStorage(c, token, cfg, sessionManager, storageManager)
+	return func() { c.SetContext(original) }
 }
 
 // expireCSRFCookie has the browser drop the cookie at once.
@@ -417,7 +428,7 @@ func (handler *Handler) DeleteToken(c fiber.Ctx) error {
 		return handler.config.ErrorHandler(c, ErrTokenNotFound)
 	}
 	// Remove the token from storage
-	if err := deleteTokenFromStorageDetached(c, cookieToken, &handler.config, handler.sessionManager, handler.storageManager); err != nil {
+	if err := deleteTokenFromStorage(c, cookieToken, &handler.config, handler.sessionManager, handler.storageManager); err != nil {
 		return handler.config.ErrorHandler(c, err)
 	}
 	// Expire the cookie

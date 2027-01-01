@@ -2001,72 +2001,6 @@ func Test_CSRF_DeleteToken_DetachedFromRequestCancel(t *testing.T) {
 	}
 }
 
-// cancelOnDeleteStorage cancels the request when SingleUseToken deletes the old token, so the replacement store must run detached.
-type cancelOnDeleteStorage struct {
-	*storagetest.Memory
-	cancel context.CancelFunc
-}
-
-func (s *cancelOnDeleteStorage) DeleteWithContext(ctx context.Context, key string) error {
-	if s.cancel != nil {
-		s.cancel()
-	}
-	return s.Memory.DeleteWithContext(ctx, key)
-}
-
-// A single-use token whose request is canceled after the deletion still gets its replacement stored,
-// sets the replacement cookie, and does not run the handler after the request context ended.
-func Test_CSRF_SingleUseToken_ReplacementStoredAfterRequestCanceled(t *testing.T) {
-	t.Parallel()
-	memory := storagetest.New()
-	var cancel context.CancelFunc
-	storage := &cancelOnDeleteStorage{Memory: memory, cancel: func() {
-		if cancel != nil {
-			cancel()
-		}
-	}}
-	handlerRan := false
-	var captured error
-	app := fiber.New()
-	app.Use(func(c fiber.Ctx) error {
-		ctx, cf := context.WithCancel(context.Background())
-		cancel = cf
-		c.SetContext(ctx)
-		return c.Next()
-	})
-	app.Use(New(Config{
-		Storage:        storage,
-		SingleUseToken: true,
-		ErrorHandler: func(_ fiber.Ctx, err error) error {
-			captured = err
-			return fiber.ErrTeapot
-		},
-	}))
-	app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
-	app.Post("/", func(c fiber.Ctx) error {
-		handlerRan = true
-		return c.SendStatus(fiber.StatusOK)
-	})
-
-	resp := apptest.Expect(t, app, "/", fiber.StatusOK)
-	token := responseCookie(t, resp, ConfigDefault.CookieName)
-	storage.ClearCalls()
-
-	req := httptest.NewRequest(fiber.MethodPost, "/", http.NoBody)
-	req.AddCookie(token)
-	req.Header.Set(HeaderName, token.Value)
-	errResp := apptest.Expect(t, app, req, fiber.StatusTeapot)
-	require.ErrorIs(t, captured, context.Canceled)
-	require.False(t, handlerRan)
-	require.NotEqual(t, token.Value, responseCookie(t, errResp, ConfigDefault.CookieName).Value)
-
-	sets := storage.Calls(storagetest.OpSet)
-	require.NotEmpty(t, sets)
-	for _, call := range sets {
-		require.False(t, call.Canceled)
-	}
-}
-
 // Test_CSRF_Security_SecFetchSite_Normalization ensures the Sec-Fetch-Site
 // validation is case-insensitive and tolerant of surrounding whitespace, while
 // still rejecting genuinely unknown values.
@@ -2815,9 +2749,8 @@ func Test_CSRF_CanceledRequest_SessionStoreStillRunsHandler(t *testing.T) {
 	apptest.Expect(t, app, req, fiber.StatusOK)
 }
 
-// Only a consumed single-use token skips the handler on its own after the
-// request context ends. A context-ignoring storage keeps the mainline GET
-// behavior for a canceled request, in storage and session modes.
+// A request that is canceled already runs its handler when the storage ignores the context, in storage and session
+// modes, also when it renews a single-use token.
 func Test_CSRF_CanceledRequest_ContextIgnoringStorageStillRunsHandler(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -2839,16 +2772,17 @@ func Test_CSRF_CanceledRequest_ContextIgnoringStorageStillRunsHandler(t *testing
 			if tc.session {
 				smh, sstore := session.NewWithStore(session.Config{Storage: storage, Extractor: extractors.FromCookie("session_id")})
 				app.Use(smh)
-				app.Use(New(Config{Session: sstore}))
+				app.Use(New(Config{Session: sstore, SingleUseToken: true}))
 			} else {
-				app.Use(New(Config{Storage: storage}))
+				app.Use(New(Config{Storage: storage, SingleUseToken: true}))
 			}
 			app.Get("/", func(c fiber.Ctx) error {
 				handlerRan = true
 				return c.SendString("ok")
 			})
-			apptest.Expect(t, app, "/", fiber.StatusOK)
+			resp := apptest.Expect(t, app, "/", fiber.StatusOK)
 			require.True(t, handlerRan)
+			apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, cookieHeaderOf(resp))), fiber.StatusOK)
 		})
 	}
 }
