@@ -2914,12 +2914,14 @@ func Test_Static_OverriddenWildcard(t *testing.T) {
 	}
 
 	// a path moved to a name of the same length is no override, however the client spelled the old one
-	app := fiber.New()
-	app.Get("/:dir/*", func(c fiber.Ctx) error {
-		c.Path("/x/d.txt")
-		return c.Next()
-	}, New(root))
-	staticTestExpectRaw(t, app.Handler(), "/x/%63.txt", fiber.StatusOK)
+	for unescape, target := range map[bool]string{false: "/x/%63.txt", true: "/x/%2525%20a"} {
+		app := fiber.New(fiber.Config{UnescapePath: unescape})
+		app.Get("/:dir/*", func(c fiber.Ctx) error {
+			c.Path("/x/d.txt")
+			return c.Next()
+		}, New(root))
+		staticTestExpectRaw(t, app.Handler(), target, fiber.StatusOK, "target=%s", target)
+	}
 }
 
 // staticTestFS serves its files through Open alone, counting the calls, and opens a name with the aliases

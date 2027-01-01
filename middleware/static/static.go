@@ -137,9 +137,7 @@ func (s *fileServer) prefixEnd(c fiber.Ctx, p string) int {
 func (s *fileServer) overriddenEnd(req *fasthttp.Request, value string) int {
 	uri := fasthttp.AcquireURI()
 	defer fasthttp.ReleaseURI(uri)
-	if err := uri.Parse(req.Header.Host(), req.Header.RequestURI()); err != nil {
-		return movedPrefix
-	}
+	err := uri.Parse(req.Header.Host(), req.Header.RequestURI())
 	// an absolute-form target holds the path behind its host, so this one did not move
 	if bytes.Equal(uri.PathOriginal(), req.URI().PathOriginal()) {
 		return -1
@@ -156,7 +154,7 @@ func (s *fileServer) overriddenEnd(req *fasthttp.Request, value string) int {
 	if name := utils.UnsafeString(uri.Path())[1:]; name != "" {
 		value = name // a lone slash stays as it is
 	}
-	if !strings.HasSuffix(sent, value) {
+	if err != nil || !strings.HasSuffix(sent, value) {
 		return movedPrefix
 	}
 	return 0
