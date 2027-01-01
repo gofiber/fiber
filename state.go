@@ -2,6 +2,7 @@ package fiber
 
 import (
 	"encoding/hex"
+	"slices"
 	"strings"
 	"sync"
 
@@ -283,6 +284,14 @@ func (s *State) deleteService(srv Service) {
 		}
 	}
 	s.servicesMu.Unlock()
+}
+
+// startedServices returns a copy of the started services, in start order.
+func (s *State) startedServices() []Service {
+	s.servicesMu.Lock()
+	defer s.servicesMu.Unlock()
+
+	return slices.Clone(s.services)
 }
 
 // takeStartedServices removes the started services and returns them in start
