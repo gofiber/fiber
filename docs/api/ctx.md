@@ -724,6 +724,25 @@ app.Get("/teapot", func(c fiber.Ctx) error {
 })
 ```
 
+### Refusal
+
+Returns the error the server refused the request with while reading it, such as `fiber.ErrRequestEntityTooLarge` for a body over [`BodyLimit`](./fiber.md#bodylimit), or `nil` for any other request. Fiber runs the middleware for most refused requests, but never a route handler. Unless the middleware times out, the [`ErrorHandler`](./fiber.md#errorhandler) then gets this error and writes the response. See [Errors Before a Handler Runs](../guide/error-handling.md#errors-before-a-handler-runs).
+
+```go title="Signature"
+func (c fiber.Ctx) Refusal() error
+```
+
+```go title="Example"
+app.Use(func(c fiber.Ctx) error {
+  if refusal, ok := errors.AsType[*fiber.Error](c.Refusal()); ok {
+    log.Infof("refused with %d", refusal.Code) // refused with 413
+    return c.Next()
+  }
+
+  // ...
+})
+```
+
 ### RemoteAddr
 
 Returns the address of the immediate peer, which is the proxy rather than the client when the app sits behind one. Use [`IP`](#ip) or [`IPs`](#ips) for the client address a trusted proxy forwarded.

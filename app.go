@@ -2306,6 +2306,9 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	if fiberErr, matched := asFiberError(err); matched && fiberErr != nil {
 		c.Status(fiberErr.Code)
 	}
+	// What the chain and the ErrorHandler leave is no response for the URL. The mark stays until the reset, which
+	// waits for a flushed net/http handler that still reads the user values.
+	errorreplay.Mark(fctx, err)
 
 	// Route handlers never run for a refused request, also not when the ErrorHandler restarts routing.
 	c.setSkipNonUseRoutes(true)
@@ -2313,10 +2316,6 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	methodRefused := app.getOnlyRefuses(fctx)
 	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names.
 	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
-		// What the chain leaves is no response for the URL. The mark stays until the reset, which waits
-		// for a flushed net/http handler that still reads the user values.
-		errorreplay.Mark(fctx)
-
 		var nextErr error
 		if d, isDefault := c.(*DefaultCtx); isDefault {
 			_, nextErr = app.next(d)

@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
@@ -540,6 +541,13 @@ func (c *DefaultCtx) Redirect() *Redirect {
 	}
 
 	return c.redirect
+}
+
+// Refusal returns the error the server refused this request with while reading it, such as ErrRequestEntityTooLarge for
+// a body over BodyLimit, or nil for any other request. No route handler runs for a refused request: the handlers
+// registered with Use run, then the ErrorHandler gets this error and answers.
+func (c *DefaultCtx) Refusal() error {
+	return errorreplay.Err(c.fasthttp)
 }
 
 // ViewBind Add vars to default view var map binding to template engine.

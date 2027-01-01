@@ -885,6 +885,7 @@ A custom constraint named `regex` gets its pattern as written, like the built-in
 - **Matched**: Detects when the current request path matched a registered route.
 - **Endpoint**: Looks ahead to the route that will handle the request, without advancing the handler chain, so global middleware can read its `Path` or `Name` before calling `Next`. It returns `nil` when no route will run. A route registered through `Domain` is reported only for a hostname its pattern matches.
 - **IsMiddleware**: Indicates if the current handler was registered as middleware.
+- **Refusal**: Returns the error the server refused the request with while reading it, such as `fiber.ErrRequestEntityTooLarge`, or `nil`. Middleware runs for such a request without its route, and can now tell.
 - **HasBody**: Checks whether the request includes a body.
 - **OverrideParam**: Overwrites the value of an existing route parameter, or does nothing if the parameter does not exist
 - **IsWebSocket**: Reports if the request attempts a WebSocket upgrade.

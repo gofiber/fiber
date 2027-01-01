@@ -130,6 +130,10 @@ type Ctx interface {
 	// If status is not specified, status defaults to 303 See Other.
 	// You can use Redirect().To(), Redirect().Route() and Redirect().Back() for redirection.
 	Redirect() *Redirect
+	// Refusal returns the error the server refused this request with while reading it, such as ErrRequestEntityTooLarge for
+	// a body over BodyLimit, or nil for any other request. No route handler runs for a refused request: the handlers
+	// registered with Use run, then the ErrorHandler gets this error and answers.
+	Refusal() error
 	// ViewBind Add vars to default view var map binding to template engine.
 	// Variables are read by the Render method and may be overwritten.
 	ViewBind(vars Map) error
