@@ -1214,17 +1214,40 @@ func (t *validateTarget) marshalsBinary() bool {
 	return t.typ != nil && t.schema[schemaKeyFormat] == formatByte && implementsMarshaler(derefType(t.typ), binaryMarshalerType)
 }
 
+func (t *validateTarget) zeroMeets(key, value string) bool {
+	if typ := t.schema[schemaKeyType]; typ != schemaTypeInteger && typ != schemaTypeNumber {
+		return false
+	}
+	if key == ruleOneOf {
+		return slices.Contains(splitRuleParams(value), "0")
+	}
+	n, err := parseFloat(value)
+	if err != nil {
+		return false
+	}
+	switch key {
+	case ruleMin, ruleGTE:
+		return n <= 0
+	case "gt":
+		return n < 0
+	case ruleLen, "eq":
+		return n == 0
+	default:
+		return false
+	}
+}
+
 func (t *validateTarget) apply(key, value string) {
 	switch key {
 	case tagOmitEmpty:
-		t.omitted = !t.pointer
+		t.omitted = t.omitted || !t.pointer
 		return
 	case tagOmitZero:
 		t.omitted = true
 		return
 	}
 	// An empty value is allowed after omitempty and omitzero.
-	if t.omitted {
+	if t.omitted && !t.zeroMeets(key, value) {
 		switch key {
 		case ruleMin, ruleGTE, "gt", ruleLen, ruleOneOf, "eq", "port", "startswith", "endswith", ruleContains:
 			return
