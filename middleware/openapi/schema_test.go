@@ -1467,6 +1467,30 @@ func Test_SchemaOf_ValidateSeveralNe(t *testing.T) {
 	}, SchemaOf(model{})["properties"])
 }
 
+func Test_SchemaOf_ValidateNeOfTheZeroValueAfterOmitempty(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Pointer *int    `json:"pointer" validate:"omitempty,ne=0"`
+		Name    string  `json:"name" validate:"omitempty,ne=,ne=0"`
+		Port    int     `json:"port" validate:"omitempty,ne=0,ne=22"`
+		Reverse int     `json:"reverse" validate:"omitempty,ne=22,ne=0"`
+		Single  int     `json:"single" validate:"omitempty,ne=0"`
+		Before  int     `json:"before" validate:"ne=0,omitempty"`
+		Ratio   float64 `json:"ratio" validate:"omitempty,ne=0"`
+		Flag    bool    `json:"flag" validate:"omitempty,ne=false"`
+	}
+	require.Equal(t, map[string]any{
+		"port":    map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(22)}}},
+		"reverse": map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(22)}}},
+		"single":  map[string]any{"type": "integer"},
+		"before":  map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(0)}}},
+		"pointer": map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(0)}}},
+		"name":    map[string]any{"type": "string", "not": map[string]any{"enum": []any{"0"}}},
+		"ratio":   map[string]any{"type": "number"},
+		"flag":    map[string]any{"type": "boolean"},
+	}, SchemaOf(model{})["properties"])
+}
+
 func Test_OpenAPI_ValidateNeKeepsTheNotOfTypeSchemas(t *testing.T) {
 	t.Parallel()
 	type name string
@@ -1477,8 +1501,8 @@ func Test_OpenAPI_ValidateNeKeepsTheNotOfTypeSchemas(t *testing.T) {
 	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(notModel{}) },
 		Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[name](): map[string]any{"type": "string", "not": custom}}})
 	property := requireMap(t, requireMap(t, requireMap(t, modelSchemas(t, spec)["notModel"])["properties"])["name"])
-	require.Equal(t, map[string]any{"anyOf": []any{
-		map[string]any{"anyOf": []any{
+	require.Equal(t, map[string]any{"type": "string", "anyOf": []any{
+		map[string]any{"type": "string", "anyOf": []any{
 			map[string]any{"enum": []any{"a", "bb"}, "minLength": float64(2)},
 			map[string]any{"enum": []any{"root"}},
 		}},

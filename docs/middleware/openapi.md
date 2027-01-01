@@ -2416,8 +2416,8 @@ rather than its shape.
 The tag's structure is followed: rules after `dive` apply to the elements, rules
 between `keys` and `endkeys` are skipped, and after `omitempty` the rules an
 empty value would break are left out: `min`, `gte`, `gt`, `len`, `oneof`, `eq`,
-`port`, `startswith`, `endswith`, `contains` and every `pattern` rule but
-`ascii`. On a pointer field `omitempty` leaves every rule in, as the validator
+`port`, `startswith`, `endswith`, `contains`, an `ne` with the empty value and
+every `pattern` rule but `ascii`. On a pointer field `omitempty` leaves every rule in, as the validator
 skips only a nil pointer. A `[]byte` gets base64 character counts (item counts in
 a parameter or a form, where it is a list of numbers), a number
 quoted with `json:",string"` gets no bounds, and a rule the schema cannot

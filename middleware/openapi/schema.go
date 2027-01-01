@@ -1265,13 +1265,16 @@ func (t *validateTarget) apply(key, value string) {
 	case "eq":
 		t.equal(value)
 	case "ne":
-		if enum := t.single(value); enum != nil {
+		if enum := t.single(value); len(enum) > 0 && (!t.omitted || !reflect.ValueOf(enum[0]).IsZero()) {
 			excluded := map[string]any{schemaKeyEnum: enum}
 			if not, ok := t.schema[schemaKeyNot].(map[string]any); ok {
 				if earlier, isEnum := not[schemaKeyEnum].([]any); isEnum && len(not) == 1 {
 					excluded[schemaKeyEnum] = slices.Concat(earlier, enum)
 				} else {
-					excluded = map[string]any{schemaKeyAnyOf: []any{not, excluded}}
+					excluded = map[string]any{
+						schemaKeyType:  t.schema[schemaKeyType],
+						schemaKeyAnyOf: []any{not, excluded},
+					}
 				}
 			}
 			t.schema[schemaKeyNot] = excluded
