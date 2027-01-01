@@ -2519,21 +2519,21 @@ func Test_Domain_AnswersOncePerRequest(t *testing.T) {
 	original, copied := apptest.Ctx(t, app), apptest.Ctx(t, app)
 	original.Request().SetHost("example.org")
 	for i := 198; i >= 0; i -= 2 {
-		require.Nil(t, routers[i].check(original))
+		require.Nil(t, routers[i].check(original, false))
 	}
 	original.RequestCtx().VisitUserValuesAll(copied.RequestCtx().SetUserValue)
 	for i := 1; i < 200; i += 2 {
-		require.Nil(t, routers[i].check(original))
+		require.Nil(t, routers[i].check(original, false))
 	}
 	original.Request().SetHost("acme.example.com")
 	copied.Request().SetHost("acme.example.com")
 	for i, d := range routers {
-		require.Nil(t, d.check(original))
-		if match := d.check(copied); i%2 == 0 {
+		require.Nil(t, d.check(original, false))
+		if match := d.check(copied, false); i%2 == 0 {
 			require.Nil(t, match)
 		} else {
 			require.NotNil(t, match)
-			require.Same(t, match, d.check(copied))
+			require.Same(t, match, d.check(copied, true))
 		}
 	}
 }

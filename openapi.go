@@ -51,8 +51,8 @@ func newGroup(app *App, prefix string, parent *Group) *Group {
 
 //nolint:gocritic // hugeParam: the matcher is stored by value.
 func newDomainRouter(app *App, group *Group, matcher domainMatcher, lastRegID uint64) *domainRouter {
-	id := domainRouterID.Add(1)
-	d := &domainRouter{group: group, matcher: matcher, declinedKey: declinedDomainsKey(id / 64), declinedBit: 1 << (id % 64)}
+	d := &domainRouter{group: group, matcher: matcher}
+	d.declinedKey, d.declinedBit = nextDeclined()
 	d.docTarget = docTarget[Router]{cursor: new(atomic.Uint64), app: app, self: d}
 	d.cursor.Store(lastRegID)
 	return d

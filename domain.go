@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -78,8 +78,10 @@ func (*domainCheckResult) CtxCopyOmits() bool { return true }
 // for its OnTimeout, passes the answers up to then and none of the later ones.
 type declinedDomains uint64
 
-// declinedDomainsKey is the Locals key of a declinedDomains: the id of its routers divided by 64.
-type declinedDomainsKey uint64
+// declinedDomainsKey is the Locals key of a declinedDomains, by its address. Its
+// 64 routers share one, as pointers are the fastest keys to compare. The byte
+// gives each key an address of its own.
+type declinedDomainsKey struct{ _ byte }
 
 // CtxCopyOmits leaves the answers out of a copy of the request, like those of the routers that matched.
 func (declinedDomains) CtxCopyOmits() bool { return true }
@@ -315,30 +317,50 @@ func DomainParam(c Ctx, key string, defaultValue ...string) string {
 type domainRouter struct {
 	docTarget[Router]
 
-	declinedKey any    // the declinedDomainsKey of the router
+	declinedKey *declinedDomainsKey
 	group       *Group // non-nil when created from a Group
 	matcher     domainMatcher
 	declinedBit declinedDomains // the bit of the router in the declinedDomains there
 }
 
-// domainRouterID is the id of the domain router created last. Mounting brings the
-// routers of several apps together, so they are numbered across all apps.
-var domainRouterID atomic.Uint64
+// lastDeclined is what the domain router created last got from nextDeclined.
+// Mounting brings the routers of several apps together, so all apps share it.
+var lastDeclined struct {
+	key *declinedDomainsKey
+	bit declinedDomains
+	mu  sync.Mutex
+}
+
+// nextDeclined returns the key and the bit in which a new domain router keeps that it declined a request.
+func nextDeclined() (*declinedDomainsKey, declinedDomains) {
+	lastDeclined.mu.Lock()
+	defer lastDeclined.mu.Unlock()
+
+	lastDeclined.bit <<= 1
+	if lastDeclined.bit == 0 {
+		lastDeclined.key, lastDeclined.bit = new(declinedDomainsKey), 1
+	}
+	return lastDeclined.key, lastDeclined.bit
+}
 
 // Verify domainRouter implements Router at compile time.
 var _ Router = (*domainRouter)(nil)
 
 // check returns the match of the request's hostname, nil if d does not serve it.
 // The answer to the first call of a request holds for the rest of it.
-func (d *domainRouter) check(c Ctx) *domainCheckResult {
+//
+// anyMatched says that a domain router matched the request before, maybe d.
+func (d *domainRouter) check(c Ctx, anyMatched bool) *domainCheckResult { //nolint:revive // flag-parameter: saves the search for a match where there is none
+	if anyMatched {
+		// The domainRouter pointer is the Locals key of a match, which avoids
+		// cross-matcher collisions.
+		if matched, ok := c.Locals(d).(*domainCheckResult); ok {
+			return matched
+		}
+	}
 	declined, ok := c.Locals(d.declinedKey).(declinedDomains)
 	if ok && declined&d.declinedBit != 0 {
 		return nil
-	}
-	// The domainRouter pointer is the Locals key of a match, which avoids
-	// cross-matcher collisions.
-	if matched, ok := c.Locals(d).(*domainCheckResult); ok {
-		return matched
 	}
 
 	isMatched, values := d.matcher.match(c.Hostname())
@@ -379,9 +401,11 @@ func (d *domainRouter) wrapHandlers(handlers []Handler, encloses bool) []Handler
 	for i, h := range handlers {
 		origHandler := h
 		result[i] = func(c Ctx) error {
-			enclosing, isEnclosed := c.Locals(domainLocalsKey).(*enclosingParams)
+			stored := c.Locals(domainLocalsKey)
+			enclosing, isEnclosed := stored.(*enclosingParams)
 
-			check := d.check(c)
+			// A router that matches always stores params, if only a nil pointer.
+			check := d.check(c, stored != nil)
 			if check == nil {
 				if isEnclosed {
 					setLocal(c, domainLocalsKey, (*domainParams)(enclosing))
