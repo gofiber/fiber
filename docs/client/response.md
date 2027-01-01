@@ -354,6 +354,8 @@ func (r *Response) CBOR(v any) error
 func (r *Response) Save(v any) error
 ```
 
+If copying a streamed body fails, subsequent calls to `Save` return the error before opening the destination. Make a new request to retry the download.
+
 ## Reset
 
 **Reset** clears the `Response` object, making it ready for reuse by `ReleaseResponse`.

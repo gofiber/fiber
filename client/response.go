@@ -295,6 +295,10 @@ func (r *Response) XML(v any) error {
 // If an io.Writer is provided, it writes directly to it.
 // When streaming is enabled, the body is read directly from the stream.
 func (r *Response) Save(v any) error {
+	// Check before os.Create so a retry cannot truncate the destination.
+	if failed, ok := r.RawResponse.BodyStream().(failedBody); ok {
+		return fmt.Errorf("failed to read response body: %w", failed.err)
+	}
 	switch p := v.(type) {
 	case string:
 		file := filepath.Clean(p)
@@ -318,16 +322,14 @@ func (r *Response) Save(v any) error {
 		}
 		defer func() { _ = outFile.Close() }() //nolint:errcheck // not needed
 
-		// Use BodyStream() which handles both streaming and non-streaming cases
-		if _, err = io.Copy(outFile, r.BodyStream()); err != nil {
+		if err = r.copyBody(outFile); err != nil {
 			return fmt.Errorf("failed to write response body to file: %w", err)
 		}
 
 		return nil
 
 	case io.Writer:
-		// Use BodyStream() which handles both streaming and non-streaming cases
-		if _, err := io.Copy(p, r.BodyStream()); err != nil {
+		if err := r.copyBody(p); err != nil {
 			return fmt.Errorf("failed to write response body to writer: %w", err)
 		}
 		// Close the writer if it implements io.WriteCloser
@@ -342,6 +344,16 @@ func (r *Response) Save(v any) error {
 	default:
 		return ErrNotSupportSaveMethod
 	}
+}
+
+// copyBody remembers a failed stream copy because even a writer error can
+// leave the stream positioned partway through the body.
+func (r *Response) copyBody(dst io.Writer) error {
+	_, err := io.Copy(dst, r.BodyStream())
+	if err != nil && r.IsStreaming() {
+		r.RawResponse.SetBodyStream(failedBody{err: err}, r.RawResponse.Header.ContentLength())
+	}
+	return err //nolint:wrapcheck // Save wraps the error with the destination type.
 }
 
 // Reset clears the Response object, making it ready for reuse.

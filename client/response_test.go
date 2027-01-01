@@ -597,6 +597,16 @@ func Test_Response_DecodeHelpers_ClientNilSafety(t *testing.T) {
 
 func Test_Response_Save(t *testing.T) {
 	t.Parallel()
+	t.Run("failed stream copy cannot be retried as a complete download", func(t *testing.T) {
+		t.Parallel()
+		resp := clientTestBResponse(t)
+		resp.RawResponse.SetBodyStream(io.MultiReader(strings.NewReader("first"), strings.NewReader("last")), 9)
+		require.ErrorIs(t, resp.Save(&errorWriter{err: io.ErrClosedPipe}), io.ErrClosedPipe)
+		target := filepath.Join(t.TempDir(), "retry.txt")
+		require.ErrorIs(t, resp.Save(target), io.ErrClosedPipe)
+		require.NoFileExists(t, target)
+		require.Empty(t, resp.Body())
+	})
 	routes := func(app *fiber.App) {
 		app.Get("/json", func(c fiber.Ctx) error { return c.SendString("{\"status\":\"success\"}") })
 	}
@@ -637,9 +647,12 @@ func Test_Response_Save(t *testing.T) {
 		t.Parallel()
 		resp := clientTestBResponse(t)
 
-		resp.RawResponse.SetBodyStream(bytes.NewBufferString("data"), len("data"))
+		resp.RawResponse.SetBodyString("data")
 
 		require.ErrorContains(t, resp.Save(&errorWriter{err: errors.New("sink closed")}), "failed to write response body to writer: sink closed")
+		var retry bytes.Buffer
+		require.NoError(t, resp.Save(&retry))
+		require.Equal(t, "data", retry.String())
 	})
 
 	t.Run("error type", func(t *testing.T) {
