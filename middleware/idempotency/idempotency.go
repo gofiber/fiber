@@ -2,7 +2,6 @@ package idempotency
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -24,50 +23,13 @@ import (
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
+	"github.com/gofiber/fiber/v3/internal/storagectx"
 	"github.com/gofiber/fiber/v3/log"
 )
 
 // Follows https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header-09, where the
 // docs list the differences. Inspired by
 // https://github.com/penguin-statistics/backend-next/blob/f2f7d5ba54fc8a58f168d153baa17b2ad4a14e45/internal/pkg/middlewares/idempotency.go
-
-// requestContext returns a context that carries the cancellation and deadline of
-// c.Context() and the values of c. The context package may look up its parent
-// from another goroutine, where c must not be read; the embedded context serves
-// that lookup.
-type requestContext struct {
-	context.Context //nolint:containedctx // wraps the request context to expose Fiber values to storage
-	c               fiber.Ctx
-}
-
-func (r requestContext) Value(key any) any {
-	// The context package finds its own canceler through a *int key with a
-	// context.Context value, also from another goroutine, when c must not be
-	// read. Application values come from c, as they do on the post-handler
-	// write, so a storage that partitions by a value reads and writes the same
-	// entry.
-	if _, ok := key.(*int); ok {
-		if v, ok := r.Context.Value(key).(context.Context); ok {
-			return v
-		}
-	}
-	return r.c.Value(key)
-}
-
-// requestCtx returns the context for a request lookup: cancellation and deadline
-// come from c.Context(), values and locals from c, so the lookup sees the same
-// values as the write that follows the handler.
-func requestCtx(c fiber.Ctx) context.Context {
-	rctx := c.RequestCtx()
-	if rctx == nil || rctx.UserValue(requesthold.UserContextKey{}) == nil {
-		return c
-	}
-	ctx := c.Context()
-	if ctx.Done() == nil {
-		return c
-	}
-	return requestContext{Context: ctx, c: c}
-}
 
 // The contextKey type is unexported to prevent collisions with context keys defined in
 // other packages.
@@ -195,6 +157,17 @@ func bufferBodyStream(c fiber.Ctx) error {
 	return nil
 }
 
+// readStored returns what storage has under key. The read ends with the request.
+func readStored(c fiber.Ctx, storage fiber.Storage, key string) ([]byte, error) {
+	ctx, release := storagectx.New(c)
+	defer release()
+	val, err := storage.GetWithContext(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+	return val, nil
+}
+
 // IsFromCache reports whether the middleware served the response from the
 // cache for the current request.
 func IsFromCache(c fiber.Ctx) bool {
@@ -244,8 +217,8 @@ func New(config ...Config) fiber.Handler {
 	// host or path other than route's, or with a fingerprint other than digest, answers another request: nothing
 	// of it is written, and the request ends with ErrReusedIdempotencyKey.
 	maybeWriteCachedResponse := func(c fiber.Ctx, key string, route [sha256.Size]byte, digest []byte) (bool, error) {
-		if val, err := cfg.Storage.GetWithContext(requestCtx(c), key); err != nil {
-			return false, fmt.Errorf("failed to read response: %w", err)
+		if val, err := readStored(c, cfg.Storage, key); err != nil {
+			return false, err
 		} else if val != nil {
 			var res response
 			if err := res.decode(val); err != nil {

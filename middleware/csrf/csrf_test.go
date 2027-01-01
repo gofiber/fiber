@@ -1373,10 +1373,10 @@ func Test_deleteTokenFromStorage(t *testing.T) {
 	sm2 := newSessionManager(nil)
 	stm2 := newStorageManager(nil, true)
 
-	require.NoError(t, stm2.setRaw(context.Background(), token, dummy, time.Minute))
+	require.NoError(t, stm2.setRaw(ctx, token, dummy, time.Minute))
 	cfg = Config{}
 	require.NoError(t, deleteTokenFromStorage(ctx, token, &cfg, sm2, stm2))
-	raw, err = stm2.getRaw(context.Background(), token)
+	raw, err = stm2.getRaw(ctx, token)
 	require.NoError(t, err)
 	require.Nil(t, raw)
 }
@@ -1893,7 +1893,7 @@ func Test_StorageManager_Memory_UnexpectedType(t *testing.T) {
 	m := newStorageManager(nil, false)
 	m.memory.Set("key", "not-bytes", 0)
 
-	raw, err := m.getRaw(context.Background(), "key")
+	raw, err := m.getRaw(apptest.Ctx(t, fiber.New()), "key")
 	require.Nil(t, raw)
 	require.ErrorContains(t, err, "unexpected value type")
 }
@@ -1902,16 +1902,17 @@ func Test_StorageManager_Storage_Success(t *testing.T) {
 	t.Parallel()
 	storage := storagetest.New()
 	m := newStorageManager(storage, false)
+	c := apptest.Ctx(t, fiber.New())
 
-	require.NoError(t, m.setRaw(context.Background(), "key", []byte("value"), time.Minute))
+	require.NoError(t, m.setRaw(c, "key", []byte("value"), time.Minute))
 
-	raw, err := m.getRaw(context.Background(), "key")
+	raw, err := m.getRaw(c, "key")
 	require.NoError(t, err)
 	require.Equal(t, []byte("value"), raw)
 
-	require.NoError(t, m.delRaw(context.Background(), "key"))
+	require.NoError(t, m.delRaw(c, "key"))
 
-	raw, err = m.getRaw(context.Background(), "key")
+	raw, err = m.getRaw(c, "key")
 	require.NoError(t, err)
 	require.Nil(t, raw)
 }
@@ -2764,47 +2765,6 @@ func Test_CSRF_SessionModeWarnsOnceAboutAMiddlewareWhoseStoreHasACodec(t *testin
 		apptest.Expect(t, app, "/", fiber.StatusOK)
 	}
 	require.Equal(t, 1, strings.Count(buf.String(), "has a Codec"), buf.String())
-}
-
-// csrfIntKeyContext answers a *int key lookup with a context, as the context
-// package does for its own canceler key.
-type csrfIntKeyContext struct {
-	context.Context                 //nolint:containedctx // what it answers all other keys from
-	ctx             context.Context //nolint:containedctx // what it answers a *int key with
-}
-
-func (s csrfIntKeyContext) Value(key any) any {
-	if _, ok := key.(*int); ok {
-		return s.ctx
-	}
-	return s.Context.Value(key)
-}
-
-// requestContext.Value keeps Fiber values for application keys and defers the
-// context package's *int canceler lookup to the wrapped context.
-func Test_CSRF_StorageContextValuePrecedence(t *testing.T) {
-	t.Parallel()
-	type localKey struct{ name string }
-	type ctxKey struct{ name string }
-	sentinel := context.WithValue(context.Background(), ctxKey{"sentinel"}, "ctx")
-	local, ctxLookup := localKey{"local"}, ctxKey{"context"}
-	var gotCanceler, gotLocal, gotFallback any
-	app := fiber.New()
-	app.Get("/", func(c fiber.Ctx) error {
-		c.Locals(local, "local-value")
-		wrapped := requestContext{
-			Context: csrfIntKeyContext{Context: context.WithValue(context.Background(), ctxLookup, "context-value"), ctx: sentinel},
-			c:       c,
-		}
-		gotCanceler = wrapped.Value(new(int))
-		gotLocal = wrapped.Value(local)
-		gotFallback = wrapped.Value(ctxLookup)
-		return c.SendStatus(fiber.StatusOK)
-	})
-	apptest.Expect(t, app, "/", fiber.StatusOK)
-	require.Equal(t, sentinel, gotCanceler)
-	require.Equal(t, "local-value", gotLocal)
-	require.Equal(t, "context-value", gotFallback)
 }
 
 // A request whose context was already canceled reaches the storage context, so a

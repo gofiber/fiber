@@ -323,33 +323,6 @@ func HandlerFromContext(ctx any) *Handler {
 	return nil
 }
 
-// requestContext carries the cancellation and deadline of c.Context() and the
-// values of c, so a storage sees the same Fiber locals at lookup and write time.
-type requestContext struct {
-	context.Context //nolint:containedctx // wraps the request context to expose Fiber values to storage
-	c               fiber.Ctx
-}
-
-func (r requestContext) Value(key any) any {
-	// The context package finds its own canceler under a *int key, also from
-	// another goroutine, when c must not be read.
-	if _, ok := key.(*int); ok {
-		if v, ok := r.Context.Value(key).(context.Context); ok {
-			return v
-		}
-	}
-	if v := r.c.Value(key); v != nil {
-		return v
-	}
-	return r.Context.Value(key)
-}
-
-// storageContext returns the context storage calls use. Locals stay available
-// while the request deadline and cancellation still reach the storage driver.
-func storageContext(c fiber.Ctx) context.Context {
-	return requestContext{Context: c.Context(), c: c}
-}
-
 // getRawFromStorage returns the raw value from the storage for the given token
 // returns nil if the token does not exist, is expired or is invalid
 func getRawFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) ([]byte, error) {
@@ -358,7 +331,7 @@ func getRawFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *s
 	if cfg.Session != nil {
 		raw, err = sessionManager.getRaw(c, token, dummyValue)
 	} else {
-		raw, err = storageManager.getRaw(storageContext(c), token)
+		raw, err = storageManager.getRaw(c, token)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("csrf: failed to fetch token from storage: %w", err)
@@ -375,7 +348,7 @@ func createOrExtendTokenInStorage(c fiber.Ctx, token string, cfg *Config, sessio
 		}
 		return expires, nil
 	}
-	if err := storageManager.setRaw(storageContext(c), token, dummyValue, cfg.IdleTimeout); err != nil {
+	if err := storageManager.setRaw(c, token, dummyValue, cfg.IdleTimeout); err != nil {
 		return time.Time{}, fmt.Errorf("csrf: failed to store token in storage: %w", err)
 	}
 	return time.Now().Add(cfg.IdleTimeout), nil
@@ -386,7 +359,7 @@ func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManag
 	if cfg.Session != nil {
 		err = sessionManager.delRaw(c)
 	} else {
-		err = storageManager.delRaw(storageContext(c), token)
+		err = storageManager.delRaw(c, token)
 	}
 	if err != nil {
 		return fmt.Errorf("csrf: failed to delete token from storage: %w", err)

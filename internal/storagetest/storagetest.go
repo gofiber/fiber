@@ -257,6 +257,39 @@ func (m *Memory) Reset() error { return m.ResetWithContext(context.Background())
 // Close does nothing and keeps the data.
 func (*Memory) Close() error { return nil }
 
+// Hooked is a Memory that calls Served after each get, set and delete it served, and fails the call with the error
+// Served returns. With it a test can fail a call that did what it was asked to, as a driver does whose context ends
+// while it waits for its server, or keep the context of a call for longer than the call.
+type Hooked struct {
+	*Memory
+	// Served is given the context of the call. Nil does nothing.
+	Served func(ctx context.Context) error
+}
+
+// served returns err, or else what Served does.
+func (h *Hooked) served(ctx context.Context, err error) error {
+	if err != nil || h.Served == nil {
+		return err
+	}
+	return h.Served(ctx)
+}
+
+// GetWithContext is Memory.GetWithContext, and calls Served.
+func (h *Hooked) GetWithContext(ctx context.Context, key string) ([]byte, error) {
+	val, err := h.Memory.GetWithContext(ctx, key)
+	return val, h.served(ctx, err)
+}
+
+// SetWithContext is Memory.SetWithContext, and calls Served.
+func (h *Hooked) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	return h.served(ctx, h.Memory.SetWithContext(ctx, key, val, exp))
+}
+
+// DeleteWithContext is Memory.DeleteWithContext, and calls Served.
+func (h *Hooked) DeleteWithContext(ctx context.Context, key string) error {
+	return h.served(ctx, h.Memory.DeleteWithContext(ctx, key))
+}
+
 // ErrExpiration is what Counters returns for an increment whose exp is not positive, as the drivers do.
 var ErrExpiration = errors.New("storagetest: an increment's exp must be positive")
 

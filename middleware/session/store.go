@@ -17,8 +17,8 @@ import (
 	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
-	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
+	"github.com/gofiber/fiber/v3/internal/storagectx"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 )
@@ -36,56 +36,6 @@ var (
 // the ID comes from the request, so a bare one could name any of their entries.
 // Config.StorageKeyPrefix goes in front of it.
 const keyNamespace = "session:"
-
-// requestContext returns a context with the cancellation and deadline of c.Context()
-// and the values of c. The context package may look up its parent from another
-// goroutine, where c must not be read; the embedded context serves that lookup.
-type requestContext struct {
-	context.Context //nolint:containedctx // wraps the request context to expose Fiber values to storage
-	c               fiber.Ctx
-}
-
-func (r requestContext) Value(key any) any {
-	// The context package finds its own canceler through a *int key with a
-	// context.Context value, also from another goroutine, when c must not be
-	// read. Application values come from c, as they do on a save, so a storage
-	// that partitions by a value reads and writes the same entry.
-	if _, ok := key.(*int); ok {
-		if v, ok := r.Context.Value(key).(context.Context); ok {
-			return v
-		}
-	}
-	return r.c.Value(key)
-}
-
-// hasRequestContext reports whether a context was stored on the request, without
-// asking the context of a request that has none.
-func hasRequestContext(c fiber.Ctx) bool {
-	rctx := c.RequestCtx()
-	return rctx != nil && rctx.UserValue(requesthold.UserContextKey{}) != nil
-}
-
-// readContext returns the context for a storage read: cancellation and deadline
-// from c.Context(), values from c, the same values the session save receives.
-func readContext(c fiber.Ctx) context.Context {
-	if !hasRequestContext(c) {
-		return c
-	}
-	ctx := c.Context()
-	if ctx.Done() == nil {
-		return c
-	}
-	return requestContext{Context: ctx, c: c}
-}
-
-// storeGetReadContext is readContext for Store.Get, which also runs after c.Next(), when
-// a handler may have canceled the context it set: one that has ended bounds no new read.
-func storeGetReadContext(c fiber.Ctx) context.Context {
-	if hasRequestContext(c) && c.Context().Err() != nil {
-		return c
-	}
-	return readContext(c)
-}
 
 // idLockShards is a power of two so the shard index is a mask. Shared by every
 // Store, since two stores on one Storage address the same entries.
@@ -300,7 +250,7 @@ func (s *Store) Get(c fiber.Ctx) (*Session, error) {
 		return nil, ErrSessionAlreadyLoadedByMiddleware
 	}
 
-	sess, err := s.loadSessionWithReadContext(storeGetReadContext(c), c, nil)
+	sess, err := s.loadSessionForGet(c)
 	if err == nil && sess.isFresh {
 		// Nothing the request carries names the ID that was just issued: say so, for
 		// the next store that is asked, which could not find it there, and which record
@@ -365,9 +315,23 @@ func (s *Store) FromContext(ctx any) *Middleware {
 //	    // handle error
 //	}
 func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
-	return s.loadSessionWithReadContext(readContext(c), c, outer)
+	ctx, release := storagectx.New(c)
+	defer release()
+	return s.loadSessionWithReadContext(ctx, c, outer)
 }
 
+// loadSessionForGet is loadSession for Store.Get, which also runs after c.Next(), when a handler may have canceled the
+// context it set: one that has ended bounds no new read.
+func (s *Store) loadSessionForGet(c fiber.Ctx) (*Session, error) {
+	ctx, release := storagectx.New(c)
+	defer release()
+	if ctx.Err() != nil {
+		ctx = c
+	}
+	return s.loadSessionWithReadContext(ctx, c, nil)
+}
+
+// loadSessionWithReadContext is loadSession with readCtx as the context of its storage calls.
 func (s *Store) loadSessionWithReadContext(readCtx context.Context, c fiber.Ctx, outer *Middleware) (*Session, error) {
 	var found storedSession
 	cached := requestIDs(c)

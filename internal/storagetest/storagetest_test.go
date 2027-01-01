@@ -351,6 +351,32 @@ func Test_Counters_SetReplacesCounter(t *testing.T) {
 	require.Equal(t, time.Second, ttl)
 }
 
+// Hooked serves a call before it calls Served, whose error the call then returns.
+func Test_Hooked(t *testing.T) {
+	t.Parallel()
+	h := &Hooked{Memory: New()}
+	ctx := Marked("call")
+	require.NoError(t, h.SetWithContext(ctx, "a", []byte("1"), 0), "a nil Served does nothing")
+
+	late := errors.New("late")
+	var served []context.Context
+	h.Served = func(ctx context.Context) error {
+		served = append(served, ctx)
+		return late
+	}
+	val, err := h.GetWithContext(ctx, "a")
+	require.ErrorIs(t, err, late)
+	require.Equal(t, []byte("1"), val)
+	require.ErrorIs(t, h.SetWithContext(ctx, "b", []byte("2"), 0), late)
+	require.ErrorIs(t, h.DeleteWithContext(ctx, "a"), late)
+	require.Equal(t, []string{"b"}, h.Keys())
+	require.Equal(t, []context.Context{ctx, ctx, ctx}, served)
+
+	h.SetErr(OpDelete, "*", errors.New("boom"))
+	require.ErrorContains(t, h.DeleteWithContext(ctx, "b"), "boom")
+	require.Len(t, served, 3, "a call that failed was not served")
+}
+
 func Test_Counters_ErrorsAndCalls(t *testing.T) {
 	t.Parallel()
 	errBoom := errors.New("boom")

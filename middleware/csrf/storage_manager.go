@@ -1,7 +1,6 @@
 package csrf
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -9,6 +8,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/memory"
+	"github.com/gofiber/fiber/v3/internal/storagectx"
 )
 
 // storagePrefix keeps tokens apart from other middleware sharing the Storage, as the client
@@ -37,8 +37,10 @@ func newStorageManager(storage fiber.Storage, shouldRedactKeys bool) *storageMan
 }
 
 // get raw data from storage or memory
-func (m *storageManager) getRaw(ctx context.Context, key string) ([]byte, error) {
+func (m *storageManager) getRaw(c fiber.Ctx, key string) ([]byte, error) {
 	if m.storage != nil {
+		ctx, release := storagectx.NewWithContextValues(c)
+		defer release()
 		raw, err := m.storage.GetWithContext(ctx, storagePrefix+key)
 		if err != nil {
 			return nil, fmt.Errorf("csrf: failed to get value from storage: %w", err)
@@ -58,8 +60,10 @@ func (m *storageManager) getRaw(ctx context.Context, key string) ([]byte, error)
 }
 
 // set data to storage or memory
-func (m *storageManager) setRaw(ctx context.Context, key string, raw []byte, exp time.Duration) error {
+func (m *storageManager) setRaw(c fiber.Ctx, key string, raw []byte, exp time.Duration) error {
 	if m.storage != nil {
+		ctx, release := storagectx.NewWithContextValues(c)
+		defer release()
 		if err := m.storage.SetWithContext(ctx, storagePrefix+key, raw, exp); err != nil {
 			return fmt.Errorf("csrf: failed to store key %q: %w", m.logKey(key), err)
 		}
@@ -71,8 +75,10 @@ func (m *storageManager) setRaw(ctx context.Context, key string, raw []byte, exp
 }
 
 // delete data from storage or memory
-func (m *storageManager) delRaw(ctx context.Context, key string) error {
+func (m *storageManager) delRaw(c fiber.Ctx, key string) error {
 	if m.storage != nil {
+		ctx, release := storagectx.NewWithContextValues(c)
+		defer release()
 		if err := m.storage.DeleteWithContext(ctx, storagePrefix+key); err != nil {
 			return fmt.Errorf("csrf: failed to delete key %q: %w", m.logKey(key), err)
 		}

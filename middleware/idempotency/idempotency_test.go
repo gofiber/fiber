@@ -2624,32 +2624,3 @@ func Test_Idempotency_BehindTimeoutStoresTheResponse(t *testing.T) {
 	apptest.ExpectBody(t, app, req(), fiber.StatusOK, "done")
 	require.Equal(t, int32(1), calls.Load())
 }
-
-// idemIntKeyContext answers a *int key lookup with a context, as the context
-// package does for its own canceler key.
-type idemIntKeyContext struct {
-	context.Context                 //nolint:containedctx // what it answers all other keys from
-	ctx             context.Context //nolint:containedctx // what it answers a *int key with
-}
-
-func (s idemIntKeyContext) Value(key any) any {
-	if _, ok := key.(*int); ok {
-		return s.ctx
-	}
-	return s.Context.Value(key)
-}
-
-// requestContext.Value defers the *int canceler lookup to the wrapped context.
-func Test_Idempotency_RequestContextValueCanceler(t *testing.T) {
-	t.Parallel()
-	sentinel := context.WithValue(context.Background(), struct{ name string }{"sentinel"}, "ctx")
-	var got any
-	app := fiber.New()
-	app.Get("/", func(c fiber.Ctx) error {
-		wrapped := requestContext{Context: idemIntKeyContext{Context: context.Background(), ctx: sentinel}, c: c}
-		got = wrapped.Value(new(int))
-		return c.SendStatus(fiber.StatusOK)
-	})
-	apptest.Expect(t, app, "/", fiber.StatusOK)
-	require.Equal(t, sentinel, got)
-}
