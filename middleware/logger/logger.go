@@ -207,9 +207,9 @@ func runHandlers(c fiber.Ctx, cfg *Config, before uint8, refusal *fiber.Error) (
 	notes := underway.Of(c)
 	notes.Set(cfg, waitsForHandlers)
 	defer func() {
-		// Others may still use an abandoned request. The ErrorHandler for a refused one runs after the logger, and when
-		// it restarts the routing, the request is logged already.
-		if refusal == nil && !c.IsAbandoned() {
+		// A handler that a timeout gave up on may still restart the routing. The ErrorHandler for a refused request runs
+		// after the logger, and when it restarts the routing, the request is logged already.
+		if refusal == nil && !answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
 			notes.Set(cfg, before)
 		}
 	}()

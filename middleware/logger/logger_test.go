@@ -2166,6 +2166,38 @@ func Test_Logger_HandlerRestartsRouting(t *testing.T) {
 	require.Equal(t, []error{nil, nil, fiber.ErrGone, fiber.ErrGone}, seen)
 }
 
+// Once the line is written, a restart by a middleware in front of the logger gets another one, also after a handler that
+// kept the context, as that of sse does. A restart by a handler that has timed out gets none.
+func Test_Logger_RestartAfterTheLine(t *testing.T) {
+	t.Parallel()
+	var logged bytes.Buffer
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		if err := c.Next(); err != nil || c.Path() == "/new" {
+			return err
+		}
+		c.Path("/new")
+		return c.RestartRouting()
+	}, New(Config{Stream: &logged, Format: "${path}\n"}))
+	app.Get("/old", func(fiber.Ctx) error { return nil })
+	app.Get("/new", func(fiber.Ctx) error { return nil })
+	app.Get("/kept", func(c fiber.Ctx) error { c.Abandon(); return nil })
+	answered, done := make(chan struct{}), make(chan struct{})
+	app.Get("/late", timeout.New(func(c fiber.Ctx) error {
+		defer close(done)
+		<-answered
+		c.Path("/new")
+		return c.RestartRouting()
+	}, timeout.Config{Timeout: 20 * time.Millisecond}))
+
+	apptest.Expect(t, app, "/old", fiber.StatusOK)
+	apptest.Expect(t, app, "/kept", fiber.StatusOK)
+	apptest.Expect(t, app, "/late", fiber.StatusServiceUnavailable)
+	close(answered)
+	apptest.Recv(t, done, 5*time.Second, "the handler that timed out did not finish")
+	require.Equal(t, "/old\n/new\n/kept\n/new\n/late\n", logged.String())
+}
+
 // Fiber answers a request the server refused with the ErrorHandler, after the middleware has run without the route.
 func Test_Logger_RefusedRequest(t *testing.T) {
 	t.Parallel()

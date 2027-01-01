@@ -65,7 +65,7 @@ func SetAccessor(fn func(c any) *Notes) {
 }
 
 // Of returns the notes of c, which must be a fiber.Ctx. Like the user values, they are not to be used any more once the
-// request is abandoned.
+// request has timed out: the handler that the timeout gave up on may still use them.
 func Of(c any) *Notes {
 	return accessor(c)
 }
