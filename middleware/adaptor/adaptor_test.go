@@ -2303,7 +2303,7 @@ func Test_FiberApp_WriteDeadline(t *testing.T) {
 		assert.NoError(t, err)
 	})
 	app.Get("/passed", func(w http.ResponseWriter, _ *http.Request) {
-		assert.NoError(t, http.NewResponseController(w).SetWriteDeadline(time.Now()))
+		assert.NoError(t, http.NewResponseController(w).SetWriteDeadline(time.Now().Add(-time.Second)))
 		_, err := io.WriteString(w, "not sent")
 		assert.NoError(t, err) // it is held until the handler returns
 	})
