@@ -349,7 +349,20 @@ func (r *Response) Save(v any) error {
 // copyBody remembers a failed stream copy because even a writer error can
 // leave the stream positioned partway through the body.
 func (r *Response) copyBody(dst io.Writer) error {
-	_, err := io.Copy(dst, r.BodyStream())
+	src := r.BodyStream()
+	// CopyBuffer ignores the buffer when either side can copy directly.
+	_, writesTo := src.(io.WriterTo)
+	_, readsFrom := dst.(io.ReaderFrom)
+	var buf []byte
+	if !writesTo && !readsFrom {
+		fileBuf, ok := fileBufPool.Get().(*[]byte)
+		if !ok {
+			return errSyncPoolBuffer
+		}
+		defer fileBufPool.Put(fileBuf)
+		buf = *fileBuf
+	}
+	_, err := io.CopyBuffer(dst, src, buf)
 	if err != nil && r.IsStreaming() {
 		r.RawResponse.SetBodyStream(failedBody{err: err}, r.RawResponse.Header.ContentLength())
 	}

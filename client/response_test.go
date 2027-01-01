@@ -600,7 +600,9 @@ func Test_Response_Save(t *testing.T) {
 	t.Run("failed stream copy cannot be retried as a complete download", func(t *testing.T) {
 		t.Parallel()
 		resp := clientTestBResponse(t)
-		resp.RawResponse.SetBodyStream(io.MultiReader(strings.NewReader("first"), strings.NewReader("last")), 9)
+		// Hide WriterTo to exercise the pooled copy path.
+		stream := struct{ io.Reader }{io.MultiReader(strings.NewReader("first"), strings.NewReader("last"))}
+		resp.RawResponse.SetBodyStream(stream, 9)
 		require.ErrorIs(t, resp.Save(&errorWriter{err: io.ErrClosedPipe}), io.ErrClosedPipe)
 		target := filepath.Join(t.TempDir(), "retry.txt")
 		require.ErrorIs(t, resp.Save(target), io.ErrClosedPipe)
