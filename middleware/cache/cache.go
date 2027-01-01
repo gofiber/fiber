@@ -23,6 +23,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
@@ -989,6 +990,9 @@ func New(config ...Config) fiber.Handler {
 					// Set response headers from cache
 					c.Response().SetStatusCode(e.status)
 					c.Response().Header.SetContentTypeBytes(e.ctype)
+					if len(e.ctype) == 0 && (len(e.body) > 0 || requestMethod == fiber.MethodHead) {
+						c.Response().Header.SetNoDefaultContentType(true) // the stored response had none
+					}
 					if len(e.cencoding) > 0 {
 						c.Response().Header.SetBytesV(fiber.HeaderContentEncoding, e.cencoding)
 					}
@@ -1387,6 +1391,15 @@ func New(config ...Config) fiber.Handler {
 			c.Set(cfg.CacheHeader, cacheUnreachable)
 		}
 
+		// The storage may outlive this server.
+		if requesthold.Stopped(c.RequestCtx()) {
+			markUnreachable()
+			return nil
+		}
+		if ended := after.Ended(); ended != nil {
+			cookielayer.PutBack(c.RequestCtx(), ended)
+		}
+
 		// A status that is never stored is no verdict on the entry or its Vary
 		// manifest: an error page carrying no-store must not purge a healthy one.
 		// The exception is a refusal, when the request found an entry.
@@ -1527,6 +1540,12 @@ func New(config ...Config) fiber.Handler {
 			return nil
 		}
 
+		// Nothing is left of a stream that c.End has sent.
+		if after.Gone() {
+			markUnreachable()
+			return nil
+		}
+
 		// A stream is judged by its declared length: one that declares none may never end, and one
 		// that delivers other than it declares is passed on unstored.
 		if c.Response().IsBodyStream() {
@@ -1569,7 +1588,7 @@ func New(config ...Config) fiber.Handler {
 			e.body = utils.CopyBytes(c.Response().Body())
 		}
 		e.status = status
-		e.ctype = utils.CopyBytes(c.Response().Header.ContentType())
+		e.ctype = utils.CopyBytes(sentContentType(c.RequestCtx()))
 		e.cencoding = utils.CopyBytes(c.Response().Header.Peek(fiber.HeaderContentEncoding))
 		e.private = false
 		e.cacheControl = utils.CopyBytes(cacheControlBytes)

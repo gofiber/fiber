@@ -891,10 +891,10 @@ type Ctx interface {
 	Drop() error
 	// End immediately flushes the current response and closes the underlying connection.
 	//
-	// Note: End does not work when using streaming (e.g. fasthttp's HijackConn or SendStream),
-	// because in streaming mode the connection is managed asynchronously and ctx.Conn() may return nil.
+	// It sends a body stream to its end. In a function that runs once the handler has returned, such as the one given to
+	// SendStreamWriter or Hijack, End does nothing and returns nil.
 	//
-	// Once the response is being sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
+	// Once the response is being sent or was sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
 	// sse middleware, and in a handler that goes on after its request timed out.
 	End() error
 }

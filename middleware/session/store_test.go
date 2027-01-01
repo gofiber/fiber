@@ -623,7 +623,7 @@ func Test_Store_CachedIDsDoNotLeakAcrossRequests(t *testing.T) {
 				}
 
 				seen := make(map[*Store]bool)
-				for entry := requestIDs(c); entry != nil; entry = entry.next {
+				for entry := requestIDs(c.RequestCtx()); entry != nil; entry = entry.next {
 					switch {
 					case seen[entry.store]:
 						t.Errorf("worker %d request %d: a store has two entries", worker, request)
@@ -1013,7 +1013,7 @@ func Test_Session_Store_FreshSessionOfAnUnknownCookieIsCached(t *testing.T) {
 	y := mustGet(t, storeY, c)
 	require.True(t, y.Fresh(), "Y's cookie names no stored session")
 	require.NoError(t, y.Save())
-	require.Same(t, storeY, requestIDs(c).store, "Y cached its ID after W and X")
+	require.Same(t, storeY, requestIDs(c.RequestCtx()).store, "Y cached its ID after W and X")
 	require.Equal(t, y.ID(), c.Locals(sessionIDContextKey), "and it is the ID the logger shows")
 
 	r := mustGet(t, storeR, c)
@@ -1169,7 +1169,7 @@ func Test_Session_Store_PassesOverAnIDThatIsNoSessionToAnOlderOneThatIs(t *testi
 
 	w := mustGet(t, storeW, c)
 	require.True(t, w.Fresh(), "A's ID is no session of the storage of W")
-	require.Same(t, storeW, requestIDs(c).store, "W cached the newest ID")
+	require.Same(t, storeW, requestIDs(c.RequestCtx()).store, "W cached the newest ID")
 
 	s := mustGet(t, storeS, c)
 	require.False(t, s.Fresh(), "S stopped at the newest ID, which names no session, and lost the one A saved")
@@ -1766,12 +1766,12 @@ func Test_Session_CachedIDs_StayWholeAndGoBackToThePoolCleared(t *testing.T) {
 	c := apptest.Ctx(t, fiber.New())
 	a, b := NewStore(), NewStore()
 
-	cacheID(c, a, &sessionIdentity{id: "1"})
-	first := requestIDs(c)
-	cacheID(c, b, &sessionIdentity{id: "2"})
-	cacheID(c, a, &sessionIdentity{id: "3"})
+	cacheID(c.RequestCtx(), a, &sessionIdentity{id: "1"})
+	first := requestIDs(c.RequestCtx())
+	cacheID(c.RequestCtx(), b, &sessionIdentity{id: "2"})
+	cacheID(c.RequestCtx(), a, &sessionIdentity{id: "3"})
 
-	require.Same(t, first, requestIDs(c), "the entry a store had is its entry again")
+	require.Same(t, first, requestIDs(c.RequestCtx()), "the entry a store had is its entry again")
 	second := first.next
 	require.Equal(t, "3", first.id)
 	require.Same(t, b, second.store)
@@ -2383,6 +2383,52 @@ func Test_Session_Store_Get_AskedAgainIssuesANewSession(t *testing.T) {
 				issued[sess.ID()] = true
 			}
 		})
+	}
+}
+
+// A session of Store.Get that is used once its request is over, as the function of a SendStreamWriter can do, still changes
+// the storage, and nothing of the request that is served in its place: neither its response, nor its cookies, nor the ID
+// that a store looks for there.
+func Test_Session_Store_Get_OutlivesItsRequest(t *testing.T) {
+	t.Parallel()
+	for op, tc := range map[string]struct {
+		use  func(sess *Session) error
+		ends bool // the session is no longer stored under its ID then
+	}{
+		"Save":       {use: (*Session).Save},
+		"Destroy":    {use: (*Session).Destroy, ends: true},
+		"Reset":      {use: func(sess *Session) error { return errors.Join(sess.Reset(), sess.Save()) }, ends: true},
+		"Regenerate": {use: func(sess *Session) error { return errors.Join(sess.Regenerate(), sess.Save()) }, ends: true},
+	} {
+		for next, serve := range map[string]func(c fiber.CustomCtx){
+			"the fiber.Ctx": func(c fiber.CustomCtx) { c.Reset(&fasthttp.RequestCtx{}) },
+			"the fasthttp.RequestCtx": func(c fiber.CustomCtx) {
+				c.RequestCtx().Request.Reset()
+				c.RequestCtx().Response.Reset()
+			},
+		} {
+			t.Run(op+" once "+next+" serves another request", func(t *testing.T) {
+				t.Parallel()
+				app, store := fiber.New(), NewStore()
+				id := seedSession(t, app, store, nil)
+				c := apptest.Ctx(t, app)
+				c.Request().Header.SetCookie("session_id", id)
+				sess := mustGet(t, store, c)
+				sess.Set("user", "alice")
+
+				serve(c)
+				c.Request().Header.SetCookie("session_id", "another client")
+				require.NoError(t, tc.use(sess))
+				require.Empty(t, c.Response().Header.Peek(fiber.HeaderSetCookie))
+				require.Equal(t, "another client", c.Cookies("session_id"))
+				require.Nil(t, requestIDs(c.RequestCtx()))
+				if tc.ends {
+					sessionTestRequireGone(t, store, id)
+				} else {
+					require.Equal(t, "alice", sessionTestStored(t, store, id).Get("user"))
+				}
+			})
+		}
 	}
 }
 
@@ -3062,7 +3108,7 @@ func Test_Session_StoredDeadlineLoadsAfterRestartWithoutAbsoluteTimeout(t *testi
 }
 
 // Once the session middleware has finished with the request, a Store.Get reads the session ID from
-// the request again, and finds the session of the cookie.
+// the request again, and finds the session of the cookie, or that of a new visitor on the response.
 func Test_Store_Get_AfterTheMiddlewareEndedReadsTheRequest(t *testing.T) {
 	t.Parallel()
 	store := NewStore()
@@ -3085,6 +3131,7 @@ func Test_Store_Get_AfterTheMiddlewareEndedReadsTheRequest(t *testing.T) {
 	})
 
 	_, id := sendRequest(t, app, "/", nil)
+	require.Equal(t, "false|"+id, after.Load(), "Store.Get after the middleware ended started a new session for a new visitor")
 	sendRequest(t, app, "/", map[string]string{"session_id": id})
 	require.Equal(t, "false|"+id, after.Load(), "Store.Get after the middleware ended started a new session instead of reading the cookie")
 }

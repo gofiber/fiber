@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -626,6 +627,13 @@ func Test_Static_FS_RootLeadingSlash(t *testing.T) {
 	}
 }
 
+// noDescriptorFS opens no file, as the file system of a process that has no file descriptor left does.
+type noDescriptorFS struct{ fstest.MapFS }
+
+func (noDescriptorFS) Open(name string) (fs.File, error) {
+	return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.EMFILE}
+}
+
 func Test_isFile(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -637,6 +645,11 @@ func Test_isFile(t *testing.T) {
 	}{
 		{name: "file", path: "index.html", filesystem: os.DirFS("../../.github"), expected: true},
 		{name: "file", path: "index2.html", filesystem: os.DirFS("../../.github"), gotError: fs.ErrNotExist},
+		// The answer is kept, so it must not depend on what the process can open for the moment.
+		{
+			name: "file, no descriptor left", path: "index.html", expected: true,
+			filesystem: noDescriptorFS{fstest.MapFS{"index.html": {}}},
+		},
 		{name: "directory", path: ".", filesystem: os.DirFS("../../.github"), expected: false},
 		{name: "directory", path: "not_exists", filesystem: os.DirFS("../../.github"), gotError: fs.ErrNotExist},
 		{name: "directory", path: ".", filesystem: os.DirFS(testCSSDir), expected: false},

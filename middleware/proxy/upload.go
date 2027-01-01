@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"sync"
 	"time"
 
@@ -8,6 +9,29 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
+
+// errUploadSent is what the body of a request fails with once it was streamed to an upstream.
+var errUploadSent = errors.New("proxy: the request body was already streamed to an upstream")
+
+// sentUpload is such a body.
+type sentUpload struct{}
+
+func (sentUpload) Read([]byte) (int, error) { return 0, errUploadSent }
+
+// sendUpload runs an exchange that sends req. If it has read a body that the server streams (StreamRequestBody), only what
+// the server had read ahead is left on req, at most 8 KiB, and another exchange would send it for the whole. Unless it is
+// the whole, the body then fails with errUploadSent, until a handler or a hook sets another one.
+func sendUpload(req *fasthttp.Request, exchange func() error) error {
+	if req.IsBodyStream() {
+		declared := req.Header.ContentLength()
+		defer func() {
+			if !req.IsBodyStream() && !holdsBody(req, declared) {
+				req.SetBodyStream(sentUpload{}, declared)
+			}
+		}()
+	}
+	return exchange()
+}
 
 // uploadBound ends the read of a request body the server streams (StreamRequestBody) when the exchange it is
 // forwarded in has run out of time.

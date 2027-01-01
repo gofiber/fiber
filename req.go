@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
 // Pre-allocated for the charset parameter comparison to avoid allocations
@@ -1217,6 +1218,9 @@ func (r *DefaultReq) Locals(key any, value ...any) any {
 		return nil
 	}
 	if len(value) == 0 {
+		if wiretarget.UsesTimeouts() {
+			return r.c.fasthttp.Value(key)
+		}
 		return r.c.fasthttp.UserValue(key)
 	}
 	r.c.fasthttp.SetUserValue(key, value[0])

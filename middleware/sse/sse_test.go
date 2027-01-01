@@ -1748,6 +1748,79 @@ func Test_SSE_ReplacedResponseRunsOnDiscard(t *testing.T) {
 	require.Equal(t, "alice", apptest.Recv(t, discarded, time.Second, "OnDiscard was not called"))
 }
 
+// Test_SSE_ContextOfTheApp pins that a stream has the deadline of the context that the app gives the request, and ends with that, at
+// once if it was over before.
+func Test_SSE_ContextOfTheApp(t *testing.T) {
+	t.Parallel()
+	for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(want.Error(), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			if errors.Is(want, context.Canceled) {
+				cancel()
+			}
+			ended := make(chan error, 1)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error { c.SetContext(ctx); return c.Next() })
+			app.Get("/", New(Config{Handler: func(_ fiber.Ctx, stream *Stream) error {
+				if _, hasDeadline := stream.Context().Deadline(); !hasDeadline {
+					t.Error("the stream has no deadline")
+				}
+				<-stream.Context().Done()
+				ended <- stream.Context().Err()
+				return nil
+			}}))
+			apptest.Expect(t, app, "/", fiber.StatusOK)
+			require.Equal(t, want, apptest.Recv(t, ended, 5*time.Second))
+		})
+	}
+}
+
+// Test_SSE_ContextBehindACancelingMiddleware pins that a stream has an open context as it begins, although a middleware in front
+// cancels its own as the handlers return, before that. One that is still open then ends that of the stream with it. The stream has
+// the values of both.
+func Test_SSE_ContextBehindACancelingMiddleware(t *testing.T) {
+	t.Parallel()
+	type key string
+	with := func(name key) fiber.Handler {
+		return func(c fiber.Ctx) error { c.SetContext(context.WithValue(c.Context(), name, name)); return c.Next() }
+	}
+	for name, inFront := range map[string]fiber.Handler{
+		"timeout.New": timeout.New(func(c fiber.Ctx) error { return c.Next() }, timeout.Config{Timeout: time.Minute}),
+		"cancel on return": func(c fiber.Ctx) error {
+			ctx, cancel := context.WithCancel(c.Context())
+			defer cancel()
+			c.SetContext(ctx)
+			return c.Next()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			outer, cancelOuter := context.WithCancel(t.Context())
+			defer cancelOuter()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error { c.SetContext(outer); return c.Next() }, with("in front"))
+			app.Get("/", inFront, with("behind"), New(Config{Handler: func(_ fiber.Ctx, stream *Stream) error {
+				if err := stream.Context().Err(); err != nil {
+					t.Errorf("the context has ended: %v", err)
+				}
+				for want, name := range map[any]key{key("in front"): "in front", key("behind"): "behind", nil: "neither"} {
+					if got := stream.Context().Value(name); got != want {
+						t.Errorf("%s: %v", name, got)
+					}
+				}
+				if name == "timeout.New" { // which has given c its context back
+					cancelOuter()
+					<-stream.Context().Done()
+				}
+				return stream.Comment("ok")
+			}}))
+			apptest.ExpectBody(t, app, "/", fiber.StatusOK, ":\n\n: ok\n\n")
+		})
+	}
+}
+
 // The timeout middleware answers a request whose handler set up a stream too late,
 // and once the handler is done the body that was never sent is closed: OnDiscard
 // still gets the stream's request, before its ctx goes back to the pool.

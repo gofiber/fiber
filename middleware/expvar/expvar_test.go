@@ -2,10 +2,14 @@ package expvar
 
 import (
 	"bytes"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,6 +45,41 @@ func Test_Expvar_Vars(t *testing.T) {
 			b := apptest.BodyBytes(t, resp)
 			require.True(t, bytes.Contains(b, []byte("cmdline")))
 			require.Equal(t, tc.memstat, bytes.Contains(b, []byte("memstat")))
+		})
+	}
+}
+
+// Test_Expvar_Filter refuses an expression that costs the server far more than it costs the client to send. Every
+// answer keeps what a middleware in front has set, and names the type of its content, also where net/http code in front
+// of the app has set another one.
+func Test_Expvar_Filter(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Set("X-Front", "a")
+		c.Cookie(&fiber.Cookie{Name: "front", Value: "b"})
+		return c.Next()
+	}, New())
+	const list, refusal = fiber.MIMEApplicationJSONCharsetUTF8, fiber.MIMETextPlainCharsetUTF8
+	for _, tc := range []struct {
+		name, filter, contentType string
+		status                    int
+	}{
+		{name: "longest", filter: strings.Repeat("c", 256), status: fiber.StatusOK, contentType: list},
+		{name: "too long", filter: strings.Repeat("c", 257), status: fiber.StatusBadRequest, contentType: refusal},
+		{name: "repeated by count", filter: "(.?){9}", status: fiber.StatusBadRequest, contentType: refusal},
+		{name: "range outside ASCII", filter: "(?i)[b-é]", status: fiber.StatusBadRequest, contentType: refusal},
+		{name: "invalid", filter: "(", status: fiber.StatusBadRequest, contentType: refusal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rec := httptest.NewRecorder()
+			rec.Header().Set(fiber.HeaderContentType, fiber.MIMETextHTML)
+			adaptor.FiberApp(app)(rec, apptest.Req(fiber.MethodGet, "/debug/vars?r="+url.QueryEscape(tc.filter)))
+			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, tc.contentType, rec.Header().Get(fiber.HeaderContentType))
+			require.Equal(t, "a", rec.Header().Get("X-Front"))
+			require.Contains(t, rec.Header().Get(fiber.HeaderSetCookie), "front=b")
 		})
 	}
 }

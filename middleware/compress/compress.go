@@ -69,16 +69,30 @@ func hasResponseNoTransform(c fiber.Ctx) bool {
 }
 
 func appendVaryAcceptEncoding(c fiber.Ctx) {
-	// Several Vary lines are one list (RFC 9110 §5.3), and c.Set keeps only one line.
-	vary := utils.UnsafeString(headerlist.Join(c.Response().Header.PeekAll(fiber.HeaderVary)))
+	// Several Vary lines are one list (RFC 9110 §5.3), and setVary keeps only one line.
+	vary := utils.UnsafeString(headerlist.Join(varyLines(c)))
 	if vary == "" {
-		c.Set(fiber.HeaderVary, fiber.HeaderAcceptEncoding)
+		setVary(c, fiber.HeaderAcceptEncoding)
 		return
 	}
 	if headerlist.ContainsFold(vary, "*") || headerlist.ContainsFold(vary, fiber.HeaderAcceptEncoding) {
 		return
 	}
-	c.Set(fiber.HeaderVary, vary+", "+fiber.HeaderAcceptEncoding)
+	setVary(c, vary+", "+fiber.HeaderAcceptEncoding)
+}
+
+// varyLines returns the Vary lines of the response, in any spelling the handler can have given the name.
+func varyLines(c fiber.Ctx) [][]byte {
+	return fieldname.Lines(&c.Response().Header, fiber.HeaderVary, headerlookup.Canonical(c))
+}
+
+// setVary replaces the lines varyLines returns with one that holds value.
+func setVary(c fiber.Ctx, value string) {
+	header := &c.Response().Header
+	if !headerlookup.Canonical(c) {
+		fieldname.Del(header, fiber.HeaderVary, false)
+	}
+	header.Set(fiber.HeaderVary, value) // in the place of the first line, if there is one
 }
 
 // New creates a new middleware handler
@@ -365,8 +379,7 @@ func appendAcceptEncoding(dst []headerLine, h *fasthttp.RequestHeader) []headerL
 func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding string) {
 	// The compressor merges Accept-Encoding into the first Vary line byte for
 	// byte; the handler's lines go back as one list.
-	respHeader := &c.Response().Header
-	vary := string(headerlist.Join(respHeader.PeekAll(fiber.HeaderVary)))
+	vary := string(headerlist.Join(varyLines(c)))
 
 	// Set in place, not with the header swapped out: a net/http handler that flushed may still run, and fasthttp reads
 	// the method and the URL to log its panic.
@@ -387,7 +400,7 @@ func compressWith(c fiber.Ctx, compressor fasthttp.RequestHandler, encoding stri
 		}
 	}
 	if vary != "" {
-		respHeader.Set(fiber.HeaderVary, vary)
+		setVary(c, vary)
 	}
 }
 

@@ -1,11 +1,13 @@
 package expvar
 
 import (
+	"bytes"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/expvarhandler"
 )
 
@@ -25,7 +27,21 @@ func New(config ...Config) fiber.Handler {
 
 		path := c.Path()
 		if path == prefix {
+			// Any client may send r, and beyond this a few bytes of it can take seconds and all of the memory: a '{'
+			// repeats a part up to 1000 times, and (?i) looks at each letter of a range, which is short only in ASCII.
+			r := c.RequestCtx().QueryArgs().Peek("r")
+			if len(r) > 256 || bytes.IndexByte(r, '{') >= 0 || !utils.IsASCII(r) {
+				return fiber.NewError(fiber.StatusBadRequest, "r must be at most 256 bytes of ASCII, without a '{'")
+			}
+
+			// ExpvarHandler resets the response, and with it what middleware in front has set in the header.
+			header := &c.Response().Header
+			var front fasthttp.ResponseHeader
+			header.Swap(&front)
 			expvarhandler.ExpvarHandler(c.RequestCtx())
+			header.Swap(&front)
+			header.SetStatusCode(front.StatusCode())
+			header.SetContentTypeBytes(front.ContentType())
 			return nil
 		}
 

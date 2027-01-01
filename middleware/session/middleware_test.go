@@ -1651,6 +1651,96 @@ func Test_Session_Middleware_LogoutDuringRequest(t *testing.T) {
 	}
 }
 
+// A handler that restarts the routing, as for an internal redirect, leads its request to the session middleware again. What
+// the handlers of both routes store is in one session, unless the first has destroyed that: then the other starts a new one.
+func Test_Session_Middleware_RestartRouting(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		end    func(m *Middleware) error // how the first handler ends the session, after it has stored something in it
+		known  bool                      // the client has a session
+		twice  bool                      // each route has the middleware
+		front  bool                      // a handler in front restarts the routing, when the middleware is done
+		header bool                      // the ID is in a header, not in a cookie
+	}{
+		"new visitor":                 {},
+		"from in front":               {front: true},
+		"from in front, by header":    {front: true, header: true},
+		"known visitor":               {known: true},
+		"a middleware for each route": {twice: true},
+		"after Reset":                 {end: (*Middleware).Reset},
+		"after Destroy":               {end: (*Middleware).Destroy, known: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			storage := storagetest.New()
+			cfg := Config{Storage: storage}
+			if tc.header {
+				cfg.Extractor = extractors.FromHeader("X-Session-ID")
+			}
+			handler, store := NewWithStore(cfg)
+			app := fiber.New()
+			restart := func(c fiber.Ctx) error { c.Path("/new"); return c.RestartRouting() }
+			if tc.twice {
+				app.Get("/old", handler)
+				app.Get("/new", handler)
+			} else {
+				app.Use(func(c fiber.Ctx) error {
+					if err := c.Next(); err != nil || !tc.front || c.Path() == "/new" {
+						return err
+					}
+					return restart(c)
+				}, handler)
+			}
+			app.Get("/old", func(c fiber.Ctx) error {
+				m := FromContext(c)
+				m.Set("old", true)
+				if tc.end != nil {
+					if err := tc.end(m); err != nil {
+						return err
+					}
+				}
+				if tc.front {
+					return nil
+				}
+				return restart(c)
+			})
+			app.Get("/new", func(c fiber.Ctx) error { FromContext(c).Set("new", true); return nil })
+			cookies := map[string]string{}
+			if tc.known {
+				cookies["session_id"] = seedSession(t, app, store, nil)
+			}
+
+			resp, _ := sendExpecting(t, app, "/old", cookies, fiber.StatusOK)
+			require.Len(t, storage.Keys(), 1, "a session was stored that the client does not know")
+			id := resp.Header.Get("X-Session-ID")
+			if !tc.header {
+				id = cookiesByName(resp)["session_id"].Value
+			}
+			sess := sessionTestStored(t, store, id)
+			require.Equal(t, true, sess.Get("new"))
+			require.Equal(t, tc.end == nil, sess.Get("old") != nil)
+		})
+	}
+}
+
+// Test_Session_Middleware_RestartRoutingReportsStorageError checks that a request that comes to the middleware again reports the
+// storage failing to read the session it has got there before, and does not start another one.
+func Test_Session_Middleware_RestartRoutingReportsStorageError(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New().SetErr(storagetest.OpGet, "*", errors.New("storage down"))
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		if err := c.Next(); err != nil || c.Path() == "/new" {
+			return err
+		}
+		c.Path("/new")
+		return c.RestartRouting()
+	}, New(Config{Storage: storage}))
+	app.Get("/*", func(c fiber.Ctx) error { FromContext(c).Set(c.Path(), true); return nil })
+	apptest.Expect(t, app, "/old", fiber.StatusInternalServerError)
+	require.Len(t, storage.Keys(), 1)
+}
+
 // addSessionRoutes registers the routes that take a session through its life: /login stores a user
 // and answers with the ID, /read answers with the user, /regenerate answers with the new ID and
 // /destroy ends the session.
@@ -1993,7 +2083,7 @@ func startMiddleware(t *testing.T, c fiber.Ctx, store *Store) *Middleware {
 	cfg.Store = store
 
 	m := acquireMiddleware()
-	require.NoError(t, m.initialize(c, &cfg))
+	require.NoError(t, m.initialize(c, &cfg, currentMiddleware(c)))
 	return m
 }
 
@@ -2692,15 +2782,14 @@ func Test_Session_Middleware_EndIfUnwoundUnlinksOnce(t *testing.T) {
 	require.Nil(t, inner.ctx, "the middleware that was unwound still refers to the fiber.Ctx")
 	require.NotNil(t, inner.Session, "its session was let go of")
 	require.Nil(t, inner.Session.requestCtx(), "its session still refers to the fiber.Ctx")
-	rctx, over := inner.Session.reach()
+	rctx, left := inner.Session.reach()
 	require.Same(t, c.RequestCtx(), rctx, "its session keeps the request itself until the request ends")
-	require.False(t, over)
+	require.True(t, left)
 	require.False(t, inner.is(lifeReleased), "it stays reachable for whatever recovers the panic")
 	require.True(t, inner.is(lifeUnwound), "and is marked unwound, for a context kept past the request")
 	c.RequestCtx().ResetUserValues() // what fasthttp does when it resets the request: it closes the middleware
-	rctx, over = inner.Session.reach()
+	rctx, _ = inner.Session.reach()
 	require.Nil(t, rctx, "the end of the request did not cut the session off from it")
-	require.True(t, over)
 
 	inner.unlinkFromOuter()
 	require.Zero(t, outer.links.Load(), "a second call finds nothing to undo")
@@ -2713,12 +2802,12 @@ func Test_Session_Middleware_EndIfUnwoundUnlinksOnce(t *testing.T) {
 	releaseMiddleware(outer)
 }
 
-// reach returns the request the session writes to in place of its fiber.Ctx, if any, and whether
-// its request is over for it.
+// reach returns the request the session writes to, nil once that is over for it, and whether it was
+// told to leave the fiber.Ctx.
 func (s *Session) reach() (*fasthttp.RequestCtx, bool) {
 	s.reqMu.Lock()
 	defer s.reqMu.Unlock()
-	return s.rctx, s.requestOver
+	return s.rctx, s.left
 }
 
 // A handler leaves a goroutine behind that ends the session, and panics. Whether the call started
@@ -2904,8 +2993,8 @@ func Test_Session_WritesToTheValuesOfARequestWaitForEachOther(t *testing.T) {
 		"the ID a Regenerate caches": func(t *testing.T, c fiber.Ctx) (func(), func() bool) {
 			t.Helper()
 			sess := mustGet(t, NewStore(), c)
-			old := requestIDs(c).id
-			return func() { assert.NoError(t, sess.Regenerate()) }, func() bool { return requestIDs(c).id != old }
+			old := requestIDs(c.RequestCtx()).id
+			return func() { assert.NoError(t, sess.Regenerate()) }, func() bool { return requestIDs(c.RequestCtx()).id != old }
 		},
 		"the mark of a response that holds the session": func(t *testing.T, c fiber.Ctx) (func(), func() bool) {
 			t.Helper()
@@ -2947,13 +3036,20 @@ func Test_Session_WritesToTheValuesOfARequestWaitForEachOther(t *testing.T) {
 			}
 			return func() { shadowMiddlewareContext(c) }, shadowed
 		},
+		"the end of the request for the sessions of Store.Get": func(t *testing.T, c fiber.Ctx) (func(), func() bool) {
+			t.Helper()
+			tellOfEnd(c.RequestCtx(), new(Session))
+			end, ok := c.RequestCtx().UserValue(requestEndContextKey).(*requestEnd)
+			require.True(t, ok)
+			return func() { tellOfEnd(c.RequestCtx(), new(Session)) }, func() bool { return len(end.sessions) == 2 }
+		},
 		// The write itself: the rest of Store.Get reads the request as Fiber does, and its extractors write
 		// there without the lock of this package.
 		"the ID a Store.Get caches": func(t *testing.T, c fiber.Ctx) (func(), func() bool) {
 			t.Helper()
 			store := NewStore()
-			record := func() { cacheNewID(c, store, &sessionIdentity{id: "session-id"}) }
-			return record, func() bool { return requestIDs(c).of(store) != nil }
+			record := func() { cacheNewID(c.RequestCtx(), store, &sessionIdentity{id: "session-id"}) }
+			return record, func() bool { return requestIDs(c.RequestCtx()).of(store) != nil }
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -2999,14 +3095,13 @@ func Test_Session_Middleware_DetachSoonTellsTheSessionWithoutTheLocks(t *testing
 
 			held.Lock()
 			m.detachSoon(c.RequestCtx())
-			rctx, over := sess.reach()
-			require.Same(t, c.RequestCtx(), rctx, "the session was not told to write to the request itself")
-			require.False(t, over)
+			rctx, left := sess.reach()
+			require.Same(t, c.RequestCtx(), rctx, "the session does not write to the request itself")
+			require.True(t, left, "the session was not told to leave the fiber.Ctx")
 
 			m.detachSoon(nil)
-			rctx, over = sess.reach()
-			require.Nil(t, rctx)
-			require.True(t, over, "the session was not told that its request is over")
+			rctx, _ = sess.reach()
+			require.Nil(t, rctx, "the session was not told that its request is over")
 			held.Unlock()
 
 			requireDetached(t, m)
@@ -3045,9 +3140,8 @@ func Test_Session_LeaveCtx(t *testing.T) {
 			t.Helper()
 			sess.leaveCtx(nil)
 			sess.leaveCtx(c.RequestCtx())
-			rctx, over := sess.reach()
+			rctx, _ := sess.reach()
 			require.Nil(t, rctx, "a session that let go of its request took up one that reached it late")
-			require.True(t, over)
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -3055,7 +3149,7 @@ func Test_Session_LeaveCtx(t *testing.T) {
 			app := fiber.New()
 			c, other := apptest.Ctx(t, app), apptest.Ctx(t, app)
 			sess := mustGet(t, NewStore(), c)
-			cached := requestIDs(c).id
+			cached := requestIDs(c.RequestCtx()).id
 			require.Same(t, c, sess.requestCtx())
 
 			sess.leaveCtx(c.RequestCtx())
@@ -3072,8 +3166,8 @@ func Test_Session_LeaveCtx(t *testing.T) {
 			setCookie := func(c fiber.Ctx) []byte { return c.Response().Header.Peek(fiber.HeaderSetCookie) }
 			require.Equal(t, tc.writes, len(setCookie(c)) > 0, "whether the session wrote to its request")
 			require.Empty(t, setCookie(other), "the session wrote its cookie through a fiber.Ctx that serves another request")
-			require.Equal(t, cached, requestIDs(c).id, "the session cached its new ID on a request that no store asks for it again")
-			require.Nil(t, requestIDs(other), "the session cached its new ID on another request")
+			require.Equal(t, cached, requestIDs(c.RequestCtx()).id, "the session cached its new ID on a request that no store asks for it again")
+			require.Nil(t, requestIDs(other.RequestCtx()), "the session cached its new ID on another request")
 		})
 	}
 }
@@ -3119,27 +3213,18 @@ func Test_Session_LeaveCtx_NextRequestOfTheConnection(t *testing.T) {
 	require.Empty(t, cookies[1], "the session wrote its cookie into the next request of the connection")
 }
 
-// parkedCtx is a fiber.Ctx whose response and locals are handed out only once release is closed:
-// whatever writes to the request through it is under way until then, and says so.
+// parkedCtx is a fiber.Ctx whose request is handed out only once release is closed: a session that
+// writes to its request, which asks for it first, is at it until then, and says so.
 type parkedCtx struct {
 	fiber.Ctx
 	entered, release chan struct{}
 	once             *sync.Once
 }
 
-func (c parkedCtx) park() {
+func (c parkedCtx) RequestCtx() *fasthttp.RequestCtx {
 	c.once.Do(func() { close(c.entered) })
 	<-c.release
-}
-
-func (c parkedCtx) Response() *fasthttp.Response {
-	c.park()
-	return c.Ctx.Response()
-}
-
-func (c parkedCtx) Locals(key any, value ...any) any {
-	c.park()
-	return c.Ctx.Locals(key, value...)
+	return c.Ctx.RequestCtx()
 }
 
 // The end of the request waits for a write of the session to it that is under way, and for nothing

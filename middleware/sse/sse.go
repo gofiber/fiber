@@ -39,6 +39,7 @@ type streamBody struct {
 	// base is the origin of writeDue. Its monotonic clock reading keeps a step of the wall clock from
 	// moving a deadline.
 	base      time.Time
+	values    context.Context //nolint:containedctx // those of the context that c had in the handler, nil if it had ended
 	reader    io.ReadCloser
 	c         fiber.Ctx
 	stream    *Stream
@@ -70,13 +71,18 @@ func New(config ...Config) fiber.Handler {
 		c.Set("X-Accel-Buffering", "no")
 
 		// A Stream kept past the request must not alias its header buffer.
-		stream := newStream(c.Context(), nil, utils.CopyString(c.Get(fiber.HeaderLastEventID)), c.App().Config().JSONEncoder)
+		ctx, values := c.Context(), context.Context(nil)
+		if ctx.Err() == nil { // or the stream ends at once
+			values = context.WithoutCancel(ctx)
+			ctx = values // until it starts
+		}
+		stream := newStream(ctx, nil, utils.CopyString(c.Get(fiber.HeaderLastEventID)), c.App().Config().JSONEncoder)
 
 		c.Abandon()
 		requesthold.RunsOn(c.RequestCtx()) // for the contexts in front, if an app called this one's on the request
 
 		var serverShutdown <-chan struct{}
-		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
+		body := &streamBody{stream: stream, c: c, values: values, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
 		// Only on a connection that a server of the app serves: a deadline on the connection of a
 		// context built with Init panics, and Done panics on a context that no server set up.
 		if fctx := c.RequestCtx(); requesthold.Served(fctx) {
@@ -144,11 +150,29 @@ func New(config ...Config) fiber.Handler {
 }
 
 func (b *streamBody) start() {
+	// The stream ends with the context that c has now, which is that of the app again behind timeout.New, but not with one that a
+	// middleware in front has canceled as the handlers returned.
+	if ctx := b.c.Context(); b.values != nil && ctx.Err() == nil {
+		b.stream.ctx, b.stream.cancel = context.WithCancel(streamContext{Context: ctx, values: b.values})
+	}
 	b.reader = fasthttp.NewStreamReader(func(w *bufio.Writer) {
 		defer close(b.done)
 		b.stream.w = w
 		b.run()
 	})
+}
+
+// streamContext ends as its Context does, and answers with values first, which has no end.
+type streamContext struct {
+	context.Context //nolint:containedctx // see above
+	values          context.Context
+}
+
+func (c streamContext) Value(key any) any {
+	if value := c.values.Value(key); value != nil {
+		return value
+	}
+	return c.Context.Value(key)
 }
 
 func (b *streamBody) Read(p []byte) (int, error) {

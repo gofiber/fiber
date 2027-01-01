@@ -221,8 +221,8 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return writeSanitizedString(output, c.Route().Path)
 		},
 		TagResBody: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.answer.TimedOut() {
-				return writeSanitized(output, data.answer.Response().Body())
+			if settled := data.answer.Settled(); settled != nil {
+				return writeSanitized(output, settled.Body())
 			}
 			// Res.Body answers nil for a streamed response rather than draining
 			// it, so logging cannot buffer an SSE or SendFile body it was only
@@ -386,10 +386,11 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 	return tagFunctions
 }
 
-// response returns the response the client receives: the timed-out handler may still write c's own.
+// response returns the response the client receives: the timed-out handler may still write c's own, and one that goes on after
+// c.End changes it for nobody.
 func response(c fiber.Ctx, data *Data) *fasthttp.Response {
-	if data.answer.TimedOut() {
-		return data.answer.Response()
+	if settled := data.answer.Settled(); settled != nil {
+		return settled
 	}
 	return c.Response()
 }

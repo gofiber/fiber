@@ -1927,6 +1927,22 @@ func Test_Logger_StreamedBody_KeepsHandlerResponse(t *testing.T) {
 	}
 }
 
+// A handler can answer from the upload, whose stream is then left to the response.
+func Test_Logger_StreamedBody_LeftToTheResponse(t *testing.T) {
+	t.Parallel()
+	for _, format := range []string{"${body}", "${form:x}"} {
+		t.Run(format, func(t *testing.T) {
+			t.Parallel()
+			app, _ := loggerTestApp(t, &Config{Format: format}, fiber.Config{StreamRequestBody: true})
+			app.Post("/", func(c fiber.Ctx) error { return c.SendStream(c.Req().BodyStream()) })
+			req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("x=b"))
+			req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationForm)
+			req.TransferEncoding = []string{"chunked"}
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "x=b")
+		})
+	}
+}
+
 func Test_Logger_Form_LeavesNonFormStreamUnread(t *testing.T) {
 	t.Parallel()
 	buf := loggerTestBuf()
@@ -1946,6 +1962,33 @@ func Test_Logger_Form_LeavesNonFormStreamUnread(t *testing.T) {
 	apptest.Expect(t, app, req, fiber.StatusUnauthorized)
 	require.True(t, unread.Load())
 	require.Empty(t, buf.String())
+}
+
+// Test_Logger_AfterEnd pins that the line has the response that c.End has sent, and not what the handler left after that. Behind
+// FiberApp it is the one that the client gets as well.
+func Test_Logger_AfterEnd(t *testing.T) {
+	t.Parallel()
+	for name, after := range map[string]fiber.Handler{
+		"an error":         func(fiber.Ctx) error { return errors.New("late") },
+		"another response": func(c fiber.Ctx) error { return c.Status(fiber.StatusTeapot).SendString("late") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			app := fiber.New()
+			app.Use(New(Config{Format: "${status} ${resBody}", Stream: &buf}))
+			app.Get("/", func(c fiber.Ctx) error {
+				return errors.Join(c.Status(fiber.StatusAccepted).SendString("sent"), c.End(), after(c))
+			})
+			apptest.ExpectBody(t, app, "/", fiber.StatusAccepted, "sent")
+			require.Equal(t, "202 sent", buf.String())
+
+			buf.Reset()
+			rec := httptest.NewRecorder()
+			adaptor.FiberApp(app)(rec, httptest.NewRequest(fiber.MethodGet, "/", http.NoBody))
+			require.Equal(t, fmt.Sprintf("%d %s", rec.Code, rec.Body), buf.String())
+		})
+	}
 }
 
 // The request line of a timed-out request is logged as it reached the logger: the handler may still rewrite it.

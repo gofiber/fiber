@@ -28,6 +28,7 @@ type carriedHeader struct {
 	start   sync.Once    // the handler started the response, see started
 	settled sync.Once    // used by what comes first: the first flush, a hijack, the return or the panic, see settle
 	interim atomic.Bool  // the handler sent an interim response and has not asked for its header since
+	flushed bool         // a flush settled the response; the adaptor has returned on that, or as the handler returned
 }
 
 // headerLine is a line of the header, under the canonical name net/http keeps it by.
@@ -167,7 +168,7 @@ func (h *carriedHeader) fixed(name string) bool {
 func (h *carriedHeader) settle(adapted http.Header, flusher errorFlusher) bool {
 	first := false
 	h.settled.Do(func() {
-		first = true
+		first, h.flushed = true, flusher != nil
 		h.started(adapted)
 		if h.own != nil {
 			h.takeOff()
@@ -198,12 +199,13 @@ func (h *carriedHeader) takeOff() {
 	}
 }
 
-// returned settles the response as the handler returns, or hands on the trailer fields of one that flushed.
+// returned settles the response as the handler returns, or hands on the trailer fields of one that flushed, which it reports.
 // When it settles, adapted is up to date before settle lets a goroutine's flush go on, which has fasthttpadaptor read it.
-func (h *carriedHeader) returned(adapted http.Header) {
+func (h *carriedHeader) returned(adapted http.Header) bool {
 	if !h.settle(adapted, nil) && h.own != nil {
 		h.pass(adapted)
 	}
+	return h.flushed // a hijack that failed has settled the response, too
 }
 
 // letGo leaves the response as it is from now on: that of a handler that panicked is answered for by the error handler

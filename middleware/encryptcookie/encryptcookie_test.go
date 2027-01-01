@@ -1,6 +1,7 @@
 package encryptcookie
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
@@ -924,28 +927,42 @@ func Test_Middleware_Encrypts_Every_SetCookie_Line(t *testing.T) {
 
 func Test_Middleware_EncryptionError_Removes_Every_SetCookie_Line(t *testing.T) {
 	t.Parallel()
-	expected := errors.New("encrypt failed")
+	for name, tc := range map[string]struct {
+		fail   func() error
+		finish fiber.Handler
+	}{
+		"return": {fail: func() error { return errors.New("boom") }, finish: func(fiber.Ctx) error { return nil }},
+		// End sends nothing then, so that the ErrorHandler can answer.
+		"End":          {fail: func() error { return errors.New("boom") }, finish: fiber.Ctx.End},
+		"panic":        {fail: func() error { panic("boom") }, finish: func(fiber.Ctx) error { return nil }},
+		"panic at End": {fail: func() error { panic("boom") }, finish: fiber.Ctx.End},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(recoverer.New(), New(Config{
+				Key:    GenerateKey(32),
+				Except: []string{"plain"},
+				Encryptor: func(_, value, _ string) (string, error) {
+					if value == "second" {
+						return "", tc.fail()
+					}
+					return "encrypted", nil
+				},
+			}))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Add(fiber.HeaderSetCookie, "plain=one; Path=/a")
+				c.Add(fiber.HeaderSetCookie, "token=first; Path=/a")
+				c.Add(fiber.HeaderSetCookie, "token=second; Path=/b")
+				c.Add(fiber.HeaderSetCookie, "token=third; Path=/c")
+				c.Add(fiber.HeaderSetCookie, "plain=two; Path=/b")
+				return tc.finish(c)
+			})
 
-	app := newApp(Config{
-		Key:    GenerateKey(32),
-		Except: []string{"plain"},
-		Encryptor: func(_, value, _ string) (string, error) {
-			if value == "second" {
-				return "", expected
-			}
-			return "encrypted", nil
-		},
-	}, func(c fiber.Ctx) error {
-		c.Add(fiber.HeaderSetCookie, "plain=one; Path=/a")
-		c.Add(fiber.HeaderSetCookie, "token=first; Path=/a")
-		c.Add(fiber.HeaderSetCookie, "token=second; Path=/b")
-		c.Add(fiber.HeaderSetCookie, "token=third; Path=/c")
-		c.Add(fiber.HeaderSetCookie, "plain=two; Path=/b")
-		return nil
-	})
-
-	resp := apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
-	require.Equal(t, []string{"plain=one; Path=/a", "plain=two; Path=/b"}, resp.Header.Values(fiber.HeaderSetCookie))
+			resp := apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+			require.Equal(t, []string{"plain=one; Path=/a", "plain=two; Path=/b"}, resp.Header.Values(fiber.HeaderSetCookie))
+		})
+	}
 }
 
 func Test_Middleware_Request_Cookies_Linear(t *testing.T) {
@@ -1193,8 +1210,9 @@ func Test_Middleware_KeepsEarlierCookieViews(t *testing.T) {
 	}
 }
 
-// The response a recover middleware in front sends after a panic, and the one OnTimeout writes after the deadline,
-// both leave past this middleware: their cookies are encrypted all the same.
+// The response a recover middleware in front sends after a panic, the one OnTimeout writes after the deadline and the one
+// a handler sends itself with c.End all leave past this middleware: their cookies are encrypted all the same, and once. One
+// that c.End could not send goes out on the way back, with what the middleware in front have added.
 func Test_Middleware_EncryptsResponsesSentPastIt(t *testing.T) {
 	t.Parallel()
 	setCookie := func(c fiber.Ctx, name string) { c.Cookie(&fiber.Cookie{Name: name, Value: "plain"}) }
@@ -1212,11 +1230,32 @@ func Test_Middleware_EncryptsResponsesSentPastIt(t *testing.T) {
 			},
 		})
 	}
+	set := func(c fiber.Ctx) error {
+		setCookie(c, "test")
+		setCookie(c, "inner")
+		return c.SendString("body")
+	}
+	end := func(c fiber.Ctx) error { setCookie(c, "test"); return c.End() }
+	endBoth := func(c fiber.Ctx) error { return errors.Join(set(c), c.End()) }
+	endBehind := func(c fiber.Ctx) error { return errors.Join(c.Next(), c.End()) }
+	setBehind := func(c fiber.Ctx) error { defer setCookie(c, "late"); return c.Next() }
 	for name, tc := range map[string]struct {
-		route  fiber.Handler
-		status int
-		inner  bool
+		route, front, between  fiber.Handler
+		status                 int
+		inner                  bool
+		isFailing, isPanicking bool // the Encryptor of the outer instance, the first time
 	}{
+		"End":                       {status: fiber.StatusOK, route: end},
+		"End with two instances":    {status: fiber.StatusOK, inner: true, route: endBoth},
+		"End in front of both":      {status: fiber.StatusOK, inner: true, front: endBehind, route: set},
+		"End between two instances": {status: fiber.StatusOK, inner: true, between: endBehind, route: set},
+		"End fails":                 {status: fiber.StatusTeapot, isFailing: true, between: setBehind, route: end},
+		"End fails with two instances": {
+			status: fiber.StatusTeapot, isFailing: true, inner: true, between: setBehind, route: endBoth,
+		},
+		"End panics with two instances": {
+			status: fiber.StatusInternalServerError, isPanicking: true, inner: true, between: setBehind, route: endBoth,
+		},
 		"panic": {status: fiber.StatusInternalServerError, route: func(c fiber.Ctx) error {
 			setCookie(c, "test")
 			panic("boom")
@@ -1226,34 +1265,265 @@ func Test_Middleware_EncryptsResponsesSentPastIt(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			key := GenerateKey(32)
+			key, left := GenerateKey(32), make(chan []string, 1) // what a middleware in front could store
+			isFirst := true
+			encryptor := func(name, value, key string) (string, error) {
+				if isFirst && tc.isPanicking {
+					isFirst = false
+					panic("boom")
+				}
+				if isFirst && tc.isFailing {
+					isFirst = false
+					return "", fiber.ErrTeapot
+				}
+				return EncryptCookie(name, value, key)
+			}
 			app := fiber.New()
-			app.Use(recoverer.New())
-			app.Use(New(Config{Key: key, Except: []string{"inner"}}))
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				left <- slices.Clone(c.GetRespHeaders()[fiber.HeaderSetCookie])
+				return err
+			}, recoverer.New())
+			if tc.front != nil {
+				app.Use(tc.front)
+			}
+			app.Use(New(Config{Key: key, Except: []string{"inner"}, Encryptor: encryptor}))
+			if tc.between != nil {
+				app.Use(tc.between)
+			}
 			if tc.inner {
 				app.Use(New(Config{Key: key, Except: []string{"test"}}))
 			}
 			app.Get("/", tc.route)
 
-			resp := apptest.Expect(t, app, "/", tc.status)
-			cookies := resp.Cookies()
+			cookies := apptest.Expect(t, app, "/", tc.status).Header.Values(fiber.HeaderSetCookie)
 			require.NotEmpty(t, cookies)
-			for _, ck := range cookies {
-				require.NotEqual(t, "plain", ck.Value, ck.Name)
+			if tc.status == fiber.StatusOK {
+				cookies = append(cookies, apptest.Recv(t, left, time.Second)...)
+			}
+			for _, line := range cookies {
+				ck, err := http.ParseSetCookie(line)
+				require.NoError(t, err)
 				got, err := DecryptCookie(ck.Name, ck.Value, key)
-				require.NoError(t, err, ck.Name)
-				require.Equal(t, "plain", got)
+				require.NoError(t, err, line)
+				require.Equal(t, "plain", got, line)
 			}
 		})
 	}
 }
 
-// An Encryptor that panics on the response OnTimeout wrote leaves it unfinished: the request is still answered as
-// timed out, with a 500 that carries none of its cookies.
-func Test_Middleware_EncryptorPanicOnTimeoutResponse(t *testing.T) {
+// Test_Middleware_EncryptionError_OfAnInnerInstance pins that a cookie which an instance leaves alone when it fails is still
+// encrypted by the one in front of it, which does not except it.
+func Test_Middleware_EncryptionError_OfAnInnerInstance(t *testing.T) {
+	t.Parallel()
+	app, key := fiber.New(), GenerateKey(32)
+	app.Use(New(Config{Key: key}), New(Config{
+		Key: key, Except: []string{"open"}, Encryptor: func(string, string, string) (string, error) { return "", errors.New("boom") },
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Cookie(&fiber.Cookie{Name: "secret", Value: "plain"})
+		c.Cookie(&fiber.Cookie{Name: "open", Value: "plain"})
+		return nil
+	})
+	cookies := apptest.Expect(t, app, "/", fiber.StatusInternalServerError).Cookies()
+	require.Len(t, cookies, 1)
+	value, err := DecryptCookie("open", cookies[0].Value, key)
+	require.NoError(t, err)
+	require.Equal(t, "plain", value)
+}
+
+// Test_Middleware_RestartRouting_ToOtherInstances pins that a restart goes as well with a route that has other instances: its
+// handler gets the cookies that it would get of a request of its own, and each cookie of the response has the layers of the
+// place where it was set. One that was set where there are none gets those that it still comes by, to be on the safe side.
+// It is the same in an app that another one hands its requests to, whose instance stays in front. An instance puts its letter
+// in front of a value here.
+func Test_Middleware_RestartRouting_ToOtherInstances(t *testing.T) {
+	t.Parallel()
+	instance := func(letter rune) fiber.Handler {
+		return New(Config{
+			Key:       GenerateKey(32),
+			Encryptor: func(_, value, _ string) (string, error) { return string(letter) + value, nil },
+			Decryptor: func(_, value, _ string) (string, error) {
+				if inner, ok := strings.CutPrefix(value, string(letter)); ok {
+					return inner, nil
+				}
+				return "", ErrInvalidEncryptedValue
+			},
+		})
+	}
+	set := func(c fiber.Ctx, name string) { c.Cookie(&fiber.Cookie{Name: name, Value: "-" + name}) }
+	for _, tc := range []struct {
+		page, other string // the instances of either route, the outermost first
+		shared      bool   // the same letter is the same instance, and not another one with the same key
+	}{
+		{page: "A"},
+		{page: "A", other: "A"},
+		{page: "A", other: "A", shared: true},
+		{page: "AA", other: "A", shared: true},
+		{page: "A", other: "AA", shared: true},
+		{page: "A", other: "B"},
+		{page: "AB", other: "B", shared: true},
+		{page: "AB", other: "A", shared: true},
+		{page: "AB", other: "AB"},
+		{page: "AB", other: "AB", shared: true},
+		{page: "A", other: "AB", shared: true},
+		{page: "B", other: "AB", shared: true},
+		{page: "AB", other: "CB", shared: true},
+		{other: "A"},
+	} {
+		for i := range 8 {
+			byErrorHandler, ends, isInner := i&1 == 0, i&2 == 0, i&4 == 0
+			t.Run(fmt.Sprintf("%+v by ErrorHandler: %v, End: %v, inner app: %v", tc, byErrorHandler, ends, isInner), func(t *testing.T) {
+				t.Parallel()
+				restart := func(c fiber.Ctx) error { set(c, "restart"); c.Path("/other"); return c.RestartRouting() }
+				app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error { return restart(c) }})
+				instances := map[rune]fiber.Handler{}
+				use := func(route, letters string) {
+					for _, letter := range letters {
+						if instances[letter] == nil || !tc.shared {
+							instances[letter] = instance(letter)
+						}
+						app.Use(route, instances[letter])
+					}
+				}
+				use("/page", tc.page)
+				app.Get("/page", func(c fiber.Ctx) error {
+					set(c, "page")
+					if byErrorHandler {
+						return fiber.ErrTeapot
+					}
+					err := restart(c)
+					assert.Equal(t, "-page", c.Cookies("page"), "the handler goes on with its cookies")
+					return err
+				})
+				first := tc.other[:min(len(tc.other), 1)]
+				use("/other", first)
+				app.Use("/other", func(c fiber.Ctx) error { err := c.Next(); set(c, "between"); return err })
+				use("/other", tc.other[len(first):])
+				app.Get("/other", func(c fiber.Ctx) error {
+					set(c, "other")
+					err := c.SendString(c.Cookies("other"))
+					if ends {
+						err = errors.Join(err, c.End())
+					}
+					return err
+				})
+
+				comesBack := "" // the instances that the response still comes back to from the new route
+				if !byErrorHandler {
+					comesBack = tc.page
+				}
+				want := map[string]string{"page": tc.page, "restart": comesBack, "other": tc.other, "between": first}
+				if !isInner { // where the instance in front has none of these without a layer
+					want = map[string]string{
+						"page": cmp.Or(tc.page, tc.other), "restart": cmp.Or(comesBack, tc.other),
+						"other": cmp.Or(tc.other, comesBack), "between": cmp.Or(first, comesBack),
+					}
+				}
+				if ends {
+					delete(want, "between") // which is set too late
+				}
+				body := "-other"
+				if tc.other == "" {
+					body = "" // an instance on the page has dropped the cookie, as it is not encrypted
+				}
+				front, got := "", map[string]string{}
+				if isInner {
+					inner := app
+					app, front = fiber.New(), "F"
+					app.Use(instance('F'), func(c fiber.Ctx) error { inner.Handler()(c.RequestCtx()); return nil })
+				}
+				cookies := "page=" + front + tc.page + "-page; other=" + front + tc.other + "-other"
+				req := apptest.Req(fiber.MethodGet, "/page", apptest.WithHeader(fiber.HeaderCookie, cookies))
+				for _, ck := range apptest.ExpectBody(t, app, req, fiber.StatusOK, body).Cookies() {
+					value, isEncrypted := strings.CutPrefix(ck.Value, front)
+					require.True(t, isEncrypted, ck)
+					got[ck.Name] = strings.TrimSuffix(value, "-"+ck.Name)
+				}
+				require.Equal(t, want, got)
+			})
+		}
+	}
+}
+
+// Test_Middleware_RestartRouting_Timeout pins the layers of the cookies if the route that the ErrorHandler restarts to times
+// out. OnTimeout begins with the cookies from before the timeout.New: those of the instances in front of that are still to
+// come then, and those behind it encrypt what the ErrorHandler has set, once.
+func Test_Middleware_RestartRouting_Timeout(t *testing.T) {
+	t.Parallel()
+	instance := func() fiber.Handler {
+		return New(Config{Key: GenerateKey(32), Encryptor: func(_, value, _ string) (string, error) { return "A" + value, nil }})
+	}
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	for name, tc := range map[string]struct {
+		want          map[string]string
+		front, behind bool // there is an instance in front of the timeout.New on /failed, or behind it
+		isLate        bool // the handler on /failed misses the deadline, and does not return a timeout error
+	}{
+		"deadline":           {isLate: true, want: map[string]string{"page": "A", "failed": "", "late": ""}},
+		"deadline, in front": {isLate: true, front: true, want: map[string]string{"page": "A", "failed": "A", "late": "A"}},
+		"error":              {want: map[string]string{"page": "A", "failed": "", "late": "", "last": ""}},
+		"error, behind":      {behind: true, want: map[string]string{"page": "A", "failed": "A", "late": "", "last": ""}},
+		"error, both":        {front: true, behind: true, want: map[string]string{"page": "A", "failed": "AA", "late": "A", "last": ""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			limit := time.Minute
+			handler := func(c fiber.Ctx) error {
+				c.Response().Header.DelAllCookies() // timeout.New puts them back
+				return context.DeadlineExceeded
+			}
+			if tc.isLate {
+				limit, handler = 10*time.Millisecond, func(fiber.Ctx) error { <-release; return nil }
+			}
+			set := func(c fiber.Ctx, name string) { c.Cookie(&fiber.Cookie{Name: name, Value: "-" + name}) }
+			next := map[string]string{"/page": "/failed", "/failed": "/last"}
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				for err != nil && next[c.Path()] != "" && !c.IsAbandoned() {
+					c.Path(next[c.Path()])
+					if c.Path() == "/failed" {
+						set(c, "failed")
+					}
+					err = c.RestartRouting()
+				}
+				return nil
+			}})
+			app.Get("/page", instance(), func(c fiber.Ctx) error { set(c, "page"); return fiber.ErrTeapot })
+			if tc.front {
+				app.Use("/failed", instance())
+			}
+			app.Use("/failed", timeout.New(fiber.Ctx.Next, timeout.Config{Timeout: limit, OnTimeout: func(c fiber.Ctx) error {
+				set(c, "late")
+				return fiber.ErrGatewayTimeout
+			}}))
+			if tc.behind {
+				app.Use("/failed", instance())
+			}
+			app.Get("/failed", handler)
+			app.Get("/last", func(c fiber.Ctx) error { set(c, "last"); return nil })
+
+			resp, err := app.Test(apptest.Req(fiber.MethodGet, "/page"))
+			require.NoError(t, err)
+			got := map[string]string{}
+			for _, ck := range resp.Cookies() {
+				got[ck.Name] = strings.TrimSuffix(ck.Value, "-"+ck.Name)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// An Encryptor that panics leaves the cookies plain, so the 500 for that carries none of them: neither the one that a
+// recover middleware in front sends, nor that for the response OnTimeout wrote, which is still answered as timed out.
+func Test_Middleware_EncryptorPanic(t *testing.T) {
 	t.Parallel()
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
+	set := func(c fiber.Ctx) error {
+		c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"})
+		return fiber.ErrGatewayTimeout
+	}
 	app := fiber.New()
 	app.Use(recoverer.New())
 	app.Use(New(Config{Key: GenerateKey(32), Encryptor: func(name, value, key string) (string, error) {
@@ -1262,17 +1532,16 @@ func Test_Middleware_EncryptorPanicOnTimeoutResponse(t *testing.T) {
 		}
 		return EncryptCookie(name, value, key)
 	}}))
-	app.Get("/", timeout.New(func(fiber.Ctx) error { <-release; return nil }, timeout.Config{
-		Timeout: 10 * time.Millisecond,
-		OnTimeout: func(c fiber.Ctx) error {
-			c.Cookie(&fiber.Cookie{Name: "late", Value: "plain"})
-			return fiber.ErrGatewayTimeout
-		},
-	}))
+	app.Get("/", set)
+	app.Get("/end", func(c fiber.Ctx) error { return errors.Join(set(c), c.End()) })
+	app.Get("/timeout", timeout.New(func(fiber.Ctx) error { <-release; return nil },
+		timeout.Config{Timeout: 10 * time.Millisecond, OnTimeout: set}))
 
-	resp := apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
-	require.True(t, resp.Close, "not answered as a timeout response")
-	require.Empty(t, resp.Cookies())
+	for _, target := range []string{"/", "/end", "/timeout"} {
+		resp := apptest.Expect(t, app, target, fiber.StatusInternalServerError)
+		require.Empty(t, resp.Cookies(), target)
+		require.Equal(t, target == "/timeout", resp.Close, "only that is answered as a timeout response")
+	}
 }
 
 // A timeout error the handler returns restores the header from before timeout.New: the instances behind it encrypt

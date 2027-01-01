@@ -16,9 +16,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
@@ -36,6 +38,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
 	"github.com/gofiber/fiber/v3/middleware/combine"
+	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/session"
@@ -559,6 +562,86 @@ func Test_Any_ClosesLocals(t *testing.T) {
 		"failed", "outer", "failed string", "failed <nil>", "failed [1]", "failed late",
 		"last string", "last <nil>", "last NaN", "last late", "shared",
 	}, closed)
+}
+
+// If encryptcookie is in a method that refuses the request, the next one finds the cookies as they were in front of the
+// group. It may read one that is not encrypted, or have an encryptcookie of its own, as may the page that an error leads to.
+func Test_Any_PutsCookiesBack(t *testing.T) {
+	t.Parallel()
+	// layer returns an encryptcookie that puts mark in front of a value, and drops a cookie that is without it.
+	layer := func(mark string) fiber.Handler {
+		return encryptcookie.New(encryptcookie.Config{
+			Key:       encryptcookie.GenerateKey(32),
+			Encryptor: func(_, value, _ string) (string, error) { return mark + value, nil },
+			Decryptor: func(_, value, _ string) (string, error) {
+				plain, ok := strings.CutPrefix(value, mark)
+				if !ok {
+					return "", errors.New("not encrypted")
+				}
+				return plain, nil
+			},
+		})
+	}
+	x := layer("x")
+	first, second := combine.All(x, refuse("first")), combine.All(layer("y"), refuse("second"))
+	reads := func(c fiber.Ctx) error { return c.SendString(c.Cookies("id")) }
+	for name, tc := range map[string]struct {
+		cookie   string
+		handlers []any
+	}{
+		"plain":          {"a", []any{combine.Any(first, pass)}},
+		"encrypted":      {"xa", []any{combine.Any(first, layer("x"))}},
+		"one in front":   {"xa", []any{layer("x"), combine.Any(first, second, pass)}},
+		"two instances":  {"xya", []any{layer("x"), combine.Any(second, layer("y"))}},
+		"group in group": {"ya", []any{combine.Any(combine.Any(first, second), layer("y"))}},
+		"failure":        {"xa", []any{combine.Any(combine.All(x, returns(errors.New("down"))), first)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+				c.Path("/error")
+				return c.RestartRouting()
+			}})
+			app.Get("/", tc.handlers[0], append(tc.handlers[1:], reads)...)
+			app.Get("/error", x, reads)
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, "id="+tc.cookie))
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "a")
+		})
+	}
+}
+
+// closeFlag is set when it is closed.
+type closeFlag struct{ atomic.Bool }
+
+func (f *closeFlag) Close() error {
+	f.Store(true)
+	return nil
+}
+
+// A net/http handler that has flushed its refusal may go on after the request has ended. No Local is closed before it
+// returns, also if a method in front of it has stored another one.
+func Test_Any_ClosesLocalsAfterHandler(t *testing.T) {
+	t.Parallel()
+	var locals [3]closeFlag
+	store := func(i int) fiber.Handler {
+		return func(c fiber.Ctx) error {
+			c.Locals(i, &locals[i])
+			return c.Next()
+		}
+	}
+	app := fiber.New()
+	app.Get("/", store(0), store(1), combine.Any(combine.All(store(2), adaptor.HTTPHandler(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = http.NewResponseController(w).Flush() //nolint:errcheck // the handler goes on while the next method runs
+			time.Sleep(50 * time.Millisecond)
+			assert.False(t, locals[0].Load() || locals[1].Load() || locals[2].Load(), "closed while the handler runs")
+		}))), pass), grant)
+
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "granted")
+	require.Eventually(t, func() bool {
+		return locals[0].Load() && locals[1].Load() && locals[2].Load()
+	}, 5*time.Second, time.Millisecond)
 }
 
 // factKey is the key of a value that a group leaves alone.

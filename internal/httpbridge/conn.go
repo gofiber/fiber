@@ -39,6 +39,16 @@ func (c *noopConn) dropped() bool {
 	return c.closed.Load() && !c.answered.Load()
 }
 
+// Discards reports whether what is written to conn is dropped, as net/http sends the response once the handlers have returned.
+func Discards(conn net.Conn) bool {
+	switch conn.(type) {
+	case *noopConn, *tlsNoopConn:
+		return true
+	default:
+		return false
+	}
+}
+
 // tlsNoopConn is the connection handed to fasthttp for a request net/http
 // served over TLS; fasthttp detects TLS by a ConnectionState method.
 type tlsNoopConn struct {

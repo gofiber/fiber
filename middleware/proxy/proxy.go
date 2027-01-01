@@ -383,7 +383,7 @@ func doActionBy(
 	}
 	hold := holdUpload(c.RequestCtx(), bound)
 	defer hold.end()
-	sent := action(cli, req, upstream, u)
+	sent := sendUpload(req, func() error { return action(cli, req, upstream, u) })
 	hold.release()
 	return adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, cli.MaxResponseBodySize, bound)
 }

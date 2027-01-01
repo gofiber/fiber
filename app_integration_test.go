@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gofiber/fiber/v3"
+	internalanswer "github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
@@ -1174,7 +1175,8 @@ func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 }
 
 // A handler that timeout.New has given up on runs beside the middleware in front, which may read the Locals. Whatever
-// another middleware behind the timeout replaces the body with, before the deadline or after it, the two do not race.
+// another middleware behind the timeout replaces the body with or notes in them, before the deadline or after it, the two do
+// not race.
 func Test_Integration_ReplacedBodyBehindTimeout(t *testing.T) {
 	t.Parallel()
 	body := strings.Repeat("a", 1000)
@@ -1184,6 +1186,11 @@ func Test_Integration_ReplacedBodyBehindTimeout(t *testing.T) {
 		"proxy": {proxy.Balancer(proxy.Config{
 			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(body)}},
 		})},
+		"encryptcookie": {
+			encryptcookie.New(encryptcookie.Config{Key: encryptcookie.GenerateKey(32)}),
+			func(c fiber.Ctx) error { c.Cookie(&fiber.Cookie{Name: "a", Value: "b"}); return nil },
+		},
+		"End": {func(c fiber.Ctx) error { return errors.Join(c.SendStream(strings.NewReader(body), len(body)), c.End()) }},
 	} {
 		for _, late := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/late=%t", name, late), func(t *testing.T) {
@@ -1207,11 +1214,90 @@ func Test_Integration_ReplacedBodyBehindTimeout(t *testing.T) {
 					return err
 				}, timeout.Config{Timeout: 20 * time.Millisecond}), handlers...)
 				req := apptest.Req(http.MethodGet, "/", apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"))
-				apptest.Expect(t, app, req, fiber.StatusServiceUnavailable)
+				status := fiber.StatusServiceUnavailable
+				if name == "End" && !late {
+					status = fiber.StatusOK
+				}
+				apptest.Expect(t, app, req, status)
 				close(answered)
 				apptest.Recv(t, done, 10*time.Second)
 			})
 		}
+	}
+}
+
+// Test_Integration_EndBehindTimeout pins that the client of a handler that ends its response itself gets either that one or the
+// timeout response, whichever comes first, and that the middleware in front goes by it. A stream that is being sent as the time is
+// over breaks off.
+func Test_Integration_EndBehindTimeout(t *testing.T) {
+	t.Parallel()
+	// emptyLate is a body that ends after the timeout.
+	emptyLate := func(answered <-chan struct{}) io.Reader {
+		body, w := io.Pipe()
+		go func() { <-answered; assert.NoError(t, w.Close()) }()
+		return body
+	}
+	for name, tc := range map[string]struct {
+		handler func(c fiber.Ctx, answered <-chan struct{}) error // returns what c.End has
+		err     error                                             // that errors.Is finds in it
+		body    string
+		judged  int
+		isCut   bool
+	}{
+		"in time": {judged: fiber.StatusOK, body: "ended", handler: func(c fiber.Ctx, answered <-chan struct{}) error {
+			err := errors.Join(c.SendString("ended"), c.End())
+			<-answered
+			return err
+		}},
+		"for longer than the timeout": {judged: fiber.StatusTeapot, body: "en", isCut: true, err: net.ErrClosed, handler: func(c fiber.Ctx, answered <-chan struct{}) error {
+			return errors.Join(c.SendStream(io.MultiReader(strings.NewReader("en"), emptyLate(answered), strings.NewReader("ded"))), c.End())
+		}},
+		"without having sent anything": {judged: fiber.StatusTeapot, body: "too slow", err: net.ErrClosed, handler: func(c fiber.Ctx, answered <-chan struct{}) error {
+			return errors.Join(c.SendStream(io.MultiReader(emptyLate(answered), strings.NewReader("ended"))), c.End())
+		}},
+		"while a cookie is encrypted": {judged: fiber.StatusTeapot, body: "too slow", err: net.ErrClosed, handler: func(c fiber.Ctx, _ <-chan struct{}) error {
+			c.Cookie(&fiber.Cookie{Name: "a", Value: "b"})
+			return errors.Join(c.SendString("ended"), c.End())
+		}},
+		"too late": {judged: fiber.StatusTeapot, body: "too slow", err: net.ErrClosed, handler: func(c fiber.Ctx, answered <-chan struct{}) error {
+			<-answered
+			return errors.Join(c.SendString("ended"), c.End())
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			judged, answered, ended := make(chan int, 1), make(chan struct{}), make(chan error, 1)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				judged <- internalanswer.Of(c.IsAbandoned(), c.RequestCtx()).Response().StatusCode()
+				close(answered)
+				if got := <-ended; !errors.Is(got, tc.err) {
+					t.Errorf("c.End returned %v", got)
+				}
+				return err
+			}, encryptcookie.New(encryptcookie.Config{
+				Key: integrationEncryptCookieKey, Encryptor: func(_, value, _ string) (string, error) { <-answered; return value, nil },
+			}))
+			app.Get("/", timeout.New(func(c fiber.Ctx) error {
+				ended <- tc.handler(c, answered)
+				return nil
+			}, timeout.Config{Timeout: 200 * time.Millisecond, OnTimeout: func(fiber.Ctx) error { return fiber.NewError(fiber.StatusTeapot, "too slow") }}))
+
+			conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+			require.NoError(t, apptest.Req(fiber.MethodGet, "/").Write(conn))
+			reader := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(reader, nil)
+			require.NoError(t, err)
+			// conventions:ignore body-read: that it breaks off is part of the answer
+			body, err := io.ReadAll(resp.Body)
+			require.Equal(t, tc.body, string(body))
+			require.Equal(t, tc.isCut, errors.Is(err, io.ErrUnexpectedEOF))
+			require.Equal(t, tc.judged, apptest.Recv(t, judged, 5*time.Second))
+			rest, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.Empty(t, rest)
+		})
 	}
 }
 

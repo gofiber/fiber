@@ -931,16 +931,20 @@ func Test_StreamedBodyLimit(t *testing.T) {
 	}
 
 	c := apptest.Ctx(t, app)
-	c.Request().SetBodyStream(iotest.ErrReader(errors.New("broken chunk")), -1)
-	_, err := ConvertRequest(c, true)
-	require.ErrorIs(t, err, fiber.ErrBadRequest)
-	c.Request().SetBodyStream(iotest.ErrReader(fiber.ErrRequestHeaderFieldsTooLarge), -1)
-	_, err = ConvertRequest(c, true)
-	require.ErrorIs(t, err, fiber.ErrRequestHeaderFieldsTooLarge)
-	// A declared length within the limit does not keep the connection from failing before it.
-	c.Request().SetBodyStream(iotest.ErrReader(errors.New("connection reset by peer")), limit)
-	_, err = ConvertRequest(c, true)
-	require.ErrorIs(t, err, fiber.ErrBadRequest)
+	for _, tc := range []struct {
+		fails, want error
+		length      int
+	}{
+		{fails: errors.New("broken chunk"), length: -1, want: fiber.ErrBadRequest},
+		{fails: fiber.ErrRequestHeaderFieldsTooLarge, length: -1, want: fiber.ErrRequestHeaderFieldsTooLarge},
+		{fails: os.ErrDeadlineExceeded, length: -1, want: fiber.ErrRequestTimeout},
+		// A declared length within the limit does not keep the connection from failing before it.
+		{fails: errors.New("connection reset by peer"), length: limit, want: fiber.ErrBadRequest},
+	} {
+		c.Request().SetBodyStream(iotest.ErrReader(tc.fails), tc.length)
+		_, err := ConvertRequest(c, true)
+		require.ErrorIs(t, err, tc.want)
+	}
 }
 
 func Test_StreamedTrailerCap(t *testing.T) {

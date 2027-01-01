@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/escapedpath"
 	"github.com/gofiber/fiber/v3/internal/redact"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
+	"github.com/valyala/fasthttp"
 )
 
 var errMalformedAddress = errors.New("malformed address")
@@ -73,6 +76,32 @@ func escapeRawQuery(raw string) string {
 	return string(b)
 }
 
+// targetBytes are those that do not end the target in a request line (RFC 9112 Section 3.2).
+var targetBytes = simd.NewByteSet(func(c byte) bool { return c > ' ' && c != 0x7f })
+
+// escapeTarget escapes the spaces and control bytes in the path and the query of uri, which a handler can have written there
+// from what c.Query returned. The rest goes on byte for byte, so that a signed URL keeps its signature.
+func escapeTarget(uri *fasthttp.URI) {
+	escape := func(part []byte) []byte {
+		var escaped []byte
+		for _, c := range part {
+			if targetBytes.Contains(c) {
+				escaped = append(escaped, c)
+			} else {
+				escaped = fmt.Appendf(escaped, "%%%02X", c)
+			}
+		}
+		return escaped
+	}
+	if path := uri.PathOriginal(); utils.IndexNotIn(path, targetBytes) >= 0 {
+		uri.SetPathBytes(escape(path))
+	}
+	// Arguments that were changed through QueryArgs are sent in place of the query, and escaped.
+	if query := uri.QueryString(); utils.IndexNotIn(query, targetBytes) >= 0 && bytes.HasSuffix(uri.RequestURI(), query) {
+		uri.SetQueryStringBytes(escape(query))
+	}
+}
+
 // isValidRawQueryByte reports whether c is permitted raw in an RFC 3986
 // Section 3.4 query (pchar / "/" / "?", excluding "%" which is checked for
 // two following hex digits by escapeRawQuery).
@@ -128,6 +157,9 @@ func parseAllowedUpstream(raw string, policy SecurityPolicy) (*url.URL, error) {
 	if u.Hostname() == "" {
 		return nil, ErrUpstreamHostInvalid
 	}
+	// net/url keeps a space in the query, which would end the target in the request line (RFC 9112 Section 3.2). The query of
+	// a client has none, and goes on byte for byte: unlike escapeRawQuery, this leaves a signed URL its signature.
+	u.RawQuery = strings.ReplaceAll(u.RawQuery, " ", "%20")
 	return u, nil
 }
 

@@ -187,6 +187,7 @@ func Balancer(config ...Config) fiber.Handler {
 				return err
 			}
 		}
+		escapeTarget(req.URI())
 		// Last: a Del in ModifyRequest can move a forwarding line as the strip's can.
 		if !keepForwardingOrder(req) {
 			return fiber.ErrRequestHeaderFieldsTooLarge
@@ -232,7 +233,7 @@ func Balancer(config ...Config) fiber.Handler {
 		}
 		hold := holdUpload(c.RequestCtx(), timeout)
 		defer hold.end()
-		sent := lbc.Do(req, upstream)
+		sent := sendUpload(req, func() error { return lbc.Do(req, upstream) })
 		hold.release()
 		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, streamLimit, timeout, keepHeaders...); err != nil {
 			return err

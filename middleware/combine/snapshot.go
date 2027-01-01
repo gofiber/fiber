@@ -12,9 +12,11 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/contextvalue"
+	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/ctxsettings"
 	"github.com/gofiber/fiber/v3/internal/filecompress"
 	"github.com/gofiber/fiber/v3/internal/filestream"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
 // local is a user value of a request. The Locals and the context of c.Context() are stored as user values.
@@ -49,8 +51,9 @@ func ownsContext(c fiber.Ctx) bool {
 
 // snapshot records everything on a request that Any undoes when a handler refuses it.
 type snapshot struct {
-	settings any             // of the Ctx, see ctxsettings
-	context  context.Context //nolint:containedctx // of c.Context(), see ownsContext
+	settings any                // of the Ctx, see ctxsettings
+	context  context.Context    //nolint:containedctx // of c.Context(), see ownsContext
+	layers   *cookielayer.State // of the encryption that is off the cookies of the request
 	resp     fasthttp.Response
 	locals   []local
 	added    []local // scratch space for closeAdded and restore
@@ -68,7 +71,7 @@ func (s *snapshot) take(c fiber.Ctx) {
 	fctx.VisitUserValuesAll(func(key, value any) {
 		s.locals = append(s.locals, local{key: key, value: value})
 	})
-	s.settings = ctxsettings.Save(c)
+	s.settings, s.layers = ctxsettings.Save(c), cookielayer.Of(fctx)
 	if ownsContext(c) {
 		s.context = c.Context()
 	}
@@ -102,11 +105,20 @@ func (s *snapshot) restore(c fiber.Ctx) {
 	}
 }
 
+// putCookiesBack puts back the layers of encryption that an encryptcookie has taken off the cookies of the request since s
+// was taken. This goes before restore, and before the answer of a failure is kept, as that holds the State of cookielayer.
+func (s *snapshot) putCookiesBack(fctx *fasthttp.RequestCtx) {
+	if layers := cookielayer.Of(fctx); layers != nil && layers != s.layers {
+		cookielayer.BeginAgain(fctx)
+	}
+}
+
 // closeAdded makes sure that the io.Closer values a handler stored since s was taken are closed when the request ends.
-// fasthttp only closes the ones that are still on the request by then, and the caller is about to remove these.
+// fasthttp only closes the ones that are still on the request by then, and the caller is about to remove these. Those that a net/http
+// middleware has in its context are not the request's to close.
 func (s *snapshot) closeAdded(fctx *fasthttp.RequestCtx) {
 	s.each(fctx, s.closes, func(l local) {
-		if value, ok := l.value.(io.Closer); ok {
+		if value, ok := l.value.(io.Closer); ok && !requesthold.IsLent(fctx, l.key, l.value) {
 			closeLater(fctx, value)
 		}
 	})
@@ -159,7 +171,7 @@ func (s *snapshot) index(key any) int {
 func (s *snapshot) drop() {
 	clear(s.locals)
 	s.locals = s.locals[:0]
-	s.settings, s.context = nil, nil
+	s.settings, s.context, s.layers = nil, nil, nil
 	s.resp.ResetBody() // take overwrites the rest
 }
 
@@ -246,11 +258,14 @@ func closeLater(fctx *fasthttp.RequestCtx, value io.Closer) {
 }
 
 // store puts r on the request, in front of the other user values. fasthttp closes them in order and clears each one
-// after that, so Close would not see that a value in front of r was closed already.
+// after that, so Close would not see that a value in front of r was closed already. Only the closer that restore leaves
+// alone stays in front: it waits for a net/http handler, which may still use the values behind it.
 func (r *removed) store() {
 	var first *local
 	r.fctx.VisitUserValuesAll(func(key, value any) {
-		if first == nil {
+		_, kept := key.(keeper)
+		_, closes := value.(io.Closer)
+		if first == nil && (!kept || !closes) {
 			first = &local{key: key, value: value}
 		}
 	})
