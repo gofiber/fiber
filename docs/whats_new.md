@@ -1149,16 +1149,15 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   coding ought to name the ones it accepts, so the client can tell that case from an unsupported media type
   ([RFC 9110, Section 12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3) and
   [Section 15.5.16](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.16)).
-- **Body()**: A `Content-Encoding` list of more than five codings, `identity` members included, is now answered
-  `415 Unsupported Media Type` before anything is decoded, since `BodyLimit` bounds each decoding step but not their
-  number. A chain of codings is now undone without replacing the request body, so slices returned by an earlier
-  `BodyRaw()` or by `Body()` stay valid for the whole handler, also under `ReduceMemoryUsage` and behind the adaptor
-  middleware.
+- **Body()**: A body with more than one content coding, such as `Content-Encoding: gzip, gzip`, is now answered
+  `415 Unsupported Media Type` before anything is decoded, since `DecompressedBodyLimit` bounds the size of each result
+  but not the time it takes to decode it. `identity` does not count as a coding. An app that receives such bodies can
+  decode them itself from `BodyRaw()`.
 - **FormValue(), FormFile(), MultipartForm() and Bind().Form()**: A form is read only where the form parser reads the
   bytes `Body()` returns. A urlencoded form under a `Content-Encoding` other than `identity`, and a multipart form under
-  one other than a single `gzip` (or `x-gzip`), or under a list longer than the five members `Body()` undoes, is refused:
-  `FormValue` finds query parameters only, `FormFile` and `MultipartForm` return `fiber.ErrUnsupportedMediaType`, and
-  `Bind().Form()` fails with `binder.ErrFormContentEncoding`.
+  one other than a single `gzip` (or `x-gzip`), is refused: `FormValue` finds query parameters only, `FormFile` and
+  `MultipartForm` return `fiber.ErrUnsupportedMediaType`, and `Bind().Form()` fails with
+  `binder.ErrFormContentEncoding`.
 - **Render()**: The `fiber.Map` passed as `bind` is no longer modified. `ViewBind` values and, with
   `PassLocalsToViews`, the `Locals` used to be written into it, so a map kept across requests carried the first
   request's values into every later render, and a nil `fiber.Map` panicked. They are now merged into a copy, and a
