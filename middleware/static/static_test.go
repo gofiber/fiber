@@ -2914,8 +2914,12 @@ func Test_Static_OverriddenWildcard(t *testing.T) {
 	}
 
 	// a path moved to a name of the same length is no override, however the client spelled the old one
-	for unescape, target := range map[bool]string{false: "/x/%63.txt", true: "/x/%2525%20a"} {
-		app := fiber.New(fiber.Config{UnescapePath: unescape})
+	for target, cfg := range map[string]fiber.Config{
+		"/x/%63.txt":   {},
+		"/x/%2525%20a": {UnescapePath: true},
+		"/x//////":     {StrictRouting: true},
+	} {
+		app := fiber.New(cfg)
 		app.Get("/:dir/*", func(c fiber.Ctx) error {
 			c.Path("/x/d.txt")
 			return c.Next()

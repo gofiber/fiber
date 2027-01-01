@@ -152,7 +152,9 @@ func (s *fileServer) overriddenEnd(req *fasthttp.Request, value string) int {
 	}
 	uri.SetPath("/" + value)
 	if name := utils.UnsafeString(uri.Path())[1:]; name != "" {
-		value = name // a lone slash stays as it is
+		value = name
+	} else if strings.Trim(value, "/") == "" {
+		value = "/" // the slashes that end the path are one slash in sent
 	}
 	if err != nil || !strings.HasSuffix(sent, value) {
 		return movedPrefix
