@@ -3274,11 +3274,13 @@ func Test_Cache_DroppedRequestIsNotStored(t *testing.T) {
 // either, unless the handler has set it.
 func Test_Cache_ResponseWithoutType(t *testing.T) {
 	t.Parallel()
+	setTrailer := func(c fiber.Ctx) error { return c.Response().Header.SetTrailer("X-Checksum") }
 	for name, tc := range map[string]struct {
 		handler     fiber.Handler
 		contentType string
 		method      string
 		status      int
+		isHTTP10    bool
 	}{
 		"length of a HEAD": {status: fiber.StatusOK, method: fiber.MethodHead, handler: func(c fiber.Ctx) error {
 			c.Response().Header.SetNoDefaultContentType(true)
@@ -3301,6 +3303,12 @@ func Test_Cache_ResponseWithoutType(t *testing.T) {
 			c.Response().Header.SetNoDefaultContentType(true)
 			return c.SendString("page")
 		}},
+		"trailers, which need chunks": {status: fiber.StatusOK, contentType: fiber.MIMETextPlainCharsetUTF8, handler: setTrailer},
+		"trailers over HTTP/1.0":      {status: fiber.StatusOK, isHTTP10: true, handler: setTrailer},
+		"trailers of a HEAD":          {status: fiber.StatusOK, method: fiber.MethodHead, handler: setTrailer},
+		"a body that the status forbids": {status: fiber.StatusNoContent, handler: func(c fiber.Ctx) error {
+			return c.Status(fiber.StatusNoContent).SendString("page")
+		}},
 		"without a body":          {status: fiber.StatusNoContent, handler: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) }},
 		"redirect":                {status: fiber.StatusMovedPermanently, handler: func(c fiber.Ctx) error { return c.Redirect().Status(fiber.StatusMovedPermanently).To("/new") }},
 		"set, but without a body": {status: fiber.StatusOK, contentType: fiber.MIMETextPlainCharsetUTF8, handler: func(c fiber.Ctx) error { c.Type("txt"); return nil }},
@@ -3311,7 +3319,11 @@ func Test_Cache_ResponseWithoutType(t *testing.T) {
 			app.Use(New(Config{StoreResponseHeaders: true})) // the Content-Length of a HEAD among them
 			app.Get("/", tc.handler)
 			for _, want := range []string{cacheMiss, cacheHit} {
-				resp := apptest.Expect(t, app, apptest.Req(cmp.Or(tc.method, fiber.MethodGet), "/"), tc.status)
+				req := apptest.Req(cmp.Or(tc.method, fiber.MethodGet), "/")
+				if tc.isHTTP10 {
+					req.ProtoMinor = 0
+				}
+				resp := apptest.Expect(t, app, req, tc.status)
 				require.Equal(t, want, resp.Header.Get("X-Cache"))
 				require.Equal(t, tc.contentType, resp.Header.Get(fiber.HeaderContentType), want)
 			}
