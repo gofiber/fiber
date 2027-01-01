@@ -2094,7 +2094,7 @@ func Test_Idempotency_StorageNamespaceMatchesBetweenReadAndWrite(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			key := new(int)
-			storage := &idempotencyNamespaceStorage{Memory: storagetest.New(), key: key}
+			storage := &storagetest.Namespaced{Memory: storagetest.New(), NamespaceKey: key}
 			app := fiber.New()
 			app.Use(func(c fiber.Ctx) error {
 				c.SetContext(context.WithValue(c.Context(), key, "context-tenant"))
@@ -2125,31 +2125,6 @@ func Test_Idempotency_StorageNamespaceMatchesBetweenReadAndWrite(t *testing.T) {
 			}
 		})
 	}
-}
-
-type idempotencyNamespaceStorage struct {
-	*storagetest.Memory
-	key any
-}
-
-func (s *idempotencyNamespaceStorage) withNamespace(ctx context.Context, key string) string {
-	tenant := ""
-	if v, ok := ctx.Value(s.key).(string); ok {
-		tenant = v
-	}
-	return tenant + "|" + key
-}
-
-func (s *idempotencyNamespaceStorage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
-	return s.Memory.GetWithContext(ctx, s.withNamespace(ctx, key))
-}
-
-func (s *idempotencyNamespaceStorage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
-	return s.Memory.SetWithContext(ctx, s.withNamespace(ctx, key), val, exp)
-}
-
-func (s *idempotencyNamespaceStorage) DeleteWithContext(ctx context.Context, key string) error {
-	return s.Memory.DeleteWithContext(ctx, s.withNamespace(ctx, key))
 }
 
 // The response is stored after the handler returns, so a handler's own deferred

@@ -140,6 +140,8 @@ func New(config ...Config) fiber.Handler {
 		// could still reach the storage after another request used the token and took it out, and a replacement that is cut
 		// short would leave the client without a token.
 		detached := false
+		// A context that has ended already is left to the storage, which refuses or ignores it.
+		endedBefore := cfg.SingleUseToken && c.Context().Err() != nil
 
 		// Action depends on the HTTP method
 		switch c.Method() {
@@ -154,8 +156,7 @@ func New(config ...Config) fiber.Handler {
 
 				if raw != nil {
 					token = cookieToken // Token is valid, safe to set it
-					// A context that has ended already is left to the storage, which refuses or ignores it.
-					detached = cfg.SingleUseToken && c.Context().Err() == nil
+					detached = cfg.SingleUseToken
 				}
 			}
 		default:
@@ -287,7 +288,7 @@ func New(config ...Config) fiber.Handler {
 
 		// The client keeps the token that was stored for it. Other requests only fail when the storage itself reports
 		// the end of the context.
-		if detached {
+		if detached && !endedBefore {
 			if err := c.Context().Err(); err != nil {
 				return cfg.ErrorHandler(c, err)
 			}

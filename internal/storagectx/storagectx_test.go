@@ -16,27 +16,48 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/session"
 )
 
-// Test_New: the context ends with that of the request and has the values of the fiber.Ctx, a *int key like those of the
-// context package included, until it is released.
+// fieldCtx is a custom fiber.Ctx that keeps the context of the request in a field of its own.
+type fieldCtx struct {
+	ctx context.Context //nolint:containedctx // what the test is about
+	fiber.DefaultCtx
+}
+
+func (c *fieldCtx) Context() context.Context {
+	if c.ctx == nil {
+		return context.Background()
+	}
+	return c.ctx
+}
+
+func (c *fieldCtx) SetContext(ctx context.Context) { c.ctx = ctx }
+
+// Test_New: the context ends with that of the request and has the values of the fiber.Ctx until it is released, also
+// for a key and a value like those the context package looks its own canceler up with.
 func Test_New(t *testing.T) {
 	t.Parallel()
 	local, both, inContext := new(int), new(int), new(int)
+	custom := func() *fiber.App {
+		return fiber.NewWithCustomCtx(func(app *fiber.App) fiber.CustomCtx { return &fieldCtx{DefaultCtx: *fiber.NewDefaultCtx(app)} })
+	}
 	for _, tc := range []struct {
+		app       *fiber.App
 		newCtx    func(c fiber.Ctx) (context.Context, storagectx.ReleaseFunc)
 		inContext any // what it has for a key only the context of the request has a value for
 		name      string
 	}{
-		{name: "New", newCtx: storagectx.New},
-		{name: "NewWithContextValues", newCtx: storagectx.NewWithContextValues, inContext: "context"},
+		{name: "New", app: fiber.New(), newCtx: storagectx.New},
+		{name: "New, custom fiber.Ctx", app: custom(), newCtx: storagectx.New},
+		{name: "NewWithContextValues", app: fiber.New(), newCtx: storagectx.NewWithContextValues, inContext: "context"},
+		{name: "NewWithContextValues, custom fiber.Ctx", app: custom(), newCtx: storagectx.NewWithContextValues, inContext: "context"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			c := apptest.Ctx(t, fiber.New())
+			c := apptest.Ctx(t, tc.app)
 			ctx, release := tc.newCtx(c)
 			require.Same(t, c, ctx, "c does when the request has no context")
 			release()
 
-			parent, cancel := context.WithCancelCause(context.WithValue(context.Background(), both, "context"))
+			parent, cancel := context.WithCancelCause(context.WithValue(context.Background(), both, context.Background()))
 			c.SetContext(context.WithValue(parent, inContext, "context"))
 			c.Locals(local, "local")
 			c.Locals(both, "local")
@@ -65,8 +86,9 @@ func Test_New(t *testing.T) {
 			release()
 			c.Locals(local, "other")
 			<-reads
-			require.Nil(t, ctx.Value(local))
-			require.Nil(t, ctx.Value(inContext))
+			for _, key := range []any{local, both, inContext} {
+				require.Nil(t, ctx.Value(key))
+			}
 			require.ErrorIs(t, ctx.Err(), context.Canceled)
 		})
 	}

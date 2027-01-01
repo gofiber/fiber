@@ -17,7 +17,6 @@ import (
 	"sync"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
 // ReleaseFunc is called once the storage call has returned. From then on the context has no values, and no goroutine
@@ -34,41 +33,52 @@ type storageContext struct {
 
 // New returns a context that ends with c.Context() and has the values of c. It is c itself when c.Context() never ends.
 func New(c fiber.Ctx) (context.Context, ReleaseFunc) {
-	if ctx := requestContext(c); ctx != nil && ctx.Done() != nil {
-		s := &storageContext{Context: ctx, c: c}
-		return s, s.release
+	ctx := c.Context()
+	if ctx.Done() == nil {
+		return c, func() {}
 	}
-	return c, func() {}
+	s := &storageContext{Context: ctx, c: c}
+	return s, s.release
 }
 
 // NewWithContextValues is New with the values of c.Context() too, for the keys c has no value for. Middleware uses it
 // for all of its storage calls or for none: a storage that keeps its entries apart by a value would otherwise look for
 // one in the wrong place.
 func NewWithContextValues(c fiber.Ctx) (context.Context, ReleaseFunc) {
-	if ctx := requestContext(c); ctx != nil {
-		s := &storageContext{Context: ctx, c: c, both: true}
-		return s, s.release
+	ctx := c.Context()
+	if ctx == context.Background() {
+		return c, func() {}
 	}
-	return c, func() {}
+	s := &storageContext{Context: ctx, c: c, both: true}
+	return s, s.release
 }
 
-// requestContext returns c.Context(), or nil when the request was given no context: a custom fiber.Ctx, which may have
-// to make one when it is asked, is not asked then.
-func requestContext(c fiber.Ctx) context.Context {
-	if rctx := c.RequestCtx(); rctx == nil || rctx.UserValue(requesthold.UserContextKey{}) == nil {
-		return nil
-	}
-	return c.Context()
+// cancelerKey is the key under which the context package asks a context for its own canceler. It is not exported, but
+// context.Cause asks a context that has ended for it.
+var cancelerKey = func() any {
+	r := &keyRecorder{Context: context.Background()}
+	_ = context.Cause(r) //nolint:errcheck // only the key it asks for matters
+	return r.key
+}()
+
+// keyRecorder is an ended context that keeps the key it was last asked for.
+type keyRecorder struct {
+	context.Context //nolint:containedctx // for the other methods of a context
+	key             any
+}
+
+func (*keyRecorder) Err() error { return context.Canceled }
+
+func (r *keyRecorder) Value(key any) any {
+	r.key = key
+	return nil
 }
 
 // Value returns the value c has for key, and nil once c is released.
 func (s *storageContext) Value(key any) any {
-	// The context package asks for its own canceler under a *int key. With that, a context derived from this one ends
-	// together with it, and needs no goroutine to wait for the end.
-	if _, ok := key.(*int); ok {
-		if canceler, ok := s.Context.Value(key).(context.Context); ok {
-			return canceler
-		}
+	// With the canceler, a context derived from this one ends together with it, and needs no goroutine to wait for that.
+	if key == cancelerKey {
+		return s.Context.Value(key)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

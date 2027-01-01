@@ -377,6 +377,21 @@ func Test_Hooked(t *testing.T) {
 	require.Len(t, served, 3, "a call that failed was not served")
 }
 
+func Test_Namespaced(t *testing.T) {
+	t.Parallel()
+	type tenant struct{}
+	n := &Namespaced{Memory: New(), NamespaceKey: tenant{}}
+	ctx := context.WithValue(context.Background(), tenant{}, "a")
+	require.NoError(t, n.SetWithContext(ctx, "k", []byte("1"), 0))
+	require.NoError(t, n.SetWithContext(context.Background(), "k", []byte("2"), 0))
+	require.Equal(t, []string{"a|k", "|k"}, n.Keys())
+	val, err := n.GetWithContext(ctx, "k")
+	require.NoError(t, err)
+	require.Equal(t, []byte("1"), val)
+	require.NoError(t, n.DeleteWithContext(ctx, "k"))
+	require.Equal(t, []string{"|k"}, n.Keys())
+}
+
 func Test_Counters_ErrorsAndCalls(t *testing.T) {
 	t.Parallel()
 	errBoom := errors.New("boom")

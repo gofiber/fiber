@@ -795,40 +795,48 @@ func Test_Session_StoreGet_AfterHandlerContextCanceled(t *testing.T) {
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, "alice")
 }
 
-// cancelingStorage cancels the request while it reads.
-type cancelingStorage struct {
-	fiber.Storage
-	cancel context.CancelFunc
-}
-
-func (s *cancelingStorage) GetWithContext(ctx context.Context, _ string) ([]byte, error) {
-	s.cancel()
-	return nil, ctx.Err() //nolint:wrapcheck // the test checks for this error
-}
-
-// A context that ends during Store.Get still ends the read.
-func Test_Session_StoreGet_ContextEndsDuringRead(t *testing.T) {
+// A context that ends during Store.Get still ends it, while it reads the session and while it replaces an expired one.
+func Test_Session_StoreGet_ContextEndsDuringCall(t *testing.T) {
 	t.Parallel()
-	storage := &cancelingStorage{Storage: storagetest.New()}
-	store := NewStore(Config{Storage: storage})
-	app := fiber.New()
-	var got error
-	app.Get("/", func(c fiber.Ctx) error {
-		ctx, cancel := context.WithCancel(c.Context())
-		defer cancel()
-		storage.cancel = cancel
-		c.SetContext(ctx)
-		_, got = store.Get(c)
-		return nil
-	})
+	for _, tc := range []struct {
+		name string
+		call int // the storage call that the context ends at
+	}{
+		{name: "read", call: 1},
+		{name: "reset", call: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			storage := &storagetest.Hooked{Memory: storagetest.New()}
+			store := NewStore(Config{Storage: storage})
+			app := fiber.New()
+			id := seedSession(t, app, store, func(sess *Session) { sess.setAbsExpiration(time.Now().Add(-time.Second)) })
 
-	req := apptest.Req(fiber.MethodGet, "/", withCookies(map[string]string{"session_id": "existing"}))
-	apptest.Expect(t, app, req, fiber.StatusOK)
-	require.ErrorIs(t, got, context.Canceled)
+			var got error
+			calls := 0
+			app.Get("/", func(c fiber.Ctx) error {
+				ctx, cancel := context.WithCancel(c.Context())
+				defer cancel()
+				c.SetContext(ctx)
+				storage.Served = func(ctx context.Context) error {
+					calls++
+					if calls == tc.call {
+						cancel()
+					}
+					return ctx.Err()
+				}
+				_, got = store.Get(c)
+				return nil
+			})
+			apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/", withCookies(map[string]string{"session_id": id})), fiber.StatusOK)
+			require.ErrorIs(t, got, context.Canceled)
+			require.Equal(t, tc.call, calls)
+		})
+	}
 }
 
-// requestContext.Value uses the same Fiber values as a save, so storage that
-// partitions keys by a context value reads and writes the same session.
+// The reads have the same Fiber values as a save, so storage that partitions keys by a context value reads and writes
+// the same session.
 func Test_Session_StorageNamespaceMatchesBetweenReadAndSave(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -842,7 +850,7 @@ func Test_Session_StorageNamespaceMatchesBetweenReadAndSave(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			key := new(int)
-			storage := &sessionNamespaceStorage{Memory: storagetest.New(), key: key}
+			storage := &storagetest.Namespaced{Memory: storagetest.New(), NamespaceKey: key}
 			app := fiber.New()
 			app.Use(func(c fiber.Ctx) error {
 				c.SetContext(context.WithValue(c.Context(), key, "context-tenant"))
@@ -882,31 +890,6 @@ func Test_Session_StorageNamespaceMatchesBetweenReadAndSave(t *testing.T) {
 			}
 		})
 	}
-}
-
-type sessionNamespaceStorage struct {
-	*storagetest.Memory
-	key any
-}
-
-func (s *sessionNamespaceStorage) withNamespace(ctx context.Context, key string) string {
-	tenant := ""
-	if v, ok := ctx.Value(s.key).(string); ok {
-		tenant = v
-	}
-	return tenant + "|" + key
-}
-
-func (s *sessionNamespaceStorage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
-	return s.Memory.GetWithContext(ctx, s.withNamespace(ctx, key))
-}
-
-func (s *sessionNamespaceStorage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
-	return s.Memory.SetWithContext(ctx, s.withNamespace(ctx, key), val, exp)
-}
-
-func (s *sessionNamespaceStorage) DeleteWithContext(ctx context.Context, key string) error {
-	return s.Memory.DeleteWithContext(ctx, s.withNamespace(ctx, key))
 }
 
 // The middleware saves after the handler returns, so a handler's own deferred
@@ -2141,9 +2124,8 @@ func (c *countingCtx) SetContext(ctx context.Context) {
 }
 
 // Without PassLocalsToContext the request context never holds the session, so the middleware has
-// nothing to store in it, ask it for, or hide in it at the end: it leaves the context alone, which
-// spares Fiber the context it would create for the request and the wrapping of it, and with
-// PassLocalsToContext it does all of that.
+// nothing to store in it or to hide in it at the end: it asks for the context once, to end the load of
+// the session with it, and leaves it alone otherwise. With PassLocalsToContext it does all of that.
 func Test_Session_Middleware_ContextIsLeftAloneWithoutPassLocalsToContext(t *testing.T) {
 	t.Parallel()
 	for _, pass := range []bool{false, true} {
@@ -2166,7 +2148,7 @@ func Test_Session_Middleware_ContextIsLeftAloneWithoutPassLocalsToContext(t *tes
 				require.Positive(t, contexts.Load())
 			} else {
 				require.Zero(t, sets.Load(), "the context was replaced though nothing is stored in it")
-				require.Zero(t, contexts.Load(), "the context was asked for though nothing is stored in it")
+				require.Equal(t, int64(1), contexts.Load(), "the context was asked for though nothing is stored in it")
 			}
 		})
 	}

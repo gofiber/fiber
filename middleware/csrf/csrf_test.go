@@ -427,7 +427,7 @@ func Test_CSRF_StorageUsesRequestContext_SingleUse(t *testing.T) {
 func Test_CSRF_SessionStorageUsesFiberLocalNamespace(t *testing.T) {
 	t.Parallel()
 	key := new(int)
-	storage := &csrfNamespaceStorage{Memory: storagetest.New(), key: key}
+	storage := &storagetest.Namespaced{Memory: storagetest.New(), NamespaceKey: key}
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
 		c.SetContext(context.WithValue(c.Context(), key, "context-tenant"))
@@ -459,31 +459,6 @@ func Test_CSRF_SessionStorageUsesFiberLocalNamespace(t *testing.T) {
 		require.NotContains(t, stored, "context-tenant")
 		require.True(t, strings.HasPrefix(stored, "local-tenant|"), "stored key %q lacks the Fiber local namespace", stored)
 	}
-}
-
-type csrfNamespaceStorage struct {
-	*storagetest.Memory
-	key any
-}
-
-func (s *csrfNamespaceStorage) withNamespace(ctx context.Context, key string) string {
-	tenant := ""
-	if v, ok := ctx.Value(s.key).(string); ok {
-		tenant = v
-	}
-	return tenant + "|" + key
-}
-
-func (s *csrfNamespaceStorage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
-	return s.Memory.GetWithContext(ctx, s.withNamespace(ctx, key))
-}
-
-func (s *csrfNamespaceStorage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
-	return s.Memory.SetWithContext(ctx, s.withNamespace(ctx, key), val, exp)
-}
-
-func (s *csrfNamespaceStorage) DeleteWithContext(ctx context.Context, key string) error {
-	return s.Memory.DeleteWithContext(ctx, s.withNamespace(ctx, key))
 }
 
 // Test_CSRF_SessionStorageErrors: without a session middleware, a failing session storage reaches the ErrorHandler
@@ -2750,7 +2725,7 @@ func Test_CSRF_CanceledRequest_SessionStoreStillRunsHandler(t *testing.T) {
 }
 
 // A request that is canceled already runs its handler when the storage ignores the context, in storage and session
-// modes, also when it renews a single-use token.
+// modes, also when SingleUseToken renews or replaces its token.
 func Test_CSRF_CanceledRequest_ContextIgnoringStorageStillRunsHandler(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -2763,7 +2738,6 @@ func Test_CSRF_CanceledRequest_ContextIgnoringStorageStillRunsHandler(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			storage := storagetest.New()
-			handlerRan := false
 			app := fiber.New()
 			app.Use(func(c fiber.Ctx) error {
 				c.SetContext(storagetest.MarkedCanceled("request"))
@@ -2776,13 +2750,13 @@ func Test_CSRF_CanceledRequest_ContextIgnoringStorageStillRunsHandler(t *testing
 			} else {
 				app.Use(New(Config{Storage: storage, SingleUseToken: true}))
 			}
-			app.Get("/", func(c fiber.Ctx) error {
-				handlerRan = true
-				return c.SendString("ok")
-			})
-			resp := apptest.Expect(t, app, "/", fiber.StatusOK)
-			require.True(t, handlerRan)
-			apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, cookieHeaderOf(resp))), fiber.StatusOK)
+			app.All("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+			resp := apptest.ExpectBody(t, app, "/", fiber.StatusOK, "ok")
+			for _, method := range []string{fiber.MethodGet, fiber.MethodPost} {
+				apptest.ExpectBody(t, app, apptest.Req(method, "/", apptest.WithHeader(fiber.HeaderCookie, cookieHeaderOf(resp)),
+					apptest.WithHeader(HeaderName, responseCookie(t, resp, ConfigDefault.CookieName).Value)), fiber.StatusOK, "ok")
+			}
 		})
 	}
 }
