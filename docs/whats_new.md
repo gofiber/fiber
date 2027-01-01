@@ -494,6 +494,8 @@ Likewise, a prefix without wildcards whose last segment ends in a named paramete
 
 On every route, such a parameter ends the same way when a `/` and another parameter or wildcard follow its literal text: `app.Get("/files/:name.json/*", auth)`, `app.Use("/files/:name.json/:part", auth)` and an `auth` registered on `/*` in a `Group` or sub-app on `/files/:name.json` now cover `/files/a.json.json/raw`, which they skipped before while `/files/:name.json/raw` answered it. A route of that shape also answers such a path itself, with `name` set to `a.json`, where it answered **404** before.
 
+A parameter behind a wildcard may now start with the text between them: `/packages/*/v/:version` matches `/packages/acme/tool/v/v1.2.0`, which was **404** before because the wildcard ended at the `/v` of `/v1.2.0`. Patterns that repeat that text, or have another wildcard before their last segment, match as before.
+
 ### Use with a sub-app
 
 `Use` panics when one call receives both handlers and a sub-app, as in `app.Use("/admin", auth, adminApp)`, on an `App`, a `Group` and a `Domain` router. Before, it mounted the sub-app and dropped the handlers without an error. Register them in separate calls: `app.Use("/admin", auth)`, then `app.Use("/admin", adminApp)`. It also panics on two sub-apps in one call, which mounted only the last, and on two path arguments, such as `app.Use("/admin", "/internal", auth)` or a path next to a `[]string`, which registered the handlers on only one of them. Pass several paths as one `[]string`.
