@@ -2005,6 +2005,38 @@ func Test_Static_Download_NotFoundLeavesNoAttachment(t *testing.T) {
 	require.Empty(t, resp.Header.Get(fiber.HeaderContentDisposition))
 }
 
+func Test_Static_Download_ListingIsNoAttachment(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for name, content := range map[string]string{"docs/a.txt": "a", "site/index.html": "index"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+	}
+
+	for name, handler := range map[string]fiber.Handler{
+		"os":        New(dir, Config{Browse: true, Download: true, CacheDuration: -1}),
+		"fs":        New("", Config{FS: os.DirFS(dir), Browse: true, Download: true, CacheDuration: -1}),
+		"fs subdir": New(filepath.Base(dir), Config{FS: os.DirFS(filepath.Dir(dir)), Browse: true, Download: true, CacheDuration: -1}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/files*", handler)
+
+			for path, disposition := range map[string]string{
+				"/files":            "",
+				"/files/docs":       "",
+				"/files/docs/":      "",
+				"/files/docs/a.txt": `attachment; filename="a.txt"`,
+				"/files/site":       `attachment; filename="site"`, // its index file
+			} {
+				resp := apptest.Expect(t, app, path, fiber.StatusOK)
+				require.Equal(t, disposition, resp.Header.Get(fiber.HeaderContentDisposition), path)
+			}
+		})
+	}
+}
+
 func Test_Static_Download_KeepsDetectedContentType(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -195,6 +196,32 @@ func (s *fileServer) serve(fctx *fasthttp.RequestCtx) {
 		return
 	}
 	s.handler(fctx)
+}
+
+// listsDirectory reports whether the file server answers name, the path it opened, with a listing:
+// name is a directory that holds none of the index files.
+func (s *fileServer) listsDirectory(name []byte, indexNames []string) bool {
+	if s.rootIsFile {
+		return false
+	}
+	dir := strings.Trim(string(name), "/")
+	stat := func(elem string) (fs.FileInfo, error) {
+		file := strings.Trim(dir+"/"+elem, "/")
+		if s.fsys == nil {
+			return os.Stat(filepath.Join(s.root, filepath.FromSlash(file)))
+		}
+		if file == "" {
+			file = "."
+		}
+		return fs.Stat(s.fsys, file)
+	}
+	if info, err := stat(""); err != nil || !info.IsDir() {
+		return false
+	}
+	return !slices.ContainsFunc(indexNames, func(index string) bool {
+		_, err := stat(index)
+		return err == nil
+	})
 }
 
 // plainPrefix reports whether prefix, the routed path before the name on a parameter
@@ -492,6 +519,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 			// A refused path is a miss as fasthttp reports one, without a lookup
 			fctx.Response.SetStatusCode(fiber.StatusNotFound)
 		}
+		listing := valid && config.Download && config.Browse && server.listsDirectory(rw.path, config.IndexNames)
 		rewritePool.Put(rw)
 
 		// Return request if found and not forbidden
@@ -509,8 +537,8 @@ func New(root string, cfg ...Config) fiber.Handler {
 			}
 
 			// Only a served file is an attachment; the header must not leak onto a
-			// miss, a redirect, or an error such as 416.
-			if config.Download && status >= fiber.StatusOK && status < fiber.StatusMultipleChoices {
+			// directory listing, a miss, a redirect, or an error such as 416.
+			if config.Download && !listing && status >= fiber.StatusOK && status < fiber.StatusMultipleChoices {
 				name := filepath.Base(c.Path())
 				if rootIsFile {
 					name = filepath.Base(root)
