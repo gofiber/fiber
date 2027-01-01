@@ -151,8 +151,8 @@ func New(config ...Config) fiber.Handler {
 
 func (b *streamBody) start() {
 	// The stream ends with the context that c has now, which is that of the app again behind timeout.New, but not with one that a
-	// middleware in front has canceled as the handlers returned.
-	if ctx := b.c.Context(); b.values != nil && ctx.Err() == nil {
+	// middleware in front has canceled as the handlers returned. A deadline that has passed meanwhile counts.
+	if ctx := b.c.Context(); b.values != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		b.stream.ctx, b.stream.cancel = context.WithCancel(streamContext{Context: ctx, values: b.values})
 	}
 	b.reader = fasthttp.NewStreamReader(func(w *bufio.Writer) {
@@ -162,7 +162,7 @@ func (b *streamBody) start() {
 	})
 }
 
-// streamContext ends as its Context does, and answers with values first, which has no end.
+// streamContext ends as its Context does, and has the values of another one, which has no end.
 type streamContext struct {
 	context.Context //nolint:containedctx // see above
 	values          context.Context
@@ -172,7 +172,11 @@ func (c streamContext) Value(key any) any {
 	if value := c.values.Value(key); value != nil {
 		return value
 	}
-	return c.Context.Value(key)
+	// The context package asks for the one whose end a new context has to follow, and takes a goroutine for that if none is there.
+	if ends, ok := c.Context.Value(key).(context.Context); ok && ends.Done() == c.Done() {
+		return ends
+	}
+	return nil
 }
 
 func (b *streamBody) Read(p []byte) (int, error) {

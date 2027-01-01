@@ -210,7 +210,7 @@ A request that is sent no final response, because the handler ends it with `c.Dr
 
 A request counts once, also if a handler sends it through the limiter again with [`c.RestartRouting()`](../api/ctx.md#restartrouting). It counts again if it has another key or a lower limit then, such as one that goes by the path, or if an `ErrorHandler` restarts it, which runs after the limiter.
 
-A request counts while it runs, and a Skip option gives its hit back once it has ended. So `Max` also limits how many requests a client can run at once, even if `SkipSuccessfulRequests` is set and all of them succeed. A browser that loads a page over HTTP/2 sends up to 100 at once: choose a `Max` with room for that, or put the limiter on the routes that need it, such as the login. A client that was refused for this reason passes again as soon as one of its requests has ended, which can be sooner than `Retry-After` says.
+A request counts while it runs, and a Skip option gives its hit back once it has ended. So within a window, `Max` also limits how many requests a client can run at once, even if `SkipSuccessfulRequests` is set and all of them succeed. One that outlasts its window no longer counts. A browser that loads a page over HTTP/2 sends up to 100 at once: choose a `Max` with room for that, or put the limiter on the routes that need it, such as the login. A client that was refused for this reason passes again as soon as one of its requests has ended, which can be sooner than `Retry-After` says.
 
 ## Config
 

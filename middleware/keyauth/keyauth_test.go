@@ -445,6 +445,7 @@ func Test_Challenge(t *testing.T) {
 		}
 	}
 	const bearer, apiKey = `Bearer realm="Restricted"`, `ApiKey realm="Restricted"`
+	const digestAndAPIKey = `Digest realm="b", qop="auth, auth-int", ` + apiKey
 	const invalidToken, scopeRead = `, error="invalid_token"`, `, error="insufficient_scope", scope="read"`
 	// forbidden and badRequest answer a refused request with the status RFC 6750 section 3.1 pairs with
 	// insufficient_scope and with invalid_request.
@@ -694,6 +695,20 @@ func Test_Challenge(t *testing.T) {
 		{
 			name: "own challenge of the scheme of Challenge", status: fiber.StatusUnauthorized, www: `apikey realm="a"`,
 			config: Config{Validator: rejectAllKeys, Extractor: queryThenCookie, Challenge: apiKey, ErrorHandler: answerChallenge(`apikey realm="a"`)},
+		},
+		{
+			name: "own challenge of one of the schemes of Challenge", status: fiber.StatusUnauthorized,
+			config: Config{Validator: rejectAllKeys, Extractor: queryThenCookie, Challenge: digestAndAPIKey, ErrorHandler: answerChallenge(`Digest realm="a"`)},
+			www:    `Digest realm="a"` + "\n" + digestAndAPIKey,
+		},
+		{
+			name: "own challenges of both schemes of Challenge", status: fiber.StatusUnauthorized, www: `ApiKey, Digest realm="a"`,
+			config: Config{Validator: rejectAllKeys, Extractor: queryThenCookie, Challenge: digestAndAPIKey, ErrorHandler: answerChallenge(`ApiKey, Digest realm="a"`)},
+		},
+		{
+			name: "own parameters that are named like the scheme", status: fiber.StatusUnauthorized,
+			config: Config{Validator: rejectAllKeys, ErrorHandler: answerChallenge(`Basic realm="a", Bearer="b", Bearer = "b"`)},
+			www:    `Basic realm="a", Bearer="b", Bearer = "b"` + "\n" + bearer,
 		},
 		// Both default challenges use HTTP quoted-string escaping rather than Go syntax.
 		{

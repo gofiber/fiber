@@ -242,3 +242,72 @@ func Test_PutOnAgain(t *testing.T) {
 		})
 	}
 }
+
+// Test_AsSet pins that the line a cookie was set with stays known, whichever layers it has got.
+func Test_AsSet(t *testing.T) {
+	t.Parallel()
+	ctx := request(t)
+	require.Equal(t, "id=a", cookielayer.AsSet(ctx, "id=a"), "no layer is known")
+	outer, inner := cookielayertest.Codec("x", nil).Enter(ctx), cookielayertest.Codec("y", nil).Enter(ctx)
+	set(ctx, "id=a; path=/")
+	require.NoError(t, errors.Join(inner.Leave(ctx), outer.Leave(ctx)))
+	require.Equal(t, []string{"id=xya; path=/"}, sent(ctx))
+	require.Equal(t, "id=a; path=/", cookielayer.AsSet(ctx, "id=xya; path=/"))
+	require.Equal(t, "id=b", cookielayer.AsSet(ctx, "id=b"), "the cookie is not known")
+}
+
+// Test_PutOnAgain_AfterReset pins that a cookie still gets the layer from in front if something has reset the locals of the request.
+func Test_PutOnAgain_AfterReset(t *testing.T) {
+	t.Parallel()
+	ctx := request(t)
+	layer := cookielayertest.Codec("x", nil).Enter(ctx)
+	since := cookielayer.Of(ctx)
+	ctx.ResetUserValues()
+	set(ctx, "id=a")
+	require.NoError(t, errors.Join(cookielayer.PutOnAgain(ctx, since), layer.Leave(ctx)))
+	require.Equal(t, []string{"id=xa"}, sent(ctx))
+}
+
+// Test_PutOnAgain_AfterRestart pins that these cookies get the layers that they had got, each once, if a handler behind the middleware
+// has restarted the routing: those of the place where it did, or else those of the first new route that has any.
+func Test_PutOnAgain_AfterRestart(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		behind, want string
+		routes       []string
+	}{
+		"one restart":                    {routes: []string{"y"}, want: "y"},
+		"two restarts":                   {routes: []string{"y", "z"}, want: "y"},
+		"a route without a layer":        {routes: []string{"", "z"}, want: "z"},
+		"from behind a layer":            {behind: "x", routes: []string{"y"}, want: "x"},
+		"to a route without a layer too": {behind: "x", routes: []string{""}, want: "x"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, header := request(t), new(fasthttp.ResponseHeader)
+			set(ctx, "id=b")
+			since := cookielayer.Of(ctx)
+			ctx.Response.Header.CopyTo(header)
+			pass := func(mark string, behind func()) {
+				if mark == "" {
+					behind()
+					return
+				}
+				layer := cookielayertest.Codec(mark, nil).Enter(ctx)
+				behind()
+				require.NoError(t, layer.Leave(ctx))
+			}
+			pass(tc.behind, func() {
+				for _, mark := range tc.routes {
+					before := cookielayer.BeginRound(ctx, 0)
+					pass(mark, func() {})
+					cookielayer.EndRound(ctx, before)
+				}
+			})
+			require.Equal(t, []string{"id=" + tc.want + "b"}, sent(ctx), "without a timeout")
+			header.CopyTo(&ctx.Response.Header)
+			require.NoError(t, cookielayer.PutOnAgain(ctx, since))
+			require.Equal(t, []string{"id=" + tc.want + "b"}, sent(ctx))
+		})
+	}
+}

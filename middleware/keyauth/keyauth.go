@@ -53,6 +53,9 @@ func New(config ...Config) fiber.Handler {
 	challengeValue := buildChallenge(&cfg, authSchemes, bearerErrorParams(&cfg))
 	bareChallenge := buildChallenge(&cfg, authSchemes, "")
 	errorStatus := bearerErrorStatus(&cfg, authSchemes)
+	if len(authSchemes) == 0 {
+		authSchemes = challengedSchemes(challengeValue)
+	}
 
 	// Return middleware handler
 	return handlerinfo.Describe(func(c fiber.Ctx) error {
@@ -115,21 +118,17 @@ func New(config ...Config) fiber.Handler {
 	}, &handlerinfo.Info{Sources: handlerinfo.SourcesOf(cfg.Extractor), MediaType: refusal})
 }
 
-// addChallenge puts challenge on the response, which names each of authSchemes, or without any the scheme of
-// Config.Challenge. A challenge that is there already, from the ErrorHandler or a handler it went on to, stays, as a 401
-// names every scheme that opens the resource (RFC 9110 Section 11.6.1). If it names those of challenge too, that is left out.
-func addChallenge(c fiber.Ctx, header, challenge string, authSchemes []string) {
+// addChallenge puts challenge, which is for schemes, on the response. A challenge that is there already, from the ErrorHandler or a
+// handler it went on to, stays, as a 401 names every scheme that opens the resource (RFC 9110 Section 11.6.1). If it names those of
+// challenge too, that is left out.
+func addChallenge(c fiber.Ctx, header, challenge string, schemes []string) {
 	h := &c.Response().Header
 	if !fieldname.Has(h, header) {
 		c.Set(header, challenge)
 		return
 	}
-	if len(authSchemes) == 0 {
-		scheme, _, _ := strings.Cut(challenge, " ")
-		authSchemes = []string{scheme}
-	}
 	lines := fieldname.Lines(h, header, false)
-	if slices.ContainsFunc(authSchemes, func(scheme string) bool { return !names(lines, scheme) }) {
+	if slices.ContainsFunc(schemes, func(scheme string) bool { return !names(lines, scheme) }) {
 		h.Add(header, challenge) // on a line of its own, since some clients read one challenge per line
 	}
 }
@@ -138,13 +137,33 @@ func addChallenge(c fiber.Ctx, header, challenge string, authSchemes []string) {
 func names(lines [][]byte, scheme string) bool {
 	for _, line := range lines {
 		for element := range headerlist.AllQuotedPairs(utils.UnsafeString(line)) {
-			// A challenge starts with its scheme. Its second parameter and those after it are elements of the list too.
-			if first, _, _ := strings.Cut(element, " "); utils.EqualFold(first, scheme) {
+			if utils.EqualFold(schemeOf(element), scheme) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// challengedSchemes returns the scheme of each challenge in challenges, a list of them.
+func challengedSchemes(challenges string) []string {
+	var schemes []string
+	for element := range headerlist.AllQuotedPairs(challenges) {
+		if scheme := schemeOf(element); scheme != "" {
+			schemes = append(schemes, scheme)
+		}
+	}
+	return schemes
+}
+
+// schemeOf returns the scheme that a challenge starts with, where element is one of a list of challenges. It is empty for the second
+// parameter of a challenge and those after it, which are elements of the list too.
+func schemeOf(element string) string {
+	scheme, params, _ := strings.Cut(element, " ")
+	if strings.Contains(scheme, "=") || strings.HasPrefix(strings.TrimLeft(params, " \t"), "=") {
+		return ""
+	}
+	return scheme
 }
 
 // omitsBearerErrors reports whether a refused request made no Bearer attempt: it sent

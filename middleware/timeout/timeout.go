@@ -167,7 +167,11 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 			}
 			if ctx.Response().IsBodyStream() {
 				// What it sends may be read with the context, which ends at its deadline at the latest.
-				_ = ctxlocal.Set(ctx, endKey{}, cancelOnClose(cancel))
+				ends := cancelOnClose(cancel)
+				if earlier, ok := ctx.Locals(endKey{}).(cancelOnClose); ok { // of a route that c.RestartRouting has left
+					ends = func() { cancel(); earlier() }
+				}
+				_ = ctxlocal.Set(ctx, endKey{}, ends)
 			} else {
 				cancel()
 			}

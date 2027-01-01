@@ -32,6 +32,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 	"golang.org/x/net/webdav"
 )
 
@@ -288,7 +289,7 @@ func Test_HTTPHandler_EndsBeforeItsLength(t *testing.T) {
 						}
 					}))
 					ln := apptest.Serve(t, app)
-					read := func() (int64, error) {
+					read := func() (string, error) {
 						conn := apptest.Dial(t, ln)
 						_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n"+
 							"Accept-Encoding: "+coding+"\r\nX-Idempotency-Key: 00000000-0000-0000-0000-000000000000\r\n\r\n")
@@ -296,13 +297,19 @@ func Test_HTTPHandler_EndsBeforeItsLength(t *testing.T) {
 						resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 						require.NoError(t, err)
 						defer resp.Body.Close() //nolint:errcheck // read to its end
-						return io.Copy(io.Discard, resp.Body)
+						require.Equal(t, fiber.StatusOK, resp.StatusCode)
+						// conventions:ignore body-read: the client has to notice that it breaks off
+						got, err := io.ReadAll(resp.Body)
+						if err == nil && resp.Header.Get(fiber.HeaderContentEncoding) == "gzip" {
+							got, err = fasthttp.AppendGunzipBytes(nil, got)
+						}
+						return string(got), err
 					}
 					_, err := read()
 					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-					n, err := read()
+					got, err := read()
 					require.NoError(t, err)
-					require.Positive(t, n)
+					require.Equal(t, whole, got)
 				})
 			}
 		}

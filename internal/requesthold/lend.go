@@ -57,11 +57,11 @@ func lentOf(ctx *fasthttp.RequestCtx) *lent {
 	return l
 }
 
-// IsLent reports whether Lend has stored value under key.
+// IsLent reports whether Lend has stored value under key, or one that is equal to it, as fasthttp compares them.
 func IsLent(ctx *fasthttp.RequestCtx, key, value any) bool {
 	l := lentOf(ctx)
 	return l != nil && slices.ContainsFunc(l.loans, func(lent loan) bool {
-		return contextvalue.Same(lent.key, key) && contextvalue.Same(lent.value, value)
+		return lent.key == key && contextvalue.Same(lent.value, value)
 	})
 }
 

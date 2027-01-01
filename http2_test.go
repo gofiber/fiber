@@ -287,6 +287,34 @@ func Test_Listen_HTTP2_End(t *testing.T) {
 	require.Empty(t, apptest.Body(t, resp))
 }
 
+// Test_Listen_EndAfterDrop pins that c.End does nothing once the connection is closed, and does not wait for a body stream then.
+func Test_Listen_EndAfterDrop(t *testing.T) {
+	t.Parallel()
+	drop := func(c Ctx) error { return c.Drop() }
+	for name, tc := range map[string]struct {
+		drop  func(c Ctx) error
+		http2 bool
+	}{
+		"c.Drop over HTTP/1.1": {drop: drop},
+		"c.Drop over HTTP/2":   {drop: drop, http2: true},
+		"Close over HTTP/2":    {drop: func(c Ctx) error { return c.RequestCtx().Conn().Close() }, http2: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			body, w := io.Pipe()
+			app, ended := New(), make(chan error, 1)
+			app.Get("/", func(c Ctx) error {
+				err := errors.Join(c.SendStream(body), tc.drop(c))
+				ended <- errors.Join(err, c.End())
+				return nil
+			})
+			require.Equal(t, "no response", exchange(t, protocolClient(t, tc.http2), MethodGet, listenHTTP2(t, app), nil, nil))
+			require.ErrorIs(t, apptest.Recv(t, ended, 5*time.Second, "End waits for the stream"), net.ErrClosed)
+			require.NoError(t, w.Close()) // since the server waits for it over HTTP/1.1
+		})
+	}
+}
+
 // Test_Listen_HTTP2_WriteTimeout pins what cuts off a client that does not read.
 func Test_Listen_HTTP2_WriteTimeout(t *testing.T) {
 	t.Parallel()

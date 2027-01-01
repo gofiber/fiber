@@ -3289,6 +3289,14 @@ func Test_Cache_ResponseWithoutType(t *testing.T) {
 			status: fiber.StatusOK, method: fiber.MethodHead, contentType: fiber.MIMETextPlainCharsetUTF8,
 			handler: func(c fiber.Ctx) error { c.Response().Header.SetContentLength(4); return nil },
 		},
+		"default type of a HEAD that is overridden": {
+			status: fiber.StatusOK, method: fiber.MethodHead, contentType: fiber.MIMETextPlainCharsetUTF8,
+			handler: func(c fiber.Ctx) error {
+				c.Response().Header.SetContentLength(4)
+				c.Method(fiber.MethodGet)
+				return nil
+			},
+		},
 		"with a body": {status: fiber.StatusOK, handler: func(c fiber.Ctx) error {
 			c.Response().Header.SetNoDefaultContentType(true)
 			return c.SendString("page")
@@ -3338,6 +3346,11 @@ func Test_Cache_StoresWhatEndSent(t *testing.T) {
 	}{
 		"changed after it": {want: cacheHit, handler: func(c fiber.Ctx) error {
 			return errors.Join(c.SendString("page"), c.End(), c.JSON("late"))
+		}},
+		"changed in place": {want: cacheHit, handler: func(c fiber.Ctx) error {
+			err := errors.Join(c.SendString("page"), c.End())
+			copy(c.Response().Body(), "late")
+			return err
 		}},
 		"changed after a timeout": {want: cacheHit, handler: func(c fiber.Ctx) error {
 			return errors.Join(c.SendString("page"), c.End(), wait(c).JSON("late"))

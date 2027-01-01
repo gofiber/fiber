@@ -127,7 +127,7 @@ When a handler refuses the request, `Any` undoes its changes to the response, th
 
 Some changes stay:
 
-- Changes to the request itself, but for the cookies that [Encrypt Cookie](./encryptcookie.md) decrypts. If a handler sets a request header that an upstream server trusts, such as the name of the user, register it behind the group.
+- Changes to the request itself, but for its cookies if [Encrypt Cookie](./encryptcookie.md) has decrypted any of them. If a handler sets a request header that an upstream server trusts, such as the name of the user, register it behind the group.
 - Changes inside a value that was stored before the group, such as the data of a session.
 - What a [custom context](../api/app.md#newwithcustomctx) keeps in its own fields, or stores with its own `Locals` method. If a handler sets the user there and then refuses the request, the next handler still finds that user. Keep what your handlers learn about the client in Fiber's `Locals` instead.
 

@@ -16,6 +16,7 @@ type End struct {
 	ctx      *fasthttp.RequestCtx
 	inFront  *TimeoutAnswer // of the timeout.New in front, nil without one
 	record   *answer.Ended
+	wrote    chan struct{} // closed once the first write to the connection is over, for a stream behind a timeout.New
 	done     chan struct{} // closed by Finish
 	state    atomic.Int32
 	isStream bool
@@ -38,7 +39,7 @@ func BeginEnd(ctx *fasthttp.RequestCtx) *End {
 		if inFront == nil {
 			return
 		}
-		e.done, inFront.end = make(chan struct{}), e
+		e.wrote, e.done, inFront.end = make(chan struct{}), make(chan struct{}), e
 		if !e.isStream {
 			e.state.Store(endUsed)
 		}
@@ -47,17 +48,18 @@ func BeginEnd(ctx *fasthttp.RequestCtx) *End {
 }
 
 // Use calls write, which is the first to write to the connection of the request, unless a timeout answers there, which it reports
-// with false. A timeout waits for that write: its own would have to wait for the same client.
+// with false. One whose time is over meanwhile goes by the state.
 func (e *End) Use(write func()) bool {
-	use := func(*TimeoutAnswer) {
-		e.state.Store(endUsed)
-		sendHeldBack(e.ctx)
-		write()
-	}
 	if e.isStream {
-		return beforeAnswer(e.ctx, use)
+		if !beforeAnswer(e.ctx, func(*TimeoutAnswer) { e.state.Store(endUsed) }) {
+			return false
+		}
+		if e.wrote != nil {
+			defer close(e.wrote)
+		}
 	}
-	use(nil)
+	sendHeldBack(e.ctx)
+	write()
 	return true
 }
 
@@ -104,6 +106,7 @@ func (a *TimeoutAnswer) Begin(ctx *fasthttp.RequestCtx) {
 			if e.state.CompareAndSwap(endUsed, endCut) {
 				// The client would take the timeout response for the rest of the other.
 				_ = ctx.Conn().Close() //nolint:errcheck // what is still to be written to it fails
+				<-e.wrote              // it may have used the writer of the server, see sendHeldBack
 			}
 		}
 		a.Mu.Lock()

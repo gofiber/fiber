@@ -1749,42 +1749,59 @@ func Test_SSE_ReplacedResponseRunsOnDiscard(t *testing.T) {
 }
 
 // Test_SSE_ContextOfTheApp pins that a stream has the deadline of the context that the app gives the request, and ends with that, at
-// once if it was over before.
+// once if it was over before the handler ran or the stream began.
 func Test_SSE_ContextOfTheApp(t *testing.T) {
 	t.Parallel()
-	for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
-		t.Run(want.Error(), func(t *testing.T) {
+	for name, tc := range map[string]struct {
+		want   error
+		isOver bool // as the stream begins
+	}{
+		"canceled before":                {want: context.Canceled},
+		"a deadline":                     {want: context.DeadlineExceeded},
+		"a deadline before it has begun": {want: context.DeadlineExceeded, isOver: true},
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
-			if errors.Is(want, context.Canceled) {
+			if errors.Is(tc.want, context.Canceled) {
 				cancel()
 			}
 			ended := make(chan error, 1)
 			app := fiber.New()
-			app.Use(func(c fiber.Ctx) error { c.SetContext(ctx); return c.Next() })
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(ctx)
+				err := c.Next()
+				if tc.isOver {
+					<-ctx.Done()
+				}
+				return err
+			})
 			app.Get("/", New(Config{Handler: func(_ fiber.Ctx, stream *Stream) error {
 				if _, hasDeadline := stream.Context().Deadline(); !hasDeadline {
 					t.Error("the stream has no deadline")
 				}
-				<-stream.Context().Done()
+				select {
+				case <-stream.Context().Done():
+				case <-time.After(500 * time.Millisecond): // the test notices
+				}
 				ended <- stream.Context().Err()
 				return nil
 			}}))
 			apptest.Expect(t, app, "/", fiber.StatusOK)
-			require.Equal(t, want, apptest.Recv(t, ended, 5*time.Second))
+			require.Equal(t, tc.want, apptest.Recv(t, ended, 5*time.Second))
 		})
 	}
 }
 
 // Test_SSE_ContextBehindACancelingMiddleware pins that a stream has an open context as it begins, although a middleware in front
 // cancels its own as the handlers return, before that. One that is still open then ends that of the stream with it. The stream has
-// the values of both.
+// the values that its handler had, also a nil in place of one from in front.
 func Test_SSE_ContextBehindACancelingMiddleware(t *testing.T) {
 	t.Parallel()
 	type key string
-	with := func(name key) fiber.Handler {
-		return func(c fiber.Ctx) error { c.SetContext(context.WithValue(c.Context(), name, name)); return c.Next() }
+	with := func(name key, value any) fiber.Handler {
+		return func(c fiber.Ctx) error { c.SetContext(context.WithValue(c.Context(), name, value)); return c.Next() }
 	}
 	for name, inFront := range map[string]fiber.Handler{
 		"timeout.New": timeout.New(func(c fiber.Ctx) error { return c.Next() }, timeout.Config{Timeout: time.Minute}),
@@ -1800,12 +1817,12 @@ func Test_SSE_ContextBehindACancelingMiddleware(t *testing.T) {
 			outer, cancelOuter := context.WithCancel(t.Context())
 			defer cancelOuter()
 			app := fiber.New()
-			app.Use(func(c fiber.Ctx) error { c.SetContext(outer); return c.Next() }, with("in front"))
-			app.Get("/", inFront, with("behind"), New(Config{Handler: func(_ fiber.Ctx, stream *Stream) error {
+			app.Use(func(c fiber.Ctx) error { c.SetContext(outer); return c.Next() }, with("in front", 1), with("masked", 2))
+			app.Get("/", inFront, with("behind", 3), with("masked", nil), New(Config{Handler: func(_ fiber.Ctx, stream *Stream) error {
 				if err := stream.Context().Err(); err != nil {
 					t.Errorf("the context has ended: %v", err)
 				}
-				for want, name := range map[any]key{key("in front"): "in front", key("behind"): "behind", nil: "neither"} {
+				for name, want := range map[key]any{"in front": 1, "behind": 3, "masked": nil, "neither": nil} {
 					if got := stream.Context().Value(name); got != want {
 						t.Errorf("%s: %v", name, got)
 					}

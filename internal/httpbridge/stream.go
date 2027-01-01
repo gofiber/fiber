@@ -151,16 +151,17 @@ func (c *StreamConn) EarlyHints(links [][]byte) error {
 }
 
 // End sends resp at once, so that nothing changes it any more, as fiber.Ctx.End does. The stream ends when the handlers
-// return: net/http has no other way.
-func (c *StreamConn) End(resp *fasthttp.Response) (err error) { //nolint:nonamedreturns // the deferred function sets it
+// return: net/http has no other way. isSent tells whether any of resp may have gone out.
+func (c *StreamConn) End(resp *fasthttp.Response) (isSent bool, err error) { //nolint:nonamedreturns // the deferred function sets err
 	// What sends already can be the stream that the response is read from, which then ends itself.
 	if !c.sending.TryLock() {
-		return net.ErrClosed
+		return false, net.ErrClosed
 	}
 	defer c.sending.Unlock()
 	if c.dropped() || !c.begin(true) {
-		return net.ErrClosed
+		return false, net.ErrClosed
 	}
+	isSent = true
 	defer c.writes(false) // the handler may go on for longer than the deadline
 	c.isAborted = true
 	defer func() {
@@ -173,7 +174,7 @@ func (c *StreamConn) End(resp *fasthttp.Response) (err error) { //nolint:nonamed
 	}()
 	send(c.writer, c.request, resp, c)
 	c.isAborted = false
-	return flush(c.writer)
+	return isSent, flush(c.writer)
 }
 
 // begin begins to write to the stream, the response or what goes ahead of it. It reports false once the response was

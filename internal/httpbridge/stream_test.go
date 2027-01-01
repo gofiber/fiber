@@ -43,7 +43,10 @@ func Test_Answer_LateEnd(t *testing.T) {
 	for range 50 { // either comes first
 		x, ended := new(Exchange), make(chan error, 1)
 		w, late := beginStream(t, x), x.stream
-		go func() { ended <- late.End(new(fasthttp.Response)) }()
+		go func() {
+			_, err := late.End(new(fasthttp.Response))
+			ended <- err
+		}()
 		x.Answer(w, late.request)
 		late.detach()
 		if err := apptest.Recv(t, ended, 5*time.Second, "End did not return"); err != nil {
@@ -64,7 +67,9 @@ func Test_StreamConn_Kept(t *testing.T) {
 
 	x.Answer(w, kept.request)
 	require.ErrorIs(t, kept.EarlyHints([][]byte{[]byte("</a.css>")}), fasthttp.ErrTimeout)
-	require.ErrorIs(t, kept.End(&x.Ctx.Response), net.ErrClosed)
+	isSent, err := kept.End(&x.Ctx.Response)
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.False(t, isSent)
 	kept.detach()
 	require.ErrorIs(t, kept.SetDeadline(time.Now()), net.ErrClosed)
 	x.reset()

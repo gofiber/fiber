@@ -285,7 +285,7 @@ type Res interface {
 	// It sends a body stream to its end. In a function that runs once the handler has returned, such as the one given to
 	// SendStreamWriter or Hijack, End does nothing and returns nil.
 	//
-	// Once the response is being sent or was sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
-	// sse middleware, and in a handler that goes on after its request timed out.
+	// After Drop, and once the response is being sent or was sent, End returns net.ErrClosed and does nothing. The latter is so in
+	// the handler of the sse middleware, and in a handler that goes on after its request timed out.
 	End() error
 }

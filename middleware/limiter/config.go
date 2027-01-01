@@ -105,7 +105,7 @@ type Config struct {
 	RequireClientIP bool
 
 	// When set to true, requests with StatusCode >= 400 won't be counted once they have ended. Until then they are, so
-	// Max also limits how many of them a client can run at once.
+	// within a window Max also limits how many of them a client can run at once.
 	// A handler error that is not a *fiber.Error counts as a 500 unless it set an error status. So does a panic.
 	// A refusal counts by the status LimitReached answers with, except that a 429 never counts
 	// when either Skip option is set.
@@ -114,7 +114,7 @@ type Config struct {
 	SkipFailedRequests bool
 
 	// When set to true, requests with StatusCode < 400 won't be counted once they have ended. Until then they are, so
-	// Max also limits how many of them a client can run at once.
+	// within a window Max also limits how many of them a client can run at once.
 	// A handler error that is not a *fiber.Error counts as a 500 unless it set an error status. So does a panic.
 	// A refusal counts by the status LimitReached answers with, except that a 429 never counts
 	// when either Skip option is set.

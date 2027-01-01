@@ -181,10 +181,7 @@ func RecordEnd(ctx *fasthttp.RequestCtx) *Ended {
 // Sent records that c.End has sent resp, which has no body stream any more, as it is now.
 func (e *Ended) Sent(resp *fasthttp.Response) {
 	resp.Header.CopyTo(&e.resp.Header)
-	body := resp.Body()
-	resp.SwapBody(nil) // the next body is written to another buffer
-	resp.SetBodyRaw(body)
-	e.resp.SetBodyRaw(body)
+	e.resp.SetBody(resp.Body()) // a copy, as a handler can still change that one
 	e.isSent.Store(true)
 }
 

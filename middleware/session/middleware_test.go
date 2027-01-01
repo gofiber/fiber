@@ -36,6 +36,7 @@ import (
 	fiberlog "github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cache"
+	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/logger"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/static"
@@ -1661,10 +1662,12 @@ func Test_Session_Middleware_RestartRouting(t *testing.T) {
 		twice  bool                      // each route has the middleware
 		front  bool                      // a handler in front restarts the routing, when the middleware is done
 		header bool                      // the ID is in a header, not in a cookie
+		crypt  bool                      // encryptcookie is in front of the middleware
 	}{
 		"new visitor":                 {},
 		"from in front":               {front: true},
 		"from in front, by header":    {front: true, header: true},
+		"from in front, encrypted":    {front: true, crypt: true},
 		"known visitor":               {known: true},
 		"a middleware for each route": {twice: true},
 		"after Reset":                 {end: (*Middleware).Reset},
@@ -1678,7 +1681,10 @@ func Test_Session_Middleware_RestartRouting(t *testing.T) {
 				cfg.Extractor = extractors.FromHeader("X-Session-ID")
 			}
 			handler, store := NewWithStore(cfg)
-			app := fiber.New()
+			app, encrypt, key := fiber.New(), fiber.Ctx.Next, encryptcookie.GenerateKey(32)
+			if tc.crypt {
+				encrypt = encryptcookie.New(encryptcookie.Config{Key: key})
+			}
 			restart := func(c fiber.Ctx) error { c.Path("/new"); return c.RestartRouting() }
 			if tc.twice {
 				app.Get("/old", handler)
@@ -1689,7 +1695,7 @@ func Test_Session_Middleware_RestartRouting(t *testing.T) {
 						return err
 					}
 					return restart(c)
-				}, handler)
+				}, encrypt, handler)
 			}
 			app.Get("/old", func(c fiber.Ctx) error {
 				m := FromContext(c)
@@ -1715,6 +1721,11 @@ func Test_Session_Middleware_RestartRouting(t *testing.T) {
 			id := resp.Header.Get("X-Session-ID")
 			if !tc.header {
 				id = cookiesByName(resp)["session_id"].Value
+			}
+			if tc.crypt {
+				var err error
+				id, err = encryptcookie.DecryptCookie("session_id", id, key)
+				require.NoError(t, err)
 			}
 			sess := sessionTestStored(t, store, id)
 			require.Equal(t, true, sess.Get("new"))

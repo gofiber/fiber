@@ -1588,7 +1588,7 @@ func New(config ...Config) fiber.Handler {
 			e.body = utils.CopyBytes(c.Response().Body())
 		}
 		e.status = status
-		e.ctype = utils.CopyBytes(sentContentType(c.RequestCtx()))
+		e.ctype = utils.CopyBytes(sentContentType(c.Response(), requestMethod))
 		e.cencoding = utils.CopyBytes(c.Response().Header.Peek(fiber.HeaderContentEncoding))
 		e.private = false
 		e.cacheControl = utils.CopyBytes(cacheControlBytes)

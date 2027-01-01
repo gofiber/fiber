@@ -35,8 +35,8 @@ type Codec struct {
 func New(decrypt func(header *fasthttp.RequestHeader) bool, encrypt func(line string) (string, error), skips func(line string) bool) *Codec {
 	c := &Codec{decrypt: decrypt, encrypt: encrypt, skips: skips}
 	c.first = &Layer{codec: c}
-	c.entered = &State{round: []*Layer{c.first}, open: []*Layer{c.first}, off: []removed{{codec: c}}, depth: 1}
-	c.left = &State{off: c.entered.off, depth: 1}
+	c.entered = &State{round: []*Layer{c.first}, open: []*Layer{c.first}, off: []removed{{codec: c}}}
+	c.left = &State{off: c.entered.off, last: &step{layer: c.first, round: c.entered.round}}
 	return c
 }
 
@@ -50,11 +50,11 @@ type Layer struct {
 // State is what is known about the cookies of a request and its response. It is never changed, only replaced: a copy of the
 // locals, as timeout.New takes one, holds it as it was.
 type State struct {
+	last    *step     // of the response on the way back
 	round   []*Layer  // in front of the request in this round through the middleware, the outermost first
 	open    []*Layer  // of all rounds, that the response has yet to get on the way back, the outermost first
 	off     []removed // that are off the cookies of the request, the outermost first
-	cookies []cookie  // those of the response that are known, see layersFor
-	depth   int       // the number of the layers in off that the request has come to in this round
+	cookies []cookie  // those of the response that are known, see know
 	// isRestarted tells a round that Ctx.RestartRouting has begun, in which the layers in off are off already, from one that
 	// begins with the cookies as they are: the first, and that of a handler that is given the same ctx once more.
 	isRestarted bool
@@ -67,9 +67,17 @@ type removed struct {
 	isChanged bool   // by taking it off
 }
 
+// step is one of a response on the way back: its cookies get a layer, or the layers that they have yet to get are noted, see settle.
+type step struct {
+	before *step
+	layer  *Layer   // nil for the latter
+	round  []*Layer // of the State then
+}
+
 // cookie is one of a response.
 type cookie struct {
 	line   string   // of Set-Cookie
+	set    string   // the line as it was set, without a layer
 	layers []*Layer // that it has yet to get
 }
 
@@ -126,7 +134,6 @@ func (c *Codec) Enter(ctx *fasthttp.RequestCtx) *Layer {
 
 	s := copyOf(ctx)
 	depth := len(s.round)
-	s.depth = depth + 1
 	if depth < len(s.off) && s.off[depth].codec == c {
 		s.putBack(header, depth+1) // this layer is off since an earlier round
 	} else {
@@ -188,6 +195,7 @@ func (l *Layer) Leave(ctx *fasthttp.RequestCtx) error {
 	if isReset { // the locals were, and nothing tells which layers a cookie has yet to get: each instance in front puts its own on
 		s.round, s.open, s.cookies = []*Layer{l}, []*Layer{l}, nil
 	}
+	s.last = &step{before: s.last, layer: l, round: s.round}
 	defer func() {
 		if isReset {
 			s.cookies = nil
@@ -212,7 +220,7 @@ func (s *State) putOn(l *Layer, header *fasthttp.ResponseHeader, cookies []cooki
 	}()
 	for i := range cookies {
 		c := &cookies[i]
-		c.layers = s.layersFor(c.line)
+		s.know(c)
 		if n := slices.Index(c.layers, l); n >= 0 {
 			line, err := l.codec.encrypt(c.line)
 			if err != nil {
@@ -225,19 +233,33 @@ func (s *State) putOn(l *Layer, header *fasthttp.ResponseHeader, cookies []cooki
 	return nil
 }
 
-// layersFor returns the layers that a cookie of the response has yet to get. One that is not known was set in this round. If
+// know completes c, a cookie of the response of which only the line is given. One that is not known was set in this round. If
 // that has no layers, it gets those of the rounds around it, to be on the safe side. One that is set to the same value in two
 // rounds counts for the first, as nothing tells it from that.
-func (s *State) layersFor(line string) []*Layer {
-	for i := range s.cookies {
-		if s.cookies[i].is(line) {
-			return s.cookies[i].layers
+func (s *State) know(c *cookie) {
+	if i := s.index(c.line); i >= 0 {
+		c.set, c.layers = s.cookies[i].set, s.cookies[i].layers
+		return
+	}
+	c.set, c.layers = c.line, s.round
+	if len(s.round) == 0 {
+		c.layers = s.open
+	}
+}
+
+// index returns the place of the cookie with line among those that are known, or -1.
+func (s *State) index(line string) int {
+	return slices.IndexFunc(s.cookies, func(c cookie) bool { return c.is(line) })
+}
+
+// AsSet returns line, a Set-Cookie line of the response of ctx, as it was set: without the layers that the cookie has got since.
+func AsSet(ctx *fasthttp.RequestCtx, line string) string {
+	if s := Of(ctx); s != nil {
+		if i := s.index(line); i >= 0 {
+			return s.cookies[i].set
 		}
 	}
-	if len(s.round) > 0 {
-		return s.round
-	}
-	return s.open
+	return line
 }
 
 // PutOn puts the layers on the cookies of the response that it is still to get on the way back, for one that is sent from
@@ -275,20 +297,27 @@ func PutBack(ctx *fasthttp.RequestCtx, sent *fasthttp.Response) {
 	putBack()
 }
 
-// PutOnAgain is for a middleware that has put the header of the response back to what it was with the State since. It puts the
-// layers from behind that on its cookies, which the response has got on the way back to there.
+// PutOnAgain is for a middleware that has put the header of the response back to what it was with the State since. It repeats the
+// steps of the way back to there, in which its cookies get the layers from behind that.
 func PutOnAgain(ctx *fasthttp.RequestCtx, since *State) error {
 	if since == nil {
 		since = new(State)
 	}
-	s, err, front, header := copyOf(ctx), error(nil), len(since.round), &ctx.Response.Header
-	s.cookies, s.round = since.cookies, slices.Clip(since.round)
-	for depth := front; depth < s.depth; depth++ {
-		s.round = append(s.round, &Layer{codec: s.off[depth].codec})
+	s, again, header := copyOf(ctx), *since, &ctx.Response.Header
+	var steps []*step
+	for at := s.last; at != nil && at != since.last; at = at.before {
+		steps = append(steps, at)
 	}
-	for ; len(s.round) > front; s.round = s.round[:len(s.round)-1] {
-		err = errors.Join(err, s.putOn(s.round[len(s.round)-1], header, cookiesIn(header)))
+	var err error
+	for _, at := range slices.Backward(steps) {
+		again.round = at.round
+		if at.layer == nil {
+			again.settle(header)
+		} else {
+			err = errors.Join(err, again.putOn(at.layer, header, cookiesIn(header)))
+		}
 	}
+	s.cookies = again.cookies
 	s.store(ctx)
 	return err
 }
@@ -319,7 +348,7 @@ func BeginRound(ctx *fasthttp.RequestCtx, inFront int) Round {
 	after := *s
 	after.settle(&ctx.Response.Header)
 	inFront = min(inFront, len(s.round))
-	after.round, after.depth, after.isRestarted = s.round[:inFront], inFront, true
+	after.round, after.isRestarted = s.round[:inFront], true
 	after.store(ctx)
 	return Round{state: s, cookies: cookiesOf(&ctx.Request.Header)}
 }
@@ -349,7 +378,7 @@ func EndRound(ctx *fasthttp.RequestCtx, before Round) {
 			setCookies(header, before.cookies)
 		}
 	}
-	after.cookies = inner.cookies
+	after.cookies, after.last = inner.cookies, inner.last
 	after.store(ctx)
 }
 
@@ -360,12 +389,12 @@ func (s *State) settle(header *fasthttp.ResponseHeader) {
 	}
 	cookies := cookiesIn(header)
 	for i := range cookies {
-		cookies[i].layers = s.layersFor(cookies[i].line)
+		s.know(&cookies[i])
 	}
-	s.cookies = cookies
+	s.cookies, s.last = cookies, &step{before: s.last, round: s.round}
 }
 
-// cookiesIn returns the cookies of a response, without their layers.
+// cookiesIn returns the cookies of a response, for know to complete.
 func cookiesIn(header *fasthttp.ResponseHeader) []cookie {
 	var cookies []cookie
 	for _, line := range header.Cookies() {

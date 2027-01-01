@@ -21,3 +21,14 @@ func Test_Lend_OnCopy(t *testing.T) {
 	require.True(t, IsLent(ctx, "pool", pool))
 	require.False(t, IsLent(other, "pool", pool))
 }
+
+// Test_IsLent pins that a value is known under each key that fasthttp takes for the one it was lent under: the request keeps the key
+// of a value that was there before.
+func Test_IsLent(t *testing.T) {
+	t.Parallel()
+	ctx, pool := new(fasthttp.RequestCtx), io.NopCloser(nil)
+	ctx.SetUserValue("pool", "its own")
+	Lend(ctx, string([]byte("pool")), pool)
+	ctx.VisitUserValuesAll(func(key, value any) { require.Equal(t, key == "pool", IsLent(ctx, key, value)) })
+	require.False(t, IsLent(ctx, "pool", io.NopCloser(nil)))
+}

@@ -2127,8 +2127,8 @@ func (r *DefaultRes) Drop() error {
 // It sends a body stream to its end. In a function that runs once the handler has returned, such as the one given to
 // SendStreamWriter or Hijack, End does nothing and returns nil.
 //
-// Once the response is being sent or was sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
-// sse middleware, and in a handler that goes on after its request timed out.
+// After Drop, and once the response is being sent or was sent, End returns net.ErrClosed and does nothing. The latter is so in
+// the handler of the sse middleware, and in a handler that goes on after its request timed out.
 func (r *DefaultRes) End() error {
 	ctx := r.c.fasthttp
 	if ctx == nil {
@@ -2144,8 +2144,9 @@ func (r *DefaultRes) End() error {
 		return answer.ErrEndedLate
 	}
 	// The response that is sent already ends without this End, and its body may come from the very handler that calls it,
-	// as in a stream of the sse middleware.
-	if r.c.isReleased.Load() || answer.Of(false, ctx).Ended() != nil || !r.c.isEnding.CompareAndSwap(false, true) {
+	// as in a stream of the sse middleware. Nothing is sent after c.Drop.
+	sent := answer.Of(false, ctx)
+	if r.c.isReleased.Load() || sent.Dropped() || sent.Ended() != nil || !r.c.isEnding.CompareAndSwap(false, true) {
 		return net.ErrClosed
 	}
 	defer r.c.isEnding.Store(false)
@@ -2190,7 +2191,7 @@ func sendOn(conn net.Conn, c *DefaultCtx, end *wiretarget.End) (bool, error) {
 		finish.Response(ctx, c.sentConnect)
 	}
 	if stream, ok := conn.(*httpbridge.StreamConn); ok {
-		return true, stream.End(&ctx.Response)
+		return stream.End(&ctx.Response)
 	}
 	ctx.Response.SetConnectionClose()
 

@@ -3502,7 +3502,7 @@ Calling `c.End()` will disallow further writes to the underlying connection.
 :::warning
 `c.End()` sends the body of `SendStream`, `SendStreamWriter` or `SendFile` to its end before it returns. In the function given to `SendStreamWriter` or `Hijack`, which runs once the handler has returned, it does nothing and returns `nil`.
 
-In the handler of the [SSE middleware](../middleware/sse.md) it returns `net.ErrClosed`, and the stream goes on. Return from the handler to end it. It returns `net.ErrClosed` and sends nothing as well once the response was sent or a [timeout](../middleware/timeout.md) has answered. A timeout that ends while `c.End()` sends a body stream closes the connection.
+In the handler of the [SSE middleware](../middleware/sse.md) it returns `net.ErrClosed`, and the stream goes on. Return from the handler to end it. It returns `net.ErrClosed` and sends nothing as well once the response was sent, a [timeout](../middleware/timeout.md) has answered, or [`c.Drop()`](#drop) has closed the connection. A timeout that ends while `c.End()` sends a body stream closes the connection.
 
 What a middleware adds to the response after `c.Next()` comes too late for the client, such as the cookie of a new [session](../middleware/session.md). [Encrypt Cookie](../middleware/encryptcookie.md) still encrypts the cookies of the response. The [logger](../middleware/logger.md), the `Skip` options of the [limiter](../middleware/limiter.md), [idempotency](../middleware/idempotency.md) and [cache](../middleware/cache.md) go by the response that was sent, whatever the handler does after it.
 :::

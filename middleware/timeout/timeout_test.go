@@ -1949,25 +1949,31 @@ func Test_Timeout_ClosesConnection(t *testing.T) {
 }
 
 // Test_Timeout_ContextOfAStream pins that the context a handler had lasts for the stream that it returned in time, which is read
-// once the handler is done, and ends with that.
+// once the handler is done, and ends with that. So does the one of a handler whose stream another route has replaced.
 func Test_Timeout_ContextOfAStream(t *testing.T) {
 	t.Parallel()
-	contexts := make(chan context.Context, 1)
+	contexts := make(chan context.Context, 2)
 	app := fiber.New()
 	app.Use(func(c fiber.Ctx) error {
 		err := c.Next()
+		if c.Path() == "/" {
+			c.Path("/other")
+			return errors.Join(err, c.RestartRouting())
+		}
 		if !ctxcopy.Omits(c.Locals(endKey{})) {
 			t.Error("a copy of the request would keep it")
 		}
 		return err
 	})
-	app.Get("/", New(func(c fiber.Ctx) error {
+	app.Get("/*", New(func(c fiber.Ctx) error {
 		ctx := c.Context()
 		contexts <- ctx
 		return c.SendStreamWriter(func(w *bufio.Writer) { fmt.Fprint(w, ctx.Err()) })
 	}, Config{Timeout: time.Minute}))
 	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "<nil>")
-	apptest.Recv(t, (<-contexts).Done(), 5*time.Second, "the context goes on")
+	for range 2 {
+		apptest.Recv(t, apptest.Recv(t, contexts, time.Second).Done(), 5*time.Second, "the context goes on")
+	}
 }
 
 // Test_Timeout_Locals pins that the middleware in front can read the locals and the context of a request that timed out, while the
@@ -2016,6 +2022,32 @@ func Test_Timeout_EndToSlowClient(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ended", apptest.Body(t, resp))
 	apptest.Recv(t, served, 5*time.Second)
+}
+
+// Test_Timeout_EndToStalledClient pins that a response with a body stream is cut off if the client takes nothing of it, nor of the
+// response in front of it, which the server has held back. It takes the race detector to tell whether the server goes on too early.
+func Test_Timeout_EndToStalledClient(t *testing.T) {
+	t.Parallel()
+	const request = " HTTP/1.1\r\nHost: app.example\r\n\r\n"
+	for name, requests := range map[string]string{"alone": "GET /" + request, "pipelined": "GET /first" + request + "GET /" + request} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, ended, served := fiber.New(), make(chan error, 1), make(chan error, 1)
+			app.Get("/first", func(c fiber.Ctx) error { return c.SendString("first") })
+			app.Get("/", New(func(c fiber.Ctx) error {
+				ended <- errors.Join(c.SendStream(strings.NewReader("ended")), c.End())
+				return nil
+			}, Config{Timeout: 20 * time.Millisecond}))
+			app.Handler() // has the server call the app
+			server, client := net.Pipe()
+			t.Cleanup(func() { require.NoError(t, client.Close()) })
+			go func() { served <- app.Server().ServeConn(server) }()
+			_, err := io.WriteString(client, requests)
+			require.NoError(t, err)
+			require.ErrorIs(t, apptest.Recv(t, ended, 5*time.Second, "the timeout waits for the client"), net.ErrClosed)
+			require.ErrorIs(t, apptest.Recv(t, served, 5*time.Second), io.ErrClosedPipe)
+		})
+	}
 }
 
 // Test_Timeout_FastHTTPRouteHandlerReturnsWhileTheAnswerIsWritten pins that a fasthttp route handler that returns

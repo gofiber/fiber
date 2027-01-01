@@ -1554,8 +1554,12 @@ func Test_Middleware_EncryptsRestoredCookiesOnTimeoutError(t *testing.T) {
 			return c.Next()
 		}
 	}
-	for name, tc := range map[string]struct{ front, behind int }{
+	for name, tc := range map[string]struct {
+		front, behind int
+		deletes       bool // the handler deletes the cookies before it fails
+	}{
 		"behind":              {behind: 1},
+		"behind, deleted":     {behind: 1, deletes: true},
 		"two behind":          {behind: 2},
 		"in front":            {front: 1},
 		"in front and behind": {front: 1, behind: 1},
@@ -1576,7 +1580,12 @@ func Test_Middleware_EncryptsRestoredCookiesOnTimeoutError(t *testing.T) {
 				app.Use(New(Config{Key: key}))
 			}
 			app.Use(setCookie("late"))
-			app.Get("/", func(fiber.Ctx) error { return context.DeadlineExceeded })
+			app.Get("/", func(c fiber.Ctx) error {
+				if tc.deletes {
+					c.Response().Header.DelAllCookies()
+				}
+				return context.DeadlineExceeded
+			})
 
 			resp := apptest.ExpectBody(t, app, "/", fiber.StatusGatewayTimeout, "timed out")
 			cookies := resp.Cookies()
@@ -1588,6 +1597,33 @@ func Test_Middleware_EncryptsRestoredCookiesOnTimeoutError(t *testing.T) {
 				value, err = DecryptCookie("sid", value, key)
 				require.NoError(t, err)
 			}
+			require.Equal(t, "plain", value)
+		})
+	}
+}
+
+// Test_Middleware_EncryptsRestoredCookiesAfterRestart pins that the restored cookies are encrypted, and only once, if it was the handler
+// that led the request to the instance, by c.RestartRouting.
+func Test_Middleware_EncryptsRestoredCookiesAfterRestart(t *testing.T) {
+	t.Parallel()
+	for _, restarts := range []int{1, 2} {
+		t.Run(strconv.Itoa(restarts), func(t *testing.T) {
+			t.Parallel()
+			app, key := fiber.New(), GenerateKey(32)
+			app.Get("/", func(c fiber.Ctx) error { c.Cookie(&fiber.Cookie{Name: "sid", Value: "plain"}); return c.Next() },
+				timeout.New(func(c fiber.Ctx) error {
+					err := context.DeadlineExceeded
+					for range restarts {
+						c.Path("/other")
+						err = errors.Join(err, c.RestartRouting())
+					}
+					return err
+				}, timeout.Config{Timeout: time.Minute, OnTimeout: func(c fiber.Ctx) error { return c.SendString("timed out") }}))
+			app.Get("/other", New(Config{Key: key}), func(c fiber.Ctx) error { return c.SendString("other") })
+			cookies := apptest.ExpectBody(t, app, "/", fiber.StatusOK, "timed out").Cookies()
+			require.Len(t, cookies, 1)
+			value, err := DecryptCookie("sid", cookies[0].Value, key)
+			require.NoError(t, err)
 			require.Equal(t, "plain", value)
 		})
 	}

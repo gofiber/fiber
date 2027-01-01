@@ -1,7 +1,6 @@
 package session
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,12 +9,14 @@ import (
 	"fmt"
 	"hash/maphash"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/log"
@@ -454,15 +455,15 @@ func (s *Store) lookedUnder(cached *cachedID, id string) bool {
 func (s *Store) sentID(c fiber.Ctx) string {
 	header := &c.Response().Header
 	for _, sink := range s.places().sinks {
-		var id []byte
+		var id string
 		if sink.Source == extractors.SourceHeader {
-			id = header.Peek(sink.Key)
-		} else if line := header.PeekCookie(sink.Key); line != nil { // with the name and the attributes
-			_, id, _ = bytes.Cut(line, []byte("="))
-			id, _, _ = bytes.Cut(id, []byte(";"))
+			id = string(header.Peek(sink.Key))
+		} else if line := header.PeekCookie(sink.Key); line != nil { // with the name and the attributes, and encrypted by now
+			_, id, _ = strings.Cut(cookielayer.AsSet(c.RequestCtx(), string(line)), "=")
+			id, _, _ = strings.Cut(id, ";")
 		}
-		if len(id) > 0 {
-			return string(id)
+		if id != "" {
+			return id
 		}
 	}
 	return ""
