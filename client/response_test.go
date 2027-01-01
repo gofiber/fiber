@@ -597,6 +597,15 @@ func Test_Response_DecodeHelpers_ClientNilSafety(t *testing.T) {
 
 func Test_Response_Save(t *testing.T) {
 	t.Parallel()
+	t.Run("stream spanning multiple copy buffers", func(t *testing.T) {
+		t.Parallel()
+		resp := clientTestBResponse(t)
+		body := strings.Repeat("data", 20000) + "end"
+		resp.RawResponse.SetBodyStream(struct{ io.Reader }{strings.NewReader(body)}, len(body))
+		var dst bytes.Buffer
+		require.NoError(t, resp.Save(struct{ io.Writer }{&dst}))
+		require.Equal(t, body, dst.String())
+	})
 	t.Run("failed stream copy cannot be retried as a complete download", func(t *testing.T) {
 		t.Parallel()
 		resp := clientTestBResponse(t)

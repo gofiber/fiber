@@ -14,6 +14,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
 
@@ -355,12 +356,11 @@ func (r *Response) copyBody(dst io.Writer) error {
 	_, readsFrom := dst.(io.ReaderFrom)
 	var buf []byte
 	if !writesTo && !readsFrom {
-		fileBuf, ok := fileBufPool.Get().(*[]byte)
-		if !ok {
-			return errSyncPoolBuffer
-		}
-		defer fileBufPool.Put(fileBuf)
-		buf = *fileBuf
+		const size = 32 * 1024 // Match the default buffer size of io.Copy.
+		b := bytebufferpool.Get()
+		defer bytebufferpool.Put(b)
+		b.B = slices.Grow(b.B, size)[:size]
+		buf = b.B
 	}
 	_, err := io.CopyBuffer(dst, src, buf)
 	if err != nil && r.IsStreaming() {
