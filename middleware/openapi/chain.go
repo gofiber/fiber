@@ -13,7 +13,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/handlergroup"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/utils/v2"
-	casestrings "github.com/gofiber/utils/v2/strings"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 )
 
 const (
@@ -694,7 +694,7 @@ func headerValue(header any) map[string]any {
 // passes and 503 when it fails, written in the configured format.
 func healthResponses(mediaType string) map[string]response {
 	schema := map[string]any{schemaKeyType: schemaTypeString}
-	if !strings.HasPrefix(casestrings.ToLower(mediaType), "text/") {
+	if !strings.HasPrefix(utilsstrings.ToLower(mediaType), "text/") {
 		schema = map[string]any{
 			schemaKeyType:       schemaTypeObject,
 			schemaKeyProperties: map[string]any{"status": map[string]any{schemaKeyType: schemaTypeString}},
