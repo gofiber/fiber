@@ -330,8 +330,9 @@ func New(root string, cfg ...Config) fiber.Handler {
 		}
 
 		// a listing links below the prefix, which the cache key leaves out; fasthttp
-		// can only skip its whole cache, so files on such a route are not cached either
-		skipCache := config.CacheDuration < 0 || (config.Browse && (wildcard != "" || unrouted))
+		// can only skip its whole cache, so files on such a route are not cached either.
+		// With Download, a cached listing or index file could disagree with listsDirectory
+		skipCache := config.CacheDuration < 0 || (config.Browse && (wildcard != "" || unrouted || config.Download))
 
 		files := &fasthttp.FS{
 			Root: fsRoot,

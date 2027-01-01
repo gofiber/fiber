@@ -2037,6 +2037,26 @@ func Test_Static_Download_ListingIsNoAttachment(t *testing.T) {
 	}
 }
 
+func Test_Static_Download_ListingFollowsIndexFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	index := filepath.Join(dir, "index.html")
+	app := fiber.New()
+	app.Get("/files*", New(dir, Config{Browse: true, Download: true}))
+
+	// The header has to match what is sent, also when the directory changes between two requests.
+	resp := apptest.Expect(t, app, "/files", fiber.StatusOK)
+	require.Empty(t, resp.Header.Get(fiber.HeaderContentDisposition))
+
+	require.NoError(t, os.WriteFile(index, []byte("index"), 0o600))
+	resp = apptest.ExpectBody(t, app, "/files", fiber.StatusOK, "index")
+	require.Equal(t, `attachment; filename="files"`, resp.Header.Get(fiber.HeaderContentDisposition))
+
+	require.NoError(t, os.Remove(index))
+	resp = apptest.Expect(t, app, "/files", fiber.StatusOK)
+	require.Empty(t, resp.Header.Get(fiber.HeaderContentDisposition))
+}
+
 func Test_Static_Download_KeepsDetectedContentType(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
