@@ -252,6 +252,28 @@ func Test_OpenAPI_OAuth2RedirectPage(t *testing.T) {
 		apptest.Expect(t, tenant, "/acme/oauth2-redirect.html", fiber.StatusOK)
 	}
 
+	// A mount prefix that already ends in UIPath serves the UI at the prefix and the spec and redirect beneath it.
+	for _, tc := range []struct {
+		name, mount, uiPath, uiReq string
+	}{
+		{"mounted at default UIPath", "/swagger", "", "/swagger"},
+		{"prefixed mount ending in UIPath", "/api/swagger", "", "/api/swagger"},
+		{"mounted at custom UIPath", "/docs", "/docs", "/docs"},
+		{"parameterized mount ending in UIPath", "/api/:ver/swagger", "", "/api/v1/swagger"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(tc.mount, New(Config{UIPath: tc.uiPath, OAuth2RedirectPath: "/oauth2-redirect.html"}))
+			wantSpec, wantRedirect := tc.uiReq+"/openapi.json", tc.uiReq+"/oauth2-redirect.html"
+			body := apptest.Body(t, apptest.Expect(t, app, tc.uiReq, fiber.StatusOK))
+			require.Contains(t, body, `data-url="`+wantSpec+`"`)
+			require.Contains(t, body, `data-oauth2-redirect="`+wantRedirect+`"`)
+			apptest.Expect(t, app, wantSpec, fiber.StatusOK)
+			require.Contains(t, apptest.Body(t, apptest.Expect(t, app, wantRedirect, fiber.StatusOK)), "swaggerUIRedirectOauth2")
+		})
+	}
+
 	off := fiber.New()
 	off.Use(New())
 	apptest.Expect(t, off, "/oauth2-redirect.html", fiber.StatusNotFound)
