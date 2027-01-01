@@ -2250,7 +2250,7 @@ Refer to the [healthcheck middleware migration guide](./middleware/healthcheck.m
 
 ### HostAuthorization
 
-Over HTTP/2 and HTTP/3, a host that is not allowed is answered `421 Misdirected Request` by default, so that a browser which reused the connection of another host asks again on one of its own. HTTP/1.1 keeps `403 Forbidden`.
+Over HTTP/2 and HTTP/3, a host that is not allowed is answered `421 Misdirected Request` by default, so that a browser which reused the connection of another host asks again on one of its own. HTTP/1.1 keeps `403 Forbidden`, and so does a request that [CORS](./middleware/cors.md) in front has let through.
 
 IPv6 hosts are compared in their RFC 5952 Section 4 form, in requests and in `AllowedHosts` alike: `[0:0:0:0:0:0:0:1]` matches `[::1]`. `AllowedHostsFunc` receives that form too, so `[64:ff9b::192.0.2.33]` arrives as `64:ff9b::c000:221`. An IPv4-mapped entry such as `[::ffff:127.0.0.1]` admits `127.0.0.1`. A request host with brackets around anything but an IPv6 address, such as `[allowed.com]`, is refused, and so is one the middleware would have to convert to match it, which `app.Domain` would not match: an IPv4-mapped address in brackets, or a byte outside ASCII, such as an IDN sent in UTF-8 rather than Punycode or a full-width letter.
 

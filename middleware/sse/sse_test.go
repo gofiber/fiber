@@ -1041,15 +1041,17 @@ func Test_SSE_HTTP2_ClientLeft(t *testing.T) {
 	require.ErrorIs(t, apptest.Recv(t, closeErr, 5*time.Second, "the stream went on"), errStreamClosed)
 }
 
-// Test_SSE_FiberApp pins that a stream behind a net/http server ends as its client leaves, and once the client did not take a
-// write within WriteTimeout.
+// Test_SSE_FiberApp pins that a stream behind a net/http server ends as its client leaves, once the client did not take a write
+// within WriteTimeout, and with a shutdown of the server that calls the one of the app.
 func Test_SSE_FiberApp(t *testing.T) {
 	t.Parallel()
+	wait := func(_ fiber.Ctx, stream *Stream) error {
+		<-stream.Done()
+		return nil
+	}
 	for want, handler := range map[error]Handler{
-		errStreamClosed: func(_ fiber.Ctx, stream *Stream) error {
-			<-stream.Done()
-			return nil
-		},
+		errStreamClosed: wait,
+		ErrShutdown:     wait,
 		ErrWriteTimeout: func(_ fiber.Ctx, stream *Stream) error {
 			for stream.Event(Event{Data: strings.Repeat("x", 64<<10)}) == nil {
 				continue
@@ -1080,6 +1082,12 @@ func Test_SSE_FiberApp(t *testing.T) {
 				t.Cleanup(leave)
 				if errors.Is(want, errStreamClosed) {
 					leave()
+				}
+				if errors.Is(want, ErrShutdown) {
+					srv.Config.RegisterOnShutdown(func() { assert.NoError(t, app.Shutdown()) })
+					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					require.NoError(t, srv.Config.Shutdown(ctx), "the server waited for the stream")
 				}
 				require.ErrorIs(t, apptest.Recv(t, closeErr, 5*time.Second, "the stream went on"), want)
 			})
