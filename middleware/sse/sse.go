@@ -169,13 +169,30 @@ type streamContext struct {
 }
 
 func (c streamContext) Value(key any) any {
-	if value := c.values.Value(key); value != nil {
-		return value
+	if key == endKey {
+		return c.Context.Value(key)
 	}
-	// The context package asks for the one whose end a new context has to follow, and takes a goroutine for that if none is there.
-	if ends, ok := c.Context.Value(key).(context.Context); ok && ends.Done() == c.Done() {
-		return ends
-	}
+	return c.values.Value(key)
+}
+
+// endKey is the key under which the context package asks a context for the one that it ends with. Without an answer, it takes a goroutine
+// to follow the end, and does not learn its cause.
+var endKey = func() any {
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	asked := &askedContext{Context: ended}
+	_ = context.Cause(asked) //nolint:errcheck // only the key counts
+	return asked.key
+}()
+
+// askedContext notes the key that it was asked for last.
+type askedContext struct {
+	context.Context //nolint:containedctx // see above
+	key             any
+}
+
+func (c *askedContext) Value(key any) any {
+	c.key = key
 	return nil
 }
 

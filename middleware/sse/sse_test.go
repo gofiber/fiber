@@ -1748,8 +1748,8 @@ func Test_SSE_ReplacedResponseRunsOnDiscard(t *testing.T) {
 	require.Equal(t, "alice", apptest.Recv(t, discarded, time.Second, "OnDiscard was not called"))
 }
 
-// Test_SSE_ContextOfTheApp pins that a stream has the deadline of the context that the app gives the request, and ends with that, at
-// once if it was over before the handler ran or the stream began.
+// Test_SSE_ContextOfTheApp pins that a stream has the deadline of the context that the app gives the request, and ends with that and for
+// the same cause, at once if it was over before the handler ran or the stream began.
 func Test_SSE_ContextOfTheApp(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -1762,12 +1762,12 @@ func Test_SSE_ContextOfTheApp(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			ctx, cancel := context.WithTimeoutCause(t.Context(), 100*time.Millisecond, io.ErrNoProgress)
 			defer cancel()
 			if errors.Is(tc.want, context.Canceled) {
 				cancel()
 			}
-			ended := make(chan error, 1)
+			ended := make(chan error, 2)
 			app := fiber.New()
 			app.Use(func(c fiber.Ctx) error {
 				c.SetContext(ctx)
@@ -1786,10 +1786,12 @@ func Test_SSE_ContextOfTheApp(t *testing.T) {
 				case <-time.After(500 * time.Millisecond): // the test notices
 				}
 				ended <- stream.Context().Err()
+				ended <- context.Cause(stream.Context())
 				return nil
 			}}))
 			apptest.Expect(t, app, "/", fiber.StatusOK)
 			require.Equal(t, tc.want, apptest.Recv(t, ended, 5*time.Second))
+			require.Equal(t, context.Cause(ctx), apptest.Recv(t, ended, 5*time.Second))
 		})
 	}
 }
@@ -1817,7 +1819,7 @@ func Test_SSE_ContextBehindACancelingMiddleware(t *testing.T) {
 			outer, cancelOuter := context.WithCancel(t.Context())
 			defer cancelOuter()
 			app := fiber.New()
-			app.Use(func(c fiber.Ctx) error { c.SetContext(outer); return c.Next() }, with("in front", 1), with("masked", 2))
+			app.Use(func(c fiber.Ctx) error { c.SetContext(outer); return c.Next() }, with("in front", 1), with("masked", outer))
 			app.Get("/", inFront, with("behind", 3), with("masked", nil), New(Config{Handler: func(_ fiber.Ctx, stream *Stream) error {
 				if err := stream.Context().Err(); err != nil {
 					t.Errorf("the context has ended: %v", err)
