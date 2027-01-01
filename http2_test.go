@@ -452,7 +452,8 @@ func Test_Listen_HTTP2_UploadEnds(t *testing.T) {
 			t.Parallel()
 			app, read := New(Config{StreamRequestBody: true}), make(chan error, 1)
 			app.Post("/", func(c Ctx) error {
-				err := end(c)
+				_, err := io.ReadFull(c.Request().BodyStream(), make([]byte, 1)) // or the client may close the body before it has sent any
+				err = errors.Join(err, end(c))
 				_, readErr := io.Copy(io.Discard, c.Request().BodyStream())
 				read <- readErr
 				return err
