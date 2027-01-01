@@ -2924,7 +2924,8 @@ func Test_Static_OverriddenWildcard(t *testing.T) {
 			c.Path("/x/d.txt")
 			return c.Next()
 		}, New(root))
-		staticTestExpectRaw(t, app.Handler(), target, fiber.StatusOK, "target=%s", target)
+		resp := staticTestExpectRaw(t, app.Handler(), target, fiber.StatusOK, "target=%s", target)
+		require.Equal(t, "d.txt", string(resp.Body()), "target=%s", target)
 	}
 }
 
