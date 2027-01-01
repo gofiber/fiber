@@ -61,7 +61,7 @@ This readiness probe fails as soon as the app begins to shut down, which tells a
 
 Give a probe that can block, such as a database ping, a deadline of its own. A check that its client gave up on goes on running, and over [HTTP/2](../api/fiber.md#http2) it counts for the [requests of that connection](../api/fiber.md#maxconcurrentstreams) until it returns.
 
-Behind [`adaptor.FiberApp`](./adaptor.md), neither `IsShuttingDown` nor `ShutdownDelay` applies. Have the probe read a flag of your own, set it, wait until the load balancer has noticed, and then call `Shutdown` on the `http.Server`.
+Behind [`adaptor.FiberApp`](./adaptor.md), neither `IsShuttingDown` nor `ShutdownDelay` applies. Have the probe read a flag of your own, set it, wait until the load balancer has noticed, and then call `Shutdown` on the `http.Server`, next to `app.Shutdown()` if the app has [event streams](./sse.md), which only that ends.
 
 The middleware responds to GET and HEAD, where HEAD returns the same status code without a body. Use `app.All` to expose a probe on every method; other methods fall through to the next handler:
 

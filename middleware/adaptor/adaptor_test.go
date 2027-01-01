@@ -2379,16 +2379,15 @@ func Test_FiberApp_Drop(t *testing.T) {
 		t.Parallel()
 		srv := httptest.NewServer(handler)
 		t.Cleanup(srv.Close)
-		for _, target := range []string{"/drop", "/body", "/hints", "/timeout"} {
-			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
-			require.NoError(t, err)
-			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-			_, err = conn.Write([]byte("GET " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+		for _, line := range []string{
+			"/drop HTTP/1.1", "/body HTTP/1.1", "/hints HTTP/1.1", "/timeout HTTP/1.1", "/end/switch HTTP/1.0", // which has no 1xx
+		} {
+			conn := apptest.Dial(t, srv.Listener)
+			_, err := io.WriteString(conn, "GET "+line+"\r\nHost: example.com\r\n\r\n")
 			require.NoError(t, err)
 			received, err := io.ReadAll(conn)
-			require.NoError(t, err, target)
-			require.Empty(t, string(received), target)
-			require.NoError(t, conn.Close())
+			require.NoError(t, err, line)
+			require.Empty(t, string(received), line)
 		}
 	})
 }

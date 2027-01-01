@@ -242,6 +242,13 @@ func (x *Exchange) Answer() {
 		// The connection is net/http's and cannot be handed to the hijack handler, nor announced to the client.
 		abort(resp)
 	}
+	if resp.IsBodyStream() {
+		defer func() {
+			c.pause()                  // the close can wait for the handler
+			defer c.writing.Lock()     // for the Unlock above, also if the close panics
+			_ = resp.CloseBodyStream() //nolint:errcheck // not needed
+		}()
+	}
 	drained, err := c.send(resp, nil)
 	if err != nil {
 		panic(cause(err))
@@ -271,11 +278,12 @@ func hasNoBody(status int) bool {
 	return status < http.StatusOK || status == http.StatusNoContent || status == http.StatusNotModified
 }
 
-// send writes resp as the server would. It reports false if resp has a body stream that it closed before the end, and returns
-// the error of one that failed before anything was sent. The caller has called begin, and may have read the first part of the stream.
+// send writes resp as the server would. It reports false if resp has a body stream that it has not read to the end, and returns
+// the error of one that failed before anything was sent. The caller has called begin, may have read the first part of the stream, and
+// closes it.
 func (c *answerConn) send(resp *fasthttp.Response, first *streamPart) (bool, error) {
 	w, r, server, status := c.writer, c.request, c.server, resp.StatusCode()
-	if status < http.StatusOK && r.ProtoMajor >= 2 {
+	if status < http.StatusOK && (r.ProtoMajor >= 2 || r.Proto == "HTTP/1.0") { // which has none (RFC 9110 Section 15.2)
 		abort(resp) // an interim status is none to end with: net/http would send it, and a 200 after it
 	}
 	if server.Name != "" {
@@ -330,11 +338,6 @@ func (c *answerConn) send(resp *fasthttp.Response, first *streamPart) (bool, err
 		}
 		return true, nil
 	}
-	defer func() {
-		c.pause()                  // the close can wait for the handler
-		defer c.writing.Lock()     // for the caller, also if the close panics
-		_ = resp.CloseBodyStream() //nolint:errcheck // not needed
-	}()
 	if r.Method == http.MethodHead || isBodyless {
 		w.WriteHeader(status)
 		if resp.ImmediateHeaderFlush {

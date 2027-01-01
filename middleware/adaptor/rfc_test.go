@@ -149,9 +149,8 @@ func Test_FiberApp_DisableHeaderNormalizing(t *testing.T) {
 		FiberApp(app)(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	conn, err := net.Dial("tcp", srv.Listener.Addr().String()) //nolint:noctx // the server is local
-	require.NoError(t, err)
-	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: app.example\r\nConnection: close\r\n\r\n")
+	conn := apptest.Dial(t, srv.Listener)
+	_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: app.example\r\nConnection: close\r\n\r\n")
 	require.NoError(t, err)
 	sent, err := io.ReadAll(conn)
 	require.NoError(t, err)

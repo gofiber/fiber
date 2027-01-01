@@ -1332,11 +1332,8 @@ func Test_Compress_EncodesShortFilesAtOnce(t *testing.T) {
 			w.Header().Set(fiber.HeaderContentType, fiber.MIMETextPlain)
 			_, _ = io.WriteString(w, payload[:100])   //nolint:errcheck // the test notices
 			_ = http.NewResponseController(w).Flush() //nolint:errcheck // the test notices
-			select {
-			case <-passedOn: // as for a client that answers to what it has read
-			case <-time.After(time.Second):
-			}
-			_, _ = io.WriteString(w, payload[100:]) //nolint:errcheck // the test notices
+			<-passedOn                                // as for a client that answers to what it has read
+			_, _ = io.WriteString(w, payload[100:])   //nolint:errcheck // the test notices
 		})},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1348,7 +1345,7 @@ func Test_Compress_EncodesShortFilesAtOnce(t *testing.T) {
 			if tc.isGone {
 				fctx.Init2(goneConn{}, nil, true)
 			}
-			compressTestApp(tc.handler).Handler()(fctx)
+			apptest.Bounded(t, 5*time.Second, "the app", func() { compressTestApp(tc.handler).Handler()(fctx) })
 			if tc.passedOn != nil {
 				close(tc.passedOn)
 			}

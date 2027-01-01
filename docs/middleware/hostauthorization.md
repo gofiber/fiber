@@ -121,7 +121,8 @@ app.Use(hostauthorization.New(hostauthorization.Config{
     AllowedHosts: []string{"myapp.com"},
     ErrorHandler: func(c fiber.Ctx, err error) error {
         status := fiber.StatusForbidden
-        if c.Protocol() == "HTTP/2" {
+        isLetThrough := c.Get(fiber.HeaderOrigin) != "" && c.GetRespHeader(fiber.HeaderAccessControlAllowOrigin) != ""
+        if p := c.Protocol(); (p == "HTTP/2" || p == "HTTP/3") && !isLetThrough {
             status = fiber.StatusMisdirectedRequest
         }
         return c.Status(status).JSON(fiber.Map{

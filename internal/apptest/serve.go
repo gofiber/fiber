@@ -120,10 +120,14 @@ func ServeHTTP2[C any](tb testing.TB, app Server[C], config C) (string, *http.Cl
 
 // Dial opens a connection to ln with a five-second deadline, closed when tb ends, for a test
 // that writes raw requests and reads what comes back.
-func Dial(tb testing.TB, ln *fasthttputil.InmemoryListener) net.Conn {
+func Dial(tb testing.TB, ln net.Listener) net.Conn {
 	tb.Helper()
 
-	conn, err := ln.Dial()
+	dial := func() (net.Conn, error) { return net.Dial(ln.Addr().Network(), ln.Addr().String()) } //nolint:noctx // as above
+	if inMemory, ok := ln.(*fasthttputil.InmemoryListener); ok {
+		dial = inMemory.Dial
+	}
+	conn, err := dial()
 	require.NoError(tb, err)
 	tb.Cleanup(func() { _ = conn.Close() }) //nolint:errcheck // usually closed by the server already
 	require.NoError(tb, conn.SetDeadline(time.Now().Add(5*time.Second)))

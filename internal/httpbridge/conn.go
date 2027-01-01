@@ -200,7 +200,7 @@ func (c *answerConn) End(resp *fasthttp.Response, isInTime func() bool) (err err
 		return net.ErrClosed
 	}
 	defer close(ending)
-	defer func() { _ = resp.CloseBodyStream() }() //nolint:errcheck // not needed, and done already if it was sent
+	defer func() { _ = resp.CloseBodyStream() }() //nolint:errcheck // not needed. It can wait for the handler, so it comes last
 	var first *streamPart
 	if isStream && !resp.ImmediateHeaderFlush && c.request.Method != http.MethodHead && !hasNoBody(resp.StatusCode()) {
 		// Until the stream has something to send, the client can still get another response: that of a timeout, or of the error handler

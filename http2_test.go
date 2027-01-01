@@ -706,7 +706,7 @@ func Test_Listen_HTTP2_StalledConn_Returned(t *testing.T) {
 }
 
 // Test_Listen_HTTP2_LateHandler pins that a net/http handler which has flushed a response without a body can go on for
-// longer than its write deadline, as over HTTP/1.1. That costs the client neither the response nor another one.
+// longer than its write deadline, as over HTTP/1.1, also if c.End has sent it. That costs the client neither the response nor another one.
 func Test_Listen_HTTP2_LateHandler(t *testing.T) {
 	t.Parallel()
 	app := New()
@@ -714,7 +714,8 @@ func Test_Listen_HTTP2_LateHandler(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		return nil
 	})
-	app.All("/:status", func(w http.ResponseWriter, r *http.Request) {
+	app.Use("/end", func(c Ctx) error { return errors.Join(c.Next(), c.End()) })
+	app.All("/+/:status", func(w http.ResponseWriter, r *http.Request) {
 		status, err := strconv.Atoi(r.PathValue("status"))
 		conn := http.NewResponseController(w)
 		assert.NoError(t, errors.Join(err, conn.SetWriteDeadline(time.Now().Add(100*time.Millisecond))))
@@ -723,11 +724,11 @@ func Test_Listen_HTTP2_LateHandler(t *testing.T) {
 		time.Sleep(1500 * time.Millisecond)
 	})
 	url := listenHTTP2(t, app)
-	for path, method := range map[string]string{"/200": MethodHead, "/204": MethodGet} {
-		t.Run(method, func(t *testing.T) {
+	for path, method := range map[string]string{"/a/200": MethodHead, "/a/204": MethodGet, "/end/200": MethodHead, "/end/204": MethodGet} {
+		t.Run(method+" "+path, func(t *testing.T) {
 			t.Parallel()
 			client := protocolClient(t, true)
-			exchange(t, client, MethodGet, url+"/no/route", nil, nil) // so that the two share a connection
+			exchange(t, client, MethodGet, url, nil, nil) // so that the two share a connection
 			other := apptest.DoAsync(t, client, MethodGet, url+"/other", nil)
 			require.Equal(t, exchange(t, protocolClient(t, false), method, url+path, nil, nil), exchange(t, client, method, url+path, nil, nil))
 			require.NoError(t, apptest.Recv(t, other, 5*time.Second, "no other response"))
@@ -969,6 +970,42 @@ func Test_Listen_HTTP2_Canceled(t *testing.T) {
 	_, err = protocolClient(t, true).Do(req)
 	require.ErrorIs(t, err, context.Canceled)
 	apptest.Recv(t, ended, 5*time.Second, "the handler waits on")
+}
+
+// closeConn is a connection that runs onClose as it is closed.
+type closeConn struct {
+	net.Conn
+	onClose func()
+}
+
+func (c *closeConn) Close() error {
+	c.onClose()
+	return nil
+}
+
+// Test_http2Conn_closeSilent pins that a connection whose client has said something is not closed for its silence, and that one which is
+// closed for it serves no request that comes at that moment: its handler would no longer count for Server.MaxConnsPerIP.
+func Test_http2Conn_closeSilent(t *testing.T) {
+	t.Parallel()
+	for name, isLate := range map[string]bool{"in time": false, "as it is closed": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conn, server, isClosed := new(closeConn), New().newHTTP2Server(1), false
+			c := newHTTP2Conn(conn)
+			server.left.Store(conn, c)
+			begin := func() { server.server.ConnState(conn, http.StateActive) }
+			conn.onClose = func() {
+				isClosed = true
+				begin()
+			}
+			if !isLate {
+				begin()
+			}
+			c.closeSilent()
+			require.Equal(t, isLate, isClosed)
+			require.Equal(t, !isLate, c.hold())
+		})
+	}
 }
 
 // Test_http2Server_Stopped pins that a connection which negotiates HTTP/2 while the server stops is not kept waiting.

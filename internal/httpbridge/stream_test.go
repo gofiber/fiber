@@ -2,7 +2,6 @@ package httpbridge
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"math"
 	"net"
@@ -218,24 +217,24 @@ func (s stalled) FlushError() error {
 }
 
 // Test_Answer_EndToStalledClient pins what a timeout does if the client does not take what End has written: it breaks a body stream off,
-// and waits for a response without one, which the handler has finished in time.
+// also an empty one, and waits for a response without one, which the handler has finished in time.
 func Test_Answer_EndToStalledClient(t *testing.T) {
 	t.Parallel()
-	for _, isStream := range []bool{true, false} {
-		t.Run(fmt.Sprintf("stream=%t", isStream), func(t *testing.T) {
+	for name, stream := range map[string]io.Reader{"stream": strings.NewReader("small"), "empty stream": strings.NewReader(""), "no stream": nil} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			x, ended := new(Exchange), make(chan error, 1)
 			w := stalled{recorder{beginStream(t, x)}, make(chan struct{}, 1), make(chan struct{}), make(chan struct{})}
 			x.conn.writer = w
 			resp := new(fasthttp.Response)
 			resp.SetBodyString("small")
-			if isStream {
-				resp.SetBodyStream(strings.NewReader("small"), -1)
+			if stream != nil {
+				resp.SetBodyStream(stream, -1)
 			}
 			go func() { ended <- x.stream.End(resp, inTime) }()
 			apptest.Recv(t, w.flushing, 5*time.Second)
 			x.Ctx.TimeoutErrorWithCode("timeout", fasthttp.StatusServiceUnavailable)
-			if isStream {
+			if stream != nil {
 				require.PanicsWithValue(t, http.ErrAbortHandler, x.Answer)
 				require.ErrorIs(t, apptest.Recv(t, ended, 5*time.Second, "End did not return"), net.ErrClosed)
 			} else {
@@ -271,17 +270,26 @@ func Test_StreamConn_Kept(t *testing.T) {
 }
 
 // Test_Answer_Interim pins that a response with an interim status ends the exchange over HTTP/2: the client would wait for
-// a final one, and 101 is not allowed there (RFC 9113 Section 8.6).
+// a final one, and 101 is not allowed there (RFC 9113 Section 8.6). Over HTTP/1.0 there is none (RFC 9110 Section 15.2).
 func Test_Answer_Interim(t *testing.T) {
 	t.Parallel()
-	for name, ends := range map[string]bool{"Answer": false, "End": true} {
+	for name, tc := range map[string]struct {
+		proto string
+		ends  bool
+	}{
+		"Answer":           {proto: "HTTP/2.0"},
+		"End":              {proto: "HTTP/2.0", ends: true},
+		"Answer, HTTP/1.0": {proto: "HTTP/1.0"},
+		"End, HTTP/1.0":    {proto: "HTTP/1.0", ends: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			x := new(Exchange)
-			w := beginStream(t, x)
+			w, r := beginStream(t, x), x.stream.request
 			x.Ctx.Response.SetStatusCode(fasthttp.StatusEarlyHints)
-			x.stream.request.ProtoMajor = 2
-			if ends {
+			r.Proto = tc.proto
+			r.ProtoMajor, r.ProtoMinor, _ = http.ParseHTTPVersion(tc.proto)
+			if tc.ends {
 				require.ErrorIs(t, x.stream.End(&x.Ctx.Response, inTime), net.ErrClosed)
 			}
 			require.PanicsWithValue(t, http.ErrAbortHandler, x.Answer)

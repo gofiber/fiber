@@ -1946,7 +1946,7 @@ Adapted `net/http` handlers behave more as they do under a `net/http` server, wh
 Behind `FiberHandler`, `FiberHandlerFunc` and `FiberApp`:
 
 - `c.Context()` carries the values of `r.Context()`, such as a trace span a `net/http` middleware in front stored, where it was `context.Background()`. Its cancellation is not handed on: the timeout middleware would answer a request whose client left as one that timed out, and the storage calls of the limiter and the cache would fail halfway.
-- The app's `Use` middleware and its `ErrorHandler` run for a request that is refused, where the adaptor sent a plain-text answer. A body that breaks off or stalls is answered with `400` or `408`, and one over the limit of an `http.MaxBytesHandler` with `413`, where each got `500`. Two `Content-Type` lines that differ are refused.
+- The app's `Use` middleware and its `ErrorHandler` run for a request that is refused, where the adaptor sent a plain-text answer. For a method that [`GETOnly`](./api/fiber.md#getonly) refuses, only the `ErrorHandler` does. A body that breaks off or stalls is answered with `400` or `408`, and one over the limit of an `http.MaxBytesHandler` with `413`, where each got `500`. Two `Content-Type` lines that differ are refused.
 - A `CONNECT` request over HTTP/2 is answered at once, where the adaptor waited for the end of the tunnel, and an adapted handler has `r.ProtoMajor` 3 for a request over HTTP/3, where it had 1.
 - An IPv6 address without a port in `r.RemoteAddr`, as code in front that goes by a proxy's header sets it, is read. `c.IP()` was empty for it. A name there is no longer looked up.
 - The request's `Content-Length` is that of the body that was read, whatever a handler in front left in `r.Header`.
@@ -2250,7 +2250,7 @@ Refer to the [healthcheck middleware migration guide](./middleware/healthcheck.m
 
 ### HostAuthorization
 
-Over HTTP/2, a host that is not allowed is answered `421 Misdirected Request` by default, so that a browser which reused the connection of another host asks again on one of its own. HTTP/1.1 keeps `403 Forbidden`.
+Over HTTP/2 and HTTP/3, a host that is not allowed is answered `421 Misdirected Request` by default, so that a browser which reused the connection of another host asks again on one of its own. HTTP/1.1 keeps `403 Forbidden`.
 
 IPv6 hosts are compared in their RFC 5952 Section 4 form, in requests and in `AllowedHosts` alike: `[0:0:0:0:0:0:0:1]` matches `[::1]`. `AllowedHostsFunc` receives that form too, so `[64:ff9b::192.0.2.33]` arrives as `64:ff9b::c000:221`. An IPv4-mapped entry such as `[::ffff:127.0.0.1]` admits `127.0.0.1`. A request host with brackets around anything but an IPv6 address, such as `[allowed.com]`, is refused, and so is one the middleware would have to convert to match it, which `app.Domain` would not match: an IPv4-mapped address in brackets, or a byte outside ASCII, such as an IDN sent in UTF-8 rather than Punycode or a full-width letter.
 

@@ -112,8 +112,14 @@ type http2Conn struct {
 	net.Conn               // as fasthttp has handed it over
 	done     chan struct{} // closed once nothing holds the connection any more
 	holds    atomic.Int64  // net/http holds it until it has closed it, and each request until its handler has returned
-	hasBegun atomic.Bool   // the client has said something
+	first    atomic.Int32  // what has come first, see closeSilent
 }
+
+// What can come first on an http2Conn: that its client says something, or that closeSilent closes it.
+const (
+	clientFirst int32 = iota + 1
+	closeFirst
+)
 
 func newHTTP2Conn(conn net.Conn) *http2Conn {
 	c := &http2Conn{Conn: conn, done: make(chan struct{})}
@@ -122,9 +128,9 @@ func newHTTP2Conn(conn net.Conn) *http2Conn {
 }
 
 // hold has the server wait for a request that begins on c, until Release. net/http does not wait for one when the client
-// has left, and begins it so late that nothing may hold c any more: hold reports false then.
+// has left, and begins it so late that nothing may hold c any more: hold reports false then, and if closeSilent has closed c.
 func (c *http2Conn) hold() bool {
-	for {
+	for c.first.Load() != closeFirst {
 		holds := c.holds.Load()
 		if holds == 0 {
 			return false
@@ -133,6 +139,7 @@ func (c *http2Conn) hold() bool {
 			return true
 		}
 	}
+	return false
 }
 
 // Release ends a hold.
@@ -145,7 +152,7 @@ func (c *http2Conn) Release() {
 // closeSilent closes c if its client has not said anything yet. net/http waits ten seconds for that, whatever the timeouts
 // are, and goes on waiting when it shuts down.
 func (c *http2Conn) closeSilent() {
-	if !c.hasBegun.Load() {
+	if c.first.CompareAndSwap(0, closeFirst) {
 		_ = c.Close() //nolint:errcheck // there is nobody to tell
 	}
 }
@@ -186,7 +193,7 @@ func (app *App) newHTTP2Server(streams int) *http2Server {
 				s.left.Delete(conn)
 				c.Release()
 			default:
-				c.hasBegun.Store(true)
+				c.first.CompareAndSwap(0, clientFirst)
 			}
 		},
 	}

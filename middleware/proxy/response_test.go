@@ -26,6 +26,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/idempotency"
 )
@@ -460,32 +461,50 @@ func Test_Proxy_StreamEndsWithItsBody(t *testing.T) {
 func Test_Proxy_StreamOutlivesClient(t *testing.T) {
 	t.Parallel()
 	var runs atomic.Int32
+	begun, left, ended := make(chan struct{}, 2), make(chan (<-chan struct{}), 2), make(chan error, 3)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		runs.Add(1)
 		w.Header().Set(fiber.HeaderContentLength, "10")
 		_, err := io.WriteString(w, "first")
 		assert.NoError(t, errors.Join(err, http.NewResponseController(w).Flush()))
-		time.Sleep(100 * time.Millisecond) // the client leaves meanwhile
+		begun <- struct{}{}
+		<-<-left                          // the server has noticed that the client is gone
+		time.Sleep(50 * time.Millisecond) // in which the proxy would break off
 		_, err = io.WriteString(w, " last")
 		assert.NoError(t, err)
 	}))
 	t.Cleanup(upstream.Close)
 	app := fiber.New()
-	app.Use(idempotency.New())
-	app.All("/", func(c fiber.Ctx) error { c.Response().StreamBody = true; return Do(c, upstream.URL) })
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		ended <- err
+		return err
+	}, idempotency.New())
+	app.All("/", func(c fiber.Ctx) error {
+		c.Response().StreamBody = true
+		left <- requesthold.ClientLeft(c.RequestCtx())
+		return Do(c, upstream.URL)
+	})
 
 	target, client := apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
 	post := func(ctx context.Context) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, http.NoBody)
-		require.NoError(t, err)
+		if err != nil {
+			return nil, err //nolint:wrapcheck // the test compares it
+		}
 		req.Header.Set("X-Idempotency-Key", "00000000-0000-0000-0000-000000000000")
 		return client.Do(req)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	_, err := post(ctx)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	time.Sleep(200 * time.Millisecond)
+	ctx, leave := context.WithCancel(t.Context())
+	gone := make(chan error, 1)
+	go func() {
+		_, err := post(ctx)
+		gone <- err
+	}()
+	apptest.Recv(t, begun, 5*time.Second, "the request did not reach the upstream")
+	leave()
+	require.ErrorIs(t, apptest.Recv(t, gone, 5*time.Second), context.Canceled)
+	require.NoError(t, apptest.Recv(t, ended, 5*time.Second, "the request goes on"))
 	resp, err := post(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, "first last", apptest.Body(t, resp))
@@ -493,15 +512,14 @@ func Test_Proxy_StreamOutlivesClient(t *testing.T) {
 
 	server := httptest.NewServer(adaptor.FiberApp(app))
 	t.Cleanup(server.Close)
-	conn, err := net.Dial("tcp", server.Listener.Addr().String())
-	require.NoError(t, err)
+	conn := apptest.Dial(t, server.Listener)
 	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
 	require.NoError(t, err)
 	halfCloser, ok := conn.(interface{ CloseWrite() error })
 	require.True(t, ok)
 	require.NoError(t, halfCloser.CloseWrite())
 	all, err := io.ReadAll(conn)
-	require.NoError(t, errors.Join(err, conn.Close()))
+	require.NoError(t, err)
 	require.Contains(t, string(all), "first last")
 }
 
