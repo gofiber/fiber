@@ -1265,7 +1265,8 @@ func (t *validateTarget) apply(key, value string) {
 	case "eq":
 		t.equal(value)
 	case "ne":
-		if enum := t.single(value); len(enum) > 0 && (!t.omitted || !reflect.ValueOf(enum[0]).IsZero()) {
+		asText := value != "" && t.typ != nil && derefType(t.typ).Kind() == reflect.String
+		if enum := t.single(value); len(enum) > 0 && (!t.omitted || asText || !reflect.ValueOf(enum[0]).IsZero()) {
 			excluded := map[string]any{schemaKeyEnum: enum}
 			if not, ok := t.schema[schemaKeyNot].(map[string]any); ok {
 				if earlier, isEnum := not[schemaKeyEnum].([]any); isEnum && len(not) == 1 {
