@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/cookielayer/cookielayertest"
 )
@@ -269,22 +270,26 @@ func Test_PutOnAgain_AfterReset(t *testing.T) {
 }
 
 // Test_PutOnAgain_AfterRestart pins that these cookies get the layers that they had got, each once, if a handler behind the middleware
-// has restarted the routing: those of the place where it did, or else those of the first new route that has any.
+// has restarted the routing: those of the place where it did, or else those of the first new route that has any. So it is if the handler
+// has given the request to other apps itself.
 func Test_PutOnAgain_AfterRestart(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
 		behind, want string
 		routes       []string
+		isGivenOn    bool
 	}{
 		"one restart":                    {routes: []string{"y"}, want: "y"},
 		"two restarts":                   {routes: []string{"y", "z"}, want: "y"},
 		"a route without a layer":        {routes: []string{"", "z"}, want: "z"},
 		"from behind a layer":            {behind: "x", routes: []string{"y"}, want: "x"},
 		"to a route without a layer too": {behind: "x", routes: []string{""}, want: "x"},
+		"two other apps":                 {isGivenOn: true, routes: []string{"y", "z"}, want: "y"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ctx, header := request(t), new(fasthttp.ResponseHeader)
+			ctx.SetUserValue(answer.RunKey, new(answer.Run)) // as in a handler behind timeout.New
 			set(ctx, "id=b")
 			since := cookielayer.Of(ctx)
 			ctx.Response.Header.CopyTo(header)
@@ -299,6 +304,10 @@ func Test_PutOnAgain_AfterRestart(t *testing.T) {
 			}
 			pass(tc.behind, func() {
 				for _, mark := range tc.routes {
+					if tc.isGivenOn {
+						pass(mark, func() {})
+						continue
+					}
 					before := cookielayer.BeginRound(ctx, 0)
 					pass(mark, func() {})
 					cookielayer.EndRound(ctx, before)

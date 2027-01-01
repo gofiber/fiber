@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
@@ -127,6 +128,9 @@ func (c *Codec) Enter(ctx *fasthttp.RequestCtx) *Layer {
 		after.off = []removed{off}
 		if s != nil {
 			after.cookies = s.cookies
+			if answer.RunOf(ctx) != nil { // in the same handler behind timeout.New, which may ask for all steps, see PutOnAgain
+				after.last = s.last
+			}
 		}
 		after.store(ctx)
 		return c.first
