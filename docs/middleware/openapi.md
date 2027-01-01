@@ -2483,6 +2483,9 @@ app.Use(openapi.New(openapi.Config{TypeSchemas: map[reflect.Type]any{
 }}))
 ```
 
+An integer schema for `time.Duration` counts as nanoseconds: a rule such as
+`min=1s` adds its limit in nanoseconds, whatever unit the schema describes.
+
 A Go value, or its `reflect.Type`, in a schema position of either map (an item of
 `oneOf`, `anyOf` or `allOf`, `items`, `properties`, a `discriminator` mapping) is
 replaced by its type's schema, so a provider can stand for one of several types.
