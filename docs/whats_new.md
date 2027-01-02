@@ -1080,6 +1080,9 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   uncompressed.
 - **static middleware, on a miss**: A `Content-Type` that middleware in front of `static` has set is kept when `static`
   passes a request on. It used to be cleared, so the next handler sent the type it detected itself.
+- **Session, with the ID in a header**: A response that carries the ID says `Cache-Control: private`, in front of the
+  directives of the app, unless they hold `no-store`, `private`, `public` or `s-maxage`. Fiber's cache middleware stores the
+  response as before, without the header.
 - **SendFile() and the static middleware, with `MaxAge`**: The header is now `Cache-Control: max-age=<MaxAge>`, without
   `public`, and it is set only when the response has no `Cache-Control` yet, so a guard's `private, no-store` is kept.
   `public` let a shared cache, the [cache](./middleware/cache.md) middleware included, store a file sent with a cookie.

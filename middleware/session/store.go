@@ -259,6 +259,9 @@ func (s *Store) Get(c fiber.Ctx) (*Session, error) {
 		return nil, err
 	}
 	rctx := c.RequestCtx()
+	valuesMu.Lock()
+	personalheader.Expect(rctx) // a save after c.Next writes the session ID
+	valuesMu.Unlock()
 	tellOfEnd(rctx, sess)
 	if sess.isFresh {
 		// Nothing the request carries names the ID that was just issued: say so, for
