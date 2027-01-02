@@ -945,3 +945,24 @@ func Test_App_Register_Concurrent(t *testing.T) {
 		}
 	}
 }
+
+// Test_Hook_OnRoute_ErrorKeepsTheRoute pins that a program which recovers from the panic of a hook error is left with
+// the route under all of its methods.
+func Test_Hook_OnRoute_ErrorKeepsTheRoute(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Hooks().OnRoute(func(route Route) error {
+		if route.Method == MethodGet {
+			return errors.New("unknown error")
+		}
+		return nil // the start runs the hook for the generated HEAD route
+	})
+	require.PanicsWithError(t, "unknown error", func() {
+		app.Add([]string{MethodGet, MethodPost}, "/", testSimpleHandler)
+	})
+	for _, method := range []string{MethodGet, MethodPost} {
+		fctx := routerTestRequestCtx(method, "/")
+		app.Handler()(fctx)
+		require.Equal(t, StatusOK, fctx.Response.StatusCode(), method)
+	}
+}

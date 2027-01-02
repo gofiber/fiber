@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/bits"
 	"reflect"
 	"slices"
@@ -140,6 +141,8 @@ var (
 // an unsynchronized store, however, so this does not make RebuildTree safe for
 // concurrent use; RebuildTree's own doc states the contract.
 type routeTree struct {
+	// owners holds the mounts each route came through, of the app's own routes none
+	owners map[*Route]*mountedApp
 	// slots is an open-addressed table of the tree paths, a power of two of
 	// them, at most half in use; nil when no route has a tree path
 	slots []treeSlot
@@ -2014,7 +2017,7 @@ func (app *App) routeIndexInTree(c *DefaultCtx) int {
 			// Resume early: rerunning a route is safer than skipping a guard.
 			return -1
 		}
-		pos = lastCopyIndex(method.routes, ahead)
+		pos = tree.lastCopyIndex(method.routes, ahead)
 	}
 
 	// Every bucket is a subsequence of method.routes, so its routes up to pos lead it. The
@@ -2082,25 +2085,20 @@ func (t *methodTree) indexPositions() {
 	})
 }
 
-// copyPosition returns the index in tree of the copy of route, which another method or the GET route of an automatic HEAD
-// route has: of several, as of an app mounted twice, the one that stands where route does among those of its own method.
-func (app *App) copyPosition(tree *methodTree, route *Route) (int, bool) {
-	copies := tree.ids[route.id]
-	if len(copies) == 0 {
-		return 0, false
-	}
-	nth := 0
-	if own := app.methodInt(route.Method); len(copies) > 1 && own >= 0 {
-		for _, other := range app.tree.methods[own].routes {
-			if other == route {
-				return copies[min(nth, len(copies)-1)], true
-			}
-			if other.id == route.id && other.autoHead == route.autoHead {
-				nth++
-			}
+// copyPosition returns the index in method of the copy of route, which another method or the GET route of an automatic
+// HEAD route has. An app mounted more than once has one for each mount, and that of route is the one.
+func (app *App) copyPosition(method *methodTree, route *Route) (int, bool) {
+	for _, i := range method.ids[route.id] {
+		if app.tree.isCopy(method.routes[i], route) {
+			return i, true
 		}
 	}
-	return copies[0], true
+	return 0, false
+}
+
+// isCopy reports whether a and b come from one registration, through the same mounts.
+func (t *routeTree) isCopy(a, b *Route) bool {
+	return a.id == b.id && t.owners[a].isSameMount(t.owners[b])
 }
 
 // routesAhead returns route's own method stack up to and including route. An
@@ -2127,21 +2125,17 @@ func (app *App) routesAhead(route *Route) ([]*Route, bool) {
 
 // lastCopyIndex returns the index of the last route in routes that copies one in
 // ahead, or -1. Routes only the other method holds stay behind it, unordered.
-func lastCopyIndex(routes, ahead []*Route) int {
-	// Counted, not collected: an app mounted twice repeats its ids.
-	counts := make(map[uint64]int, len(ahead))
+func (t *routeTree) lastCopyIndex(routes, ahead []*Route) int {
+	byID := make(map[uint64][]*Route, len(ahead))
 	for _, route := range ahead {
-		counts[route.id]++
+		byID[route.id] = append(byID[route.id], route)
 	}
-	last := -1
-	for i, route := range routes {
-		if route.autoHead || counts[route.id] == 0 {
-			continue
+	for i, route := range slices.Backward(routes) {
+		if !route.autoHead && slices.ContainsFunc(byID[route.id], func(other *Route) bool { return t.isCopy(route, other) }) {
+			return i
 		}
-		counts[route.id]--
-		last = i
 	}
-	return last
+	return -1
 }
 
 // buildTree build the prefix tree from the previously registered routes
@@ -2156,6 +2150,7 @@ func (app *App) buildTree() *App { //nolint:unparam // main's signature, kept so
 	}
 
 	app.tree = buildRouteTree(app.stack)
+	app.tree.owners = maps.Clone(app.mountFields.routeOwners) // requests read it, and a later mount writes to the other
 	app.buildSkipIndexes()
 	app.indexRouteNames()
 
