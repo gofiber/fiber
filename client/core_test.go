@@ -1465,6 +1465,8 @@ func Test_Core_BodyStreamIsClosedOnce(t *testing.T) {
 			require.Equal(t, int32(1), body.closes.Load(), "the body was not closed when the call returned")
 			_, resendErr := post(req)
 			require.ErrorIs(t, resendErr, http.ErrBodyReadAfterClose)
+			_, readErr := io.ReadAll(req.RawRequest.BodyStream())
+			require.ErrorIs(t, readErr, http.ErrBodyReadAfterClose, "RawRequest can be sent by fasthttp, too")
 			if tc.dial == nil {
 				require.NoError(t, err)
 				require.Equal(t, "payload", got)

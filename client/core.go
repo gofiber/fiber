@@ -330,7 +330,7 @@ func (b *lentBody) closeOnce() {
 type closedBody struct{}
 
 func (closedBody) Read([]byte) (int, error) {
-	return 0, io.EOF
+	return 0, http.ErrBodyReadAfterClose
 }
 
 type sizedBody struct {
