@@ -45,7 +45,8 @@ If the request already includes the configured header, that value is reused inst
 rejects IDs containing characters outside the visible ASCII range (for example, control characters or obs-text bytes) and
 will regenerate the value using up to three attempts from the configured generator (or SecureToken when no generator is set). When a
 custom generator fails to produce a valid ID, the middleware falls back to SecureToken to keep headers RFC-compliant
-across transports.
+across transports. A request that comes to the middleware again, after [`c.RestartRouting()`](../api/ctx.md#restartrouting)
+or in a mounted app, keeps the ID that the response has under the same header.
 
 The middleware also registers the `${requestid}` and `${request-id}` tags, so the [logger](./logger.md) middleware and [`log.WithContext`](../api/log.md#context-tags) can print the ID. Call `requestid.New()` before `logger.New()`: a logger only sees the tags registered when it is built, and one built earlier prints an empty string for `${requestid}`. `log.WithContext` has no such order requirement.
 

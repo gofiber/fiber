@@ -162,6 +162,18 @@ func Test_HealthCheck_Head(t *testing.T) {
 	require.Equal(t, fiber.StatusNotFound, resp.StatusCode)
 }
 
+// Test_HealthCheck_CacheControl keeps an answer that holds only for now out of caches, unless the app says otherwise.
+func Test_HealthCheck_CacheControl(t *testing.T) {
+	t.Parallel()
+	app := defaultProbesApp()
+	app.Get("/cached", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "max-age=5")
+		return c.Next()
+	}, New())
+	require.Equal(t, "no-store", apptest.Do(t, app, ReadinessEndpoint).Header.Get(fiber.HeaderCacheControl))
+	require.Equal(t, "max-age=5", apptest.Do(t, app, "/cached").Header.Get(fiber.HeaderCacheControl))
+}
+
 func Test_HealthCheck_Next(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

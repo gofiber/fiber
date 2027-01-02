@@ -25,9 +25,11 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 )
 
@@ -1348,6 +1350,40 @@ func Test_Timeout_OnTimeoutSeesCtxAsHandlerGotIt(t *testing.T) {
 	require.Equal(t, "POST /items 1 r1 42 true", apptest.Body(t, resp))
 }
 
+// Test_Timeout_OnTimeoutRoutesByDomain pins that OnTimeout can send the request to the page of another domain, which the
+// timed-out handler asked already, while that handler asks more of them. If they share what the domains answered, the
+// status is 404 and the race detector fails the test.
+func Test_Timeout_OnTimeoutRoutesByDomain(t *testing.T) {
+	t.Parallel()
+	const slow, status = "api.example.com", "status.example.com"
+	app := fiber.New()
+	page := func(c fiber.Ctx) error { return c.SendString(c.Hostname()) }
+	app.Domain("www.example.com").Get("/", page) // answers before the locals are copied for OnTimeout
+	asked, timedOut := make(chan struct{}), make(chan struct{})
+	guard := New(func(c fiber.Ctx) error { return c.Next() }, Config{Timeout: time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+		<-asked
+		close(timedOut)
+		c.Request().SetHost(status)
+		return c.RestartRouting()
+	}})
+	app.Use(func(c fiber.Ctx) error {
+		if c.Hostname() == slow {
+			return guard(c)
+		}
+		return c.Next()
+	})
+	app.Domain(status).Get("/", page)
+	app.Domain(slow).Use(func(c fiber.Ctx) error {
+		close(asked)
+		<-timedOut
+		return c.Next()
+	})
+	for i := range 100 {
+		app.Domain("shop"+strconv.Itoa(i)+".example.com").Get("/", page)
+	}
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHost(slow)), fiber.StatusOK, status)
+}
+
 // Test_Timeout_NestedOuterDeadlineFirst covers a route timeout under a shorter one
 // on app.Use: only the outer middleware times the request out and abandons the ctx.
 func Test_Timeout_NestedOuterDeadlineFirst(t *testing.T) {
@@ -1716,7 +1752,7 @@ func Test_Timeout_ReturnsErrServiceUnavailable(t *testing.T) {
 			require.Equal(t, cmp.Or(tc.body, fiber.ErrServiceUnavailable.Message), apptest.Body(t, resp))
 
 			observed := apptest.Recv(t, seen, time.Second, "outer middleware never observed the result")
-			require.ErrorIs(t, observed, fiber.ErrServiceUnavailable)
+			require.Same(t, fiber.ErrServiceUnavailable, observed)
 			require.Equal(t, int32(0), errorHandlerCalls.Load())
 		})
 	}
@@ -1993,6 +2029,108 @@ func Test_Timeout_EndsResponse(t *testing.T) {
 	}
 }
 
+// Test_Timeout_ContextOfAStream pins that the context a handler had lasts for the stream that it returned in time, which is read
+// once the handler is done, and ends with that. So does the one of a handler whose stream another route has replaced.
+func Test_Timeout_ContextOfAStream(t *testing.T) {
+	t.Parallel()
+	contexts := make(chan context.Context, 2)
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		if c.Path() == "/" {
+			c.Path("/other")
+			return errors.Join(err, c.RestartRouting())
+		}
+		if !ctxcopy.Omits(c.Locals(endKey{})) {
+			t.Error("a copy of the request would keep it")
+		}
+		return err
+	})
+	app.Get("/*", New(func(c fiber.Ctx) error {
+		ctx := c.Context()
+		contexts <- ctx
+		return c.SendStreamWriter(func(w *bufio.Writer) { fmt.Fprint(w, ctx.Err()) })
+	}, Config{Timeout: time.Minute}))
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "<nil>")
+	for range 2 {
+		apptest.Recv(t, apptest.Recv(t, contexts, time.Second).Done(), 5*time.Second, "the context goes on")
+	}
+}
+
+// Test_Timeout_Locals pins that the middleware in front can read the locals and the context of a request that timed out, while the
+// handler that was given up on stores some, and the other way round. It takes the race detector to fail.
+func Test_Timeout_Locals(t *testing.T) {
+	t.Parallel()
+	use := func(c fiber.Ctx, name string) {
+		for i := range 100 {
+			fiber.StoreInContext(c, name+strconv.Itoa(i), i)
+			c.Locals("other")
+			c.Value("other")
+			c.Context()
+		}
+	}
+	answered, done := make(chan struct{}), make(chan struct{})
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		close(answered)
+		use(c, "front")
+		return err
+	})
+	app.Get("/", New(func(c fiber.Ctx) error {
+		defer close(done)
+		<-answered
+		use(c, "late")
+		return nil
+	}, Config{Timeout: 10 * time.Millisecond}))
+	apptest.Expect(t, app, "/", fiber.StatusServiceUnavailable)
+	apptest.Recv(t, done, 5*time.Second)
+}
+
+// Test_Timeout_EndToSlowClient pins that a response without a stream, which its handler has finished in time, arrives whole if the
+// client takes it only after that.
+func Test_Timeout_EndToSlowClient(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", New(func(c fiber.Ctx) error { return errors.Join(c.SendString("ended"), c.End()) }, Config{Timeout: 20 * time.Millisecond}))
+	server, client := net.Pipe()
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Init2(server, nil, false)
+	served := make(chan struct{})
+	go func() { defer close(served); app.Handler()(fctx) }()
+	time.Sleep(100 * time.Millisecond)
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	require.NoError(t, err)
+	require.Equal(t, "ended", apptest.Body(t, resp))
+	apptest.Recv(t, served, 5*time.Second)
+}
+
+// Test_Timeout_EndToStalledClient pins that a response with a body stream is cut off if the client takes nothing of it, nor of the
+// response in front of it, which the server has held back. It takes the race detector to tell whether the server goes on too early.
+func Test_Timeout_EndToStalledClient(t *testing.T) {
+	t.Parallel()
+	const request = " HTTP/1.1\r\nHost: app.example\r\n\r\n"
+	for name, requests := range map[string]string{"alone": "GET /" + request, "pipelined": "GET /first" + request + "GET /" + request} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, ended, served := fiber.New(), make(chan error, 1), make(chan error, 1)
+			app.Get("/first", func(c fiber.Ctx) error { return c.SendString("first") })
+			app.Get("/", New(func(c fiber.Ctx) error {
+				ended <- errors.Join(c.SendStream(strings.NewReader("ended")), c.End())
+				return nil
+			}, Config{Timeout: 20 * time.Millisecond}))
+			app.Handler() // has the server call the app
+			server, client := net.Pipe()
+			t.Cleanup(func() { require.NoError(t, client.Close()) })
+			go func() { served <- app.Server().ServeConn(server) }()
+			_, err := io.WriteString(client, requests)
+			require.NoError(t, err)
+			require.ErrorIs(t, apptest.Recv(t, ended, 5*time.Second, "the timeout waits for the client"), net.ErrClosed)
+			require.ErrorIs(t, apptest.Recv(t, served, 5*time.Second), io.ErrClosedPipe)
+		})
+	}
+}
+
 // Test_Timeout_FastHTTPRouteHandlerReturnsWhileTheAnswerIsWritten pins that a fasthttp route handler that returns
 // while timeout.New is answering for its request (OnTimeout still runs, the answer is not written yet) does not read
 // the timeout response unordered with that write, and leaves the request line alone, as for a handler timeout.New
@@ -2215,4 +2353,155 @@ func Test_Timeout_ErrorHandlerRestart_LateNestedRestart(t *testing.T) {
 	timeoutResp := fctx.LastTimeoutErrorResponse()
 	require.NotNil(t, timeoutResp)
 	require.Equal(t, fiber.StatusServiceUnavailable, timeoutResp.StatusCode())
+}
+
+// Test_Timeout_KeepsTheHeaderInFront pins that the 503 has the header fields that were set in front, such as the ID of the request or
+// those of cors, but none of the handler's and none that describe another body, by default as with an OnTimeout that only returns it.
+// If a cookie cannot be encrypted, it goes without, and the error is told.
+func Test_Timeout_KeepsTheHeaderInFront(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	onTimeout := func(fiber.Ctx) error { return fiber.ErrServiceUnavailable }
+	for name, tc := range map[string]struct {
+		onTimeout fiber.Handler
+		err       error // of the encryption
+		cookies   int
+	}{
+		"default": {cookies: 1}, "default, fails": {err: errUnrelated},
+		"OnTimeout": {onTimeout: onTimeout, cookies: 1}, "OnTimeout, fails": {onTimeout: onTimeout, err: errUnrelated},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				if !errors.Is(err, fiber.ErrServiceUnavailable) || errors.Is(err, errUnrelated) != (tc.err != nil) {
+					t.Errorf("c.Next returned %v", err)
+				}
+				return err
+			}, encryptcookie.New(encryptcookie.Config{
+				Key: encryptcookie.GenerateKey(32), Encryptor: func(string, string, string) (string, error) { return "encrypted", tc.err },
+			}), func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderXRequestID, "id")
+				c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+				c.Set(fiber.HeaderContentEncoding, "gzip")
+				c.Cookie(&fiber.Cookie{Name: "front", Value: "plain"})
+				return c.Next()
+			})
+			app.Get("/", New(func(c fiber.Ctx) error {
+				c.Set("X-Handler", "secret")
+				<-release
+				return nil
+			}, Config{Timeout: 10 * time.Millisecond, OnTimeout: tc.onTimeout}))
+			resp := apptest.ExpectBody(t, app, "/", fiber.StatusServiceUnavailable, fiber.ErrServiceUnavailable.Message)
+			require.Equal(t, "id", resp.Header.Get(fiber.HeaderXRequestID))
+			require.Equal(t, fiber.MIMETextPlainCharsetUTF8, resp.Header.Get(fiber.HeaderContentType))
+			require.Empty(t, resp.Header.Get(fiber.HeaderContentEncoding))
+			require.Empty(t, resp.Header.Get("X-Handler"))
+			require.Len(t, resp.Cookies(), tc.cookies)
+			for _, cookie := range resp.Cookies() {
+				require.Equal(t, "encrypted", cookie.Value)
+			}
+		})
+	}
+}
+
+// Test_Timeout_EncryptsCookies pins that the cookies of the answer of OnTimeout are encrypted by an encryptcookie in front,
+// which the answer does not come back to, and those set in front of the timeout.New by one behind it, which was done with the
+// header of the handler. If that fails, OnTimeout answers without them.
+func Test_Timeout_EncryptsCookies(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	set := func(c fiber.Ctx, name string) { c.Cookie(&fiber.Cookie{Name: name, Value: "plain"}) }
+	for name, tc := range map[string]struct {
+		err      error
+		want     map[string]string
+		isBehind bool
+	}{
+		"in front":      {want: map[string]string{"early": "encrypted", "late": "encrypted"}},
+		"behind":        {isBehind: true, want: map[string]string{"early": "encrypted", "late": "plain"}},
+		"behind, fails": {isBehind: true, err: errUnrelated, want: map[string]string{"late": "plain"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			encrypt := encryptcookie.New(encryptcookie.Config{
+				Key: encryptcookie.GenerateKey(32), Encryptor: func(string, string, string) (string, error) { return "encrypted", tc.err },
+			})
+			app := fiber.New()
+			if !tc.isBehind {
+				app.Use(encrypt)
+			}
+			app.Use(func(c fiber.Ctx) error { set(c, "early"); return c.Next() })
+			onTimeout := func(c fiber.Ctx) error { set(c, "late"); return c.SendString("late") }
+			if tc.isBehind {
+				app.Use(New(func(c fiber.Ctx) error { return c.Next() }, Config{Timeout: time.Minute, OnTimeout: onTimeout}), encrypt)
+				app.Get("/", func(fiber.Ctx) error { return context.DeadlineExceeded })
+			} else {
+				app.Get("/", New(func(fiber.Ctx) error { <-release; return nil }, Config{Timeout: 10 * time.Millisecond, OnTimeout: onTimeout}))
+			}
+			got := map[string]string{}
+			for _, cookie := range apptest.ExpectBody(t, app, "/", fiber.StatusOK, "late").Cookies() {
+				got[cookie.Name] = cookie.Value
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// Test_Timeout_EncryptorPanics pins that OnTimeout answers a 500 without cookies if an Encryptor panics on one of them. The one
+// that this encryptcookie excepts goes as well: the one in front has yet to encrypt it, and the answer does not come by there.
+func Test_Timeout_EncryptorPanics(t *testing.T) {
+	t.Parallel()
+	release, key := make(chan struct{}), encryptcookie.GenerateKey(32)
+	t.Cleanup(func() { close(release) })
+	app := fiber.New()
+	app.Use(encryptcookie.New(encryptcookie.Config{Key: key}), encryptcookie.New(encryptcookie.Config{
+		Key: key, Except: []string{"open"}, Encryptor: func(string, string, string) (string, error) { panic("boom") },
+	}))
+	app.Get("/", New(func(fiber.Ctx) error { <-release; return nil }, Config{Timeout: 10 * time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+		c.Cookie(&fiber.Cookie{Name: "open", Value: "plain"})
+		c.Cookie(&fiber.Cookie{Name: "secret", Value: "plain"})
+		return nil
+	}}))
+	require.Empty(t, apptest.Expect(t, app, "/", fiber.StatusInternalServerError).Cookies())
+}
+
+// Test_Timeout_OnTimeoutIsOfTheSameRequest pins that the context of OnTimeout has the ID and the start time of the request
+// that timed out, for its log lines and metrics.
+func Test_Timeout_OnTimeoutIsOfTheSameRequest(t *testing.T) {
+	t.Parallel()
+	type request struct {
+		start time.Time
+		text  string
+		id    uint64
+	}
+	of := func(c fiber.Ctx) request { return request{id: c.ID(), start: c.StartTime(), text: c.String()} }
+	seen, elapsed := make(chan request, 2), make(chan time.Duration, 1)
+	// Held until the test ends: a handler that returned at the deadline could win the race with it.
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		if elapsed := c.Elapsed(); elapsed < 20*time.Millisecond { // while the handler may still store locals
+			return fmt.Errorf("elapsed: %v", elapsed)
+		}
+		return err
+	})
+	app.Get("/", New(func(c fiber.Ctx) error {
+		seen <- of(c)
+		c.Locals("key", "value")
+		<-release
+		return nil
+	}, Config{Timeout: 20 * time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+		elapsed <- c.Elapsed()
+		seen <- of(c)
+		return c.SendStatus(fiber.StatusGatewayTimeout)
+	}}))
+	apptest.Expect(t, app, "/", fiber.StatusGatewayTimeout)
+	handled, timedOut := apptest.Recv(t, seen, time.Second), apptest.Recv(t, seen, time.Second)
+	require.Equal(t, handled, timedOut)
+	require.GreaterOrEqual(t, apptest.Recv(t, elapsed, time.Second), 20*time.Millisecond)
 }

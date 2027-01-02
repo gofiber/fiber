@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"net/url"
+	"os"
 	runtimepprof "runtime/pprof"
 	"strings"
 
@@ -164,6 +165,8 @@ func bufferBodyStream(c fiber.Ctx) error {
 		return nil
 	case errors.Is(err, fasthttp.ErrBodyTooLarge):
 		return fiber.ErrRequestEntityTooLarge
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return fiber.ErrRequestTimeout
 	case errors.As(err, &fe):
 		return fe
 	}

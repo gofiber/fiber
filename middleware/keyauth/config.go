@@ -31,7 +31,9 @@ type Config struct {
 	// It may be used to define a custom error. Its response keeps the
 	// challenge when it answers 401 or 407, and with a Bearer challenge also
 	// when it answers the status RFC 6750 section 3.1 pairs with Error: 403
-	// for `insufficient_scope` and 400 for `invalid_request`.
+	// for `insufficient_scope` and 400 for `invalid_request`. A challenge
+	// that it sets itself stays. The configured ones are added to it, unless
+	// each of their schemes is there already.
 	//
 	// Optional. Default: 401 with the body "missing or invalid API Key" (ErrMissingOrMalformedAPIKey)
 	ErrorHandler fiber.ErrorHandler

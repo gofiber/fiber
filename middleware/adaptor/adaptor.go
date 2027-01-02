@@ -22,6 +22,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
+	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttpadaptor"
@@ -133,6 +134,8 @@ func bufferBodyStream(c fiber.Ctx) error {
 		switch {
 		case errors.Is(err, fasthttp.ErrBodyTooLarge):
 			return fiber.ErrRequestEntityTooLarge
+		case errors.Is(err, os.ErrDeadlineExceeded): // the upload has stalled
+			return fiber.ErrRequestTimeout
 		case errors.As(err, &fe): // a stream that fails with a status keeps it
 			return fe
 		}
@@ -291,7 +294,7 @@ func copyContextValues(src any, requestContext *fasthttp.RequestCtx, seen map[vi
 			continue
 		case "val":
 			if lastKey != nil {
-				requestContext.SetUserValue(lastKey, reflectValue.Interface())
+				requesthold.Lend(requestContext, lastKey, reflectValue.Interface())
 				lastKey = nil
 			}
 			continue
@@ -339,10 +342,22 @@ func contextOf(v reflect.Value) (context.Context, bool) {
 // naming which fields are hop-by-hop is something middleware rewrites — dropping
 // that edit left the handler reading the client's own list. fasthttp re-derives
 // its close flag when the line is written back, so the round trip keeps it.
+// Cookie is one line for all the cookies, which are kept or replaced apart.
 var framingHeaders = [...]string{
 	fiber.HeaderHost,
 	fiber.HeaderContentLength,
 	fiber.HeaderTransferEncoding,
+	fiber.HeaderCookie,
+}
+
+// addLine adds a field as it is, where Add would drop it or take it apart. An empty one is left out.
+func addLine(h *fasthttp.RequestHeader, name, value string) {
+	if value == "" {
+		return
+	}
+	h.DisableSpecialHeader()
+	h.Add(name, value)
+	h.EnableSpecialHeader()
 }
 
 // headerPair is one owned copy of a header line taken from the converted
@@ -449,11 +464,8 @@ func resetCopiedHeaders(req *fasthttp.Request) {
 		switch name := utils.UnsafeString(k); {
 		case !isFramingHeader(name):
 			// Cleared: the copy that follows rebuilds it.
-		case utils.EqualFold(name, fiber.HeaderTransferEncoding):
-			// As stored: Add drops the framing field.
-			h.DisableSpecialHeader()
-			h.AddBytesKV(k, v)
-			h.EnableSpecialHeader()
+		case utils.EqualFold(name, fiber.HeaderTransferEncoding), utils.EqualFold(name, fiber.HeaderCookie):
+			addLine(h, name, utils.UnsafeString(v))
 		default:
 			h.AddBytesKV(k, v)
 		}
@@ -473,6 +485,17 @@ func isFramingHeader(name string) bool {
 // has returned, so what it does around its call to next (a deferred recover, a replaced r.Body, a deadline) misses them.
 // The context of its request lasts until they have returned as well.
 func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
+	// Built once, as under net/http: a middleware can keep its state there, such as the counters of a rate limiter.
+	id := new(requesthold.Middleware)
+	handler := requesthold.NewFastHTTPHandler(mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next := requesthold.Next(id, w, r)
+		if next == nil {
+			log.Error("adaptor: a net/http middleware called next with neither the ResponseWriter nor the context of its request")
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})))
 	return func(c fiber.Ctx) error {
 		var (
 			mu              sync.Mutex
@@ -529,8 +552,12 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 				c.Path(newPath)
 			}
 
-			// Remove all cookies before setting, see https://github.com/valyala/fasthttp/pull/1864
-			fhdr.DelAllCookies()
+			// fasthttp does not read each cookie of the line again, so the cookies stay as they are unless the line has changed.
+			if cookies := strings.Join(r.Header[fiber.HeaderCookie], "; "); cookies != string(fhdr.Peek(fiber.HeaderCookie)) {
+				cookies = utils.CopyString(cookies)
+				fhdr.DelAllCookies()
+				addLine(fhdr, fiber.HeaderCookie, cookies)
+			}
 			clearCopiedHeaders(freq)
 			// Connection lives in a slot of its own, so a second Add replaces the
 			// first rather than appending: net/http represents a combined value as
@@ -588,15 +615,14 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 			return err
 		}
 		wiretarget.SetTarget(c, target)
-		// Call the adaptor directly: HTTPHandler would wrap it in a second closure that has to be
-		// built on every request, and its error result is always nil. A middleware that flushes
-		// keeps running after this handler returned, so it is held like the handlers are
-		// (see requesthold).
+		// A middleware that flushes keeps running after this handler returned, so it is held like the
+		// handlers are (see requesthold).
 		offer := offerParams(c)
 		// As under net/http, what the middleware tied to its context, a transaction say, lasts for what runs behind next.
 		offer.Share()
 		defer offer.Release()
-		err := offer.Run(c.RequestCtx(), requesthold.NewFastHTTPHandler(mw(nextHandler)))
+		offer.SetNext(id, nextHandler)
+		err := offer.Run(c.RequestCtx(), handler)
 
 		mu.Lock()
 		returned = true

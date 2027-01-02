@@ -12,6 +12,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -39,13 +40,15 @@ type request struct {
 // for the copy alone.
 func (*request) CtxCopyOmits() bool { return true }
 
-// snapshot is what OnTimeout sees after the deadline, taken before the handler starts:
-// from then on the handler owns ctx and may still write any of it.
+// snapshot is what OnTimeout sees after the deadline, or the header alone without one, taken before the handler
+// starts: from then on the handler owns ctx and may still write any of it.
 type snapshot struct {
-	locals []local
-	uri    fasthttp.URI
-	req    fasthttp.RequestHeader
-	resp   fasthttp.ResponseHeader
+	layers  *cookielayer.State
+	request wiretarget.Request
+	locals  []local
+	req     fasthttp.RequestHeader
+	uri     fasthttp.URI
+	resp    fasthttp.ResponseHeader
 }
 
 type local struct{ key, value any }
@@ -111,8 +114,10 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		var snap *snapshot
 		if cfg.OnTimeout != nil {
 			snap = takeSnapshot(ctx.RequestCtx())
-			defer snap.release()
+		} else {
+			snap = takeHeader(ctx.RequestCtx())
 		}
+		defer snap.release()
 
 		// Taken before the handler runs, which may write the locals once it was given up on.
 		watch := wiretarget.TimeoutWatchOf(ctx.RequestCtx())
@@ -154,11 +159,21 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		select {
 		case err := <-done:
 			// Handler finished or panicked - cleanup and return
-			cancel()
 			if outer.Inherit(run) || req.answered.Load() {
 				// An inner timeout.New answered, or a fasthttp.TimeoutHandler. The handler it gave up on may still read
 				// the context and the locals.
+				cancel()
 				return err
+			}
+			if ctx.Response().IsBodyStream() {
+				// What it sends may be read with the context, which ends at its deadline at the latest.
+				ends := cancelOnClose(cancel)
+				if earlier, ok := ctx.Locals(endKey{}).(cancelOnClose); ok { // of a route that c.RestartRouting has left
+					ends = func() { cancel(); earlier() }
+				}
+				_ = ctxlocal.Set(ctx, endKey{}, ends)
+			} else {
+				cancel()
 			}
 			_ = ctxlocal.Set(ctx, answer.RunKey, outer)
 			ctx.SetContext(parent)
@@ -180,6 +195,19 @@ func New(h fiber.Handler, config ...Config) fiber.Handler {
 		}
 	}, &handlerinfo.Info{MediaType: fiber.MIMETextPlainCharsetUTF8}) // an error that OnTimeout returns is sent as text too
 }
+
+type endKey struct{}
+
+// cancelOnClose is a local that cancels a context as fasthttp closes the request, once the response was sent.
+type cancelOnClose context.CancelFunc
+
+func (cancel cancelOnClose) Close() error {
+	cancel()
+	return nil
+}
+
+// CtxCopyOmits leaves it out of a copy of the request (see fiber.CopyCtx).
+func (cancelOnClose) CtxCopyOmits() bool { return true }
 
 // enclosingFiresFirst reports whether parent's deadline is that of an enclosing timeout.New
 // and comes no later than deadline. A deadline set elsewhere does not count: nothing answers when it fires.
@@ -252,28 +280,30 @@ func handleTimeout(
 	cfg Config,
 	isHead bool,
 ) error {
-	req.answer.Mu.Lock()
+	req.answer.Begin(ctx.RequestCtx())
 	defer req.answer.Mu.Unlock()
 
 	var timeoutErr error
 	var held *fasthttp.Response
+	ended := answer.Of(false, ctx.RequestCtx()).Ended()
 	switch {
 	case req.answered.Swap(true):
 		// Another timeout.New of this request answered and fasthttp holds its response,
 		// so only wait for our goroutine too.
 		held, timeoutErr = req.held, fiber.ErrServiceUnavailable
-	case cfg.OnTimeout == nil:
-		// Build the default timeout response separately from the RequestCtx response.
-		// The timed-out handler can keep running and may have already buffered
-		// application data there, so reusing it could disclose partial output.
+	case ended != nil:
+		// c.End has sent the response of the handler in time, and only the handler goes on.
 		var resp fasthttp.Response
-		resp.SetStatusCode(fiber.StatusServiceUnavailable)
-		resp.SetBodyString(fiber.ErrServiceUnavailable.Message)
+		ended.CopyTo(&resp)
 		held = sendTimeoutResponse(ctx, req, &resp, isHead)
-		timeoutErr = fiber.ErrServiceUnavailable
+		timeoutErr = fiber.NewError(ended.StatusCode())
 	default:
 		var resp *fasthttp.Response
-		resp, timeoutErr = snap.runOnTimeout(ctx, cfg)
+		if cfg.OnTimeout != nil {
+			resp, timeoutErr = snap.runOnTimeout(ctx, cfg)
+		} else {
+			resp, timeoutErr = snap.unavailable()
+		}
 
 		// ResetBody closes a body stream rather than draining it, so a reader OnTimeout
 		// never finishes writing cannot block this path. The fields that describe that
@@ -299,6 +329,7 @@ func handleTimeout(
 				status, message = fiberErr.Code, fiberErr.Message
 			}
 			resp.SetStatusCode(status)
+			resp.Header.SetContentType(fiber.MIMETextPlainCharsetUTF8)
 			resp.SetBodyString(message)
 		}
 
@@ -341,15 +372,23 @@ func timeoutResponseUnwritten(resp *fasthttp.Response) bool {
 	return resp.IsBodyStream() || len(resp.Body()) == 0
 }
 
-func takeSnapshot(fctx *fasthttp.RequestCtx) *snapshot {
+// takeHeader takes what there is to know of ctx for the default answer: the header set in front.
+func takeHeader(fctx *fasthttp.RequestCtx) *snapshot {
 	snap, ok := snapshotPool.Get().(*snapshot)
 	if !ok {
 		snap = new(snapshot)
 	}
+	snap.layers = cookielayer.Of(fctx)
+	fctx.Response.Header.CopyTo(&snap.resp)
+	return snap
+}
+
+func takeSnapshot(fctx *fasthttp.RequestCtx) *snapshot {
+	snap := takeHeader(fctx)
+	snap.request = wiretarget.RequestOf(fctx)
 	// The body is left out: copying it would cost every request, and aliasing it is unsafe.
 	fctx.Request.URI().CopyTo(&snap.uri)
 	fctx.Request.Header.CopyTo(&snap.req)
-	fctx.Response.Header.CopyTo(&snap.resp)
 	fctx.VisitUserValuesAll(func(key, value any) {
 		snap.locals = append(snap.locals, local{key: key, value: value})
 	})
@@ -362,29 +401,26 @@ func (s *snapshot) runOnTimeout(ctx fiber.Ctx, cfg Config) (resp *fasthttp.Respo
 	orig := ctx.RequestCtx()
 	fctx := new(fasthttp.RequestCtx)
 	resp = &fctx.Response
-	var headerPass *wiretarget.TimeoutHeaderPass
 	defer func() {
 		if p := recover(); p != nil {
 			answerPanic(resp, "OnTimeout", p)
 			err = fiber.ErrInternalServerError
 		}
-		if headerPass != nil {
-			if passErr := runHeaderPass(headerPass, nil, resp); passErr != nil {
-				err = errors.Join(err, passErr)
-			}
+		// The response goes out past the middleware in front, whose layers of encryption its cookies are to get (encryptcookie).
+		if layerErr := encryptCookies(resp, func() error { return cookielayer.PutOn(fctx) }); layerErr != nil {
+			err = errors.Join(err, layerErr)
 		}
 	}()
 	// The real conn keeps IsTLS, LocalAddr and the TLS state; fctx is never served on it.
 	fctx.Init2(orig.Conn(), nil, true)
 	fctx.SetRemoteAddr(orig.RemoteAddr())
+	wiretarget.StandFor(fctx, s.request)
 	s.req.CopyTo(&fctx.Request.Header)
 	s.uri.CopyTo(fctx.Request.URI())
 	s.resp.CopyTo(&fctx.Response.Header)
 	for _, l := range s.locals {
 		fctx.SetUserValue(l.key, l.value)
 	}
-	// The response goes out past the middleware in front, which left this pass for it (encryptcookie).
-	headerPass = s.headerPass()
 
 	app := ctx.App()
 	c := app.AcquireCtx(fctx)
@@ -392,14 +428,16 @@ func (s *snapshot) runOnTimeout(ctx fiber.Ctx, cfg Config) (resp *fasthttp.Respo
 	return resp, cfg.OnTimeout(c)
 }
 
-// headerPass returns the innermost response pass registered before the snapshot, or nil.
-func (s *snapshot) headerPass() *wiretarget.TimeoutHeaderPass {
-	for _, l := range s.locals {
-		if pass, ok := l.value.(*wiretarget.TimeoutHeaderPass); ok && l.key == wiretarget.TimeoutHeaderKey {
-			return pass
-		}
+// unavailable returns the default answer, which the caller gives its status and body. It is no part of the response of ctx, which the
+// handler can still be writing: that could disclose what it has buffered there.
+func (s *snapshot) unavailable() (*fasthttp.Response, error) {
+	resp := new(fasthttp.Response)
+	s.resp.CopyTo(&resp.Header)
+	resp.SetStatusCode(fiber.StatusOK) // whatever was set in front
+	if err := encryptCookies(resp, func() error { return s.layers.Encrypt(&resp.Header) }); err != nil {
+		return resp, errors.Join(fiber.ErrServiceUnavailable, err)
 	}
-	return nil
+	return resp, fiber.ErrServiceUnavailable
 }
 
 // restoreHeader gives resp the header the handler started with, after a handler that returned.
@@ -410,27 +448,24 @@ func (s *snapshot) restoreHeader(ctx fiber.Ctx, resp *fasthttp.Response) {
 	if closeConn {
 		resp.SetConnectionClose()
 	}
-	// The middleware behind the snapshot are done with the header they saw, so run their passes on this one
-	// (encryptcookie). Those in front of it still run on the way back.
-	if pass, ok := ctx.Locals(wiretarget.TimeoutHeaderKey).(*wiretarget.TimeoutHeaderPass); ok {
-		if err := runHeaderPass(pass, s.headerPass(), resp); err != nil {
-			// The pass took out what it could not finish, so OnTimeout can still answer.
-			log.Errorw("response pass failed in timeout handler", "error", err)
-		}
+	// The middleware behind the snapshot are done with the header they saw, so have them encrypt the cookies of this one
+	// (encryptcookie). Those in front of it still do on the way back.
+	if err := encryptCookies(resp, func() error { return cookielayer.PutOnAgain(ctx.RequestCtx(), s.layers) }); err != nil {
+		// The cookies that could not be encrypted are gone, so OnTimeout can still answer.
+		log.Errorw("failed to encrypt cookies in timeout handler", "error", err)
 	}
 }
 
-// runHeaderPass runs pass and those in front of it, up to end, on the header of resp.
-// A panic there answers 500 without the cookies it left unfinished.
-func runHeaderPass(pass, end *wiretarget.TimeoutHeaderPass, resp *fasthttp.Response) (err error) { //nolint:nonamedreturns // Uses recover() to overwrite the error
+// encryptCookies has encrypt do so with the cookies of resp. A panic there answers 500 without them.
+func encryptCookies(resp *fasthttp.Response, encrypt func() error) (err error) { //nolint:nonamedreturns // Uses recover() to overwrite the error
 	defer func() {
 		if p := recover(); p != nil {
 			resp.Header.DelAllCookies()
-			answerPanic(resp, "response pass", p)
+			answerPanic(resp, "cookie encryption", p)
 			err = fiber.ErrInternalServerError
 		}
 	}()
-	return pass.RunUntil(end, &resp.Header)
+	return encrypt()
 }
 
 // answerPanic logs a panic recovered in what of the timeout response and makes resp the 500 response.
@@ -447,6 +482,7 @@ func (s *snapshot) release() {
 	s.resp.Reset()
 	clear(s.locals)
 	s.locals = s.locals[:0]
+	s.layers = nil
 	snapshotPool.Put(s)
 }
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -2474,4 +2475,84 @@ func Benchmark_Route_Domain_Dispatch(b *testing.B) {
 		h(fctx)
 	}
 	require.Equal(b, StatusNoContent, fctx.Response.StatusCode())
+}
+
+// domainShops returns an app with a page for the hosts shop0.example up to n and one for every other host.
+func domainShops(n int) *App {
+	app := New()
+	for i := range n {
+		app.Domain("shop"+strconv.Itoa(i)+".example").Get("/", func(c Ctx) error { return c.SendStatus(StatusAccepted) })
+	}
+	app.Get("/", func(c Ctx) error { return c.SendStatus(StatusNoContent) })
+	return app
+}
+
+// Test_Domain_DeclinesShareLocals verifies that the routers that decline a request do not each store a Local, which
+// every later router would search.
+func Test_Domain_DeclinesShareLocals(t *testing.T) {
+	t.Parallel()
+	h := domainShops(300).Handler()
+	for host, status := range map[string]int{"shop299.example": StatusAccepted, "www.example": StatusNoContent} {
+		fctx := &fasthttp.RequestCtx{}
+		fctx.Request.Header.SetMethod(MethodGet)
+		fctx.Request.SetRequestURI("/")
+		fctx.Request.Header.SetHost(host)
+		h(fctx)
+		require.Equal(t, status, fctx.Response.StatusCode())
+		locals := 0
+		fctx.VisitUserValuesAll(func(any, any) { locals++ })
+		require.Less(t, locals, 100) // about 7, more if other tests create routers in between
+	}
+}
+
+// Test_Domain_AnswersOncePerRequest verifies that a router that declined a request goes on doing so when the host
+// changes, and that a copy of the Locals keeps the answers up to then, whatever the request does after it.
+func Test_Domain_AnswersOncePerRequest(t *testing.T) {
+	t.Parallel()
+	app := New()
+	routers := make([]*domainRouter, 200)
+	for i := range routers {
+		d, ok := app.Domain(":tenant.example.com").(*domainRouter)
+		require.True(t, ok)
+		routers[i] = d
+	}
+	original, copied := apptest.Ctx(t, app), apptest.Ctx(t, app)
+	original.Request().SetHost("example.org")
+	for i := 198; i >= 0; i -= 2 {
+		require.Nil(t, routers[i].check(original, false))
+	}
+	original.RequestCtx().VisitUserValuesAll(copied.RequestCtx().SetUserValue)
+	for i := 1; i < 200; i += 2 {
+		require.Nil(t, routers[i].check(original, false))
+	}
+	original.Request().SetHost("acme.example.com")
+	copied.Request().SetHost("acme.example.com")
+	for i, d := range routers {
+		require.Nil(t, d.check(original, false))
+		if match := d.check(copied, false); i%2 == 0 {
+			require.Nil(t, match)
+		} else {
+			require.NotNil(t, match)
+			require.Same(t, match, d.check(copied, true))
+		}
+	}
+}
+
+func Benchmark_Domain_ManyRouters(b *testing.B) {
+	for _, n := range []int{1, 10, 100, 1000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			h := domainShops(n).Handler()
+			fctx := &fasthttp.RequestCtx{}
+			fctx.Request.Header.SetMethod(MethodGet)
+			fctx.Request.SetRequestURI("/")
+			fctx.Request.Header.SetHost("www.example")
+			b.ReportAllocs()
+
+			for b.Loop() {
+				h(fctx)
+				fctx.ResetUserValues() // as the server does after each request
+			}
+			require.Equal(b, StatusNoContent, fctx.Response.StatusCode())
+		})
+	}
 }

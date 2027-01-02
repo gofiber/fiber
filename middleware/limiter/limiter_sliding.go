@@ -3,7 +3,6 @@ package limiter
 import (
 	"context"
 	"math/bits"
-	"sync"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/utils/v2"
@@ -26,19 +25,19 @@ func (SlidingWindow) New(cfg *Config) fiber.Handler {
 }
 
 // slidingCounter counts SlidingWindow's hits in an entry per client that holds the hits of its open window and of
-// the window before it. It reads and writes the entry under the lock of the key's shard.
+// the window before it. It reads and writes the entry under the lock of the key.
 type slidingCounter struct {
 	cfg     *Config
 	manager *manager
-	locks   keyedMutex
 }
 
 // slidingHit is a hit SlidingWindow counted.
 type slidingHit struct {
-	// ctx is the request's context, which the storage calls that give the hit back or refresh its tally take too.
+	// ctx is the request's context, which the storage calls that refresh the hit's tally take too. Those that give it back
+	// see the values of ctx.
 	ctx context.Context //nolint:containedctx // a hit lives as long as its request, and gives itself back with the request's context
-	// shard is the lock of the entry's key.
-	shard *sync.Mutex
+	// shard has the lock of the entry's key.
+	shard *lockShard
 	// key is the entry's key. The client's key may point into request memory the handler can rewrite, so key is a
 	// copy when the entry is read again.
 	key string
@@ -56,14 +55,14 @@ func (s *slidingCounter) count(
 	key := s.manager.entryKey(client)
 
 	// Lock entry
-	mu := s.locks.lock(key)
+	shard := s.manager.shard(key)
+	defer shard.lock(key).Unlock()
 
 	ctx := c.Context()
 
 	// Get entry from pool and release when finished
 	e, err := s.manager.get(ctx, key)
 	if err != nil {
-		mu.Unlock()
 		return slidingHit{}, tally{}, err
 	}
 
@@ -72,7 +71,7 @@ func (s *slidingCounter) count(
 
 	// Rotate window
 	resetInSec := e.rotateSliding(ts, windowSec)
-	hit := slidingHit{ctx: ctx, key: key, shard: mu, windowEnd: e.exp, windowSec: windowSec}
+	hit := slidingHit{ctx: ctx, key: key, shard: shard, windowEnd: e.exp, windowSec: windowSec}
 
 	// Increment hits
 	e.currHits++
@@ -103,12 +102,8 @@ func (s *slidingCounter) count(
 	// Otherwise, after the end of "sample window", attackers could launch
 	// a new request with the full window length.
 	if setErr := s.manager.set(ctx, key, e, ttlDuration(resetInSec, windowSec)); setErr != nil {
-		mu.Unlock()
 		return slidingHit{}, tally{}, errPersist(setErr)
 	}
-
-	// Unlock entry
-	mu.Unlock()
 
 	// With the headers on, the lifecycle refreshes the tally of an admitted hit, which reads the entry again too.
 	rereads := refusal.rereads(counted) || counted.remaining >= 0 && !s.cfg.DisableHeaders
@@ -121,9 +116,10 @@ func (s *slidingCounter) count(
 // giveBackRefusal takes the refusal back only while its window is open. Without a window start in the stored item,
 // the window that a rotated count holds is unknown: two rotations by a shorter ExpirationFunc end where one would.
 func (s *slidingCounter) giveBackRefusal(hit slidingHit) error {
-	hit.shard.Lock()
-	defer hit.shard.Unlock()
-	e, err := s.manager.get(hit.ctx, hit.key)
+	defer hit.shard.lock(hit.key).Unlock()
+	ctx, cancel := s.manager.giveBackContext(hit.ctx)
+	defer cancel()
+	e, err := s.manager.get(ctx, hit.key)
 	if err != nil {
 		return err
 	}
@@ -133,7 +129,7 @@ func (s *slidingCounter) giveBackRefusal(hit slidingHit) error {
 	if e.exp == hit.windowEnd && e.currHits > 0 {
 		e.currHits--
 	}
-	if err := s.manager.set(hit.ctx, hit.key, e, ttlDuration(resetInSec, hit.windowSec)); err != nil {
+	if err := s.manager.set(ctx, hit.key, e, ttlDuration(resetInSec, hit.windowSec)); err != nil {
 		return errPersist(err)
 	}
 	return nil
@@ -151,11 +147,14 @@ func (s *slidingCounter) refresh(hit slidingHit, limit int) (tally, error) {
 // recount tallies the entry of hit as it is now, once it has taken hit off if giveBack is set. A hit is taken off
 // the count holding its window: the open one, or after a rotation the previous one.
 func (s *slidingCounter) recount(hit slidingHit, limit int, giveBack bool) (tally, error) { //nolint:revive // flag-parameter: giving a hit back and refreshing the headers share one read and write of the entry
-	// Lock entry
-	hit.shard.Lock()
+	defer hit.shard.lock(hit.key).Unlock()
+	if giveBack {
+		var cancel context.CancelFunc
+		hit.ctx, cancel = s.manager.giveBackContext(hit.ctx)
+		defer cancel()
+	}
 	e, err := s.manager.get(hit.ctx, hit.key)
 	if err != nil {
-		hit.shard.Unlock()
 		return tally{}, err
 	}
 
@@ -170,11 +169,8 @@ func (s *slidingCounter) recount(hit slidingHit, limit int, giveBack bool) (tall
 
 	now := tally{remaining: limit - e.rate(resetInSec, hit.windowSec), resetInSec: resetInSec}
 	if err := s.manager.set(hit.ctx, hit.key, e, ttlDuration(resetInSec, hit.windowSec)); err != nil {
-		hit.shard.Unlock()
 		return tally{}, errPersist(err)
 	}
-	// Unlock entry
-	hit.shard.Unlock()
 	return now, nil
 }
 

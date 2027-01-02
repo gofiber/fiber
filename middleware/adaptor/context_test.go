@@ -28,11 +28,14 @@ import (
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/cache"
+	"github.com/gofiber/fiber/v3/middleware/compress"
+	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/idempotency"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 	"golang.org/x/net/webdav"
 )
 
@@ -248,6 +251,70 @@ func Test_HTTPHandler_ReverseProxyAborts(t *testing.T) {
 				require.Error(t, err, "the response should end cut, not complete")
 				require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
 			})
+		}
+	}
+}
+
+// Test_HTTPHandler_EndsBeforeItsLength pins that the client of a handler that has written less than it declared notices, as
+// under net/http, also behind a middleware that reads the whole response, and that none of these stores the part.
+func Test_HTTPHandler_EndsBeforeItsLength(t *testing.T) {
+	t.Parallel()
+	whole := strings.Repeat("a row;", 17<<10)
+	part, most := whole[:len(whole)/4], whole[:len(whole)/10*9]
+	for name, inFront := range map[string]func() fiber.Handler{
+		"alone":       func() fiber.Handler { return func(c fiber.Ctx) error { return c.Next() } },
+		"cache":       func() fiber.Handler { return cache.New(cache.Config{Methods: []string{fiber.MethodPost}}) },
+		"compress":    func() fiber.Handler { return compress.New() },
+		"etag":        func() fiber.Handler { return etag.New() },
+		"idempotency": func() fiber.Handler { return idempotency.New() },
+	} {
+		for _, coding := range []string{"identity", "gzip"} {
+			for how, body := range map[string][]string{
+				"nothing": nil, "held": {part}, "longer than held": {most}, "flushed": {part, ""}, "written once flushed": {"", part},
+			} {
+				t.Run(name+", "+coding+", "+how, func(t *testing.T) {
+					t.Parallel()
+					var again atomic.Bool
+					app := fiber.New()
+					app.Post("/", inFront(), HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set(fiber.HeaderContentLength, strconv.Itoa(len(whole)))
+						if again.Swap(true) {
+							body = []string{whole}
+						}
+						for i, piece := range body {
+							if i > 0 {
+								assert.NoError(t, http.NewResponseController(w).Flush())
+							}
+							if piece != "" {
+								_, err := io.WriteString(w, piece)
+								assert.NoError(t, err)
+							}
+						}
+					}))
+					ln := apptest.Serve(t, app)
+					read := func() (string, error) {
+						conn := apptest.Dial(t, ln)
+						_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n"+
+							"Accept-Encoding: "+coding+"\r\nX-Idempotency-Key: 00000000-0000-0000-0000-000000000000\r\n\r\n")
+						require.NoError(t, err)
+						resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+						require.NoError(t, err)
+						defer resp.Body.Close() //nolint:errcheck // read to its end
+						require.Equal(t, fiber.StatusOK, resp.StatusCode)
+						// conventions:ignore body-read: the client has to notice that it breaks off
+						got, err := io.ReadAll(resp.Body)
+						if err == nil && resp.Header.Get(fiber.HeaderContentEncoding) == "gzip" {
+							got, err = fasthttp.AppendGunzipBytes(nil, got)
+						}
+						return string(got), err
+					}
+					_, err := read()
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+					got, err := read()
+					require.NoError(t, err)
+					require.Equal(t, whole, got)
+				})
+			}
 		}
 	}
 }
@@ -766,21 +833,49 @@ func Test_HTTPHandler_RequestContextEndsWithAFlushWithoutBody(t *testing.T) {
 	}
 }
 
+// Test_HTTPHandler_FailedHijack pins that the request ends if its handler could not take the connection over, here as its time was
+// over.
+func Test_HTTPHandler_FailedHijack(t *testing.T) {
+	t.Parallel()
+	hijacked, ended := make(chan error, 1), make(chan struct{})
+	app := fiber.New()
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		defer close(ended)
+		<-c.Context().Done()
+		for !c.IsAbandoned() {
+			time.Sleep(time.Millisecond)
+		}
+		return c.Next()
+	}, timeout.Config{Timeout: 10 * time.Millisecond}), HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _, err := http.NewResponseController(w).Hijack()
+		hijacked <- err
+	}))
+	conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+	require.NoError(t, apptest.Req(fiber.MethodGet, "/").Write(conn))
+	require.Error(t, apptest.Recv(t, hijacked, 5*time.Second))
+	apptest.Recv(t, ended, 5*time.Second, "the handler waits for the adaptor, which waits for the handler")
+}
+
 // Test_HTTPHandler_HijackedHandlerOutlivesShutdown pins that the request context of a handler that hijacked the
-// connection stays canceled once the shutdown is done, which does not wait for that handler.
+// connection ends with the shutdown, not before, and stays canceled once that is done, which does not wait for that
+// handler. What the handler still writes to its ResponseWriter is dropped.
 func Test_HTTPHandler_HijackedHandlerOutlivesShutdown(t *testing.T) {
 	t.Parallel()
 	for name, register := range adaptedRegistrations {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			running, after, shutDown := make(chan error, 1), make(chan error, 1), make(chan struct{})
+			returned := make(chan struct{})
 			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error { defer close(returned); return c.Next() })
 			register(app, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, _, err := http.NewResponseController(w).Hijack()
 				if !assert.NoError(t, err) {
 					return
 				}
-				running <- r.Context().Err()
+				apptest.Recv(t, returned, 10*time.Second)
+				_, err = io.WriteString(w, "for nobody")
+				running <- errors.Join(err, r.Context().Err())
 				select {
 				case <-shutDown:
 				case <-time.After(10 * time.Second):

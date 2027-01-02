@@ -192,12 +192,13 @@ func (c *answerConn) readPart(p *streamPart) {
 }
 
 // End sends resp at once, so that nothing changes it any more, as fiber.Ctx.End does. The exchange ends when the handlers
-// return: net/http has no other way. isInTime is asked right before anything is sent, and reports whether no timeout has answered.
-func (c *answerConn) End(resp *fasthttp.Response, isInTime func() bool) (err error) { //nolint:nonamedreturns // the deferred function sets it
+// return: net/http has no other way. isInTime is asked right before anything is sent, and reports whether no timeout has answered. End
+// reports whether any of resp may have gone out: if not, another response can.
+func (c *answerConn) End(resp *fasthttp.Response, isInTime func() bool) (isSent bool, err error) { //nolint:nonamedreturns // the deferred function sets err
 	isStream := resp.IsBodyStream()
 	ending := c.beginEnd(isStream)
 	if ending == nil {
-		return net.ErrClosed
+		return false, net.ErrClosed
 	}
 	defer close(ending)
 	defer func() { _ = resp.CloseBodyStream() }() //nolint:errcheck // not needed. It can wait for the handler, so it comes last
@@ -210,12 +211,13 @@ func (c *answerConn) End(resp *fasthttp.Response, isInTime func() bool) (err err
 		defer first.release()
 		first.read()
 		if first.hasFailed() {
-			return first.err
+			return false, first.err
 		}
 	}
 	if !isInTime() || !c.begin(true) {
-		return net.ErrClosed
+		return false, net.ErrClosed
 	}
+	isSent = true
 	defer c.pause() // the handler may go on for longer than the deadline
 	defer func() {
 		rec := recover()
@@ -233,7 +235,7 @@ func (c *answerConn) End(resp *fasthttp.Response, isInTime func() bool) (err err
 	}
 	drained, err := c.send(resp, first)
 	if err != nil {
-		return err
+		return isSent, err
 	}
 	if err = flush(c.writer); c.request.Method == http.MethodHead || errors.Is(err, http.ErrNotSupported) {
 		err = nil // the header has ended the exchange of a HEAD request, which net/http takes for a failure
@@ -241,11 +243,11 @@ func (c *answerConn) End(resp *fasthttp.Response, isInTime func() bool) (err err
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	if c.isClosed { // while a client took nothing, as by Answer for a timeout
-		return net.ErrClosed
+		return isSent, net.ErrClosed
 	}
 	c.isEnded, c.drained = true, drained
 	c.stream.endUpload()
-	return err
+	return isSent, err
 }
 
 // beginEnd returns the channel that End closes as it returns, or nil if it can send no response.

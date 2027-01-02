@@ -224,8 +224,8 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 			return writeSanitizedString(output, c.Route().Path)
 		},
 		TagResBody: func(output Buffer, c fiber.Ctx, data *Data, _ string) (int, error) {
-			if data.answer.TimedOut() {
-				return writeSanitized(output, data.answer.Response().Body())
+			if settled := data.answer.Settled(); settled != nil {
+				return writeSanitized(output, settled.Body())
 			}
 			if data.isRefused() {
 				return 0, nil
@@ -392,24 +392,25 @@ func createTagMap(cfg *Config) map[string]LogFunc {
 	return tagFunctions
 }
 
-// response returns the response the client receives: the timed-out handler may still write c's own.
+// response returns the response the client receives: the timed-out handler may still write c's own, and one that goes on after
+// c.End changes it for nobody.
 func response(c fiber.Ctx, data *Data) *fasthttp.Response {
-	if data.answer.TimedOut() {
-		return data.answer.Response()
+	if settled := data.answer.Settled(); settled != nil {
+		return settled
 	}
 	return c.Response()
 }
 
 // isRefused reports whether the server refused the request. The ErrorHandler answers it after the logger, and not with
-// the body the middleware wrote.
-func (d *Data) isRefused() bool { return d.refusal != nil && !d.answer.TimedOut() }
+// the body the middleware wrote, unless that was sent already.
+func (d *Data) isRefused() bool { return d.refusal != nil && d.answer.Settled() == nil }
 
 // statusCode returns the response status for logging, or 444 for a request without any response, as after Drop. A hijack
 // keeps its status, unless net/http's server has the connection: its handler usually writes the answer itself, as a
 // WebSocket upgrade does.
 func statusCode(c fiber.Ctx, data *Data) int {
 	status := response(c, data).StatusCode()
-	if data.answer.TimedOut() {
+	if data.answer.Settled() != nil {
 		return status
 	}
 	// Not asked of data.answer, which is empty in a Data that a LoggerFunc made itself.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	stdlog "log" //nolint:depguard // for http.Server.ErrorLog, which is one of its loggers
 	"math"
@@ -24,6 +25,7 @@ import (
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/log"
@@ -399,7 +401,9 @@ func (app *App) answerHTTP2(s *http2Server, w http.ResponseWriter, r *http.Reque
 			break
 		}
 		if length != 0 && r.Method != MethodConnect { // for which it is the tunnel, which ends when the client leaves
-			if err := app.streamHTTP2(&fctx.Request, r.Body, int(length)); err != nil {
+			body := &http2Body{Reader: r.Body}
+			defer body.isOver.Store(true) // after the answer: the handler may have left something behind that reads on
+			if err := app.streamHTTP2(&fctx.Request, body, int(length)); err != nil {
 				app.refuseBody(fctx, err)
 				break
 			}
@@ -410,33 +414,47 @@ func (app *App) answerHTTP2(s *http2Server, w http.ResponseWriter, r *http.Reque
 }
 
 // http2Body is the body of a request over HTTP/2.
-type http2Body struct{ io.Reader }
+type http2Body struct {
+	io.Reader
+	isOver atomic.Bool // the request is
+	isRead bool        // to its end
+}
 
-// Read fails as a read from a connection does once the read deadline has passed, for which the app answers with a 408.
+// Read fails as one of a request over HTTP/1.1 does: once the read deadline has passed, for which the app answers with a 408, if the
+// client breaks the upload off, and once the request is over.
 func (b *http2Body) Read(p []byte) (int, error) {
+	if b.isOver.Load() && !b.isRead {
+		return 0, bodystream.ErrEnded
+	}
 	n, err := b.Reader.Read(p)
-	if errors.Is(err, os.ErrDeadlineExceeded) {
+	switch {
+	case err == nil:
+	case errors.Is(err, io.EOF):
+		b.isRead = true
+	case errors.Is(err, os.ErrDeadlineExceeded):
 		err = &net.OpError{Op: "read", Net: NetworkTCP, Err: os.ErrDeadlineExceeded}
+	default:
+		err = fmt.Errorf("%w: %w", io.ErrUnexpectedEOF, err)
 	}
 	return n, err
 }
 
-// streamHTTP2 gives req its body as a stream, which readBody reads and limits unless Config.StreamRequestBody leaves it to
+// streamHTTP2 gives req body as a stream, which readBody reads and limits unless Config.StreamRequestBody leaves it to
 // the app. The stream is no io.Closer, because it is net/http's to close.
 //
 // Of one that is left to the app it reads the start, as fasthttp's server does. So the server, and not the app, answers for
 // an upload of a few KB that breaks off, and req still holds one once the stream was read, for a proxy that sends it again.
-func (app *App) streamHTTP2(req *fasthttp.Request, stream io.Reader, length int) error {
-	body := &http2Body{stream}
+func (app *App) streamHTTP2(req *fasthttp.Request, body *http2Body, length int) error {
 	var head []byte
 	if n := min(length, 8<<10); n > 0 && app.server.StreamRequestBody && !app.readsBody {
 		head = make([]byte, n)
 		if _, err := io.ReadFull(body, head); err != nil {
 			return err //nolint:wrapcheck // refuseBody tells the errors of a connection apart
 		}
-		body.Reader = bytes.NewReader(head)
 		if n < length {
-			body.Reader = io.MultiReader(body.Reader, stream)
+			body.Reader = io.MultiReader(bytes.NewReader(head), body.Reader)
+		} else {
+			body.Reader = bytes.NewReader(head)
 		}
 	}
 	req.SetBodyStream(body, length)

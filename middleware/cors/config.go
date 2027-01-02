@@ -17,8 +17,9 @@ type Config struct {
 	// will not have the 'Access-Control-Allow-Credentials' header set to 'true'.
 	//
 	// The function is called with the Origin request header exactly as the client sent it, and only
-	// when that origin did not already match AllowOrigins. A true result takes effect only when the
-	// value is a serialized origin (scheme + host) or the literal "null" string.
+	// when that origin did not already match AllowOrigins. The string is only valid during the call;
+	// copy it to keep it. A true result takes effect only when the value is a serialized origin
+	// (scheme + host) or the literal "null" string.
 	// According to the CORS specification (https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CORS#origin),
 	// browsers send "null" for privacy-sensitive contexts like sandboxed iframes or file:// URLs.
 	//

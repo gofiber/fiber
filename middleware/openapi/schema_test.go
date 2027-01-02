@@ -1455,6 +1455,76 @@ type validateSyntax struct {
 	Padded int      `json:"padded" validate:"oneof=01 +3 -0 4"`
 }
 
+func Test_SchemaOf_ValidateOmitZero(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Pointer *string  `json:"pointer" validate:"omitzero,min=3"`
+		Name    string   `json:"name" validate:"omitzero,min=3"`
+		Code    string   `json:"code" validate:"omitzero,len=4,alpha"`
+		Color   string   `json:"color" validate:"omitzero,oneof=red blue"`
+		Tags    []string `json:"tags" validate:"omitzero,min=1,dive,min=2"`
+		Age     int      `json:"age" validate:"omitzero,gte=18,max=99"`
+	}
+	require.Equal(t, map[string]any{
+		"name":    map[string]any{"type": "string"},
+		"code":    map[string]any{"type": "string"},
+		"color":   map[string]any{"type": "string"},
+		"age":     map[string]any{"type": "integer", "maximum": int64(99)},
+		"pointer": map[string]any{"type": "string"},
+		"tags":    map[string]any{"type": "array", "items": map[string]any{"type": "string", "minLength": int64(2)}},
+	}, SchemaOf(model{})["properties"])
+}
+
+func Test_SchemaOf_ValidateRulesZeroMeets(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Age      *int     `json:"age" validate:"omitzero,gte=0,lte=130"`
+		Level    *int     `json:"level" validate:"omitzero,oneof=0 1 2"`
+		Code     string   `json:"code" validate:"omitempty,len=4"`
+		Tags     []string `json:"tags" validate:"omitempty,min=1"`
+		Scores   []int    `json:"scores" validate:"dive,omitempty,gte=0"`
+		Offset   int      `json:"offset" validate:"omitempty,min=-5"`
+		Above    int      `json:"above" validate:"omitempty,gt=-1"`
+		Count    int      `json:"count" validate:"omitempty,gte=0"`
+		None     int      `json:"none" validate:"omitempty,eq=0"`
+		Ratio    float64  `json:"ratio" validate:"omitempty,gte=-0.5"`
+		Positive int      `json:"positive" validate:"omitempty,gt=0"`
+		Choice   int      `json:"choice" validate:"omitempty,oneof=1 2"`
+		Share    float64  `json:"share" validate:"omitempty,gte=0.5"`
+	}
+	integer := func(rules map[string]any) map[string]any {
+		rules["type"] = "integer"
+		return rules
+	}
+	require.Equal(t, map[string]any{
+		"age":      integer(map[string]any{"minimum": int64(0), "maximum": int64(130)}),
+		"level":    integer(map[string]any{"enum": []any{int64(0), int64(1), int64(2)}}),
+		"offset":   integer(map[string]any{"minimum": int64(-5)}),
+		"above":    integer(map[string]any{"minimum": int64(0)}),
+		"count":    integer(map[string]any{"minimum": int64(0)}),
+		"none":     integer(map[string]any{"enum": []any{int64(0)}}),
+		"ratio":    map[string]any{"type": "number", "minimum": -0.5},
+		"positive": integer(map[string]any{}),
+		"choice":   integer(map[string]any{}),
+		"share":    map[string]any{"type": "number"},
+		"scores":   map[string]any{"type": "array", "items": integer(map[string]any{"minimum": int64(0)})},
+		"code":     map[string]any{"type": "string"},
+		"tags":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+	}, SchemaOf(model{})["properties"])
+}
+
+func Test_SchemaOf_ValidateOmitOrder(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		ZeroFirst  *string `json:"zero_first" validate:"omitzero,omitempty,min=3"`
+		EmptyFirst *string `json:"empty_first" validate:"omitempty,omitzero,min=3"`
+	}
+	require.Equal(t, map[string]any{
+		"zero_first":  map[string]any{"type": "string"},
+		"empty_first": map[string]any{"type": "string"},
+	}, SchemaOf(model{})["properties"])
+}
+
 func Test_SchemaOf_ValidateSyntax(t *testing.T) {
 	t.Parallel()
 	str := rfM{"type": "string"}
@@ -1535,6 +1605,16 @@ func Test_OpenAPI_ConditionalRequiredRules(t *testing.T) {
 		"if":   map[string]any{"allOf": []any{map[string]any{"required": []any{"express"}, "properties": map[string]any{"express": map[string]any{"const": true}}}}},
 		"then": filledString("rush"),
 	})
+}
+
+func Test_OpenAPI_ConditionalRulesAfterOmitZero(t *testing.T) {
+	t.Parallel()
+	type omitZeroModel struct {
+		City   string `json:"city"`
+		Street string `json:"street" validate:"omitzero,required_with=City"`
+	}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(omitZeroModel{}) }, Config{OpenAPIVersion: "3.1.0"})
+	require.NotContains(t, requireMap(t, modelSchemas(t, spec)["omitZeroModel"]), "allOf")
 }
 
 func Test_OpenAPI_ConditionalRulesFollowGoEmptiness(t *testing.T) {

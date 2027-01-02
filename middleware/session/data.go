@@ -185,8 +185,9 @@ func (d *data) handOut(v any) {
 }
 
 // getRaw returns what is stored under key as it is held: for a session of a store with
-// a codec an *encodedValue, except for the deadline of the session, which is not encoded
-// and is the only thing it is asked for.
+// a codec an *encodedValue, except for the deadline of the session, which is not encoded.
+// It is asked for that and for what middleware keep in the session, and neither is changed
+// in place.
 func (d *data) getRaw(key any) any {
 	d.RLock()
 	defer d.RUnlock()
@@ -457,12 +458,13 @@ func (d *data) decodeRecord(rawData []byte, codec *namedCodec) ([]byte, error) {
 // as edited, which keeps the data of the request. Only data held as gob can be edited that
 // way: what a codec decodes is a copy.
 func (d *data) editedSince(snapshot []byte) bool {
-	var before map[any]any
+	before := make(map[any]any)
 	if err := decodeGob(bytes.NewReader(snapshot), &before); err != nil {
 		return true
 	}
 	d.RLock()
 	defer d.RUnlock()
+	copyKept(before, d.Data) // what a middleware keeps in the session is not changed that way
 	if len(before) == 0 && len(d.Data) == 0 {
 		return false
 	}

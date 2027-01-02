@@ -19,8 +19,7 @@ const (
 	xRateLimitReset     = "X-RateLimit-Reset"
 )
 
-// lockShards is a power of two so the shard index is a mask. A fixed array stays
-// allocation-free and, unlike a per-key map, cannot be grown with fresh keys.
+// lockShards is a power of two so the shard index is a mask.
 const lockShards = 64
 
 // keySeed randomizes the shard mapping per process, so a client cannot pick
@@ -31,16 +30,55 @@ func shardIndex(key string) uint64 {
 	return maphash.String(keySeed, key) & (lockShards - 1)
 }
 
-// keyedMutex serializes the read-modify-write per key, so one client's storage
-// round-trip no longer blocks every other client. A shard stays locked across
-// storage calls because fiber.Storage has no atomic increment.
-type keyedMutex [lockShards]sync.Mutex
+// lockShard is the lock of the keys that land on it. With the built-in store, which answers at once, they share it.
+// With a Storage each key has a lock of its own, as that is held for the round trips: a client whose requests wait for
+// each other holds up no other one. The shard guards the list of these then.
+type lockShard struct {
+	keys  map[string]*keyLock // nil with the built-in store
+	spare *keyLock            // of a key that is done with, for the next one
+	sync.Mutex
+}
 
-// lock acquires the shard owning key and returns it for unlocking.
-func (k *keyedMutex) lock(key string) *sync.Mutex {
-	mu := &k[shardIndex(key)]
-	mu.Lock()
-	return mu
+// lock locks key, and returns what unlocks it.
+func (s *lockShard) lock(key string) sync.Locker {
+	s.Lock()
+	if s.keys == nil {
+		return s
+	}
+	l, ok := s.keys[key]
+	if !ok {
+		l, s.spare = s.spare, nil
+		if l == nil {
+			l = &keyLock{shard: s}
+		}
+		l.key = key
+		s.keys[key] = l
+	}
+	l.users++
+	s.Unlock()
+	l.Lock()
+	return l
+}
+
+// keyLock is the lock of one key. It is listed only while a request holds it or waits for it, so a client cannot fill
+// the memory with fresh keys.
+type keyLock struct {
+	shard *lockShard
+	key   string
+	users int // that hold it or wait for it, guarded by shard
+	sync.Mutex
+}
+
+// Unlock hands the lock to a request that waits for it, or gives it up.
+func (l *keyLock) Unlock() {
+	l.Mutex.Unlock()
+	l.shard.Lock()
+	defer l.shard.Unlock()
+	l.users--
+	if l.users == 0 {
+		delete(l.shard.keys, l.key)
+		l.shard.spare = l
+	}
 }
 
 // Handler defines a rate-limiting strategy that can produce a middleware
@@ -104,7 +142,7 @@ func (cfg *Config) skipsRefusal(c fiber.Ctx, err error) bool {
 	// client, so it is judged as a 500, not as the limiter's own refusal.
 	var fiberErr *fiber.Error
 	after := answer.Of(c.IsAbandoned(), c.RequestCtx())
-	if !nilerror.IsNil(err) && !errors.As(err, &fiberErr) && !after.TimedOut() {
+	if !nilerror.IsNil(err) && !errors.As(err, &fiberErr) && after.Settled() == nil {
 		statusCode = fiber.StatusInternalServerError
 	}
 	if after.NoFinal(statusCode) {
@@ -166,11 +204,11 @@ func errPersist(err error) error {
 }
 
 // getEffectiveStatusCode returns the status the Skip* options judge: that of the timeout
-// response if there is one, as the handler may still write c. A plain error counts as a
-// 500 unless an error status is already set.
+// response if there is one, as the handler may still write c, or of the one c.End has sent. A plain
+// error counts as a 500 unless an error status is already set.
 func getEffectiveStatusCode(c fiber.Ctx, err error) int {
-	if after := answer.Of(c.IsAbandoned(), c.RequestCtx()); after.TimedOut() {
-		return after.Response().StatusCode()
+	if settled := answer.Of(c.IsAbandoned(), c.RequestCtx()).Settled(); settled != nil {
+		return settled.StatusCode()
 	}
 	if nilerror.IsNil(err) {
 		return c.Res().StatusCode()

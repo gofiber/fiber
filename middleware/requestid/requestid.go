@@ -35,7 +35,11 @@ func New(config ...Config) fiber.Handler {
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
 		}
-		rid := sanitizeRequestID(c.Get(cfg.Header), cfg.Generator)
+		rid := c.Get(cfg.Header)
+		if !isValidRequestID(rid) {
+			// The response has an ID already if the request comes here again, as after c.RestartRouting.
+			rid = sanitizeRequestID(utils.CopyString(c.GetRespHeader(cfg.Header)), cfg.Generator)
+		}
 
 		// Set new id to response header
 		c.Set(cfg.Header, rid)

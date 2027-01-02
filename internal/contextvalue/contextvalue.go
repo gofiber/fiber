@@ -27,7 +27,7 @@ func Value[T any](ctx, key any) (T, bool) {
 	// multiple accessors so Fiber contexts follow context.Value semantics.
 	switch typed := ctx.(type) {
 	case *fasthttp.RequestCtx:
-		val, ok := typed.UserValue(key).(T)
+		val, ok := typed.Value(key).(T) // UserValue would read without a lock
 		return val, ok
 	case context.Context:
 		val, ok := typed.Value(key).(T)

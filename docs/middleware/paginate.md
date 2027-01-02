@@ -193,6 +193,8 @@ app.Get("/users", func(c fiber.Ctx) error {
 
 Without `LinkHeader`, a handler calls `pageInfo.SetLinkHeader(c)` itself, which also works for a response it sends with `c.End()`. The middleware writes the header only after the handler returned without an error and with a 2xx status, and writes the links of a page once, so a handler that calls `SetLinkHeader` as well does not repeat them. Links already in the header, such as the ones the deprecation middleware writes, are kept.
 
+Register the [cache](./cache.md) middleware before this one and set its `StoreResponseHeaders`. Otherwise a page from the cache has no `next` link, which a client takes for the last page.
+
 A page links to:
 
 - `first` and `prev` unless it is the first page.

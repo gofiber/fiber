@@ -283,7 +283,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 
 	// adjustments for io/fs compatibility: io/fs paths are always relative and
 	// slash-separated, so a leading slash (e.g. "/" or "/dist") is never a valid
-	// fs path and makes isFile's fs.FS.Open fail, which sends every request to
+	// fs path and makes isFile fail, which sends every request to
 	// the PathNotFound handler. Strip it and treat an empty result as the fs root ".".
 	if config.FS != nil {
 		root = strings.TrimLeft(root, "/")
@@ -649,30 +649,16 @@ func pathEnd(target string) int {
 	return len(target)
 }
 
-// isFile checks if the root is a file.
+// isFile checks if the root is a file. The answer is kept, so the root is not opened: that fails while the process has
+// no file descriptor left.
 func isFile(root string, filesystem fs.FS) (bool, error) {
-	var file fs.File
+	var stat fs.FileInfo
 	var err error
-
 	if filesystem != nil {
-		file, err = filesystem.Open(root)
-		if err != nil {
-			return false, fmt.Errorf("static: %w", err)
-		}
-		defer func() {
-			_ = file.Close() //nolint:errcheck // not needed
-		}()
+		stat, err = fs.Stat(filesystem, root)
 	} else {
-		file, err = os.Open(filepath.Clean(root))
-		if err != nil {
-			return false, fmt.Errorf("static: %w", err)
-		}
-		defer func() {
-			_ = file.Close() //nolint:errcheck // not needed
-		}()
+		stat, err = os.Stat(filepath.Clean(root))
 	}
-
-	stat, err := file.Stat()
 	if err != nil {
 		return false, fmt.Errorf("static: %w", err)
 	}

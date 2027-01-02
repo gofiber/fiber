@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -79,6 +80,8 @@ func New(config ...Config) fiber.Handler {
 		iconLenHeader = strconv.Itoa(len(iconData))
 		iconLen = len(iconData)
 	}
+	// All requests share this memory. A middleware that appends to the body finds no room behind it, and gets a copy.
+	iconData = slices.Clip(iconData)
 	iconType := contentType(&cfg, iconData)
 
 	// Return new handler
