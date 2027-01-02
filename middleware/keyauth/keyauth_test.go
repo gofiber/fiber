@@ -283,6 +283,22 @@ func Test_CustomSuccessAndFailureHandlers(t *testing.T) {
 	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", bearerCorrectKey), http.StatusOK, "API key is valid and request was handled by custom success handler")
 }
 
+// An extractor of the application may return no key and no error, which is a missing key for every other extractor.
+func Test_EmptyKeyIsMissing(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{
+		Extractor: extractors.FromCustom("empty", func(fiber.Ctx) (string, error) { return "", nil }),
+		Validator: func(fiber.Ctx, string) (bool, error) { return true, nil },
+		ErrorHandler: func(c fiber.Ctx, err error) error {
+			require.ErrorIs(t, err, ErrMissingOrMalformedAPIKey)
+			return c.SendStatus(fiber.StatusUnauthorized)
+		},
+	}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("page") })
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/"), fiber.StatusUnauthorized)
+}
+
 func Test_CustomNextFunc(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

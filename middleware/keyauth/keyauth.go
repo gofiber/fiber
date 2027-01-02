@@ -67,6 +67,9 @@ func New(config ...Config) fiber.Handler {
 
 		// Extract and verify key
 		key, extractErr := cfg.Extractor.Extract(c)
+		if extractErr == nil && key == "" {
+			extractErr = extractors.ErrNotFound // a custom Extract may report nothing found this way
+		}
 		err := extractErr
 		if errors.Is(err, extractors.ErrNotFound) {
 			// Replace shared extractor not found error with a keyauth specific error
