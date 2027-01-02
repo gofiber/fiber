@@ -2596,4 +2596,25 @@ func Test_CSRF_DeleteToken_RevokesContextToken(t *testing.T) {
 		)
 		apptest.Expect(t, app, replay, fiber.StatusForbidden)
 	})
+
+	t.Run("handler of an outer middleware", func(t *testing.T) {
+		t.Parallel()
+		app := fiber.New()
+		app.Use(New(Config{CookieName: "outer"}))
+		app.Use("/inner", func(c fiber.Ctx) error {
+			c.Locals("outer", HandlerFromContext(c))
+			return c.Next()
+		}, New(Config{CookieName: "inner"}))
+		app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+		app.Post("/protected", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+		app.Get("/inner/logout", func(c fiber.Ctx) error {
+			return fiber.Locals[*Handler](c, "outer").DeleteToken(c)
+		})
+
+		outer := responseCookie(t, apptest.Expect(t, app, "/", fiber.StatusOK), "outer").Value
+		cookie := apptest.WithHeader(fiber.HeaderCookie, "outer="+outer)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/protected", cookie, apptest.WithHeader(HeaderName, outer)), fiber.StatusOK)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/inner/logout", cookie), fiber.StatusOK)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/protected", cookie, apptest.WithHeader(HeaderName, outer)), fiber.StatusForbidden)
+	})
 }

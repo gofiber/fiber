@@ -371,7 +371,7 @@ func setCSRFCookie(c fiber.Ctx, cfg *Config, token string, expires time.Time) {
 	c.Cookie(cookie)
 }
 
-// DeleteToken removes the token found in the context from the storage or session
+// DeleteToken removes the token of the cookie and the one found in the context from the storage or session
 // and expires the CSRF cookie. When the token cannot be removed, the cookie is kept
 // and the result of the ErrorHandler is returned.
 func (handler *Handler) DeleteToken(c fiber.Ctx) error {
@@ -380,13 +380,16 @@ func (handler *Handler) DeleteToken(c fiber.Ctx) error {
 	if cookieToken == "" {
 		return handler.config.ErrorHandler(c, ErrTokenNotFound)
 	}
-	token := TokenFromContext(c)
-	if token == "" {
-		token = cookieToken
+	// Both, as the token in the context can belong to another csrf middleware that ran after this one.
+	tokens := []string{cookieToken}
+	if token := TokenFromContext(c); token != "" && token != cookieToken {
+		tokens = append(tokens, token)
 	}
-	// Remove the token from storage
-	if err := deleteTokenFromStorage(c, token, &handler.config, handler.sessionManager, handler.storageManager); err != nil {
-		return handler.config.ErrorHandler(c, err)
+	// Remove the tokens from storage
+	for _, token := range tokens {
+		if err := deleteTokenFromStorage(c, token, &handler.config, handler.sessionManager, handler.storageManager); err != nil {
+			return handler.config.ErrorHandler(c, err)
+		}
 	}
 	// Expire the cookie
 	expireCSRFCookie(c, &handler.config)
