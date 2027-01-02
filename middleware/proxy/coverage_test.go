@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,6 +137,32 @@ func Test_Coverage_DialChecked_PassesGuardThenDials(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, conn)
 	require.Equal(t, "192.0.2.1:1", dialed)
+}
+
+// Test_Security_DialGuard_BoundsWhatItHandsTheDialer pins that the dialer is handed neither every address of
+// a name nor a port of any length: a dialer of the client's own may store each address it is given.
+func Test_Security_DialGuard_BoundsWhatItHandsTheDialer(t *testing.T) {
+	t.Parallel()
+	refused := errors.New("dial-refused")
+	dials := 0
+	guard := dialGuard{dial: func(_, _ string) (net.Conn, error) {
+		dials++
+		return nil, refused
+	}}
+
+	for _, port := range []string{"70000", strings.Repeat("0", 8000) + "80", ""} {
+		_, err := guard.dialChecked("192.0.2.1:" + port)
+		require.ErrorIs(t, err, ErrUpstreamHostInvalid)
+	}
+	require.Zero(t, dials)
+
+	ips := make([]net.IP, 4000)
+	for i := range ips {
+		ips[i] = net.IPv4(45, 0, byte(i>>8), byte(i))
+	}
+	_, err := guard.dialValidatedIPs(ips, "many.test", "80", time.Now().Add(time.Minute))
+	require.ErrorIs(t, err, refused)
+	require.Equal(t, maxDialedAddrs, dials)
 }
 
 // Test_Coverage_ValidateHostForSSRF_PublicHostname drives the

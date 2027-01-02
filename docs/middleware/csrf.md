@@ -458,6 +458,8 @@ func HandlerFromContext(ctx any) *csrf.Handler
 func (h *csrf.Handler) DeleteToken(c fiber.Ctx) error
 ```
 
+With `Session`, `DeleteToken` also removes the token of a request without the CSRF cookie, such as one that ends a login through a link in an e-mail. Without it, the cookie names the token, and such a request gets the result of the `ErrorHandler` for `ErrTokenNotFound`.
+
 `TokenFromContext` and `HandlerFromContext` accept a `fiber.CustomCtx`, `fiber.Ctx`, a `*fasthttp.RequestCtx`, or a `context.Context`.
 
 ## Config Properties

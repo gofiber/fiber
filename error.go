@@ -3,6 +3,7 @@ package fiber
 import (
 	"encoding/json"
 	"errors"
+	"unicode/utf8"
 
 	"github.com/gofiber/schema"
 	"github.com/valyala/fasthttp"
@@ -71,6 +72,42 @@ func (formTooLargeError) Unwrap() []error {
 func formError(err error) error {
 	if errors.Is(err, fasthttp.ErrBodyTooLarge) {
 		return formTooLargeError{}
+	}
+	return err
+}
+
+// maxErrorText is how many bytes of a decoder's message go into one of Fiber's.
+const maxErrorText = 4096
+
+// clipErrorText cuts text to maxErrorText bytes: decoders quote what they reject, up to several times BodyLimit.
+func clipErrorText(text string) string {
+	if len(text) <= maxErrorText {
+		return text
+	}
+	end := maxErrorText
+	for end > maxErrorText-utf8.UTFMax && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end] + "..."
+}
+
+// clippedError is err with its text cut by clipErrorText.
+type clippedError struct {
+	err  error
+	text string
+}
+
+func (e *clippedError) Error() string { return e.text }
+
+func (e *clippedError) Unwrap() error { return e.err }
+
+// clipError returns err, or a clippedError if its text is too long.
+func clipError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if text := err.Error(); len(text) > maxErrorText {
+		return &clippedError{err: err, text: clipErrorText(text)}
 	}
 	return err
 }
