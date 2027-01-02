@@ -644,7 +644,7 @@ type Ctx interface {
 	// IsFromUnixSocket returns true if the request arrived over a Unix domain socket.
 	IsFromUnixSocket() bool
 	// rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
-	// failed, where getBody returns its text. It answers nothing.
+	// failed, or of a multipart form that cannot be written back, where getBody returns its text. It answers nothing.
 	rawBody() ([]byte, error)
 	getBody() []byte
 	// streamedBody returns a body that came as a stream, which buffer reads first if nobody has. Goroutines of a handler may
@@ -729,6 +729,7 @@ type Ctx interface {
 	// It uses Accepts to select a proper format.
 	// The supported content types are text/html, text/plain, application/json, application/xml, application/vnd.msgpack, and application/cbor.
 	// When text/html is selected, the body is treated as plain text and HTML-escaped before being wrapped in a `<p>` element.
+	// As text, a struct, map, slice, array or pointer is its JSON encoding, unless it is an error or a fmt.Stringer.
 	// For more flexible content negotiation, use Format.
 	// If the header is not specified or there is no proper format, text/plain is used.
 	AutoFormat(body any) error

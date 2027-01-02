@@ -13,7 +13,6 @@ import (
 	"bytes"
 	"iter"
 	"math"
-	"net/textproto"
 	"slices"
 	"strings"
 
@@ -48,6 +47,8 @@ type Deleter interface {
 	Del(key string)
 	PeekAll(key string) [][]byte
 	NormalizingDisabled() bool
+	DisableNormalizing() bool
+	EnableNormalizing() bool
 	PeekTrailerKeys() [][]byte
 	All() iter.Seq2[[]byte, []byte]
 }
@@ -63,6 +64,7 @@ func (receivedKey) CombineKeeps() {}
 type orderedLine struct {
 	name, value []byte
 	group, rank int
+	changed     bool // written in code, as is every stored line of its spelling
 }
 
 // HasTrailers reports whether h holds a trailer section, received or announced.
@@ -289,8 +291,8 @@ func Received(req *fasthttp.Request) []byte {
 	return nil
 }
 
-// ReceivedOrder calls f with name's lines in the order raw received them, which a Del can lose in the store; a line
-// raw lacks, such as one added in code, follows in stored order. Above MaxOrderedLines lines f gets raw's alone.
+// ReceivedOrder calls f with name's lines in the order raw received them; a line added or changed in code, which a Set of
+// one spelling leaves in front of the others, follows in stored order. Above MaxOrderedLines lines f gets raw's alone.
 func ReceivedOrder(h *fasthttp.RequestHeader, raw []byte, name string, f func(value []byte)) {
 	named := func(k []byte) bool { return utils.EqualFold(utils.UnsafeString(k), name) }
 	var buf [8]orderedLine
@@ -384,9 +386,8 @@ func JoinedInReceivedOrder(raw []byte, name string, combined []byte) bool {
 	}
 }
 
-// KeepReceivedOrder puts the lines of each name match accepts that is stored on several lines back in the order
-// they were received, which the store loses whenever fasthttp moves its last line into a removed one's slot, as
-// it does for Transfer-Encoding after an empty chunked body. A line added or changed in code follows them.
+// KeepReceivedOrder puts the lines of each name match accepts that is stored on several lines in the order they were
+// received, with those added or changed in code behind them: a Set of one spelling leaves its line in front of the others.
 // It reports false, leaving h as it is, for more than MaxOrderedLines such lines. raw is the block from Received.
 func KeepReceivedOrder(h *fasthttp.RequestHeader, raw []byte, match func(name []byte) bool) bool {
 	var buf [8]orderedLine
@@ -426,123 +427,44 @@ func KeepReceivedOrder(h *fasthttp.RequestHeader, raw []byte, match func(name []
 	return true
 }
 
-// OrderValues is KeepReceivedOrder for a net/http header, and a bridge like it until fasthttp's Del keeps the order:
-// each repeated name's values go back in the order raw, the block from Received, holds their lines, and a value raw
-// lacks follows them.
-func OrderValues(raw []byte, values map[string][]string) {
-	if len(raw) == 0 || inReceivedOrder(raw, values) {
+// OrderValues is KeepReceivedOrder for values, a net/http header filled from req, whose names lost their spelling: only
+// lines of several spellings can be out of order. A name of more than MaxOrderedLines values keeps the stored order.
+func OrderValues(req *fasthttp.Request, values map[string][]string) {
+	raw := Received(req)
+	if !req.Header.NormalizingDisabled() || len(raw) == 0 {
 		return
 	}
-	type line struct{ name, value string }
-	type stored struct {
-		name     string
-		vals     []string
-		received int
-	}
-	var lines map[line]*stored
 	for name, vals := range values {
-		if len(vals) < 2 {
+		if len(vals) < 2 || len(vals) > MaxOrderedLines {
 			continue
 		}
-		if lines == nil {
-			lines = make(map[line]*stored)
+		ordered := make([]string, 0, len(vals))
+		ReceivedOrder(&req.Header, raw, name, func(v []byte) { ordered = append(ordered, string(v)) })
+		if len(ordered) == len(vals) {
+			copy(vals, ordered)
 		}
-		for _, v := range vals {
-			// Trimmed: a value net/http read off HTTP/2 keeps the edge whitespace its received line drops.
-			l := line{name: name, value: headerlist.TrimOWS(v)}
-			s := lines[l]
-			if s == nil {
-				s = &stored{name: name}
-				lines[l] = s
-			}
-			s.vals = append(s.vals, v)
-		}
-	}
-	if lines == nil {
-		return
-	}
-
-	ordered := make(map[string][]string)
-	visitReceived(raw, func(k, v []byte) {
-		l := line{name: textproto.CanonicalMIMEHeaderKey(utils.UnsafeString(k)), value: utils.UnsafeString(v)}
-		if s := lines[l]; s != nil && s.received < len(s.vals) {
-			ordered[s.name] = append(ordered[s.name], s.vals[s.received])
-			s.received++
-		}
-	})
-	for name, vals := range values {
-		if len(vals) < 2 {
-			continue
-		}
-		order := ordered[name]
-		for _, v := range vals {
-			// The first values of a line are the ones its received lines took.
-			if s := lines[line{name: name, value: headerlist.TrimOWS(v)}]; s.received > 0 {
-				s.received--
-				continue
-			}
-			order = append(order, v)
-		}
-		copy(vals, order)
 	}
 }
 
-// inReceivedOrder reports whether the values of each repeated name already follow raw, as they do unless the store
-// was changed, so OrderValues can skip its lookup tables. More than four repeated names are left to them.
-func inReceivedOrder(raw []byte, values map[string][]string) bool {
-	var repeated [4]struct {
-		name string
-		vals []string
-		next int
-	}
-	n := 0
-	for name, vals := range values {
-		if len(vals) < 2 {
-			continue
-		}
-		if n == len(repeated) {
-			return false
-		}
-		repeated[n].name, repeated[n].vals = name, vals
-		n++
-	}
-	if n == 0 {
-		return true
-	}
-	ordered := true
-	visitReceived(raw, func(k, v []byte) {
-		for i := range repeated[:n] {
-			r := &repeated[i]
-			if !utils.EqualFold(utils.UnsafeString(k), r.name) {
-				continue
-			}
-			// A spelling net/http canonicalized, or a line out of turn, is left to the lookup.
-			if string(k) != r.name || r.next == len(r.vals) || headerlist.TrimOWS(r.vals[r.next]) != utils.UnsafeString(v) {
-				ordered = false
-			} else {
-				r.next++
-			}
-			return
-		}
-	})
-	return ordered
-}
-
-// rankReceived ranks the stored lines by the received lines they equal, walking the received block once.
+// rankReceived ranks the stored lines that are still the received ones. fasthttp keeps the lines of one spelling in order,
+// and Set and Del take all of them at once, so a spelling whose stored lines do not begin with all it was received with
+// was written in code: a line of it that equals a received one is no received line.
 func rankReceived(raw []byte, lines []orderedLine, match func(name []byte) bool) {
 	rank := 0
 	visitReceived(raw, func(k, v []byte) {
 		if !match(k) {
 			return
 		}
+		next := slices.IndexFunc(lines, func(l orderedLine) bool { return l.rank >= MaxOrderedLines && bytes.Equal(l.name, k) })
+		// Trimmed: a value net/http read off HTTP/2 keeps the edge whitespace its received line drops.
+		if next >= 0 && !lines[next].changed && bytes.Equal(headerlist.TrimOWS(lines[next].value), v) {
+			lines[next].rank = rank
+			rank++
+			return
+		}
 		for i := range lines {
-			l := &lines[i]
-			// Trimmed: a value net/http read off HTTP/2 keeps the edge whitespace its received line drops.
-			if l.rank >= MaxOrderedLines && bytes.Equal(headerlist.TrimOWS(l.value), v) &&
-				utils.EqualFold(utils.UnsafeString(l.name), utils.UnsafeString(k)) {
-				l.rank = rank
-				rank++
-				return
+			if bytes.Equal(lines[i].name, k) {
+				lines[i].changed, lines[i].rank = true, MaxOrderedLines+i
 			}
 		}
 	})
@@ -810,9 +732,7 @@ func DelWithin(h Deleter, name string, canonical bool, budget int) int {
 	// Collected before deleting, like DelOthers, rather than rescanning after
 	// each removal: ResponseHeader.All reports a default Content-Type whenever
 	// the slot is empty, so a rescan would keep finding the name it just
-	// deleted. A name stored non-canonically in a normalizing store is the same
-	// shape, since Del normalizes the key before matching and so cannot remove
-	// it at all.
+	// deleted.
 	var others []string
 	for k := range h.All() {
 		// One Del per spelling, not per line: each Del scans every line.
@@ -828,7 +748,7 @@ func DelWithin(h Deleter, name string, canonical bool, budget int) int {
 	}
 
 	for _, k := range others {
-		h.Del(k)
+		delStored(h, k)
 	}
 	return budget - len(others)
 }
@@ -846,8 +766,20 @@ func DelOthers(h Deleter, name string) {
 	}
 
 	for _, k := range others {
-		h.Del(k)
+		delStored(h, k)
 	}
+}
+
+// delStored removes the lines stored under exactly name. A store that normalizes looks a name up in its
+// canonical form, which misses one stored while normalizing was off or with SetCanonical.
+func delStored(h Deleter, name string) {
+	if h.NormalizingDisabled() || IsCanonical(name) {
+		h.Del(name)
+		return
+	}
+	h.DisableNormalizing()
+	h.Del(name)
+	h.EnableNormalizing()
 }
 
 // DelSet removes every field line matching any of names in a single pass, which
@@ -883,7 +815,7 @@ func DelSetWithin(h Deleter, names []string, spare int) bool {
 	}
 
 	for _, name := range removed {
-		h.Del(name)
+		delStored(h, name)
 	}
 	return true
 }

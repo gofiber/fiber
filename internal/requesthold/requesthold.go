@@ -226,8 +226,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			hd.running.Add(1)
 			defer hd.leave()
 		}
-		// r.Header was filled from the store, where a removed line leaves the last one in its slot.
-		fieldname.OrderValues(fieldname.Received(&ctx.Request), r.Header)
+		fieldname.OrderValues(&ctx.Request, r.Header)
 		hc := handOver(ctx, r)
 		hc.writer.ResponseWriter = w
 		hc.writer.ctx = ctx

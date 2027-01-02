@@ -2669,3 +2669,74 @@ func Test_CookieJar_NormalizedHostPaths(t *testing.T) {
 		})
 	}
 }
+
+// Test_CookieJar_ScopeLenIsBounded checks that the jar stores no cookie that
+// would hold a copy of a host or of a default-path longer than 1024 bytes.
+func Test_CookieJar_ScopeLenIsBounded(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		setCookie string
+		dirSuffix string
+		hostLen   int
+		dirLen    int
+		stored    int
+	}{
+		{name: "path at the limit", setCookie: "a=1", hostLen: 8, dirLen: 1024, stored: 1},
+		{name: "path past the limit", setCookie: "a=1", hostLen: 8, dirLen: 1025},
+		{name: "path past the limit, relative Path", setCookie: "a=1; Path=x", hostLen: 8, dirLen: 1025},
+		{name: "path past the limit, semicolon", setCookie: "a=1", dirSuffix: ";", hostLen: 8, dirLen: 1025},
+		{name: "path past the limit, own Path", setCookie: "a=1; Path=/", hostLen: 8, dirLen: 1025, stored: 1},
+		{name: "host at the limit", setCookie: "a=1", hostLen: 1024, dirLen: 2, stored: 1},
+		{name: "host past the limit", setCookie: "a=1; Path=/", hostLen: 1025, dirLen: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			host := strings.Repeat("h", tc.hostLen)
+			path := "/" + strings.Repeat("a", tc.dirLen-1-len(tc.dirSuffix)) + tc.dirSuffix + "/x"
+
+			received := clientTestCJar(t)
+			clientTestCReceive(received, host, path, tc.setCookie)
+			require.Len(t, received.hostCookies[host], tc.stored, "from a response")
+
+			cookie := clientTestCCookie(t, "", "")
+			require.NoError(t, cookie.Parse(tc.setCookie))
+			set := clientTestCJar(t)
+			set.Set(clientTestCURI(t, "http://"+host+path), cookie)
+			require.Len(t, set.hostCookies[host], tc.stored, "from Set")
+		})
+	}
+}
+
+// Every stored cookie has the name the response sets, so each of its lines is compared with all of them.
+func Test_CookieJar_BoundsSecureChecksPerResponse(t *testing.T) {
+	t.Parallel()
+	const keys, lines = maxCookieJarHosts - 1, 10
+	jar := clientTestCJar(t)
+	jar.hadSecure = true
+	jar.hostCookies = make(map[string][]storedCookie, keys)
+	for i := range keys {
+		cookies := make([]storedCookie, maxCookiesPerHost)
+		for j := range cookies {
+			c := fasthttp.AcquireCookie()
+			c.SetKey("c")
+			c.SetPath("/held/" + strconv.Itoa(j))
+			c.SetSecure(true)
+			cookies[j] = storedCookie{cookie: c}
+		}
+		jar.hostCookies["h"+strconv.Itoa(i)+".example.com"] = cookies
+	}
+
+	setCookies := make([]string, lines)
+	for i := range setCookies {
+		setCookies[i] = "c=1; Domain=example.com; Path=/new/" + strconv.Itoa(i)
+	}
+	clientTestCReceiveURL(t, jar, "http://www.example.com/", setCookies...)
+
+	stored := len(jar.hostCookies["example.com"])
+	require.Positive(t, stored, "the first lines are within the bound")
+	require.Less(t, stored, lines)
+
+	clientTestCReceiveURL(t, jar, "http://www.example.com/", "c=1; Domain=example.com; Path=/next")
+	require.Len(t, jar.hostCookies["example.com"], stored+1, "the bound is per response")
+}

@@ -874,6 +874,7 @@ func (r *DefaultRes) Format(handlers ...ResFmt) error {
 // It uses Accepts to select a proper format.
 // The supported content types are text/html, text/plain, application/json, application/xml, application/vnd.msgpack, and application/cbor.
 // When text/html is selected, the body is treated as plain text and HTML-escaped before being wrapped in a `<p>` element.
+// As text, a struct, map, slice, array or pointer is its JSON encoding, unless it is an error or a fmt.Stringer.
 // For more flexible content negotiation, use Format.
 // If the header is not specified or there is no proper format, text/plain is used.
 func (r *DefaultRes) AutoFormat(body any) error {
@@ -891,35 +892,47 @@ func (r *DefaultRes) AutoFormat(body any) error {
 
 	// Set accepted content type
 	r.c.fasthttp.Response.Header.SetContentType(accept)
-	// Type convert provided body
-	var b string
-	switch val := body.(type) {
-	case string:
-		b = val
-	case []byte:
-		b = r.c.app.toString(val)
-	default:
-		b = fmt.Sprintf("%v", val)
-	}
 
 	// Format based on the accept content type
 	switch accept {
-	case MIMETextPlainCharsetUTF8:
-		return r.SendString(b)
 	case MIMEApplicationJSONCharsetUTF8:
 		return r.JSON(body)
 	case MIMEApplicationXMLCharsetUTF8:
 		return r.XML(body)
-	case MIMETextHTMLCharsetUTF8:
-		return r.SendString("<p>" + template.HTMLEscapeString(b) + "</p>")
 	case MIMEApplicationMsgPack:
 		return r.MsgPack(body)
 	case MIMEApplicationCBOR:
 		return r.CBOR(body)
 	}
 
-	// Default case
-	return r.SendString(b)
+	text, err := bodyText(r.c.app, body)
+	if err != nil {
+		return err
+	}
+	if accept == MIMETextHTMLCharsetUTF8 {
+		text = "<p>" + template.HTMLEscapeString(text) + "</p>"
+	}
+	return r.SendString(text)
+}
+
+// bodyText returns body as text. A value made of others is encoded as JSON, since %v also prints the fields that
+// a struct keeps out of the other formats.
+func bodyText(app *App, body any) (string, error) {
+	switch val := body.(type) {
+	case string:
+		return val, nil
+	case []byte:
+		return app.toString(val), nil
+	case error, fmt.Stringer, fmt.Formatter:
+		return fmt.Sprintf("%v", val), nil
+	}
+	switch reflect.ValueOf(body).Kind() {
+	case reflect.Struct, reflect.Map, reflect.Slice, reflect.Array, reflect.Pointer:
+		raw, err := app.config.JSONEncoder(body)
+		return app.toString(raw), err
+	default:
+		return fmt.Sprintf("%v", body), nil
+	}
 }
 
 // ContentLength returns what the Content-Length response header declares: a

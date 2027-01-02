@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"slices"
 	"strings"
@@ -72,7 +73,12 @@ type BindError struct {
 	Field  string // struct field or tag key that failed (best-effort, may be empty)
 }
 
+// Error returns the message, cut to about 4 KiB. Err keeps the whole text.
 func (e *BindError) Error() string {
+	return clipErrorText(e.text())
+}
+
+func (e *BindError) text() string {
 	if e.Field == "" {
 		return fmt.Sprintf("bind from %s: %v", e.Source, e.Err)
 	}
@@ -219,8 +225,9 @@ func (b *Bind) MergesNested() bool {
 // DecoderMediaType returns the media type of the request body as Body reads it to pick a decoder: lower-cased,
 // without parameters, and with a structured syntax suffix read from its last "+", so "application/vnd.api+json"
 // and "application/did+ld+json" are "application/json". Ctx.MediaType returns the type as sent instead.
+// Returned value is only valid within the handler. Make copies or use the Immutable setting instead.
 func (b *Bind) DecoderMediaType() string {
-	return bindMediaType(&b.ctx.RequestCtx().Request.Header)
+	return b.ctx.App().GetString(bindMediaType(&b.ctx.RequestCtx().Request.Header))
 }
 
 // BodyBytes returns the request body as the body binders read it: its content codings undone, and a streamed
@@ -270,11 +277,28 @@ func (b *Bind) returnBindErr(err error, source string) error {
 		}
 		var fiberErr *Error
 		if errors.As(retErr, &fiberErr) && fiberErr != nil {
+			if !b.shouldSkipErrHandling { // then returnErr has just made it
+				if source == BindSourceBody && isConnError(err) {
+					fiberErr.Message = "Bad request: the body could not be read" // err names the addresses of the connection
+				} else {
+					fiberErr.Message = clipErrorText(fiberErr.Message)
+				}
+			}
 			return fiberErr
 		}
 		return newBindError(source, retErr)
 	}
 	return nil
+}
+
+// isConnError reports whether err came from the connection a streamed body is read from. fasthttp puts the text of one
+// into an ErrBrokenChunk, which does not unwrap to it.
+func isConnError(err error) bool {
+	if _, ok := errors.AsType[*net.OpError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[fasthttp.ErrBrokenChunk](err)
+	return ok
 }
 
 // requestBody returns the request body a body binder decodes, and the error that kept it from being read or
@@ -874,10 +898,9 @@ func (b *Bind) All(out any) error {
 		merges = isReachable
 	}
 
-	// The pointers mergeStruct follows on its way into out, which it does not follow twice. The stack holds the
-	// first of them, so the merge allocates nothing for it.
-	path := make([]mergedPointer, 1, 8)
-	path[0] = mergedPointer{typ: outVal.Type(), addr: outVal.Pointer()}
+	// The pointers mergeStruct follows on its way into out, which it does not follow twice. A set, because a client can
+	// send a body that leads thousands of pointers deep.
+	path := map[mergedPointer]struct{}{{typ: outVal.Type(), addr: outVal.Pointer()}: {}}
 
 	// TODO: Create WithOverrideEmptyValues
 	// Bind from each source, but only update unset fields
@@ -905,10 +928,10 @@ type mergedPointer struct {
 // mergeStruct fills the fields of dst that are still at their zero value from src, a decoded value of the same
 // type. A struct field, or a pointer to a struct, that is already set merges field by field where merges reports
 // so for it, isPromoted or with MergeNested isReachable, and is kept whole otherwise. path holds the pointers
-// followed to dst, the one to out first: a pointer back to a struct that is being merged is not followed again,
+// followed to dst: a pointer back to a struct that is being merged is not followed again,
 // so the recursion ends for values that form a cycle too, as those a custom decoder builds or the caller set on
 // out can.
-func mergeStruct(dst, src reflect.Value, merges func(t reflect.Type, i int) bool, path []mergedPointer) {
+func mergeStruct(dst, src reflect.Value, merges func(t reflect.Type, i int) bool, path map[mergedPointer]struct{}) {
 	dstFields := dst.NumField()
 	for i := range dstFields {
 		dstField := dst.Field(i)
@@ -927,13 +950,17 @@ func mergeStruct(dst, src reflect.Value, merges func(t reflect.Type, i int) bool
 		// A struct that is already set merges field by field where merges says so, like the struct's own fields.
 		switch dstField.Kind() {
 		case reflect.Struct:
-			if !srcField.IsZero() && merges(dst.Type(), i) {
+			// One that is zero here is unexported and could not be set whole, so filling it mixes nothing.
+			if !srcField.IsZero() && (merges(dst.Type(), i) || dstField.IsZero()) {
 				mergeStruct(dstField, srcField, merges, path)
 			}
 		case reflect.Pointer:
 			if !dstField.IsNil() && !srcField.IsNil() && dstField.Elem().Kind() == reflect.Struct && merges(dst.Type(), i) {
-				if ptr := (mergedPointer{typ: dstField.Type(), addr: dstField.Pointer()}); !slices.Contains(path, ptr) {
-					mergeStruct(dstField.Elem(), srcField.Elem(), merges, append(path, ptr))
+				ptr := mergedPointer{typ: dstField.Type(), addr: dstField.Pointer()}
+				if _, onPath := path[ptr]; !onPath {
+					path[ptr] = struct{}{}
+					mergeStruct(dstField.Elem(), srcField.Elem(), merges, path)
+					delete(path, ptr)
 				}
 			}
 		default:
@@ -954,21 +981,26 @@ func isReachable(t reflect.Type, i int) bool {
 	if !sf.IsExported() && !sf.Anonymous {
 		return false
 	}
-	typ := sf.Type
+	return !decodesFromText(sf.Type)
+}
+
+// decodesFromText reports whether typ, a struct or a pointer to one, is an encoding.TextUnmarshaler.
+func decodesFromText(typ reflect.Type) bool {
 	if typ.Kind() != reflect.Pointer {
 		typ = reflect.PointerTo(typ)
 	}
-	return !typ.Implements(textUnmarshalerType)
+	return typ.Implements(textUnmarshalerType)
 }
 
 // bindNameTags are the tags in which a source can give an embedded struct a name of its own.
 var bindNameTags = [...]string{"uri", "json", "xml", "cbor", "msgpack", "form", "query", "header", "cookie"}
 
 // isPromoted reports whether the sources promote the fields of field i of t: a name in a bind tag, such as
-// `json:"meta"`, makes an embedded struct a nested one for the decoders.
+// `json:"meta"`, makes an embedded struct a nested one for the decoders, and so does an encoding.TextUnmarshaler, see
+// isReachable.
 func isPromoted(t reflect.Type, i int) bool {
 	sf := t.Field(i)
-	if !sf.Anonymous {
+	if !sf.Anonymous || decodesFromText(sf.Type) {
 		return false
 	}
 	if sf.Tag == "" {

@@ -1666,9 +1666,12 @@ func Test_Timeout_OnTimeoutCallsTimeoutHandler(t *testing.T) {
 // OnTimeout panicking, or calling c.Next on its ctx without a route, must not hand ctx back while the handler runs.
 func Test_Timeout_OnTimeoutPanicLeavesCtxToHandler(t *testing.T) {
 	t.Parallel()
-	for name, onTimeout := range map[string]fiber.Handler{
-		"panic": func(fiber.Ctx) error { panic("boom") },
-		"next":  func(c fiber.Ctx) error { return c.Next() },
+	for name, tc := range map[string]struct {
+		onTimeout fiber.Handler
+		want      *fiber.Error
+	}{
+		"panic": {onTimeout: func(fiber.Ctx) error { panic("boom") }, want: fiber.ErrInternalServerError},
+		"next":  {onTimeout: func(c fiber.Ctx) error { return c.Next() }, want: fiber.ErrNotFound},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1682,14 +1685,14 @@ func Test_Timeout_OnTimeoutPanicLeavesCtxToHandler(t *testing.T) {
 				abandoned <- c.IsAbandoned()
 				c.Cookie(&fiber.Cookie{Name: "session", Value: "late"})
 				return nil
-			}, Config{Timeout: 20 * time.Millisecond, OnTimeout: onTimeout}))
+			}, Config{Timeout: 20 * time.Millisecond, OnTimeout: tc.onTimeout}))
 
 			resp := apptest.Do(t, app, "/")
 			close(release)
 			require.True(t, <-abandoned, "ctx was released while the handler still ran")
-			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+			require.Equal(t, tc.want.Code, resp.StatusCode)
 			require.Empty(t, resp.Header.Values(fiber.HeaderSetCookie))
-			require.Equal(t, fiber.ErrInternalServerError.Message, apptest.Body(t, resp))
+			require.Equal(t, tc.want.Message, apptest.Body(t, resp))
 		})
 	}
 }
