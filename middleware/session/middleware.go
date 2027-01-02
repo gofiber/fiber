@@ -226,6 +226,9 @@ func (m *Middleware) serve(c fiber.Ctx, cfg *Config) error {
 
 	filestream.Watch(c.RequestCtx())
 	before := answer.Before(c.RequestCtx())
+	valuesMu.Lock()
+	personalheader.Expect(c.RequestCtx()) // the session ID is written after c.Next
+	valuesMu.Unlock()
 	stackErr := c.Next()
 
 	// A handler timeout.New gave up on may still use m: neither save nor pool it or its session,
