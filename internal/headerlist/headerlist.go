@@ -386,6 +386,56 @@ func AppendUniqueFold(list string, values []string) string {
 	return appendIfAbsent(list, values, ContainsFold)
 }
 
+// AppendDirectives is [AppendUnique] for a field of cache directives, whose arguments may be quoted strings: presence
+// is decided over the elements of [AllQuotedPairs], and each value is added with [AddDirective].
+func AppendDirectives(list string, values []string) string {
+	original := list
+	for _, value := range values {
+		if value != "" && !containsQuoted(list, value) {
+			list = AddDirective(list, value)
+		}
+	}
+	if list == original {
+		return ""
+	}
+	return list
+}
+
+// AddDirective adds a cache directive to list. It goes in front of a list that leaves a quoted string open, which would
+// swallow it at the end; the order of directives has no meaning.
+func AddDirective(list, directive string) string {
+	switch {
+	case list == "":
+		return directive
+	case leavesQuoteOpen(list):
+		return directive + ", " + list
+	default:
+		return list + ", " + directive
+	}
+}
+
+func containsQuoted(list, value string) bool {
+	for element := range AllQuotedPairs(list) {
+		if element == value {
+			return true
+		}
+	}
+	return false
+}
+
+func leavesQuoteOpen(list string) bool {
+	open := false
+	for i := 0; i < len(list); i++ {
+		switch {
+		case list[i] == '"':
+			open = !open
+		case open && list[i] == '\\':
+			i++ // skips the escaped byte
+		}
+	}
+	return open
+}
+
 func appendIfAbsent(list string, values []string, present func(list, value string) bool) string {
 	original := list
 	for _, value := range values {

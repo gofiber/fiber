@@ -818,6 +818,28 @@ func Test_Ctx_Append(t *testing.T) {
 	require.Empty(t, string(c.Response().Header.Peek("x-custom-header")))
 }
 
+// A cache directive may carry a quoted string, in which a comma separates nothing.
+func Test_Ctx_Append_CacheDirectives(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, field, list, want string }{
+		{"plain", HeaderCacheControl, "max-age=5", "max-age=5, private"},
+		{"already listed", HeaderCacheControl, "private, max-age=5", "private, max-age=5"},
+		{"named in an argument", HeaderCacheControl, `x="a, private, b"`, `x="a, private, b", private`},
+		{"escaped quote", HeaderCacheControl, `x="a\", private, b"`, `x="a\", private, b", private`},
+		{"argument left open", HeaderCacheControl, `max-age=5, x="a`, `private, max-age=5, x="a`},
+		{"field of one class of caches", "CDN-Cache-Control", `x="a, private, b"`, `x="a, private, b", private`},
+		{"another list", HeaderLink, "a, private", "a, private"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+			c.Set(tc.field, tc.list)
+			c.Append(tc.field, "private")
+			require.Equal(t, tc.want, c.GetRespHeader(tc.field))
+		})
+	}
+}
+
 // Set-Cookie is not a list: a client reads one cookie out of each line
 // (RFC 6265 Section 3, RFC 9110 Section 5.3).
 func Test_Ctx_Append_SetCookie(t *testing.T) {
@@ -6212,7 +6234,7 @@ func Test_Ctx_Endpoint_DomainRoutes(t *testing.T) {
 			admin.Get("/dashboard", served).Name("admin.dashboard")
 			admin.Get("/users", served).Name("admin.users")
 
-			// Registered back to back, which is where addRoute merges one path
+			// Registered back to back, which is where insertRouteLocked merges one path
 			admin.Get("/reports", served).Name("admin.reports")
 			app.Domain("ops.example.com").Get("/reports", served).Name("ops.reports")
 			app.Get("/reports", served).Name("reports")
@@ -9794,13 +9816,23 @@ func Test_Ctx_IsPreflight(t *testing.T) {
 	app := New()
 
 	for _, tc := range []struct {
-		headers map[string]string // request headers besides the OPTIONS method
-		name    string
-		want    bool
+		headers  map[string]string // request headers besides the OPTIONS method
+		name     string
+		repeated string // a header sent once more
+		want     bool
 	}{
 		{name: "preflight", headers: map[string]string{HeaderAccessControlRequestMethod: MethodGet, HeaderOrigin: "https://example.com"}, want: true},
 		{name: "no origin", headers: map[string]string{HeaderAccessControlRequestMethod: MethodGet}},
 		{name: "no request method", headers: map[string]string{HeaderOrigin: "https://example.com"}},
+		// cors passes these on as no preflight, so a guard must not let them by as one.
+		{
+			name: "origin twice", repeated: HeaderOrigin,
+			headers: map[string]string{HeaderAccessControlRequestMethod: MethodGet, HeaderOrigin: "https://example.com"},
+		},
+		{
+			name: "request method twice", repeated: HeaderAccessControlRequestMethod,
+			headers: map[string]string{HeaderAccessControlRequestMethod: MethodGet, HeaderOrigin: "https://example.com"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -9808,6 +9840,9 @@ func Test_Ctx_IsPreflight(t *testing.T) {
 			fctx.Request.Header.SetMethod(MethodOptions)
 			for key, value := range tc.headers {
 				fctx.Request.Header.Set(key, value)
+			}
+			if tc.repeated != "" {
+				fctx.Request.Header.Add(tc.repeated, tc.headers[tc.repeated])
 			}
 			c := apptest.CtxFor(t, app, fctx)
 			require.NotNil(t, c)

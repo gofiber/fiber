@@ -80,6 +80,16 @@ type mountedApp struct {
 	app   *App
 	outer *mountedApp // the mounted app this one is inside, if any
 	path  string
+	id    uint64 // of the registration that mounted it, set for the owners of routes
+}
+
+// isSameMount reports whether m and other were mounted by the same registrations, as the owners of the copies that one
+// mount has under several methods.
+func (m *mountedApp) isSameMount(other *mountedApp) bool {
+	for m != nil && other != nil && m.id == other.id {
+		m, other = m.outer, other.outer
+	}
+	return m == nil && other == nil
 }
 
 // in returns m, a mount of the app of outer, as a mount of the app that has outer. It is outer itself when m is nil.
@@ -87,7 +97,7 @@ func (m *mountedApp) in(outer *mountedApp) *mountedApp {
 	if m == nil {
 		return outer
 	}
-	return &mountedApp{app: m.app, outer: m.outer.in(outer), path: getGroupPath(outer.path, m.path)}
+	return &mountedApp{app: m.app, outer: m.outer.in(outer), path: getGroupPath(outer.path, m.path), id: m.id}
 }
 
 // plain returns m, or the first app around it that no domain mount leads to: domainMountOwner looks after the others.
@@ -1126,7 +1136,7 @@ func (app *App) processSubAppsRoutes(chain []*App) {
 			// an app is free to configure its own RequestMethods, and the two
 			// tables then neither line up nor have to be the same length.
 			// Locks are taken parent first, then sub-app, and released before the routes are re-parsed.
-			sources := app.mountedRoutesOf(&mountedApp{app: subApp, path: route.group.Prefix}, app.method(m))
+			sources := app.mountedRoutesOf(&mountedApp{app: subApp, path: route.group.Prefix, id: route.id}, app.method(m))
 
 			// Create a slice to hold the sub-app's routes
 			subRoutes := make([]*Route, len(sources))

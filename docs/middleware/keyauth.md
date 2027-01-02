@@ -312,7 +312,8 @@ after it fails: a chain that finds no value fails with the last error it met
 extractor after the custom one replaces its error with `ErrNotFound`, and the
 challenge carries none. Put a custom extractor last in the chain, and have it
 return `extractors.ErrNotFound` when the request carries nothing it reads, so
-that a request without credentials is not told its token is invalid.
+that a request without credentials is not told its token is invalid. An empty key
+returned without an error counts as `ErrNotFound`: the `Validator` is not called.
 
 ```http
 HTTP/1.1 401 Unauthorized

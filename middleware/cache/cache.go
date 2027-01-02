@@ -1379,6 +1379,17 @@ func New(config ...Config) fiber.Handler {
 		// Continue stack, return err to Fiber if exist
 		storable.Ask(c.RequestCtx()) // a larger response is not stored, and need not be in memory
 		requesthold.GoOn(c.RequestCtx())
+		if personalheader.Cached(c.RequestCtx()) {
+			defer func() {
+				if answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
+					return // the handler may still run, and what is written now does not go out
+				}
+				personalheader.Uncached(c.RequestCtx()) // a session in front writes its ID after this one
+				if personalheader.Marked(c.RequestCtx()) != nil {
+					freshness.Private(&c.Response().Header)
+				}
+			}()
+		}
 		if err := c.Next(); err != nil {
 			// A handler that returns the refusal (fiber.ErrUnauthorized) writes no status.
 			if scope.entry && errorRefusesCredential(err) {

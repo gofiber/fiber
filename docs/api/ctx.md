@@ -2144,7 +2144,7 @@ app.Post("/", func(c fiber.Ctx) error {
 
 ### IsPreflight
 
-Returns `true` if the request is a CORS preflight (`OPTIONS` + `Access-Control-Request-Method` + `Origin`).
+Returns `true` if the request is a CORS preflight (`OPTIONS` + `Access-Control-Request-Method` + `Origin`, each header sent once).
 
 ```go title="Signature"
 func (c fiber.Ctx) IsPreflight() bool
@@ -3021,6 +3021,8 @@ If the header is **not** already set, it creates the header with the specified v
 Empty values are skipped, since a sender must not generate empty list elements (RFC 9110).
 
 Members are compared byte-exactly. Some lists (`Link`, `Cache-Control`) are not all field names, so case folding would be the wrong default. For `Vary` field names, use [`Vary()`](#vary), which compares case-insensitively.
+
+In `Cache-Control`, `Surrogate-Control` and fields such as `CDN-Cache-Control`, a directive named inside a quoted argument does not count as listed. A value is added in front of a list that leaves a quoted argument open.
 
 `Set-Cookie` is not a list, so each value becomes a line of its own, as [`Add`](#add) writes it, unless the response has the same line already.
 

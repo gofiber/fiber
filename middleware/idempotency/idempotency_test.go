@@ -1981,6 +1981,37 @@ func Test_New_RequireKey_RefusedRequest(t *testing.T) {
 	}
 }
 
+// A handler registered with Use runs for a request the server refused, which here ends at the middleware: nothing has
+// checked its key.
+func Test_New_RefusedRequestReachesNoUseHandler(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		key        string
+		requireKey bool
+		runs       bool
+	}{
+		"key":                         {key: validKey},
+		"invalid key":                 {key: "short"},
+		"no key where it is required": {requireKey: true},
+		"no key":                      {runs: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{BodyLimit: 8})
+			ran := false
+			app.Use(New(Config{RequireKey: tc.requireKey}), func(c fiber.Ctx) error {
+				ran = true
+				return c.SendString("done")
+			})
+			req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeaderIf(ConfigDefault.KeyHeader, tc.key))
+			req.Body, req.ContentLength = io.NopCloser(strings.NewReader(strings.Repeat("x", 64))), 64
+			_, err := app.Test(req)
+			require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+			require.Equal(t, tc.runs, ran)
+		})
+	}
+}
+
 // Test_New_ReplayHeader pins that ReplayHeader marks a replay, and only a replay, so a client can tell the
 // stored response from a first answer, which goes out as the handler wrote it.
 func Test_New_ReplayHeader(t *testing.T) {
