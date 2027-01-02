@@ -1474,3 +1474,58 @@ func Test_abandonTimedOut(t *testing.T) {
 		})
 	}
 }
+
+// Test_Adapter_FastHTTP_FlushedHandlerKeepsPathViews pins that a net/http handler that goes on reads the path values that a guard has
+// left for it in the Locals, whatever is requested meanwhile.
+func Test_Adapter_FastHTTP_FlushedHandlerKeepsPathViews(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		adapt   func(http.Handler) any
+		dropped bool
+	}{
+		"fasthttp.RequestHandler": {adapt: func(h http.Handler) any { return fasthttpadaptor.NewFastHTTPHandler(h) }},
+		"func(*fasthttp.RequestCtx) error": {adapt: func(h http.Handler) any {
+			return func(ctx *fasthttp.RequestCtx) error { fasthttpadaptor.NewFastHTTPHandler(h)(ctx); return nil }
+		}},
+		"stream dropped": {adapt: func(h http.Handler) any { return fasthttpadaptor.NewFastHTTPHandler(h) }, dropped: true},
+		"http.Handler":   {adapt: func(h http.Handler) any { return h }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			proceed, read := make(chan struct{}), make(chan string, 1)
+			app := New()
+			app.Use(func(c Ctx) error {
+				err := c.Next()
+				if tc.dropped && c.Response().IsBodyStream() {
+					c.Response().ResetBody()
+				}
+				return err
+			})
+			app.Get("/rooms/:room", func(c Ctx) error {
+				if c.Params("room") != "lobby" {
+					return ErrForbidden
+				}
+				c.Locals("room", c.Params("room"))
+				return c.Next()
+			}, tc.adapt(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = http.NewResponseController(w).Flush() //nolint:errcheck // fails once the stream was dropped
+				<-proceed
+				room, ok := r.Context().Value("room").(string)
+				assert.True(t, ok)
+				read <- room
+			})))
+			handler := app.Handler()
+			get := func(path string) {
+				fctx := &fasthttp.RequestCtx{}
+				fctx.Request.SetRequestURI(path)
+				handler(fctx)
+			}
+			get("/rooms/lobby")
+			for range 50 { // the pool may not hand out the same Ctx at once
+				get("/rooms/staff")
+			}
+			close(proceed)
+			require.Equal(t, "lobby", apptest.Recv(t, read, 5*time.Second))
+		})
+	}
+}

@@ -244,6 +244,7 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 			if !serveNative(c, h, front) {
 				return ErrNotFound
 			}
+			holdForStream(c.RequestCtx())
 			return abandonTimedOut(c, front)
 		}, true
 	case func(*fasthttp.RequestCtx) error: // (17) fasthttp handler with error return
@@ -256,6 +257,7 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 			if !serveNative(c, func(ctx *fasthttp.RequestCtx) { err = h(ctx) }, front) {
 				return ErrNotFound
 			}
+			holdForStream(c.RequestCtx())
 			if timeoutErr := abandonTimedOut(c, front); timeoutErr != nil {
 				return timeoutErr
 			}
@@ -263,6 +265,15 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 		}, true
 	default:
 		return nil, false
+	}
+}
+
+// holdForStream records that the fasthttp handler may go on: one of fasthttpadaptor that flushed or hijacked does, and uses what the
+// handlers in front left in the Locals, such as a path that c.Params returned.
+func holdForStream(fctx *fasthttp.RequestCtx) {
+	// A handler that timed out may still write the response.
+	if fctx.LastTimeoutErrorResponse() == nil && (fctx.Response.IsBodyStream() || fctx.Hijacked()) {
+		requesthold.RunsOn(fctx)
 	}
 }
 
