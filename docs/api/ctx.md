@@ -2140,7 +2140,7 @@ app.Post("/", func(c fiber.Ctx) error {
 
 ### IsPreflight
 
-Returns `true` if the request is a CORS preflight (`OPTIONS` + `Access-Control-Request-Method` + `Origin`).
+Returns `true` if the request is a CORS preflight (`OPTIONS` + `Access-Control-Request-Method` + `Origin`, each header sent once).
 
 ```go title="Signature"
 func (c fiber.Ctx) IsPreflight() bool

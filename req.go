@@ -1154,10 +1154,14 @@ func (r *DefaultReq) IsPreflight() bool {
 	if r.Method() != MethodOptions {
 		return false
 	}
-	if len(r.headerField(HeaderAccessControlRequestMethod)) == 0 {
-		return false
-	}
-	return len(r.headerField(HeaderOrigin)) > 0
+	// One line of each, as cors answers only such a request: a guard that lets preflights pass leaves the rest to the route.
+	return r.isSentOnce(HeaderAccessControlRequestMethod) && r.isSentOnce(HeaderOrigin)
+}
+
+// isSentOnce reports whether the request has one field line of name, which is not empty.
+func (r *DefaultReq) isSentOnce(name string) bool {
+	lines := fieldname.Lines(&r.c.fasthttp.Request.Header, name, !r.c.app.config.DisableHeaderNormalizing)
+	return len(lines) == 1 && len(lines[0]) > 0
 }
 
 // Secure returns whether a secure connection was established.

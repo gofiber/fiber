@@ -9755,13 +9755,23 @@ func Test_Ctx_IsPreflight(t *testing.T) {
 	app := New()
 
 	for _, tc := range []struct {
-		headers map[string]string // request headers besides the OPTIONS method
-		name    string
-		want    bool
+		headers  map[string]string // request headers besides the OPTIONS method
+		name     string
+		repeated string // a header sent once more
+		want     bool
 	}{
 		{name: "preflight", headers: map[string]string{HeaderAccessControlRequestMethod: MethodGet, HeaderOrigin: "https://example.com"}, want: true},
 		{name: "no origin", headers: map[string]string{HeaderAccessControlRequestMethod: MethodGet}},
 		{name: "no request method", headers: map[string]string{HeaderOrigin: "https://example.com"}},
+		// cors passes these on as no preflight, so a guard must not let them by as one.
+		{
+			name: "origin twice", repeated: HeaderOrigin,
+			headers: map[string]string{HeaderAccessControlRequestMethod: MethodGet, HeaderOrigin: "https://example.com"},
+		},
+		{
+			name: "request method twice", repeated: HeaderAccessControlRequestMethod,
+			headers: map[string]string{HeaderAccessControlRequestMethod: MethodGet, HeaderOrigin: "https://example.com"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -9769,6 +9779,9 @@ func Test_Ctx_IsPreflight(t *testing.T) {
 			fctx.Request.Header.SetMethod(MethodOptions)
 			for key, value := range tc.headers {
 				fctx.Request.Header.Set(key, value)
+			}
+			if tc.repeated != "" {
+				fctx.Request.Header.Add(tc.repeated, tc.headers[tc.repeated])
 			}
 			c := apptest.CtxFor(t, app, fctx)
 			require.NotNil(t, c)
