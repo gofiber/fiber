@@ -1007,8 +1007,8 @@ func (c *Client) Reset() {
 }
 
 // Config is used to easily set request parameters. Note that when setting a request body,
-// JSON is used as the default serialization mechanism. The priority is:
-// Body > FormData > File.
+// JSON is used as the default serialization mechanism. Body has priority over FormData
+// and File, which are sent together in one multipart body when both are set.
 //
 // File is passed to Request.AddFiles, which takes the files over: use a Config that has files for one request only.
 //
@@ -1093,14 +1093,13 @@ func setConfigToRequest(req *Request, config ...Config) {
 		return
 	}
 
+	// Both together make one multipart body: AddFiles keeps the form fields.
 	if cfg.FormData != nil {
 		req.SetFormDataWithMap(cfg.FormData)
-		return
 	}
 
 	if len(cfg.File) != 0 {
 		req.AddFiles(cfg.File...)
-		return
 	}
 }
 

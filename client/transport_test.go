@@ -1826,3 +1826,36 @@ func Test_Transport_FixedAddr_RetryStaysOnInitialHost(t *testing.T) {
 	require.ErrorIs(t, err, ErrRedirectFixedAddr)
 	require.False(t, strayed.Load(), "no attempt may name the other host")
 }
+
+func Test_DoRedirects_LowercaseLocationWithoutNormalizing(t *testing.T) {
+	t.Parallel()
+	ln := fasthttputil.NewInmemoryListener()
+	t.Cleanup(func() {
+		ln.Close() //nolint:errcheck // listener closed at test end
+	})
+
+	srv := &fasthttp.Server{
+		DisableHeaderNamesNormalizing: true,
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			if string(ctx.Path()) == "/start" {
+				ctx.Response.Header.Set("location", "/final")
+				ctx.SetStatusCode(fasthttp.StatusFound)
+				return
+			}
+			ctx.SetBodyString("reached")
+		},
+	}
+	go func() {
+		srv.Serve(ln) //nolint:errcheck // exits when listener closes
+	}()
+
+	cli := NewWithClient(&fasthttp.Client{
+		DisableHeaderNamesNormalizing: true,
+		Dial:                          func(string) (net.Conn, error) { return ln.Dial() },
+	})
+	resp, err := cli.R().SetMaxRedirects(3).Get("http://example.com/start")
+	require.NoError(t, err)
+	defer resp.Close()
+	require.Equal(t, fasthttp.StatusOK, resp.StatusCode())
+	require.Equal(t, "reached", resp.String())
+}

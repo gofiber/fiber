@@ -1455,6 +1455,188 @@ type validateSyntax struct {
 	Padded int      `json:"padded" validate:"oneof=01 +3 -0 4"`
 }
 
+func Test_SchemaOf_ValidateDuration(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Fixed  time.Duration `json:"fixed" validate:"eq=1s"`
+		Not    time.Duration `json:"not" validate:"ne=0s"`
+		Within time.Duration `json:"within" validate:"min=1s,max=1m"`
+		Number time.Duration `json:"number" validate:"min=5"`
+		Zero   time.Duration `json:"zero" validate:"omitempty,min=0s,ne=0s"`
+		Above  time.Duration `json:"above" validate:"omitempty,min=1s"`
+	}
+	require.Equal(t, map[string]any{
+		"fixed":  map[string]any{"type": "integer", "enum": []any{int64(time.Second)}},
+		"not":    map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(0)}}},
+		"within": map[string]any{"type": "integer", "minimum": int64(time.Second), "maximum": int64(time.Minute)},
+		"number": map[string]any{"type": "integer", "minimum": int64(5)},
+		"zero":   map[string]any{"type": "integer", "minimum": int64(0)},
+		"above":  map[string]any{"type": "integer"},
+	}, SchemaOf(model{})["properties"])
+}
+
+func Test_SchemaOf_ValidateSeveralNe(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Name string `json:"name" validate:"ne=root,ne=admin"`
+		Port int    `json:"port" validate:"ne=0,ne=22"`
+	}
+	require.Equal(t, map[string]any{
+		"name": map[string]any{"type": "string", "not": map[string]any{"enum": []any{"root", "admin"}}},
+		"port": map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(0), int64(22)}}},
+	}, SchemaOf(model{})["properties"])
+}
+
+func Test_SchemaOf_ValidateNeOfTheZeroValueAfterOmitempty(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Pointer *int        `json:"pointer" validate:"omitempty,ne=0"`
+		Number  json.Number `json:"number" validate:"omitempty,ne=0"`
+		Numbers json.Number `json:"numbers" validate:"omitempty,ne=,ne=0,ne=22"`
+		Name    string      `json:"name" validate:"omitempty,ne=,ne=0"`
+		Port    int         `json:"port" validate:"omitempty,ne=0,ne=22"`
+		Reverse int         `json:"reverse" validate:"omitempty,ne=22,ne=0"`
+		Single  int         `json:"single" validate:"omitempty,ne=0"`
+		Before  int         `json:"before" validate:"ne=0,omitempty"`
+		Ratio   float64     `json:"ratio" validate:"omitempty,ne=0"`
+		Flag    bool        `json:"flag" validate:"omitempty,ne=false"`
+	}
+	require.Equal(t, map[string]any{
+		"port":    map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(22)}}},
+		"reverse": map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(22)}}},
+		"single":  map[string]any{"type": "integer"},
+		"before":  map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(0)}}},
+		"pointer": map[string]any{"type": "integer", "not": map[string]any{"enum": []any{int64(0)}}},
+		"number":  map[string]any{"type": "number", "not": map[string]any{"enum": []any{float64(0)}}},
+		"numbers": map[string]any{"type": "number", "not": map[string]any{"enum": []any{float64(0), float64(22)}}},
+		"name":    map[string]any{"type": "string", "not": map[string]any{"enum": []any{"0"}}},
+		"ratio":   map[string]any{"type": "number"},
+		"flag":    map[string]any{"type": "boolean"},
+	}, SchemaOf(model{})["properties"])
+}
+
+func Test_OpenAPI_ValidateNeKeepsTheNotOfTypeSchemas(t *testing.T) {
+	t.Parallel()
+	type name string
+	type notModel struct {
+		Name name `json:"name" validate:"ne=root,ne=admin"`
+	}
+	custom := map[string]any{"enum": []any{"a", "bb"}, "minLength": 2}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(notModel{}) },
+		Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[name](): map[string]any{"type": "string", "not": custom}}})
+	property := requireMap(t, requireMap(t, requireMap(t, modelSchemas(t, spec)["notModel"])["properties"])["name"])
+	require.Equal(t, map[string]any{"type": "string", "anyOf": []any{
+		map[string]any{"type": "string", "anyOf": []any{
+			map[string]any{"enum": []any{"a", "bb"}, "minLength": float64(2)},
+			map[string]any{"enum": []any{"root"}},
+		}},
+		map[string]any{"enum": []any{"admin"}},
+	}}, property["not"])
+}
+
+func Test_OpenAPI_ValidateNeOfListItemsWithoutGoType(t *testing.T) {
+	t.Parallel()
+	type list struct{ N int }
+	type listModel struct {
+		List list `json:"list" validate:"dive,omitempty,ne=0,ne=22"`
+	}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(listModel{}) },
+		Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[list](): map[string]any{
+			"type": "array", "items": map[string]any{"type": "integer"},
+		}}})
+	property := requireMap(t, requireMap(t, requireMap(t, modelSchemas(t, spec)["listModel"])["properties"])["list"])
+	require.Equal(t, map[string]any{"type": "integer", "not": map[string]any{"enum": []any{float64(22)}}}, property["items"])
+}
+
+func Test_OpenAPI_ValidateNeOfInterfacesAfterOmitempty(t *testing.T) {
+	t.Parallel()
+	type interfaceModel struct {
+		Value any   `json:"value" validate:"omitempty,ne=0"`
+		Limit any   `json:"limit" validate:"omitempty,gte=1"`
+		List  []any `json:"list" validate:"dive,omitempty,ne=0,ne=22"`
+	}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(interfaceModel{}) },
+		Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[any](): map[string]any{"type": "number"}}})
+	properties := requireMap(t, requireMap(t, modelSchemas(t, spec)["interfaceModel"])["properties"])
+	require.Equal(t, map[string]any{
+		"value": map[string]any{"type": "number", "not": map[string]any{"enum": []any{float64(0)}}},
+		"limit": map[string]any{"type": "number", "minimum": float64(1)},
+		"list": map[string]any{"type": "array", "items": map[string]any{
+			"type": "number", "not": map[string]any{"enum": []any{float64(0), float64(22)}},
+		}},
+	}, properties)
+}
+
+func Test_SchemaOf_ValidateOmitZero(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Pointer *string  `json:"pointer" validate:"omitzero,min=3"`
+		Name    string   `json:"name" validate:"omitzero,min=3"`
+		Code    string   `json:"code" validate:"omitzero,len=4,alpha"`
+		Color   string   `json:"color" validate:"omitzero,oneof=red blue"`
+		Tags    []string `json:"tags" validate:"omitzero,min=1,dive,min=2"`
+		Age     int      `json:"age" validate:"omitzero,gte=18,max=99"`
+	}
+	require.Equal(t, map[string]any{
+		"name":    map[string]any{"type": "string"},
+		"code":    map[string]any{"type": "string"},
+		"color":   map[string]any{"type": "string"},
+		"age":     map[string]any{"type": "integer", "maximum": int64(99)},
+		"pointer": map[string]any{"type": "string"},
+		"tags":    map[string]any{"type": "array", "items": map[string]any{"type": "string", "minLength": int64(2)}},
+	}, SchemaOf(model{})["properties"])
+}
+
+func Test_SchemaOf_ValidateRulesZeroMeets(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		Age      *int     `json:"age" validate:"omitzero,gte=0,lte=130"`
+		Level    *int     `json:"level" validate:"omitzero,oneof=0 1 2"`
+		Code     string   `json:"code" validate:"omitempty,len=4"`
+		Tags     []string `json:"tags" validate:"omitempty,min=1"`
+		Scores   []int    `json:"scores" validate:"dive,omitempty,gte=0"`
+		Offset   int      `json:"offset" validate:"omitempty,min=-5"`
+		Above    int      `json:"above" validate:"omitempty,gt=-1"`
+		Count    int      `json:"count" validate:"omitempty,gte=0"`
+		None     int      `json:"none" validate:"omitempty,eq=0"`
+		Ratio    float64  `json:"ratio" validate:"omitempty,gte=-0.5"`
+		Positive int      `json:"positive" validate:"omitempty,gt=0"`
+		Choice   int      `json:"choice" validate:"omitempty,oneof=1 2"`
+		Share    float64  `json:"share" validate:"omitempty,gte=0.5"`
+	}
+	integer := func(rules map[string]any) map[string]any {
+		rules["type"] = "integer"
+		return rules
+	}
+	require.Equal(t, map[string]any{
+		"age":      integer(map[string]any{"minimum": int64(0), "maximum": int64(130)}),
+		"level":    integer(map[string]any{"enum": []any{int64(0), int64(1), int64(2)}}),
+		"offset":   integer(map[string]any{"minimum": int64(-5)}),
+		"above":    integer(map[string]any{"minimum": int64(0)}),
+		"count":    integer(map[string]any{"minimum": int64(0)}),
+		"none":     integer(map[string]any{"enum": []any{int64(0)}}),
+		"ratio":    map[string]any{"type": "number", "minimum": -0.5},
+		"positive": integer(map[string]any{}),
+		"choice":   integer(map[string]any{}),
+		"share":    map[string]any{"type": "number"},
+		"scores":   map[string]any{"type": "array", "items": integer(map[string]any{"minimum": int64(0)})},
+		"code":     map[string]any{"type": "string"},
+		"tags":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+	}, SchemaOf(model{})["properties"])
+}
+
+func Test_SchemaOf_ValidateOmitOrder(t *testing.T) {
+	t.Parallel()
+	type model struct {
+		ZeroFirst  *string `json:"zero_first" validate:"omitzero,omitempty,min=3"`
+		EmptyFirst *string `json:"empty_first" validate:"omitempty,omitzero,min=3"`
+	}
+	require.Equal(t, map[string]any{
+		"zero_first":  map[string]any{"type": "string"},
+		"empty_first": map[string]any{"type": "string"},
+	}, SchemaOf(model{})["properties"])
+}
+
 func Test_SchemaOf_ValidateSyntax(t *testing.T) {
 	t.Parallel()
 	str := rfM{"type": "string"}
@@ -1535,6 +1717,16 @@ func Test_OpenAPI_ConditionalRequiredRules(t *testing.T) {
 		"if":   map[string]any{"allOf": []any{map[string]any{"required": []any{"express"}, "properties": map[string]any{"express": map[string]any{"const": true}}}}},
 		"then": filledString("rush"),
 	})
+}
+
+func Test_OpenAPI_ConditionalRulesAfterOmitZero(t *testing.T) {
+	t.Parallel()
+	type omitZeroModel struct {
+		City   string `json:"city"`
+		Street string `json:"street" validate:"omitzero,required_with=City"`
+	}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(omitZeroModel{}) }, Config{OpenAPIVersion: "3.1.0"})
+	require.NotContains(t, requireMap(t, modelSchemas(t, spec)["omitZeroModel"]), "allOf")
 }
 
 func Test_OpenAPI_ConditionalRulesFollowGoEmptiness(t *testing.T) {

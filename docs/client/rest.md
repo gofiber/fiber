@@ -203,11 +203,7 @@ func (c *Client) Custom(url, method string, cfg ...Config) (*Response, error)
 
 ## Request Configuration
 
-The `Config` type holds per-request parameters. JSON is used to serialize the body by default. If multiple body sources are set, precedence is:
-
-1. Body
-2. FormData
-3. File
+The `Config` type holds per-request parameters. JSON is used to serialize the body by default. `Body` takes precedence over `FormData` and `File`. When both `FormData` and `File` are set, the form fields and the files are sent together in one `multipart/form-data` body.
 
 ```go
 type Config struct {
