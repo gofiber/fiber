@@ -551,11 +551,12 @@ func New(config ...Config) fiber.Handler {
 			slot := purges.slot(c.Host(), c.Path()) // before the handler, which may rewrite the path
 			err := c.Next()
 			// An abandoned write may still complete, so its entries end, its status unread as it may still be written.
-			if answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
+			got := answer.Of(c.IsAbandoned(), c.RequestCtx())
+			if got.TimedOut() {
 				endPath(slot)
 				return err
 			}
-			if err != nil {
+			if err != nil || got.Dropped() { // the 200 of a dropped request is the one it started with
 				return err
 			}
 			if status := c.Response().StatusCode(); status >= fiber.StatusOK && status < fiber.StatusBadRequest {

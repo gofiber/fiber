@@ -372,6 +372,20 @@ func cacheTestPEvictionApp(cfg *Config, whileReading func(fiber.Ctx)) *fiber.App
 	return app
 }
 
+// A dropped request was not answered, so its untouched 200 is no sign that the write went through.
+func Test_Cache_DroppedWriteEndsNothing(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("page") })
+	app.Delete("/", func(c fiber.Ctx) error { return c.Drop() })
+
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheMiss, "page")
+	_, err := app.Test(apptest.Req(fiber.MethodDelete, "/"))
+	require.Error(t, err)
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheHit, "page")
+}
+
 // An entry a write ended makes room first: no request can be served it, while an older live entry can,
 // and so can an expired one with max-stale.
 func Test_Cache_WriteEndedEntryIsEvictedFirst(t *testing.T) {
