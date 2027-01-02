@@ -9,6 +9,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -21,7 +22,9 @@ import (
 
 // Response represents the result of a request. It provides access to the response data.
 type Response struct {
+	// saveErr holds the error that ended the last copy of the body stream, and saveSrc that stream.
 	saveErr *atomic.Pointer[error]
+	saveSrc io.Reader
 	client  *Client
 	request *Request
 
@@ -212,15 +215,12 @@ func (r *Response) readBody() ([]byte, error) {
 	if !r.IsStreaming() {
 		return r.RawResponse.Body(), nil
 	}
-	// Setting the stream again would be a write, a race for goroutines that share the response.
 	if failed, ok := r.streamOrFailure().(failedBody); ok {
 		return nil, fmt.Errorf("failed to read response body: %w", failed.err)
 	}
 
 	var buf bytes.Buffer
-	if err := r.RawResponse.BodyWriteTo(&buf); err != nil {
-		// Part of the body is gone, so a later read must not take the rest for all of it.
-		r.RawResponse.SetBodyStream(failedBody{err: err}, r.RawResponse.Header.ContentLength())
+	if err := r.copyBody(&buf); err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 	r.RawResponse.SetBodyRaw(buf.Bytes())
@@ -247,13 +247,20 @@ func (r *Response) BodyStream() io.Reader {
 	return bytes.NewReader(r.RawResponse.Body())
 }
 
+// streamOrFailure returns the body stream, or its failedBody if a copy of it has failed. A body set since is read.
 func (r *Response) streamOrFailure() io.Reader {
-	if r.saveErr != nil {
-		if err := r.saveErr.Load(); err != nil {
+	stream := r.RawResponse.BodyStream()
+	if stream != nil && r.saveErr != nil {
+		if err := r.saveErr.Load(); err != nil && sameReader(r.saveSrc, stream) {
 			return failedBody{err: *err}
 		}
 	}
-	return r.RawResponse.BodyStream()
+	return stream
+}
+
+// sameReader takes readers that cannot be compared, which would panic, for the same.
+func sameReader(a, b io.Reader) bool {
+	return !reflect.ValueOf(a).Comparable() || a == b
 }
 
 // IsStreaming returns true if the response body is being streamed.
@@ -370,7 +377,7 @@ func (r *Response) copyBody(dst io.Writer) error {
 	var saveErr *atomic.Pointer[error]
 	if r.IsStreaming() {
 		saveErr = new(atomic.Pointer[error])
-		r.saveErr = saveErr
+		r.saveErr, r.saveSrc = saveErr, src
 	}
 	// CopyBuffer ignores the buffer when either side can copy directly.
 	_, writesTo := src.(io.WriterTo)
@@ -413,7 +420,8 @@ func (r *Response) Reset() {
 
 	r.RawResponse.ReleaseBody(maxPooledBody)
 	r.RawResponse.Reset()
-	r.saveErr = nil
+	// After the stream is closed, which ends a copy in progress.
+	r.saveErr, r.saveSrc = nil, nil
 }
 
 // Close releases the Response back to its pool, along with the Request when a
