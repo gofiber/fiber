@@ -2805,6 +2805,16 @@ func Test_OpenAPI_TypedFormWithoutABody(t *testing.T) {
 	apptest.Expect(t, app, header(fiber.HeaderContentEncoding, "gzip"), fiber.StatusOK)
 }
 
+// FormParent holds a struct that embeds a pointer back.
+type FormParent struct {
+	Child FormChild `form:"child"`
+}
+
+type FormChild struct {
+	*FormParent
+	Key string `form:"key,required"`
+}
+
 func Test_OpenAPI_TypedFormRequiresWhatItHoldsByValue(t *testing.T) {
 	t.Parallel()
 	type key struct {
@@ -2821,6 +2831,7 @@ func Test_OpenAPI_TypedFormRequiresWhatItHoldsByValue(t *testing.T) {
 		File *multipart.FileHeader `form:"file,required" xml:"file"`
 	}
 	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/parent", func(_ fiber.Ctx, _ *FormParent) (*Empty, error) { return &Empty{}, nil })
 	Typed(app, fiber.MethodPost, "/nested", func(_ fiber.Ctx, _ *nestedRequest) (*Empty, error) { return &Empty{}, nil })
 	Typed(app, fiber.MethodPost, "/pointer", func(_ fiber.Ctx, _ *pointerRequest) (*Empty, error) { return &Empty{}, nil })
 	Typed(app, fiber.MethodPost, "/file", func(_ fiber.Ctx, _ *fileRequest) (*Empty, error) { return &Empty{}, nil })
@@ -2832,6 +2843,7 @@ func Test_OpenAPI_TypedFormRequiresWhatItHoldsByValue(t *testing.T) {
 		{"/nested", fiber.MIMEApplicationForm, "child.key=", fiber.StatusBadRequest},
 		{"/nested", fiber.MIMEApplicationForm, "child.key=a", fiber.StatusNoContent},
 		{"/nested", fiber.MIMEApplicationJSON, "{}", fiber.StatusUnsupportedMediaType},
+		{"/parent", "", "", fiber.StatusBadRequest},
 		{"/pointer", "", "", fiber.StatusNoContent},
 		{"/pointer", fiber.MIMEApplicationJSON, "{}", fiber.StatusNoContent},
 		{"/file", fiber.MIMEApplicationXML, "<r><file>a</file></r>", fiber.StatusUnsupportedMediaType},

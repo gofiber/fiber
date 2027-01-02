@@ -581,11 +581,16 @@ func hasBodyFields(t reflect.Type) bool { return anyBodyField(t, isBodyField) }
 // anyBodyField reports whether a body can fill a field of t that matches. Only the UnmarshalJSON of t itself can fill
 // one behind an unfillable embedded pointer.
 func anyBodyField(t reflect.Type, match func(*reflect.StructField) bool) bool {
+	return anyUnseenBodyField(t, map[reflect.Type]bool{}, match)
+}
+
+// anyUnseenBodyField is anyBodyField without the structs in seen, to which it adds those it looks at.
+func anyUnseenBodyField(t reflect.Type, seen map[reflect.Type]bool, match func(*reflect.StructField) bool) bool {
 	decodesItself := unmarshalsJSON(t)
 	descend := func(field *reflect.StructField) bool {
 		return embedsBodyStruct(field) && (decodesItself || !unfillableEmbed(field))
 	}
-	return anyField(t, map[reflect.Type]bool{}, descend, match)
+	return anyField(t, seen, descend, match)
 }
 
 // isBodyField reports whether a field is bound from the body: it has a body tag other than "-", or no tag at all
@@ -757,15 +762,18 @@ func (b *typedBinding) readForm(t reflect.Type) {
 // requiresFormField reports whether the form binder always requires a field of t that match accepts: one of t, or of a
 // struct it holds by value. It requires those behind a named pointer only of a form that names the pointer.
 func requiresFormField(t reflect.Type, match func(*reflect.StructField) bool) bool {
-	return anyBodyField(t, func(field *reflect.StructField) bool {
+	seen := map[reflect.Type]bool{} // a struct held by value can embed a pointer back
+	var required func(field *reflect.StructField) bool
+	required = func(field *reflect.StructField) bool {
 		if fieldTag(field, tagForm) == "-" {
 			return false
 		}
-		if _, required := binderOption(field, tagForm, "required"); required && match(field) {
+		if _, ok := binderOption(field, tagForm, "required"); ok && match(field) {
 			return true
 		}
-		return field.Type.Kind() == reflect.Struct && !decodesItself(field.Type) && requiresFormField(field.Type, match)
-	})
+		return field.Type.Kind() == reflect.Struct && !decodesItself(field.Type) && anyUnseenBodyField(field.Type, seen, required)
+	}
+	return anyUnseenBodyField(t, seen, required)
 }
 
 // decodeInto has the body decoded into the request type t itself, whose parameter-only fields are cleared after.
