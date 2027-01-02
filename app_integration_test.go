@@ -1609,12 +1609,11 @@ func Test_Integration_RefusedRangeIsNotStoredInFront(t *testing.T) {
 			}
 			resp, err := front.Client().Do(req)
 			require.NoError(t, err)
-			body, err := io.ReadAll(resp.Body)
-			require.NoError(t, err)
+			body := apptest.Body(t, resp)
 			require.NoError(t, resp.Body.Close())
 			require.Equal(t, tc.status, resp.StatusCode, path)
 			if tc.body != "" {
-				require.Equal(t, tc.body, string(body), path)
+				require.Equal(t, tc.body, body, path)
 			}
 		}
 	}
