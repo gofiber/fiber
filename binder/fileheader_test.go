@@ -76,6 +76,7 @@ func Test_HeaderFields(t *testing.T) {
 		Next *node
 		File *multipart.FileHeader
 	}
+	//nolint:govet // fieldalignment: the order of the kinds of field is the walk's
 	type mixed struct {
 		Meta   map[string]string
 		Node   *node
@@ -85,21 +86,25 @@ func Test_HeaderFields(t *testing.T) {
 		base
 		Name    string
 		Avatars []*multipart.FileHeader
+		Own     *node               `form:"-" query:"own"`
+		*node   `form:"-,required"` //nolint:revive // struct-tag: the option must not hide the "-"
 	}
 	require.Nil(t, mixed{}.hidden) // hidden is there to be skipped; reading it keeps the linter from calling it unused
 	for _, tc := range []struct {
 		name string
 		typ  reflect.Type
+		tag  string
 		want []int
 	}{
-		{"mixed", reflect.TypeFor[mixed](), []int{1, 2, 4, 5, 7}},
-		{"a type that reaches itself", reflect.TypeFor[node](), []int{0, 1}},
-		{"no header", reflect.TypeFor[struct{ Name string }](), nil},
+		{"mixed", reflect.TypeFor[mixed](), bindingForm, []int{1, 4, 5, 7}},
+		{"mixed from a source without a dash", reflect.TypeFor[mixed](), bindingQuery, []int{1, 4, 5, 7, 8, 9}},
+		{"a type that reaches itself", reflect.TypeFor[node](), bindingForm, []int{0, 1}},
+		{"no header", reflect.TypeFor[struct{ Name string }](), bindingForm, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tc.want, headerFields(tc.typ))
-			require.Equal(t, tc.want, headerFields(tc.typ), "the cached answer is the same")
+			require.Equal(t, tc.want, headerFields(tc.typ, tc.tag))
+			require.Equal(t, tc.want, headerFields(tc.typ, tc.tag), "the cached answer is the same")
 		})
 	}
 }
@@ -109,7 +114,7 @@ func Test_HeaderFields(t *testing.T) {
 // Sequential: testing.AllocsPerRun panics during a parallel test.
 func Test_GuardFileHeaders_NothingToRecord(t *testing.T) {
 	var out struct{ Avatar *multipart.FileHeader }
-	require.LessOrEqual(t, testing.AllocsPerRun(100, func() { guardFileHeaders(&out, nil).restore(&out) }), 1.0)
+	require.LessOrEqual(t, testing.AllocsPerRun(100, func() { guardFileHeaders(bindingForm, &out, nil).restore(&out) }), 1.0)
 }
 
 // Test_FileHeaders_Save pins that a header is recorded once, as it was first seen, and that a nil one is skipped.
@@ -128,38 +133,33 @@ func Test_FileHeaders_Save(t *testing.T) {
 	// The same header twice among the file parts, and a nil one, make one record.
 	twice := &multipart.FileHeader{Filename: "c.txt"}
 	var out struct{ File *multipart.FileHeader }
-	g = guardFileHeaders(&out, []map[string][]*multipart.FileHeader{{"file": {nil, twice, twice}}})
+	g = guardFileHeaders(bindingForm, &out, []map[string][]*multipart.FileHeader{{"file": {nil, twice, twice}}})
 	require.NotNil(t, g)
 	require.Len(t, g.saved, 1)
 	require.True(t, g.known(twice))
 }
 
 // Test_FileHeaders_Shapes pins that the guard reaches a *multipart.FileHeader held in every shape schema can fill (a
-// field, an element of a slice or an array, a value of a map), puts back one that was changed, clears one that was
+// field, an element of a slice or an array), puts back one that was changed, clears one that was
 // created, and ends at a pointer it has walked.
 func Test_FileHeaders_Shapes(t *testing.T) {
 	t.Parallel()
 	type shapes struct {
-		Next    *shapes
-		Single  *multipart.FileHeader
-		ByName  map[string]*multipart.FileHeader
-		Grouped map[string][]*multipart.FileHeader
-		Fixed   [2]*multipart.FileHeader
-		List    []*multipart.FileHeader
+		Next   *shapes
+		Single *multipart.FileHeader
+		Fixed  [2]*multipart.FileHeader
+		List   []*multipart.FileHeader
 	}
 	header := func(name string) *multipart.FileHeader { return &multipart.FileHeader{Filename: name} }
 	held := map[string]*multipart.FileHeader{
 		"single": header("single"), "listed": header("listed"), "fixed": header("fixed"),
-		"by name": header("by name"), "grouped": header("grouped"),
 	}
 	out := &shapes{
 		Single: held["single"], List: []*multipart.FileHeader{held["listed"]},
-		Fixed:   [2]*multipart.FileHeader{held["fixed"], nil},
-		ByName:  map[string]*multipart.FileHeader{"k": held["by name"]},
-		Grouped: map[string][]*multipart.FileHeader{"k": {held["grouped"]}},
+		Fixed: [2]*multipart.FileHeader{held["fixed"], nil},
 	}
 	out.Next = out // a pointer to the struct that holds it: the walk must end
-	g := guardFileHeaders(out, nil)
+	g := guardFileHeaders(bindingForm, out, nil)
 	require.NotNil(t, g)
 	for name, fh := range held {
 		require.True(t, g.known(fh), name)
@@ -177,53 +177,64 @@ func Test_FileHeaders_Shapes(t *testing.T) {
 	require.Nil(t, out.List[1], "a header created in a slice is cleared")
 
 	var created struct{ Avatar *multipart.FileHeader }
-	g = guardFileHeaders(&created, nil)
+	g = guardFileHeaders(bindingForm, &created, nil)
 	created.Avatar = header("created")
 	g.restore(&created)
 	require.Nil(t, created.Avatar, "a header created in a field is cleared")
 }
 
-// Test_FileHeaders_UnexportedEmbedded pins that the guard passes by an element of an unexported embedded slice or
-// map: reflect does not let it read one as an interface, and schema does not set one.
+// Test_FileHeaders_UnexportedEmbedded pins that the guard passes by an element of an unexported embedded slice:
+// reflect does not let it read one as an interface, and schema does not set one.
 func Test_FileHeaders_UnexportedEmbedded(t *testing.T) {
 	t.Parallel()
 	type hiddenList []*multipart.FileHeader
-	type hiddenMap map[string]*multipart.FileHeader
 	fh := &multipart.FileHeader{Filename: "a.txt"}
-	out := &struct {
-		hiddenMap
-		hiddenList
-	}{hiddenMap{"k": fh}, hiddenList{fh}}
+	out := &struct{ hiddenList }{hiddenList{fh}}
 	var g *fileHeaders
-	require.NotPanics(t, func() { g = guardFileHeaders(out, nil) })
+	require.NotPanics(t, func() { g = guardFileHeaders(bindingForm, out, nil) })
 	require.NotNil(t, g)
 	require.False(t, g.known(fh))
 	require.NotPanics(t, func() { g.restore(out) })
 	require.Equal(t, "a.txt", fh.Filename)
 }
 
-// Test_FileHeaders_Cycles pins that the walk ends in a destination that holds itself through a slice or a map.
+// Test_FileHeaders_Cycles pins that the walk ends in a destination that holds itself through a slice.
 func Test_FileHeaders_Cycles(t *testing.T) {
 	t.Parallel()
 	type node struct {
 		File     *multipart.FileHeader
-		ByName   map[string]node
 		Children []node
 	}
 	fh := &multipart.FileHeader{Filename: "a.txt"}
 	nodes := []node{{File: fh}}
 	nodes[0].Children = nodes
-	byName := map[string]node{}
-	byName["k"] = node{File: fh, ByName: byName}
-	for name, out := range map[string]any{"slice": &nodes, "map": &byName} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			g := guardFileHeaders(out, nil)
-			require.NotNil(t, g)
-			require.True(t, g.known(fh))
-			g.restore(out)
-		})
+	g := guardFileHeaders(bindingForm, &nodes, nil)
+	require.NotNil(t, g)
+	require.True(t, g.known(fh))
+	g.restore(&nodes)
+}
+
+// Test_FileHeaders_OwnStateIsNotWalked pins that a bind reads and writes nothing behind a field it does not fill, one
+// tagged "-" or a map: other goroutines may hold what the application keeps there.
+func Test_FileHeaders_OwnStateIsNotWalked(t *testing.T) {
+	t.Parallel()
+	type state struct{ Files []*multipart.FileHeader }
+	type upload struct {
+		Own    *state                           `query:"-"`
+		ByName map[string]*state                `query:"by_name"`
+		Files  map[string]*multipart.FileHeader `query:"files"`
+		Avatar *multipart.FileHeader            `query:"avatar"`
 	}
+	own := &multipart.FileHeader{Filename: "sent.txt"}
+	shared := &state{Files: []*multipart.FileHeader{own, nil}}
+	out := &upload{Own: shared, ByName: map[string]*state{"k": shared}, Files: map[string]*multipart.FileHeader{"k": own}}
+	g := guardFileHeaders(bindingQuery, out, nil)
+	require.NotNil(t, g)
+	// What another goroutine may do while schema decodes.
+	own.Filename, shared.Files[1] = "renamed.txt", &multipart.FileHeader{Filename: "added.txt"}
+	g.restore(out)
+	require.Equal(t, "renamed.txt", own.Filename)
+	require.NotNil(t, shared.Files[1])
 }
 
 // Test_FileHeaders_RestoresAReplacedHeader pins that a header the decode wrote to and then replaced in the destination
@@ -233,7 +244,7 @@ func Test_FileHeaders_RestoresAReplacedHeader(t *testing.T) {
 	first := &multipart.FileHeader{Filename: "first.txt", Size: 1}
 	second := &multipart.FileHeader{Filename: "second.txt", Size: 2}
 	var out struct{ Avatar *multipart.FileHeader }
-	g := guardFileHeaders(&out, []map[string][]*multipart.FileHeader{{"avatar": {first}, "AVATAR": {second}}})
+	g := guardFileHeaders(bindingForm, &out, []map[string][]*multipart.FileHeader{{"avatar": {first}, "AVATAR": {second}}})
 	require.NotNil(t, g)
 	out.Avatar = first
 	first.Filename = "changed.txt" // a form value written into the header the field holds
@@ -245,25 +256,21 @@ func Test_FileHeaders_RestoresAReplacedHeader(t *testing.T) {
 	require.Same(t, second, out.Avatar)
 }
 
-// Test_FileHeaders_AliasOfAnUnexportedEmbedded pins that a slice or a map the walk meets through an unexported
+// Test_FileHeaders_AliasOfAnUnexportedEmbedded pins that a slice the walk meets through an unexported
 // embedded field, whose headers it cannot reach, does not hide the same one held by an exported field.
 func Test_FileHeaders_AliasOfAnUnexportedEmbedded(t *testing.T) {
 	t.Parallel()
 	type node struct{ File *multipart.FileHeader }
 	type hiddenNodes []node
-	type hiddenByName map[string]node
-	inSlice, inMap := &multipart.FileHeader{Filename: "slice.txt"}, &multipart.FileHeader{Filename: "map.txt"}
-	nodes, byName := hiddenNodes{{File: inSlice}}, hiddenByName{"k": {File: inMap}}
+	inSlice := &multipart.FileHeader{Filename: "slice.txt"}
+	nodes := hiddenNodes{{File: inSlice}}
 	out := &struct {
-		hiddenByName
-		VisibleMap hiddenByName
 		hiddenNodes
 		Visible hiddenNodes
-	}{byName, byName, nodes, nodes}
-	g := guardFileHeaders(out, nil)
+	}{nodes, nodes}
+	g := guardFileHeaders(bindingForm, out, nil)
 	require.NotNil(t, g)
 	require.True(t, g.known(inSlice), "the header is reachable through the exported slice")
-	require.True(t, g.known(inMap), "the header is reachable through the exported map")
 }
 
 // benchUpload is benchUser with a file to bind, which makes a bind walk its fields.

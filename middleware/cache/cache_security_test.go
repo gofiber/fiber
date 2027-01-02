@@ -30,6 +30,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cors"
+	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
 	"github.com/gofiber/fiber/v3/middleware/session"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
@@ -3731,6 +3732,23 @@ func Test_Cache_StoresWhatEndSent(t *testing.T) {
 	}
 }
 
+// Test_Cache_EndSentCookie pins that a response which c.End has sent with a cookie is not stored, also if the handler removes the
+// cookie after that and an encryptcookie in front has still to encrypt those of the response.
+func Test_Cache_EndSentCookie(t *testing.T) {
+	t.Parallel()
+	app, user := fiber.New(), ""
+	app.Use(encryptcookie.New(encryptcookie.Config{Key: encryptcookie.GenerateKey(32)}), New())
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Cookie(&fiber.Cookie{Name: "user", Value: user})
+		err := errors.Join(c.SendString("page of "+user), c.End())
+		c.Response().Header.DelAllCookies()
+		return err
+	})
+	for _, user = range []string{"a", "b"} {
+		require.Len(t, apptest.ExpectBody(t, app, "/", fiber.StatusOK, "page of "+user).Cookies(), 1)
+	}
+}
+
 // What a hijack handler writes after the response is not in it, so a hijack fasthttp did answer is not stored
 // either.
 func Test_Cache_HijackAfterResponseIsNotStored(t *testing.T) {
@@ -3772,4 +3790,32 @@ func Test_Cache_HandlerStoppedByShutdown(t *testing.T) {
 		assert.NoError(t, err)
 	})
 	apptest.ExpectBody(t, next, "/", fiber.StatusOK, "half of it, and the rest")
+}
+
+// Test_Cache_EndAgainAfterFailedEncryption pins that the cache sees the cookie of the response that was sent, also if an
+// earlier c.End failed to encrypt its own.
+func Test_Cache_EndAgainAfterFailedEncryption(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(), func(c fiber.Ctx) error {
+		if c.Next() == nil {
+			return errors.New("the cookie was encrypted")
+		}
+		c.Response().Reset()
+		c.Cookie(&fiber.Cookie{Name: "user", Value: c.Query("user")})
+		return errors.Join(c.SendString("page of "+c.Query("user")), c.End())
+	}, encryptcookie.New(encryptcookie.Config{
+		Key:       encryptcookie.GenerateKey(32),
+		Encryptor: func(string, string, string) (string, error) { return "", errors.New("no key") },
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Cookie(&fiber.Cookie{Name: "draft", Value: "1"})
+		return c.End()
+	})
+
+	for range 2 {
+		resp := apptest.Expect(t, app, "/?user=a", fiber.StatusOK)
+		require.NotEqual(t, cacheHit, resp.Header.Get("X-Cache"))
+		require.Len(t, resp.Header.Values(fiber.HeaderSetCookie), 1)
+	}
 }

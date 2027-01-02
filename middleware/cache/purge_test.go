@@ -199,6 +199,9 @@ func Test_Cache_Security_WriteEndsThePathWithoutItsTrailingSlashesAndTheHostWith
 		{write: "/item", writeHost: host + ":80", read: "/item", readHost: host},
 		{write: "/item", writeHost: host, read: "/item", readHost: host + ":443"},
 		{write: "/item", writeHost: "[::1]:8080", read: "/item", readHost: "[::1]"},
+		{write: "/item", writeHost: host + ".:80", read: "/item", readHost: host},
+		{write: "/item", writeHost: host, read: "/item", readHost: host + "."},
+		{write: "/item", writeHost: "[0:0::1]", read: "/item", readHost: "[::1]"},
 	} {
 		t.Run(tc.writeHost+tc.write+" ends "+tc.readHost+tc.read, func(t *testing.T) {
 			t.Parallel()
