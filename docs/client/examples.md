@@ -293,7 +293,11 @@ The jar follows RFC 6265 for storage and retrieval:
   `Secure` cookie, so that its cookie for a new key is not stored when every
   key holds one. A single request carries at most 64 cookies, the most specific
   first, so a host cannot inflate the `Cookie` header by spreading cookies
-  across the `Domain=` keys of its parent labels.
+  across the `Domain=` keys of its parent labels. The part of a cookie that
+  comes from the URL has a bound as well, whether a response or one of the
+  setters stores it: a cookie without a usable `Path` is not stored when the
+  directory it would be scoped to is longer than 1024 bytes, and no cookie is
+  stored when the host is.
 - Cookies are attached once per request, before any redirect is followed, so a
   redirect chain carries the cookies selected for the original URL. A hop to an
   unrelated host drops them, but a hop to a subdomain keeps them. This matches

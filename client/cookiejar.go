@@ -45,6 +45,11 @@ const (
 	// exported Get, which promises every stored cookie matching the URI.
 	maxCookiesPerRequest = 64
 
+	// maxCookieScopeLen bounds, in bytes, the host and the default-path a cookie is stored for. Each cookie
+	// holds a copy of both, and as they come from the URL, no header size limit applies to them. It is the
+	// length RFC 6265bis Section 5.6 grants the Domain and Path attributes.
+	maxCookieScopeLen = 1024
+
 	// defaultCookiePathStr is the path assumed for a cookie that carries no
 	// usable Path attribute and for a request with no path
 	// (RFC 6265 Section 5.1.4).
@@ -369,7 +374,8 @@ type matchedCookie struct {
 // A cookie with no usable Path attribute is scoped to the URI's default-path
 // (RFC 6265 Section 5.1.4), the same rule applied to a Set-Cookie received for
 // that URI: cookies set against "/a/b" are scoped to "/a", not to the whole
-// host. Set an explicit Path on the cookie to widen it.
+// host. Set an explicit Path on the cookie to widen it. A cookie without one is
+// skipped when the default-path exceeds 1024 bytes, and every cookie is when the host does.
 //
 // A Max-Age on the cookie counts from this call and wins over Expires, and a
 // negative one deletes the stored cookie (RFC 6265 Section 5.3). The jar keeps the
@@ -401,6 +407,9 @@ func (cj *CookieJar) SetByHost(host []byte, cookies ...*fasthttp.Cookie) {
 // that carry no usable Path attribute; a nil requestPath yields "/".
 func (cj *CookieJar) setByHostAndPath(host, requestPath []byte, cookies ...*fasthttp.Cookie) {
 	hostStr := normalizeCookieHost(utils.UnsafeString(host))
+	if len(hostStr) > maxCookieScopeLen {
+		return
+	}
 	hostKey := utils.CopyString(hostStr)
 
 	cj.mu.Lock()
@@ -461,6 +470,9 @@ func (cj *CookieJar) setByHostAndPath(host, requestPath []byte, cookies ...*fast
 		// matching parseCookiesFromResp (RFC 6265 Sections 5.1.4 and 5.2.4).
 		rawPath := cookie.Path()
 		if len(rawPath) == 0 || rawPath[0] != '/' {
+			if len(defaultPath) > maxCookieScopeLen {
+				continue
+			}
 			rawPath = defaultPath
 		}
 
@@ -925,6 +937,9 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 // refuses notes none, so it changes neither the jar nor what those requests carry.
 func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *fasthttp.Response, changed *cookieNames) { //nolint:revive // secure is the scheme the response came over, not a control-flow flag
 	hostStr := normalizeCookieHost(utils.UnsafeString(host))
+	if len(hostStr) > maxCookieScopeLen {
+		return
+	}
 	hostKey := utils.CopyString(hostStr)
 
 	cj.mu.Lock()
@@ -971,6 +986,10 @@ func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *
 		// relative "Path=admin" would be stored as-is and could never match a
 		// request path, permanently occupying one of the per-host slots.
 		if p := tmp.Path(); len(p) == 0 || p[0] != '/' {
+			if len(defaultPath) > maxCookieScopeLen {
+				fasthttp.ReleaseCookie(tmp)
+				continue
+			}
 			setDefaultCookiePath(tmp, defaultPath)
 		} else if bytes.IndexByte(p, '%') != -1 {
 			decodeCookiePath(tmp)
