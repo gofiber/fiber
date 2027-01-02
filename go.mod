@@ -3,8 +3,8 @@ module github.com/gofiber/fiber/v3
 go 1.26.0
 
 require (
-	github.com/gofiber/schema v1.11.5
-	github.com/gofiber/utils/v2 v2.7.0
+	github.com/gofiber/schema v1.11.6
+	github.com/gofiber/utils/v2 v2.8.0
 	github.com/google/uuid v1.6.0
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-isatty v0.0.24

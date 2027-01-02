@@ -535,7 +535,7 @@ func (*Route) slashLeavesParam(segment *routeSegment, value string) bool {
 	return !segment.IsGreedy &&
 		(segment.IsLast || (segment.IsOptional && len(segment.ComparePart) == 1) ||
 			(segment.Length == 1 && len(value) > 1) ||
-			(segment.Length != 1 && (len(segment.ComparePart) != 1 || segment.ComparePart[0] == slashDelimiter)))
+			(segment.Length != 1 && (segment.BeforeWildcard || len(segment.ComparePart) != 1 || segment.ComparePart[0] == slashDelimiter)))
 }
 
 // valueSplitsParam reports whether the router would end the parameter inside its
@@ -557,6 +557,10 @@ func (r *Route) valueSplitsParam(segment *routeSegment, value string, escaped []
 	}
 	if !r.caseSensitive {
 		value = utilsstrings.ToLower(value)
+	}
+	if segment.BeforeWildcard {
+		// the wildcard's value may start with a '/', so value has to survive as a whole path segment
+		return findParamLen(value+"/", segment) != len(value)
 	}
 	return findParamLen(value+segment.ComparePart, segment) != len(value)
 }
@@ -906,7 +910,7 @@ func (app *App) next(c *DefaultCtx) (bool, error) {
 		return false, nil
 	}
 
-	if c.isMatched {
+	if c.isMatched || c.errorHandlerRuns > 0 {
 		return false, ErrNotFound
 	}
 
@@ -1015,7 +1019,7 @@ func (app *App) nextCustom(c CustomCtx) (bool, error) {
 		return false, nil
 	}
 
-	if c.getMatched() {
+	if c.getMatched() || c.isErrorHandled() {
 		return false, ErrNotFound
 	}
 
@@ -1082,7 +1086,11 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	}
 	upload, size := uploadOf(&rctx.Request)
 	connect := ctx.sentConnect && ctx.methodInt >= 0 // one the app has no method for is refused, so it opens no tunnel
+	var guard *bodystream.Guard
 	defer func() {
+		if guard != nil {
+			guard.Leave()
+		}
 		if connect || app.IsShuttingDown() {
 			closeConnection(rctx, upload, size, connect)
 		}
@@ -1106,6 +1114,9 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
 		return
+	}
+	if upload != nil {
+		guard = bodystream.Protect(rctx)
 	}
 
 	// Optional: check flash messages (hot path, see hasFlashCookie); before the
@@ -1155,7 +1166,11 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	ctx := app.AcquireCtx(rctx)
 	upload, size := uploadOf(&rctx.Request)
 	connect := tunnel && ctx.getMethodInt() >= 0 // as in defaultRequestHandler
+	var guard *bodystream.Guard
 	defer func() {
+		if guard != nil {
+			guard.Leave()
+		}
 		if connect || app.IsShuttingDown() {
 			closeConnection(rctx, upload, size, connect)
 		}
@@ -1179,6 +1194,9 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	if !dropTrailers(&rctx.Request) {
 		_ = ctx.SendStatus(StatusRequestHeaderFieldsTooLarge) //nolint:errcheck // Always return nil
 		return
+	}
+	if upload != nil {
+		guard = bodystream.Protect(rctx)
 	}
 
 	// Optional: check flash messages (hot path, see hasFlashCookie); before the
@@ -1268,6 +1286,9 @@ func uploadLeft(rctx *fasthttp.RequestCtx, upload io.Reader, size int) bool {
 	// In those cases, nothing is left if c.Body() has read upload to its end. The body on the request does not tell,
 	// because a handler can replace it.
 	read := bodystream.ReadStream(&rctx.Request)
+	if g, ok := read.(*bodystream.Guard); ok && read != upload {
+		read = g.Unwrap()
+	}
 	if t, ok := read.(*trailerDropReader); ok {
 		read = t.r // the handlers get a chunked body in this reader
 	}
@@ -1316,12 +1337,16 @@ func dropTrailers(req *fasthttp.Request) bool {
 
 // dropStreamedTrailers has a streamed chunked body drop the trailer section it reads at its end.
 func dropStreamedTrailers(req *fasthttp.Request) {
+	stream := req.BodyStream()
+	if _, guarded := stream.(*bodystream.Guard); guarded {
+		return // the request comes from a handler of another app, whose stream drops them already
+	}
 	// Only the server's own stream reads a trailer section, and it is no io.Closer; SetBodyStream would close any
 	// other stream, such as one handed to App.Handler, before the handler read it.
-	if _, closer := req.BodyStream().(io.Closer); closer || req.Header.ContentLength() != -1 {
+	if _, closer := stream.(io.Closer); closer || req.Header.ContentLength() != -1 {
 		return
 	}
-	req.SetBodyStream(&trailerDropReader{r: req.BodyStream(), req: req}, -1)
+	req.SetBodyStream(&trailerDropReader{r: stream, req: req}, -1)
 	req.KeepBodyBuffer = true // the stream took the buffer along, see DefaultCtx.Reset
 }
 

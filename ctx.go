@@ -461,6 +461,9 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.isChainOver {
 		defer c.setChainOver(c.setChainOver(false))
 	}
+	if c.errorHandlerRuns == 0 { // else the error is about the request before the restart
+		c.isMatched = false
+	}
 	if c.watched != nil {
 		defer c.watchNextDone(c.watchNext())
 	}
@@ -1376,6 +1379,10 @@ func (c *DefaultCtx) getValues() *[maxParams]string {
 
 func (c *DefaultCtx) getMatched() bool {
 	return c.isMatched
+}
+
+func (c *DefaultCtx) isErrorHandled() bool {
+	return c.errorHandlerRuns > 0
 }
 
 // nextDone notes that Next is over for a middleware, which may go on.

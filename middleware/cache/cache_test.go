@@ -516,17 +516,19 @@ func Test_Cache_CacheControl(t *testing.T) {
 		t.Run(fmt.Sprintf("DisableCacheControl=%t", disabled), func(t *testing.T) {
 			t.Parallel()
 			app := fiber.New()
-			app.Use(New(Config{Expiration: 10 * time.Second, DisableCacheControl: disabled}))
+			// Only the test moves the clock: max-age counts whole seconds, and one can end between the two requests.
+			clock := clocktest.NewClock(time.Now())
+			app.Use(New(Config{Expiration: 10 * time.Second, DisableCacheControl: disabled, clock: clock.Now}))
 			app.Get("/", func(c fiber.Ctx) error { return c.SendString("Hello, World!") })
 
 			apptest.Do(t, app, "/")
+			clock.Add(3 * time.Second)
 			cc := apptest.Do(t, app, "/").Header.Get(fiber.HeaderCacheControl)
 			if disabled {
 				require.Empty(t, cc)
 				return
 			}
-			// max-age can be 10 or 11 depending on sub-second timing between store and read
-			require.Contains(t, []string{"public, max-age=10", "public, max-age=11"}, cc, "unexpected Cache-Control")
+			require.Equal(t, "public, max-age=7", cc, "what is left of the ten seconds")
 		})
 	}
 }
