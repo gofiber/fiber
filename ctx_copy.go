@@ -30,8 +30,8 @@ import (
 // Local is copied, and so are a string key and the params DomainParam returns,
 // since one read of the request, as Ctx.Get returns it, points into memory the
 // next request reuses; a string inside another value or of a type of its own,
-// or a []byte, is not. A *session.Session in a Local is left out, as is what a
-// middleware pools with the request.
+// or a []byte, is not. A *session.Session in a Local or in the context is left
+// out, as is what a middleware pools with the request.
 //
 // The context of Ctx.Context is the request's too, so it is canceled when that
 // is, as timeout.New does once its handler returned: give work that goes on
@@ -76,6 +76,9 @@ func CopyCtx(c Ctx) *CtxCopy {
 		if ctxcopy.Omits(value) {
 			return
 		}
+		if ctx, ok := value.(context.Context); ok && key == userContextKey {
+			value = ctxcopy.Context{Context: ctx}
+		}
 		// A string read of the request, as c.Get returns one, points into memory the next request reuses.
 		if s, ok := key.(string); ok {
 			key = strings.Clone(s)
@@ -93,7 +96,7 @@ func CopyCtx(c Ctx) *CtxCopy {
 	// The default Ctx keeps the context of c.Context() among the Locals, which were just copied. A custom Ctx may
 	// keep it elsewhere, such as in a field of its own.
 	if _, isDefault := c.(*DefaultCtx); !isDefault {
-		k.ctx = c.Context()
+		k.ctx = ctxcopy.Context{Context: c.Context()}
 	}
 	return k
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"math"
 	"mime/multipart"
@@ -643,6 +644,38 @@ func Test_CopyCtx_RequestLocal(t *testing.T) {
 	defer done()
 	require.Nil(t, c.Locals("pooled"))
 	require.Equal(t, "alice", c.Locals("user"))
+}
+
+// Test_CopyCtx_RequestLocal_Context leaves it out of the context as well, which still ends with that of the request.
+func Test_CopyCtx_RequestLocal_Context(t *testing.T) {
+	t.Parallel()
+	for name, app := range map[string]*App{
+		"default": New(Config{PassLocalsToContext: true}),
+		"custom":  NewWithCustomCtx(func(app *App) CustomCtx { return &fieldCtx{DefaultCtx: *NewDefaultCtx(app)} }, Config{PassLocalsToContext: true}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cause := errors.New("the request is over")
+			var end context.CancelCauseFunc
+			k := copyOf(t, app, func(c Ctx) {
+				StoreInContext(c, "pooled", requestLocal{})
+				StoreInContext(c, "kept", "value")
+				var ctx context.Context
+				ctx, end = context.WithCancelCause(c.Context())
+				c.SetContext(ctx)
+				require.NotNil(t, c.Context().Value("pooled"))
+			})
+			c, done := k.Ctx()
+			defer done()
+			require.Nil(t, c.Context().Value("pooled"))
+			require.Equal(t, "value", c.Context().Value("kept"))
+			require.Equal(t, "trace", c.Context().Value(copyKey{}))
+			derived, cancel := context.WithCancel(c.Context())
+			defer cancel()
+			end(cause)
+			require.ErrorIs(t, context.Cause(derived), cause)
+		})
+	}
 }
 
 // Test_CtxCopy_ReleaseTwice does nothing with a copy that was released, which holds no app: it is in the pool, where
