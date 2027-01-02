@@ -2661,6 +2661,24 @@ func Test_Proxy_DomainForward_HostMatch(t *testing.T) {
 	}
 }
 
+// The way out the docs give for clients that send a final dot.
+func Test_Proxy_DomainForward_FinalDotTrimmedInFront(t *testing.T) {
+	t.Parallel()
+	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString("proxied") })
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		name, port, hasPort := strings.Cut(string(c.Request().Host()), ".:")
+		if hasPort {
+			name += ":" + port
+		}
+		c.Request().SetHost(strings.TrimSuffix(name, "."))
+		return c.Next()
+	}, DomainForward("example.com", "http://"+addr))
+	for _, host := range []string{"example.com", "example.com.", "example.com:8080", "Example.com.:8080"} {
+		apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHost(host)), fiber.StatusOK, "proxied")
+	}
+}
+
 // A Host that does not parse reaches the gate as sent, so these rows pin the
 // gate's own case fold and its split of an unclosed '['.
 func Test_Proxy_DomainForward_UnparsedHost(t *testing.T) {
