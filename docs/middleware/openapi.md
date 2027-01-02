@@ -727,6 +727,11 @@ body when only `form` or `xml` tags bind it (a field tagged
   the headers and the cookies that gives a value other than zero fills the field.
   When two fields name one parameter, the path fills the first, as `c.Bind` does,
   and the other one is a field of the body.
+- Forms: the `required` and `default:` options of a `form` tag also apply to a
+  request without a body. Only the form binder reads them, so a route documented
+  as a form answers `415` to a JSON, XML, CBOR or MessagePack body if a
+  `required` field of its request type has no tag for that format. The `415` is
+  documented.
 - Files: a `*multipart.FileHeader` field, or a slice of them, is filled from the
   file parts of a form only. A JSON, XML, CBOR or MessagePack body leaves it
   empty.

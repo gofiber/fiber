@@ -2538,3 +2538,46 @@ func Test_OpenAPI_TypedFillsFilesFromAFormOnly(t *testing.T) {
 	apptest.ExpectBody(t, app, strictPost("/view", writer.FormDataContentType(), form.String()), fiber.StatusOK,
 		`{"echo":"t [files.txt files.txt] false true"}`)
 }
+
+type requiredFormRequest struct {
+	File  *multipart.FileHeader `form:"file,required"`
+	Role  string                `form:"role,default:user"`
+	Limit int                   `query:"limit"`
+}
+
+func Test_OpenAPI_TypedFormAppliesTheRequiredOptionToEveryBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/file", func(_ fiber.Ctx, _ *requiredFormRequest) (*Empty, error) { return &Empty{}, nil })
+	type keyRequest struct {
+		Key  string `form:"key,required" xml:"key"`
+		Role string `form:"role,default:user"`
+	}
+	Typed(app, fiber.MethodPost, "/key", func(_ fiber.Ctx, req *keyRequest) (*userResponse, error) { return &userResponse{Echo: req.Key}, nil })
+	type optionalRequest struct {
+		Role string `form:"role,default:user"`
+	}
+	Typed(app, fiber.MethodPost, "/optional", func(_ fiber.Ctx, req *optionalRequest) (*userResponse, error) {
+		return &userResponse{Echo: req.Role}, nil
+	})
+	for _, tc := range []struct {
+		path, contentType, body string
+		status                  int
+	}{
+		{"/file", fiber.MIMEApplicationForm, "role=x", fiber.StatusBadRequest},
+		{"/file", fiber.MIMEApplicationForm, "", fiber.StatusBadRequest},
+		{"/file", "", "", fiber.StatusBadRequest},
+		{"/file", fiber.MIMEApplicationJSON, "{}", fiber.StatusUnsupportedMediaType},
+		{"/file", fiber.MIMETextXML, "<r/>", fiber.StatusUnsupportedMediaType},
+		{"/key", fiber.MIMEApplicationJSON, `{"Key":"a"}`, fiber.StatusUnsupportedMediaType},
+		{"/key", fiber.MIMEApplicationXML, "<r><key>a</key></r>", fiber.StatusOK}, // tagged for XML, so sent in it on purpose
+		{"/optional", fiber.MIMEApplicationJSON, `{"Role":"a"}`, fiber.StatusOK},
+	} {
+		apptest.Expect(t, app, strictPost(tc.path, tc.contentType, tc.body), tc.status)
+	}
+	apptest.ExpectBody(t, app, strictPost("/optional", "", ""), fiber.StatusOK, `{"echo":"user"}`)
+
+	spec := modelSpec(t, app)
+	require.Contains(t, chainResponses(t, modelOperation(t, spec, "/file", "post")), "415")
+	require.NotContains(t, chainResponses(t, modelOperation(t, spec, "/optional", "post")), "415")
+}
