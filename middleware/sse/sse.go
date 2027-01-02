@@ -69,7 +69,7 @@ func New(config ...Config) fiber.Handler {
 
 	return func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderContentType, fiber.MIMETextEventStream)
-		c.Set(fiber.HeaderCacheControl, "no-cache")
+		c.Append(fiber.HeaderCacheControl, "no-cache") // a guard ahead may have set "private"
 		// No Connection field: an HTTP/1.1 connection persists by default, and the server sends
 		// keep-alive to an HTTP/1.0 client that asked for it and close when it ends the connection.
 		c.Set("X-Accel-Buffering", "no")
@@ -86,6 +86,9 @@ func New(config ...Config) fiber.Handler {
 		requesthold.RunsOn(c.RequestCtx()) // for the contexts in front, if an app called this one's on the request
 
 		var serverShutdown, clientLeft <-chan struct{}
+		// Taken before the client gets a byte: behind FiberApp a shutdown of the app is over at once, and the next call
+		// returns a new channel.
+		appShutdown := c.App().ShutdownSignal()
 		body := &streamBody{
 			stream: stream, c: c, ctx: given, isTimed: answer.RunOf(c.RequestCtx()) != nil,
 			onDiscard: cfg.OnDiscard, done: make(chan struct{}),
@@ -140,7 +143,7 @@ func New(config ...Config) fiber.Handler {
 			// Only now, so that a client that connects while the app shuts down still gets the
 			// bytes above, the retry delay among them, before its stream ends.
 			if !cfg.KeepOpenOnShutdown {
-				stream.watchShutdown(c.App().ShutdownSignal(), serverShutdown)
+				stream.watchShutdown(appShutdown, serverShutdown)
 			}
 			if clientLeft != nil {
 				go body.endWithRequest(clientLeft)

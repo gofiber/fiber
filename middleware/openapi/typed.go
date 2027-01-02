@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/middleware/sse"
+	"github.com/gofiber/schema"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
@@ -250,6 +252,7 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	doc.apply(func(op *Operation) {
 		op.negotiates, op.handlerName, op.bindsRequest = negotiates, handlerName, request.binding.binds()
 		op.strictBody, op.strictQuery = request.binding.strict, request.strictQuery != nil
+		op.formBody = request.binding.formOnly
 	})
 	doc.apply(addErrors)
 	return doc
@@ -290,6 +293,16 @@ func typedTransform[T any](option any, iface reflect.Type, name string, own func
 		}
 	}
 	implements := reflect.PointerTo(reflect.TypeFor[T]()).Implements(iface)
+	if reflect.TypeFor[T]().Implements(iface) { // else the pointer declares it, which no embedded pointer promotes
+		direct := own
+		own = func(c fiber.Ctx, v any) error {
+			var err error
+			if nilErr := callPromoted(reflect.ValueOf(v).Elem(), iface, func() { err = direct(c, v) }); nilErr != nil {
+				return nilErr
+			}
+			return err
+		}
+	}
 	switch {
 	case implements && fn != nil:
 		return func(c fiber.Ctx, v *T) error {
@@ -305,6 +318,53 @@ func typedTransform[T any](option any, iface reflect.Type, name string, own func
 	default:
 		return func(fiber.Ctx, *T) error { return nil }
 	}
+}
+
+// callPromoted runs call, which calls the method of iface on v. If v has an embedded pointer or interface that is nil and
+// has the method too, the method may be the promoted one, and its nil dereference becomes an error instead of a panic.
+func callPromoted(v reflect.Value, iface reflect.Type, call func()) (err error) { //nolint:nonamedreturns // set by the deferred function
+	if promotesThroughNil(v, iface, map[uintptr]bool{}) {
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				return
+			}
+			cause, ok := recovered.(runtime.Error)
+			if !ok || !strings.Contains(cause.Error(), "nil pointer") && !strings.Contains(cause.Error(), "using nil *") {
+				panic(recovered)
+			}
+			err = fmt.Errorf("openapi: call the %s method of %s with a nil embedded field: %w", iface.Name(), v.Type(), cause)
+		}()
+	}
+	call()
+	return nil
+}
+
+// promotesThroughNil reports whether v embeds, at any depth, a nil pointer or interface that has the method of iface. It
+// follows each pointer once, as embedded pointers can lead back.
+func promotesThroughNil(v reflect.Value, iface reflect.Type, followed map[uintptr]bool) bool {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
+			return true
+		}
+		if followed[v.Pointer()] {
+			return false
+		}
+		followed[v.Pointer()] = true
+		return promotesThroughNil(v.Elem(), iface, followed)
+	case reflect.Interface:
+		return v.IsNil() || promotesThroughNil(v.Elem(), iface, followed)
+	case reflect.Struct:
+		for i := range v.NumField() {
+			field := v.Type().Field(i)
+			if field.Anonymous && field.Type.Implements(iface) && promotesThroughNil(v.Field(i), iface, followed) {
+				return true
+			}
+		}
+	default:
+	}
+	return false
 }
 
 // validateTyped validates a bound request with the app's StructValidator, answering 400 when it fails: a
@@ -522,7 +582,7 @@ func hasBodyFields(t reflect.Type) bool { return anyBodyField(t, isBodyField) }
 // anyBodyField reports whether a body can fill a field of t that matches. Only the UnmarshalJSON of t itself can fill
 // one behind an unfillable embedded pointer.
 func anyBodyField(t reflect.Type, match func(*reflect.StructField) bool) bool {
-	decodesItself := reflect.PointerTo(t).Implements(jsonUnmarshalerType)
+	decodesItself := unmarshalsJSON(t)
 	descend := func(field *reflect.StructField) bool {
 		return embedsBodyStruct(field) && (decodesItself || !unfillableEmbed(field))
 	}
@@ -564,7 +624,13 @@ func embedsParamStruct(field *reflect.StructField, tag string) bool {
 // promotes as no tag does.
 func embedsBodyStruct(field *reflect.StructField) bool {
 	name, _, _ := strings.Cut(field.Tag.Get(tagJSON), ",")
-	return embedsStruct(field) && name == ""
+	return embedsStruct(field) && name == "" && !isParamEmbed(field) && !isFileField(field)
+}
+
+// isParamEmbed reports whether a field embeds a struct that is itself a parameter, which the body must not fill.
+func isParamEmbed(field *reflect.StructField) bool {
+	location, _ := parameterOf(field)
+	return embedsStruct(field) && location != "" && !hasBodyTag(field)
 }
 
 // anyField reports whether a struct has an exported field that matches, searching the embedded structs descend accepts.
@@ -594,12 +660,15 @@ type typedBinding struct {
 	body *sourceView
 	// paramOnly lists the types whose values the body decodes with their parameter-only fields still settable: a
 	// type that decodes itself, or one a cycle kept from being rebuilt. Those fields are cleared after decoding.
-	paramOnly  paramOnlyTypes
+	paramOnly  clearedTypes
 	hiddenJSON hiddenJSONTypes
+	files      clearedTypes  // the file fields, which only a form has content for
 	root       reflect.Type  // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
 	array      *typedBinding // reads a CBOR array into the request type, when cbor writes it as one; nil otherwise
 	object     *typedBinding // reads any other CBOR body, when a struct in the request type is written as an array; nil otherwise
+	form       *typedBinding // reads a form, when root decodes its own JSON; nil otherwise
 	locations  []*locationView
+	formOnly   bool // a form field is required, so a body in another format is refused and an empty one read as a form
 	strict     bool // the JSON body rejects unknown fields
 }
 
@@ -647,20 +716,20 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 		binding.body = &sourceView{typ: reflect.TypeFor[struct{}]()} // only the array may have a field to read
 	}
 	switch {
-	case reflect.PointerTo(t).Implements(jsonUnmarshalerType):
+	case unmarshalsJSON(t):
 		// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
 		binding.decodeInto(t)
+		if view := newBodyView(t); view != nil {
+			binding.form = &typedBinding{body: view} // the form binder would ask for the fields of the parameters too
+			binding.form.decodeView(false)
+		}
 		if binding.body == nil {
 			binding.body = &sourceView{} // each field is behind an unfillable embedded pointer, so none is copied
 		}
 	case binding.body != nil:
-		var arrays bool
-		binding.paramOnly, arrays = binding.body.isolateNested(false)
-		binding.hiddenJSON = newHiddenJSONTypes(binding.body.typ)
-		if arrays {
+		if arrays := binding.decodeView(false); arrays {
 			binding.object = &typedBinding{body: newBodyView(t)}
-			binding.object.paramOnly, _ = binding.object.body.isolateNested(true)
-			binding.object.hiddenJSON = newHiddenJSONTypes(binding.object.body.typ)
+			binding.object.decodeView(true)
 		}
 		if writtenAsArray(t) {
 			// The items of the array are told apart by their place, which a view without some of the fields changes.
@@ -672,18 +741,73 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	return binding
 }
 
+// readForm has the required fields of a form required of any body. Only the form binder knows them, so it is asked which
+// it misses in an empty form.
+func (b *typedBinding) readForm() {
+	view := cmp.Or(b.form, b).body
+	if view.typ == nil { // no field that a form can fill
+		return
+	}
+	var errs schema.MultiError
+	if !errors.As(new(binder.FormBinding).Bind(&fasthttp.Request{}, reflect.New(view.typ).Interface()), &errs) {
+		return
+	}
+	for _, err := range errs { // a default that the field cannot have is an error too
+		if _, b.formOnly = err.(schema.EmptyFieldError); b.formOnly { //nolint:errorlint // schema returns it unwrapped
+			return
+		}
+	}
+}
+
+// readStrict has the JSON body reject unknown fields. Files, which only a form fills, are among them, unless a type that
+// is kept has them (isolateNested).
+func (b *typedBinding) readStrict(t reflect.Type) {
+	b.strict = true
+	if b.root != nil {
+		return
+	}
+	keep := func(field *reflect.StructField) bool { return isBodyField(field) && !isFileField(field) }
+	b.body = cmp.Or(newSourceView(t, embedsBodyStruct, keep, bodyDecoders[:]), &sourceView{typ: reflect.TypeFor[struct{}]()})
+	b.decodeView(false)
+}
+
 // decodeInto has the body decoded into the request type t itself, whose parameter-only fields are cleared after.
 func (b *typedBinding) decodeInto(t reflect.Type) {
 	b.root = t
-	b.paramOnly = newParamOnlyTypes()
-	b.paramOnly.mark(t)
-	b.paramOnly.prepare(t)
+	b.paramOnly = newClearedTypes(isParamOnlyField, t)
 	b.hiddenJSON = newHiddenJSONTypes(t)
+	b.files = newClearedTypes(isFileField, t)
 }
 
-// forBody is the binding that decodes the body: that of the CBOR array for any CBOR body but an object, which a view
+// decodeView has the body decoded into the view, and reports whether that rebuilt a struct that cbor writes as an array
+// (isolateNested).
+func (b *typedBinding) decodeView(keepArrays bool) bool { //nolint:revive // flag-parameter: see isolateNested
+	var arrays bool
+	drops := isParamOnlyField
+	if b.strict {
+		drops = func(field *reflect.StructField) bool { return isParamOnlyField(field) || isFileField(field) }
+	}
+	b.paramOnly, arrays = b.body.isolateNested(drops, keepArrays)
+	b.hiddenJSON = newHiddenJSONTypes(b.body.typ)
+	b.files = newClearedTypes(isFileField, b.body.typ)
+	return arrays
+}
+
+// clearIn clears what the decoder of mediaType set in v that the body must not fill.
+func (b *typedBinding) clearIn(v reflect.Value, mediaType string) {
+	b.paramOnly.clearIn(v)
+	b.hiddenJSON.clearIn(v, mediaType)
+	if tag := bodyTagOf(mediaType); tag != "" && tag != tagForm {
+		b.files.clearIn(v)
+	}
+}
+
+// forBody is the binding that decodes the body: that of a form, if JSON has its own; that of the CBOR array for any CBOR body but an object, which a view
 // reads.
 func (b *typedBinding) forBody(bind *fiber.Bind) *typedBinding {
+	if b.form != nil && !b.strict && bodyTagOf(bind.DecoderMediaType()) == tagForm {
+		return b.form
+	}
 	if (b.array == nil && b.object == nil) || b.strict || bind.DecoderMediaType() != fiber.MIMEApplicationCBOR {
 		return b
 	}
@@ -729,12 +853,16 @@ var typedLocations = [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader
 // searching the embedded structs not tagged for it; nil when there are none.
 func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
 	tag := modelTagByLocation[location]
-	descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
+	// The path fills the first field of a parameter whatever else names it, so no field it cannot fill takes its place.
+	inPath := location == ParamInPath
+	descend := func(field *reflect.StructField) bool {
+		return embedsParamStruct(field, tag) && (!inPath || !unfillableEmbed(field))
+	}
 	keep := func(field *reflect.StructField) bool { return taggedFor(field, tag) }
 	// The binder tells fields apart by their keys, so two of one Go name are both kept. Two of one key are as well,
 	// unless they share the Go name and the type too: the binder fills the first of a type that it decodes.
 	types := map[reflect.Type]int{} // a number for each, as two types can print the same name
-	return newSourceView(t, descend, keep, []viewDecoder{{tag: tag, name: func(field *reflect.StructField) viewName {
+	return newSourceView(t, descend, keep, []viewDecoder{{tag: tag, first: inPath, name: func(field *reflect.StructField) viewName {
 		if _, ok := types[field.Type]; !ok {
 			types[field.Type] = len(types)
 		}
@@ -751,7 +879,7 @@ func newBodyView(t reflect.Type) *sourceView {
 func newArrayView(t reflect.Type) *sourceView {
 	descend := func(field *reflect.StructField) bool {
 		name, _, _ := strings.Cut(fieldTag(field, tagCBOR), ",")
-		return embedsStruct(field) && name == ""
+		return embedsStruct(field) && name == "" && !isParamEmbed(field)
 	}
 	return cmp.Or(newSourceView(t, descend, isBodyField, []viewDecoder{{tag: tagCBOR, name: cborFieldName}}), &sourceView{})
 }
@@ -761,6 +889,7 @@ type viewDecoder struct {
 	name   func(*reflect.StructField) viewName
 	tag    string
 	writes bool // it is an encoder, for which no embedded pointer is unfillable
+	first  bool // of several fields at one depth, the first takes the name
 }
 
 // viewName is the name a decoder reads a field under, and whether a tag gave it. The name is "" for a field the decoder
@@ -892,10 +1021,17 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 		}
 		hasBody = present
 	}
-	decoder := b
-	if hasBody {
+	decoder, decode := b, bind.Body
+	switch {
+	case hasBody:
+		if tag := bodyTagOf(bind.DecoderMediaType()); b.formOnly && tag != "" && tag != tagForm {
+			return nil, fiber.ErrUnsupportedMediaType
+		}
 		decoder = b.forBody(bind)
-		hasBody = decoder.readsFields()
+		hasBody = decoder.strict || decoder.readsFields() // without a field, a strict body rejects each
+	case b.formOnly:
+		decoder, hasBody, decode = cmp.Or(b.form, b), true, bind.Form
+	default:
 	}
 	if hasBody && decoder.root != nil {
 		decoded := reflect.New(decoder.root)
@@ -909,13 +1045,12 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 				return nil, typedBadRequest(err)
 			}
 		} else {
-			if err := bind.Body(decoded.Interface()); err != nil {
+			if err := decode(decoded.Interface()); err != nil {
 				return nil, typedBadRequest(err)
 			}
 			mediaType = bind.DecoderMediaType()
 		}
-		decoder.paramOnly.clearIn(decoded.Elem())
-		decoder.hiddenJSON.clearIn(decoded.Elem(), mediaType)
+		decoder.clearIn(decoded.Elem(), mediaType)
 		// Only the body's fields: a parameter field its UnmarshalJSON set is left to the parameter's source.
 		decoder.body.copyFieldsInto(dst, decoded.Elem(), sources)
 	} else if hasBody {
@@ -926,13 +1061,12 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 				return nil, err
 			}
 		} else {
-			if err := bind.Body(view.Interface()); err != nil {
+			if err := decode(view.Interface()); err != nil {
 				return nil, typedBadRequest(err)
 			}
 			mediaType = bind.DecoderMediaType()
 		}
-		decoder.paramOnly.clearIn(view.Elem())
-		decoder.hiddenJSON.clearIn(view.Elem(), mediaType)
+		decoder.clearIn(view.Elem(), mediaType)
 		decoder.body.copyInto(dst, view.Elem(), sources, locationBody)
 	}
 	for _, source := range b.locations {
@@ -1163,7 +1297,7 @@ const noField = -1
 // dominantFields maps each name a decoder reads to the index of the candidate it reads under it. As in encoding/json, a
 // shallower field hides a deeper one of the same name. Of several at one depth, the only one named by a tag wins;
 // otherwise they hide each other and the name maps to noField. The form binder reads the first of those that one struct
-// declares, so the others do not count. The candidates are in the order of their depth.
+// declares, so the others do not count, and the path view the first of all. The candidates are in the order of their depth.
 func dominantFields(candidates []viewCandidate, decoder *viewDecoder) map[string]int {
 	type rank struct {
 		index  int
@@ -1183,7 +1317,7 @@ func dominantFields(candidates []viewCandidate, decoder *viewDecoder) map[string
 			leaders[name.name] = rank{index: i, tagged: name.tagged}
 			dominant[name.name] = i
 		case !sameDepth || name.tagged != leader.tagged:
-		case decoder.tag == tagForm && declaredBeside(candidates[leader.index].path, candidates[i].path):
+		case decoder.first || (decoder.tag == tagForm && declaredBeside(candidates[leader.index].path, candidates[i].path)):
 		default:
 			dominant[name.name] = noField
 		}
@@ -1349,15 +1483,15 @@ func fieldAt(v reflect.Value, path []int) (reflect.Value, bool) {
 	return v, true
 }
 
-// isolateNested rebuilds the type of each body field that holds, at any depth, a struct with a field bound only
-// from a parameter, leaving that field out, so the body cannot set it inside a nested value either, as the body
-// schema leaves it out. A type that cannot be rebuilt is kept: one that decodes itself keeps its decoder, one that is
-// part of a recursive type is not rebuilt, and one with an unexported embedded struct keeps its promoted fields. It
-// returns those of them that reach a parameter-only field, whose values have the field cleared once decoded, and whether
-// it rebuilt a struct that cbor writes as an array. A rebuilt one has neither the option nor all the items of the array,
+// isolateNested rebuilds the type of each body field that holds, at any depth, a struct with a field that drops accepts,
+// such as one bound only from a parameter, leaving that field out, so the body cannot set it inside a nested value
+// either, as the body schema leaves it out. A type that cannot be rebuilt is kept: one that decodes itself keeps its
+// decoder, one that is part of a recursive type is not rebuilt, and one with an unexported embedded struct keeps its
+// promoted fields. It returns those of them that reach such a field, whose values have the field cleared once decoded,
+// and whether it rebuilt a struct that cbor writes as an array. A rebuilt one has neither the option nor all the items of the array,
 // so the view for a CBOR body keeps it with keepArrays.
-func (v *sourceView) isolateNested(keepArrays bool) (paramOnlyTypes, bool) { //nolint:revive // flag-parameter: the two views differ in this alone
-	b := newBodyTypes()
+func (v *sourceView) isolateNested(drops func(*reflect.StructField) bool, keepArrays bool) (clearedTypes, bool) { //nolint:revive // flag-parameter: the two views differ in this alone
+	b := newBodyTypes(drops)
 	b.keepArrays = keepArrays
 	fields := make([]reflect.StructField, v.typ.NumField())
 	changed := false
@@ -1371,18 +1505,19 @@ func (v *sourceView) isolateNested(keepArrays bool) (paramOnlyTypes, bool) { //n
 	if changed {
 		v.typ = reflect.StructOf(fields)
 	}
-	b.paramOnly.prepare(v.typ)
-	return b.paramOnly, b.arrays
+	b.dropped.prepare(v.typ)
+	return b.dropped, b.arrays
 }
 
-// bodyTypes rebuilds the types of body values without their parameter-only fields. Each type is analyzed once, and
+// bodyTypes rebuilds the types of body values without the fields that drops accepts. Each type is analyzed once, and
 // its result reused wherever it appears again, so a model that reuses a type in many fields costs its size, not the
 // number of its paths. A type that is part of a recursive type is found before rebuilding (recursiveTypes) and kept.
 type bodyTypes struct {
 	done      map[reflect.Type]rebuiltType
 	recursive map[reflect.Type]bool
 	analyzed  map[reflect.Type]bool // the types recursiveTypes has looked at
-	paramOnly paramOnlyTypes
+	drops     func(*reflect.StructField) bool
+	dropped   clearedTypes // the kept types that have such a field
 
 	keepArrays bool // keep a struct that cbor writes as an array
 	arrays     bool // such a struct was rebuilt
@@ -1393,18 +1528,24 @@ type rebuiltType struct {
 	changed bool
 }
 
-func newBodyTypes() *bodyTypes {
+func newBodyTypes(drops func(*reflect.StructField) bool) *bodyTypes {
 	return &bodyTypes{
 		done:      map[reflect.Type]rebuiltType{},
 		recursive: map[reflect.Type]bool{},
 		analyzed:  map[reflect.Type]bool{},
-		paramOnly: newParamOnlyTypes(),
+		drops:     drops,
+		dropped:   newClearedTypes(drops),
 	}
 }
 
 // decodesItself reports whether a type decodes its own JSON or text, so its form is its own business.
 func decodesItself(t reflect.Type) bool {
-	return t == timeType || implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
+	return t == timeType || unmarshalsJSON(t) || implementsMarshaler(t, textUnmarshalerType)
+}
+
+// unmarshalsJSON reports whether encoding/json leaves the decoding of t to a method of t.
+func unmarshalsJSON(t reflect.Type) bool {
+	return implementsMarshaler(t, jsonUnmarshalerType) || unmarshalsJSONFrom(t)
 }
 
 // decodesFormat reports whether t implements its own decoder for the request's decoded body mediaType.
@@ -1494,7 +1635,7 @@ func (b *bodyTypes) recursiveTypes(t reflect.Type) {
 	visit(t)
 }
 
-// rebuild returns t with every struct it reaches rebuilt without the fields bound only from a parameter, and true
+// rebuild returns t with every struct it reaches rebuilt without the fields that drops accepts, and true
 // when that changed anything.
 func (b *bodyTypes) rebuild(t reflect.Type) (reflect.Type, bool) {
 	if done, ok := b.done[t]; ok {
@@ -1504,9 +1645,9 @@ func (b *bodyTypes) rebuild(t reflect.Type) (reflect.Type, bool) {
 	result := rebuiltType{typ: t}
 	switch {
 	case decodesItself(t), b.recursive[t]:
-		// A type that decodes itself keeps its decoder, and a recursive one cannot be rebuilt: their parameter-only
-		// fields are cleared after decoding instead.
-		b.paramOnly.mark(t)
+		// A type that decodes itself keeps its decoder, and a recursive one cannot be rebuilt: such fields of
+		// theirs are cleared after decoding instead.
+		b.dropped.mark(t)
 	default:
 		result.typ, result.changed = b.rebuildKind(t)
 	}
@@ -1541,7 +1682,7 @@ func (b *bodyTypes) rebuildKind(t reflect.Type) (reflect.Type, bool) {
 func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 	asArray := writtenAsArray(t)
 	if asArray && b.keepArrays {
-		b.paramOnly.mark(t)
+		b.dropped.mark(t)
 		return t, false
 	}
 	fields := make([]reflect.StructField, 0, t.NumField())
@@ -1550,14 +1691,14 @@ func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 		field := t.Field(i)
 		if !field.IsExported() {
 			if field.Anonymous {
-				// Its promoted fields cannot be kept in a rebuilt struct, so the struct is kept, and its
-				// parameter-only fields are cleared after decoding.
-				b.paramOnly.mark(t)
+				// Its promoted fields cannot be kept in a rebuilt struct, so the struct is kept, and those
+				// fields are cleared after decoding.
+				b.dropped.mark(t)
 				return t, false
 			}
 			continue // encoding/json ignores it, so a rebuilt struct leaves it out
 		}
-		if isParamOnlyField(&field) {
+		if b.drops(&field) {
 			changed = true
 			continue
 		}
@@ -1725,13 +1866,7 @@ func (h hiddenJSONTypes) clearValue(v reflect.Value, mediaType string, visited m
 			h.clearValue(v.Index(i), mediaType, visited)
 		}
 	case reflect.Map:
-		iter := v.MapRange()
-		for iter.Next() {
-			elem := reflect.New(t.Elem()).Elem()
-			elem.Set(iter.Value())
-			h.clearValue(elem, mediaType, visited)
-			v.SetMapIndex(iter.Key(), elem)
-		}
+		rewriteMap(v, func(elem reflect.Value) { h.clearValue(elem, mediaType, visited) })
 	case reflect.Struct:
 		h.clearFields(v, mediaType, visited)
 	default:
@@ -1753,6 +1888,36 @@ func (h hiddenJSONTypes) clearFields(v reflect.Value, mediaType string, visited 
 	}
 }
 
+// rewriteMap runs rewrite on a settable copy of each value of m and writes the copies back. If a key can be a NaN, it
+// empties m in between, as writing such a key adds an entry instead of replacing the one it was read from.
+func rewriteMap(m reflect.Value, rewrite func(elem reflect.Value)) {
+	switch kind := m.Type().Key().Kind(); {
+	case kind == reflect.String || kind == reflect.Bool || (kind >= reflect.Int && kind <= reflect.Uintptr):
+		for iter := m.MapRange(); iter.Next(); {
+			elem := reflect.New(m.Type().Elem()).Elem()
+			elem.Set(iter.Value())
+			rewrite(elem)
+			m.SetMapIndex(iter.Key(), elem)
+		}
+		return
+	default:
+	}
+	keys := make([]reflect.Value, 0, m.Len())
+	elems := make([]reflect.Value, 0, m.Len())
+	for iter := m.MapRange(); iter.Next(); {
+		elem := reflect.New(m.Type().Elem()).Elem()
+		elem.Set(iter.Value())
+		keys, elems = append(keys, iter.Key()), append(elems, elem)
+	}
+	for _, elem := range elems {
+		rewrite(elem)
+	}
+	m.Clear()
+	for i, key := range keys {
+		m.SetMapIndex(key, elems[i])
+	}
+}
+
 func zeroExportedFields(v reflect.Value) {
 	t := v.Type()
 	for i := range t.NumField() {
@@ -1770,26 +1935,37 @@ func zeroExportedFields(v reflect.Value) {
 	}
 }
 
-// paramOnlyTypes are the types whose decoded values have their parameter-only fields cleared, and, for each type
+// isFileField reports whether a struct field holds uploaded files: a multipart.FileHeader behind any pointers, slices and
+// maps. Its exported fields are only what a client says about a file, so a decoder other than the form's makes one up.
+func isFileField(field *reflect.StructField) bool { return derefElem(field.Type) == fileHeaderType }
+
+// clearedTypes are the types whose decoded values have the fields that clears accepts cleared, and, for each type
 // met while clearing, whether its values can reach such a field at all.
-type paramOnlyTypes struct {
+type clearedTypes struct {
+	clears  func(*reflect.StructField) bool
 	marked  map[reflect.Type]bool
 	reaches map[reflect.Type]bool
 }
 
-func newParamOnlyTypes() paramOnlyTypes {
-	return paramOnlyTypes{marked: map[reflect.Type]bool{}, reaches: map[reflect.Type]bool{}}
+// newClearedTypes returns the cleared types for clears, with roots marked and prepared.
+func newClearedTypes(clears func(*reflect.StructField) bool, roots ...reflect.Type) clearedTypes {
+	c := clearedTypes{clears: clears, marked: map[reflect.Type]bool{}, reaches: map[reflect.Type]bool{}}
+	for _, root := range roots {
+		c.mark(root)
+		c.prepare(root)
+	}
+	return c
 }
 
-// mark records t when it reaches a parameter-only field.
-func (p paramOnlyTypes) mark(t reflect.Type) {
+// mark records t when it reaches a cleared field.
+func (p clearedTypes) mark(t reflect.Type) {
 	if p.reach(t) {
 		p.marked[t] = true
 	}
 }
 
-// reach reports whether values of t can hold a parameter-only field, at any depth.
-func (p paramOnlyTypes) reach(t reflect.Type) bool {
+// reach reports whether values of t can hold a cleared field, at any depth.
+func (p clearedTypes) reach(t reflect.Type) bool {
 	if known, ok := p.reaches[t]; ok {
 		return known
 	}
@@ -1807,13 +1983,10 @@ func (p paramOnlyTypes) reach(t reflect.Type) bool {
 		case reflect.Struct:
 			for i := range t.NumField() {
 				field := t.Field(i)
-				if !field.IsExported() {
-					if promotedEmbed(&field) {
-						walk(field.Type)
-					}
+				if !field.IsExported() && !promotedEmbed(&field) {
 					continue
 				}
-				if isParamOnlyField(&field) {
+				if p.clears(&field) {
 					found = true
 					return
 				}
@@ -1827,9 +2000,9 @@ func (p paramOnlyTypes) reach(t reflect.Type) bool {
 	return found
 }
 
-// prepare works out, for every type a value of t can hold, whether it reaches a parameter-only field, so clearing
+// prepare works out, for every type a value of t can hold, whether it reaches a cleared field, so clearing
 // only reads the cache: it runs on requests, concurrently.
-func (p paramOnlyTypes) prepare(t reflect.Type) {
+func (p clearedTypes) prepare(t reflect.Type) {
 	seen := map[reflect.Type]bool{}
 	var walk func(t reflect.Type)
 	walk = func(t reflect.Type) {
@@ -1845,9 +2018,9 @@ func (p paramOnlyTypes) prepare(t reflect.Type) {
 	walk(t)
 }
 
-// clearIn clears the parameter-only fields of the values of the marked types that v holds, at any depth, v itself
-// included. A body view is never marked itself: its type is built from the body's fields alone.
-func (p paramOnlyTypes) clearIn(v reflect.Value) {
+// clearIn clears the fields of the values of the marked types that v holds, at any depth, v itself included. A body view
+// is never marked for its parameter-only fields: its type is built from the body's fields alone.
+func (p clearedTypes) clearIn(v reflect.Value) {
 	if len(p.marked) == 0 {
 		return
 	}
@@ -1855,8 +2028,8 @@ func (p paramOnlyTypes) clearIn(v reflect.Value) {
 }
 
 // clearValue walks v, counting in entered the marked types it has entered on the way down; inside one, it clears
-// the parameter-only fields it meets.
-func (p paramOnlyTypes) clearValue(v reflect.Value, entered int, visited map[uintptr]bool) {
+// the fields it meets that clears accepts.
+func (p clearedTypes) clearValue(v reflect.Value, entered int, visited map[uintptr]bool) {
 	t := v.Type()
 	if p.marked[t] {
 		entered++
@@ -1876,24 +2049,22 @@ func (p paramOnlyTypes) clearValue(v reflect.Value, entered int, visited map[uin
 			p.clearValue(v.Index(i), entered, visited)
 		}
 	case reflect.Map:
-		iter := v.MapRange()
-		for iter.Next() {
-			elem := reflect.New(t.Elem()).Elem()
-			elem.Set(iter.Value())
-			p.clearValue(elem, entered, visited)
-			v.SetMapIndex(iter.Key(), elem)
-		}
+		rewriteMap(v, func(elem reflect.Value) { p.clearValue(elem, entered, visited) })
 	case reflect.Struct:
 		for i := range t.NumField() {
 			field := t.Field(i)
 			if !field.IsExported() {
-				if promotedEmbed(&field) {
-					// The embed itself cannot be set, but the exported fields it promotes can, as the decoder sets them.
+				// The embed itself cannot be set, but the exported fields it promotes can, as the decoder sets them.
+				switch {
+				case !promotedEmbed(&field):
+				case entered > 0 && p.clears(&field):
+					zeroExportedFields(v.Field(i))
+				default:
 					p.clearValue(v.Field(i), entered, visited)
 				}
 				continue
 			}
-			if entered > 0 && isParamOnlyField(&field) {
+			if entered > 0 && p.clears(&field) {
 				if fv := v.Field(i); fv.CanSet() {
 					fv.SetZero()
 				}
@@ -2037,11 +2208,57 @@ func decodeStrictJSON(c fiber.Ctx, out any) error {
 	return nil
 }
 
+// typedBadRequest returns the error of a request that does not bind: a *fiber.Error as it is, and a 400 otherwise. The
+// message of a decoder can name the type of a view, which prints as the list of its fields with their tags: that is cut.
 func typedBadRequest(err error) error {
-	if _, ok := errors.AsType[*fiber.Error](err); ok {
+	fe, ok := err.(*fiber.Error) //nolint:errorlint // one that is wrapped keeps its chain
+	if !ok {
+		if _, wrapped := errors.AsType[*fiber.Error](err); wrapped {
+			return err
+		}
+		fe = fiber.NewError(fiber.StatusBadRequest, "Bad request: "+err.Error())
+	}
+	if fe == nil {
 		return err
 	}
-	return fiber.NewError(fiber.StatusBadRequest, "Bad request: "+err.Error())
+	if message := withoutStructFields(fe.Message); message != fe.Message {
+		return fiber.NewError(fe.Code, message)
+	}
+	return fe
+}
+
+// withoutStructFields returns message with each "struct { ... }" in it cut to "struct".
+func withoutStructFields(message string) string {
+	for from := 0; ; {
+		i := strings.Index(message[from:], "struct { ")
+		if i < 0 {
+			return message
+		}
+		from += i + len("struct")
+		message = message[:from] + message[from+blockEnd(message[from:]):]
+	}
+}
+
+// blockEnd returns where the block that s starts with ends, past its closing brace. Those in quotes are in a tag.
+func blockEnd(s string) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			if quoted, err := strconv.QuotedPrefix(s[i:]); err == nil {
+				i += len(quoted) - 1
+			}
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		default:
+		}
+	}
+	return len(s)
 }
 
 func hasBodyTag(field *reflect.StructField) bool {
@@ -2079,6 +2296,9 @@ func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedReque
 		switch media := bodyMediaTypes(derefType(reqType)); {
 		case slices.Contains(media, fiber.MIMEApplicationForm):
 			r.bodyTag = tagForm
+			if r.binding.body != nil {
+				r.binding.readForm()
+			}
 		case slices.Contains(media, fiber.MIMEApplicationXML):
 			r.bodyTag = tagXML
 		default:
@@ -2088,7 +2308,9 @@ func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedReque
 	if cfg.strict && !jsonBody {
 		panic("openapi: WithStrictBody needs a route with a JSON body, which " + method + " " + path + " has not")
 	}
-	r.binding.strict = cfg.strict || (cfg.strictAll && jsonBody)
+	if cfg.strict || (cfg.strictAll && jsonBody) {
+		r.binding.readStrict(derefType(reqType))
+	}
 	if cfg.strictAll {
 		r.strictQuery = map[string]querySuffixes{}
 		for _, source := range r.binding.locations {
@@ -2203,7 +2425,12 @@ func bracketKey(key string) (string, bool) {
 // requestBodyTag is the tag the binder read the body of c by. The media type (Bind.DecoderMediaType) selects it: form
 // for a form, xml for XML, and so on. An unknown one gives fallback, the tag the route documents.
 func requestBodyTag(c fiber.Ctx, fallback string) string {
-	switch c.Bind().DecoderMediaType() {
+	return cmp.Or(bodyTagOf(c.Bind().DecoderMediaType()), fallback)
+}
+
+// bodyTagOf is the tag the decoder of a media type names fields by, "" for one without a decoder here.
+func bodyTagOf(mediaType string) string {
+	switch mediaType {
 	case fiber.MIMEApplicationForm, fiber.MIMEMultipartForm:
 		return tagForm
 	case fiber.MIMEApplicationXML, fiber.MIMETextXML:
@@ -2215,7 +2442,7 @@ func requestBodyTag(c fiber.Ctx, fallback string) string {
 	case fiber.MIMEApplicationMsgPack:
 		return tagMsgPack
 	default:
-		return fallback
+		return ""
 	}
 }
 
@@ -2399,7 +2626,7 @@ func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, 
 	if len(cfg.statuses) > 0 || len(cfg.produces) > 0 || cfg.responseTransform != nil || cfg.strict {
 		panic("openapi: TypedSSE takes no WithStatus, WithProduces, WithResponseTransform or WithStrictBody, which shape a response or a body")
 	}
-	names, schema := sseEvents(events)
+	names, eventSchema := sseEvents(events)
 	addErrors := docAddErrors(cfg.errors) // checked now: a route the call panics for is not left registered
 	request := newTypedRequest[Req](fiber.MethodGet, path, &cfg)
 
@@ -2428,7 +2655,7 @@ func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, 
 	doc := Doc(router.Add([]string{fiber.MethodGet}, path, handlers[0], handlers[1:]...))
 	documentTypedRequest(doc, fiber.MethodGet, reflect.TypeFor[Req](), nil)
 	doc.ResponseContent(fiber.StatusOK, "A stream of events", map[string]RouteMediaType{
-		fiber.MIMETextEventStream: {ItemSchema: schema},
+		fiber.MIMETextEventStream: {ItemSchema: eventSchema},
 	})
 	handlerName := funcName(handler)
 	doc.apply(func(op *Operation) {
