@@ -223,7 +223,10 @@ it needs `StoreResponseHeaders`.
 A field that grants rather than restricts is not among them, the CORS fields
 for one: a hit without it is refused what the first response allowed. Register
 [cors](./cors.md) in front of the cache, or set `StoreResponseHeaders`, to send
-them on hits.
+them on hits. With `cors` in front, a hit carries what that `cors` grants the
+request, also where the handler narrowed or deleted the grant on the stored
+response. Give such a route its own `cors` and have the one in front skip it with
+`Next`, or send `Cache-Control: no-store` from the route.
 
 With `StoreResponseHeaders` on, a header that middleware inside the cache wrote
 for the client of the request is still left out of the entry, as `Set-Cookie`
@@ -244,6 +247,14 @@ A header that middleware registered before the cache wrote, such as the ID
 it: that middleware runs again on a hit and writes it for the request served.
 
 ### Header names
+
+The key tells header names apart as Fiber does, so `X_Tenant_Id` is not the
+`X-Tenant-Id` that `KeyHeaders`, `KeyCredentialHeaders` or a response's `Vary`
+names. An upstream that turns header names into CGI variables (CGI, FastCGI, WSGI)
+reads both as `HTTP_X_TENANT_ID`, so its page for one can be stored under the key
+of a request without either. In front of such an upstream, drop request headers
+with an underscore in their name, in the web server ahead of the app or in the
+`ModifyRequest` of [proxy](./proxy.md).
 
 Response field names are matched case-insensitively, as
 [RFC 9110 §5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.1)
