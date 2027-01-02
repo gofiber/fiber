@@ -10,12 +10,16 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/fxamacker/cbor/v2"
@@ -25,6 +29,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/sse"
 
 	"github.com/shamaton/msgpack/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -802,7 +807,7 @@ func Test_OpenAPI_TypedAnalysesEachNestedTypeOnce(t *testing.T) {
 	var b *bodyTypes
 	var changed bool
 	apptest.Bounded(t, boundedTimeout, "rebuilding a type with many paths", func() {
-		b = newBodyTypes()
+		b = newBodyTypes(isParamOnlyField)
 		_, changed = b.rebuild(level)
 	})
 	require.True(t, changed)
@@ -818,11 +823,11 @@ func Test_OpenAPI_TypedAnalysesEachNestedTypeOnce(t *testing.T) {
 		})
 	}
 	apptest.Bounded(t, boundedTimeout, "rebuilding a type with many paths to a recursive leaf", func() {
-		b = newBodyTypes()
+		b = newBodyTypes(isParamOnlyField)
 		_, changed = b.rebuild(level)
 	})
 	require.False(t, changed, "nothing above the recursive leaf needs rebuilding")
-	require.True(t, b.paramOnly.marked[reflect.TypeFor[*cyclicNode]()], "the recursive leaf, reached through its pointer, is cleared after decoding")
+	require.True(t, b.dropped.marked[reflect.TypeFor[*cyclicNode]()], "the recursive leaf, reached through its pointer, is cleared after decoding")
 	require.Equal(t, 12+12, len(b.done), "each of the 12 levels and 12 pointers is analyzed once") //nolint:testifylint // len, so a failure does not print the types
 }
 
@@ -2355,4 +2360,825 @@ func Test_OpenAPI_TypedLeavesOutAnUnexportedPointer(t *testing.T) {
 	none := modelOperation(t, spec, "/none", "post")
 	require.NotContains(t, none, "requestBody")
 	require.NotContains(t, none, "parameters")
+}
+
+type hiddenPriceOrder struct {
+	SKU  string `json:"sku" validate:"required"`
+	Meta struct {
+		Note string `json:"note"`
+		Page int    `query:"page"`
+	} `json:"meta"`
+	Price int `json:"price" openapi:"-" db:"orders.price"`
+	Limit int `query:"limit"`
+}
+
+func Test_OpenAPI_TypedBadRequestDoesNotPrintAStruct(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBORDecoder: cbor.Unmarshal, MsgPackDecoder: msgpack.Unmarshal})
+	echo := func(_ fiber.Ctx, req *hiddenPriceOrder) (*hiddenPriceOrder, error) { return req, nil }
+	Typed(app, fiber.MethodPost, "/orders", echo)
+	Typed(app, fiber.MethodPost, "/strict", echo, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/auto", echo, WithMiddleware(func(c fiber.Ctx) error {
+		c.Bind().WithAutoHandling()
+		return c.Next()
+	}))
+	for _, tc := range []struct{ path, contentType, body string }{
+		{"/orders", fiber.MIMEApplicationJSON, "[]"},
+		{"/orders", fiber.MIMEApplicationJSON, `{"meta":1}`},
+		{"/strict", fiber.MIMEApplicationJSON, "1"},
+		{"/auto", fiber.MIMEApplicationJSON, `"a"`},
+		{"/orders", fiber.MIMEApplicationCBOR, "\x80"},
+		{"/orders", fiber.MIMEApplicationCBOR, "\xa1\x65price\x61x"},
+		{"/orders", fiber.MIMEApplicationMsgPack, "\xa1a"},
+		{"/orders", fiber.MIMEApplicationForm, "meta=1"},
+	} {
+		body := apptest.Body(t, apptest.Expect(t, app, strictPost(tc.path, tc.contentType, tc.body), fiber.StatusBadRequest))
+		require.NotContains(t, body, "orders.price", "%s %s %q", tc.path, tc.contentType, tc.body)
+		require.NotContains(t, body, "struct {", "%s %s %q", tc.path, tc.contentType, tc.body)
+	}
+	body := apptest.Body(t, apptest.Expect(t, app, strictPost("/orders", fiber.MIMEApplicationJSON, `{"sku":1}`), fiber.StatusBadRequest))
+	require.Contains(t, body, "of type string", "a message that names no view is sent whole")
+	body = apptest.Body(t, apptest.Expect(t, app, strictPost("/orders", fiber.MIMEApplicationCBOR, "\xa1\x63sku\x01"), fiber.StatusBadRequest))
+	require.Contains(t, body, "struct.sku of type string", "what follows the view stays")
+}
+
+func Test_withoutStructFields(t *testing.T) {
+	t.Parallel()
+	for message, want := range map[string]string{
+		"no view":              "no view",
+		"a struct { A int } b": "a struct b",
+		`struct { A struct { B int "json:\"}\"" } }.a of struct { C int }`: "struct.a of struct",
+		"cut off struct { A int": "cut off struct",
+	} {
+		require.Equal(t, want, withoutStructFields(message))
+	}
+}
+
+type callerParameter struct {
+	Role string
+	Note string
+}
+
+type taggedEmbedRequest struct {
+	callerParameter `query:"hidden"`
+	CallerParameter `header:"X-Caller"`
+	*CallerCookie   `cookie:"caller"`
+	Name            string `json:"name"`
+}
+
+type CallerParameter struct {
+	Role string
+	Note string
+}
+
+type CallerCookie struct{ Theme string }
+
+func Test_OpenAPI_TypedEmbeddedParameterIsNotFilledFromTheBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(_ fiber.Ctx, req *taggedEmbedRequest) (*userResponse, error) {
+		theme := "none"
+		if req.CallerCookie != nil {
+			theme = req.Theme
+		}
+		return &userResponse{Echo: strings.Join([]string{req.Name, req.CallerParameter.Role, req.callerParameter.Role, theme}, "|")}, nil
+	}
+	Typed(app, fiber.MethodPost, "/typed", echo)
+	Typed(app, fiber.MethodPost, "/strict", echo, WithStrictBody())
+	for _, tc := range []struct{ contentType, body string }{
+		{fiber.MIMEApplicationJSON, `{"name":"a","Role":"admin","Note":"x","Theme":"dark"}`},
+		{fiber.MIMEApplicationForm, "name=a&Role=admin&Note=x&Theme=dark"},
+		{fiber.MIMEApplicationXML, "<r><Name>a</Name><Role>admin</Role><Note>x</Note><Theme>dark</Theme></r>"},
+	} {
+		req := strictPost("/typed", tc.contentType, tc.body)
+		req.Header.Set("X-Caller.Role", "viewer")
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, `{"echo":"a|viewer||none"}`)
+	}
+	apptest.Expect(t, app, strictPost("/strict", fiber.MIMEApplicationJSON, `{"name":"a","Role":"admin"}`), fiber.StatusBadRequest)
+
+	app.Use(New())
+	require.NotContains(t, string(fetchSpecBody(t, app)), `"Role":`, "the document has the embed as header parameters only")
+}
+
+type floatKeyedNode struct {
+	Kids   map[float64]floatKeyedNode
+	Name   string
+	Page   int  `query:"page"`
+	Secret bool `json:"-"`
+}
+
+func Test_OpenAPI_TypedClearsTheValuesOfNaNKeys(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBORDecoder: cbor.Unmarshal, MsgPackDecoder: msgpack.Unmarshal})
+	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *floatKeyedNode) (*userResponse, error) {
+		echo := make([]string, 0, len(req.Kids))
+		for _, kid := range req.Kids {
+			echo = append(echo, fmt.Sprintf("%s %d %t", kid.Name, kid.Page, kid.Secret))
+		}
+		slices.Sort(echo)
+		return &userResponse{Echo: strings.Join(echo, "|")}, nil
+	})
+	const want = `{"echo":"a 0 false|b 0 false|c 0 false"}`
+	// The MessagePack encoder looks the values up by key, which finds none for NaN, so the body is written by hand.
+	kid := "\x83\xa4Name\xa1%s\xa4Page\x07\xa6Secret\xc3"
+	nan := "\xcb\x7f\xf8\x00\x00\x00\x00\x00\x01"
+	packed := "\x81\xa4Kids\x83" + nan + fmt.Sprintf(kid, "a") + nan + fmt.Sprintf(kid, "b") + "\x01" + fmt.Sprintf(kid, "c")
+	apptest.ExpectBody(t, app, strictPost("/", fiber.MIMEApplicationMsgPack, packed), fiber.StatusOK, want)
+	body, err := cbor.Marshal(map[string]any{"Kids": map[float64]any{
+		math.NaN(): map[string]any{"Name": "a", "Page": 7},
+		math.NaN(): map[string]any{"Name": "b", "Page": 7},
+		1:          map[string]any{"Name": "c", "Page": 7},
+	}})
+	require.NoError(t, err)
+	apptest.ExpectBody(t, app, strictPost("/", fiber.MIMEApplicationCBOR, string(body)), fiber.StatusOK, want)
+}
+
+type uploadRequest struct {
+	*multipart.FileHeader
+	Nested struct {
+		Cover *multipart.FileHeader `form:"cover"`
+	} `form:"nested"`
+	Title string                  `form:"title"`
+	Files []*multipart.FileHeader `form:"files"`
+}
+
+// selfDecodingUpload decodes its own JSON into itself.
+type selfDecodingUpload uploadRequest
+
+func (u *selfDecodingUpload) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, (*uploadRequest)(u)) //nolint:musttag,wrapcheck // only form tags: JSON fills the fields by their Go names
+}
+
+func Test_OpenAPI_TypedFillsFilesFromAFormOnly(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBORDecoder: cbor.Unmarshal, MsgPackDecoder: msgpack.Unmarshal})
+	echo := func(req *uploadRequest) *userResponse {
+		names := make([]string, 0, len(req.Files))
+		for _, file := range req.Files {
+			names = append(names, file.Filename)
+		}
+		return &userResponse{Echo: fmt.Sprintf("%s %v %t %t", req.Title, names, req.Nested.Cover == nil, req.FileHeader == nil)}
+	}
+	Typed(app, fiber.MethodPost, "/view", func(_ fiber.Ctx, req *uploadRequest) (*userResponse, error) { return echo(req), nil })
+	Typed(app, fiber.MethodPost, "/self", func(_ fiber.Ctx, req *selfDecodingUpload) (*userResponse, error) {
+		return echo((*uploadRequest)(req)), nil
+	})
+
+	file := map[string]any{"Filename": "../x", "Size": 7}
+	value := map[string]any{"Title": "t", "Filename": "../x", "Files": []any{file, nil}, "Nested": map[string]any{"Cover": file}}
+	asJSON, err := json.Marshal(value)
+	require.NoError(t, err)
+	asCBOR, err := cbor.Marshal(value)
+	require.NoError(t, err)
+	asMsgPack, err := msgpack.Marshal(value)
+	require.NoError(t, err)
+	for _, path := range []string{"/view", "/self"} {
+		for mediaType, body := range map[string]string{
+			fiber.MIMEApplicationJSON:    string(asJSON),
+			fiber.MIMEApplicationCBOR:    string(asCBOR),
+			fiber.MIMEApplicationMsgPack: string(asMsgPack),
+			fiber.MIMEApplicationXML:     "<r><Title>t</Title><Files><Filename>../x</Filename></Files><Nested><Cover><Size>7</Size></Cover></Nested></r>",
+			fiber.MIMEApplicationForm:    "title=t&filename=../x",
+		} {
+			apptest.ExpectBody(t, app, strictPost(path, mediaType, body), fiber.StatusOK, `{"echo":"t [] true true"}`)
+		}
+	}
+
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	require.NoError(t, writer.WriteField("title", "t"))
+	for _, name := range []string{"files", "files", "nested.cover"} {
+		part, err := writer.CreateFormFile(name, name+".txt")
+		require.NoError(t, err)
+		_, err = part.Write([]byte("x"))
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+	apptest.ExpectBody(t, app, strictPost("/view", writer.FormDataContentType(), form.String()), fiber.StatusOK,
+		`{"echo":"t [files.txt files.txt] false true"}`)
+}
+
+// strictFileNode is part of a recursive type, which keeps its file field.
+type strictFileNode struct {
+	File *multipart.FileHeader `json:"file"`
+	Next *strictFileNode       `json:"next"`
+}
+
+func Test_OpenAPI_TypedStrictBodyRejectsFiles(t *testing.T) {
+	t.Parallel()
+	type Title struct {
+		Title string `json:"title"`
+	}
+	type upload struct {
+		File *multipart.FileHeader `json:"file" form:"file"`
+		Title
+	}
+	type strictRequest struct {
+		File   *multipart.FileHeader `json:"file" form:"file"`
+		Node   strictFileNode        `json:"node"`
+		Nested upload                `json:"nested" form:"nested"`
+		Name   string                `json:"name" form:"name"`
+		List   []upload              `json:"list"`
+	}
+	type fileOnly struct {
+		File *multipart.FileHeader `json:"file"`
+	}
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/strict", func(_ fiber.Ctx, req *strictRequest) (*userResponse, error) {
+		noFile := req.File == nil && req.Nested.File == nil && req.Node.File == nil
+		return &userResponse{Echo: fmt.Sprint(req.Name, req.Nested.Title.Title, len(req.List), noFile)}, nil
+	}, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/only", func(_ fiber.Ctx, _ *fileOnly) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+	for _, body := range []string{
+		`{"file":{"Filename":"x"}}`, `{"File":null}`, `{"nested":{"file":{"Filename":"x"}}}`, `{"list":[{"file":{}}]}`,
+	} {
+		apptest.Expect(t, app, strictPost("/strict", fiber.MIMEApplicationJSON, body), fiber.StatusBadRequest)
+	}
+	apptest.ExpectBody(t, app, strictPost("/strict", fiber.MIMEApplicationJSON,
+		`{"name":"n","nested":{"title":"t"},"list":[{"title":"l"}],"node":{"file":{"Filename":"x"}}}`), fiber.StatusOK, `{"echo":"nt1 true"}`)
+	apptest.Expect(t, app, strictPost("/only", fiber.MIMEApplicationJSON, `{"file":{}}`), fiber.StatusBadRequest)
+	apptest.Expect(t, app, strictPost("/only", fiber.MIMEApplicationJSON, `{}`), fiber.StatusNoContent)
+}
+
+type requiredFormRequest struct {
+	File  *multipart.FileHeader `form:"file,required"`
+	Role  string                `form:"role,default:user"`
+	Limit int                   `query:"limit"`
+}
+
+func Test_OpenAPI_TypedFormAppliesTheRequiredOptionToEveryBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/file", func(_ fiber.Ctx, _ *requiredFormRequest) (*Empty, error) { return &Empty{}, nil })
+	type keyRequest struct {
+		Key  string `form:"key,required" xml:"key"`
+		Role string `form:"role,default:user"`
+	}
+	Typed(app, fiber.MethodPost, "/key", func(_ fiber.Ctx, req *keyRequest) (*userResponse, error) { return &userResponse{Echo: req.Key}, nil })
+	type optionalRequest struct {
+		Role string `form:"role,default:user"`
+	}
+	Typed(app, fiber.MethodPost, "/optional", func(_ fiber.Ctx, req *optionalRequest) (*userResponse, error) {
+		return &userResponse{Echo: req.Role}, nil
+	})
+	for _, tc := range []struct {
+		path, contentType, body string
+		status                  int
+	}{
+		{"/file", fiber.MIMEApplicationForm, "role=x", fiber.StatusBadRequest},
+		{"/file", fiber.MIMEApplicationForm, "", fiber.StatusBadRequest},
+		{"/file", "", "", fiber.StatusBadRequest},
+		{"/file", fiber.MIMEApplicationJSON, "{}", fiber.StatusUnsupportedMediaType},
+		{"/file", fiber.MIMETextXML, "<r/>", fiber.StatusUnsupportedMediaType},
+		{"/key", fiber.MIMEApplicationJSON, `{"Key":"a"}`, fiber.StatusUnsupportedMediaType},
+		{"/key", fiber.MIMEApplicationXML, "<r><key>a</key></r>", fiber.StatusUnsupportedMediaType},
+		{"/optional", fiber.MIMEApplicationJSON, `{"Role":"a"}`, fiber.StatusOK},
+	} {
+		apptest.Expect(t, app, strictPost(tc.path, tc.contentType, tc.body), tc.status)
+	}
+
+	spec := modelSpec(t, app)
+	require.Contains(t, chainResponses(t, modelOperation(t, spec, "/file", "post")), "415")
+	require.NotContains(t, chainResponses(t, modelOperation(t, spec, "/optional", "post")), "415")
+}
+
+type AuthorRef struct {
+	ID int `uri:"id" json:"author_id" query:"author"`
+}
+
+type PostRef struct {
+	ID int `uri:"id" json:"post_id" query:"post"`
+}
+
+type unfillableRef struct {
+	ID int `uri:"id" json:"ref_id"`
+}
+
+func Test_OpenAPI_TypedPathFillsTheFirstOfTwoEmbeddedFields(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(author, post int) *userResponse { return &userResponse{Echo: fmt.Sprintf("%d %d", author, post)} }
+	type pinRequest struct {
+		AuthorRef
+		PostRef
+	}
+	pin := func(_ fiber.Ctx, req *pinRequest) (*userResponse, error) {
+		return echo(req.AuthorRef.ID, req.PostRef.ID), nil
+	}
+	Typed(app, fiber.MethodPost, "/pins/:id", pin)
+	Typed(app, fiber.MethodGet, "/pins/:id", pin)
+	type pointerRequest struct {
+		*unfillableRef
+		*AuthorRef
+		*PostRef
+	}
+	Typed(app, fiber.MethodPost, "/pointers/:id", func(_ fiber.Ctx, req *pointerRequest) (*userResponse, error) {
+		return echo(req.AuthorRef.ID, req.PostRef.ID), nil
+	})
+	const body = `{"author_id":2,"post_id":9}`
+	apptest.ExpectBody(t, app, rfJSONPost("/pins/1", body), fiber.StatusOK, `{"echo":"1 9"}`)
+	apptest.ExpectBody(t, app, rfJSONPost("/pointers/1", body), fiber.StatusOK, `{"echo":"1 9"}`)
+	apptest.ExpectBody(t, app, "/pins/1?author=2&post=9", fiber.StatusOK, `{"echo":"1 9"}`)
+	apptest.Expect(t, app, rfJSONPost("/pins/abc", body), fiber.StatusBadRequest)
+}
+
+// ContactRef checks itself in both transforms, with value receivers that a nil pointer does not reach.
+type ContactRef struct {
+	Email string `json:"email" query:"email"`
+}
+
+func (c ContactRef) TransformRequest(fiber.Ctx) error {
+	if !strings.Contains(c.Email, "@") {
+		return fiber.NewError(fiber.StatusUnprocessableEntity, "no email")
+	}
+	return nil
+}
+
+func (ContactRef) TransformResponse(fiber.Ctx) error { return nil }
+
+func (ContactRef) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "object", "title": "contact"}
+}
+
+// ownTransform declares the transforms it would otherwise get from its embedded pointer.
+type ownTransform struct {
+	*ContactRef
+	Name string `json:"name"`
+}
+
+func (o ownTransform) TransformRequest(fiber.Ctx) error {
+	if o.ContactRef != nil {
+		return errors.New("the request sent no contact")
+	}
+	if o.Name == "" {
+		panic("no name")
+	}
+	if o.Name == "index" {
+		_ = o.Name[len(o.Name)+len(o.Name):] // out of range
+	}
+	return nil
+}
+
+func (ownTransform) TransformResponse(fiber.Ctx) error { return nil }
+
+func (o ownTransform) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "object", "title": fmt.Sprintf("own %t", o.ContactRef == nil)}
+}
+
+// RingA and RingB embed each other.
+type RingA struct {
+	*RingB
+}
+
+type RingB struct {
+	*RingA
+	*ContactRef
+}
+
+// selfEmbedding can hold itself, and its transform is its own.
+type selfEmbedding struct {
+	*selfEmbedding `json:"-"`
+	Name           string `json:"name"`
+}
+
+func (selfEmbedding) TransformResponse(fiber.Ctx) error { return nil }
+
+func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T) {
+	t.Parallel()
+	type signupRequest struct {
+		*ContactRef
+		Name string `json:"name"`
+	}
+	type promotedResponse struct{ *ContactRef }
+	type nestedResponse struct{ promotedResponse }
+	type interfaceResponse struct{ SchemaProvider }
+	type holdingResponse struct{ ResponseTransformer }
+	type ringResponse struct {
+		Ring RingA `json:"ring"`
+	}
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) (err error) { //nolint:nonamedreturns // set by the deferred function
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err = fiber.NewError(fiber.StatusTeapot, fmt.Sprint(recovered))
+			}
+		}()
+		return c.Next()
+	})
+	Typed(app, fiber.MethodPost, "/signup", func(_ fiber.Ctx, _ *signupRequest) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/own", func(_ fiber.Ctx, req *ownTransform) (*ownTransform, error) { return req, nil })
+	shared := &promotedResponse{}
+	Typed(app, fiber.MethodGet, "/shared", func(_ fiber.Ctx, _ *Empty) (*promotedResponse, error) { return shared, nil })
+	Typed(app, fiber.MethodGet, "/nested", func(_ fiber.Ctx, _ *Empty) (*nestedResponse, error) { return &nestedResponse{}, nil })
+	Typed(app, fiber.MethodGet, "/ring", func(_ fiber.Ctx, _ *Empty) (*ringResponse, error) { return &ringResponse{}, nil })
+	Typed(app, fiber.MethodGet, "/holding", func(_ fiber.Ctx, _ *Empty) (*holdingResponse, error) {
+		return &holdingResponse{(*ContactRef)(nil)}, nil
+	})
+	Typed(app, fiber.MethodGet, "/self", func(_ fiber.Ctx, _ *Empty) (*selfEmbedding, error) {
+		self := &selfEmbedding{Name: "a"}
+		self.selfEmbedding = self
+		return self, nil
+	})
+	Typed(app, fiber.MethodGet, "/interface", func(_ fiber.Ctx, _ *Empty) (*interfaceResponse, error) { return &interfaceResponse{}, nil })
+	for body, status := range map[string]int{
+		`{"email":"ann@example.com"}`: fiber.StatusNoContent,
+		`{"email":"ann"}`:             fiber.StatusUnprocessableEntity,
+		`{"email":""}`:                fiber.StatusInternalServerError,
+		`{}`:                          fiber.StatusInternalServerError,
+		"":                            fiber.StatusInternalServerError,
+	} {
+		apptest.Expect(t, app, rfJSONPost("/signup", body), status)
+	}
+	apptest.ExpectBody(t, app, rfJSONPost("/own", `{"name":"a"}`), fiber.StatusOK, `{"name":"a"}`)
+	apptest.ExpectBody(t, app, rfJSONPost("/own", `{}`), fiber.StatusTeapot, "no name") // a panic of its own goes on
+	apptest.Expect(t, app, rfJSONPost("/own", `{"name":"index"}`), fiber.StatusTeapot)
+	apptest.Expect(t, app, "/nested", fiber.StatusInternalServerError)
+	apptest.Expect(t, app, "/holding", fiber.StatusInternalServerError)
+	apptest.ExpectBody(t, app, "/self", fiber.StatusOK, `{"name":"a"}`)
+
+	// The handler's value is not written to, which the race detector checks.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/shared", http.NoBody))
+			if assert.NoError(t, err) {
+				assert.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+			}
+		})
+	}
+	wg.Wait()
+	require.Nil(t, shared.ContactRef)
+
+	app.Use(New())
+	document := string(fetchSpecBody(t, app))
+	require.Contains(t, document, `"title":"contact"`)
+	require.Contains(t, document, `"title":"own true"`)
+	require.Contains(t, document, `"RingA":{"title":"contact","type":"object"}`)
+}
+
+func Test_OpenAPI_TypedFormWithoutABody(t *testing.T) {
+	t.Parallel()
+	type listRequest struct {
+		Page int `form:"page,default:1" query:"page" header:"X-Page" cookie:"page"`
+	}
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/list", func(_ fiber.Ctx, req *listRequest) (*userResponse, error) {
+		return &userResponse{Echo: strconv.Itoa(req.Page)}, nil
+	})
+	type keyRequest struct {
+		Key string `form:"key,required"`
+	}
+	Typed(app, fiber.MethodPost, "/key", func(_ fiber.Ctx, req *keyRequest) (*userResponse, error) { return &userResponse{Echo: req.Key}, nil })
+
+	header := func(key, value string) *http.Request {
+		req := strictPost("/list", fiber.MIMEApplicationForm, "")
+		req.Header.Set(key, value)
+		return req
+	}
+	// A default of the form does not take the place of what another source sent.
+	apptest.ExpectBody(t, app, strictPost("/list?page=3", "", ""), fiber.StatusOK, `{"echo":"3"}`)
+	apptest.ExpectBody(t, app, header("X-Page", "3"), fiber.StatusOK, `{"echo":"3"}`)
+	apptest.ExpectBody(t, app, header(fiber.HeaderCookie, "page=3"), fiber.StatusOK, `{"echo":"3"}`)
+
+	for _, contentType := range []string{"", fiber.MIMEApplicationForm, fiber.MIMEMultipartForm, fiber.MIMEMultipartForm + "; boundary=x"} {
+		apptest.Expect(t, app, strictPost("/list", contentType, ""), fiber.StatusOK)
+		apptest.Expect(t, app, strictPost("/key", contentType, ""), fiber.StatusBadRequest)
+	}
+	apptest.Expect(t, app, header(fiber.HeaderContentEncoding, "gzip"), fiber.StatusOK)
+}
+
+// FormParent holds a struct that embeds a pointer back.
+type FormParent struct {
+	Child FormChild `form:"child"`
+}
+
+type FormChild struct {
+	*FormParent
+	Key string `form:"key,required"`
+}
+
+type formKey struct {
+	Key string `form:"key,required" json:"key" xml:"key"`
+}
+
+// formKeyJSON decodes its own JSON, which the form binder does not look at.
+type formKeyJSON struct {
+	Key string `form:"key,required"`
+}
+
+func (*formKeyJSON) UnmarshalJSON([]byte) error { return nil }
+
+type formKeyText struct {
+	Key string `form:"key,required"`
+}
+
+func (*formKeyText) UnmarshalText([]byte) error { return nil }
+
+type formKeyFilter struct {
+	Key string `form:"key,required"`
+}
+
+// formJSONWithFilter decodes its own JSON and requires a form field of a parameter only.
+type formJSONWithFilter struct {
+	Filter formKeyFilter `query:"filter"`
+	Note   string        `form:"note"`
+}
+
+func (*formJSONWithFilter) UnmarshalJSON([]byte) error { return nil }
+
+// formJSONHidden decodes its own JSON, and no decoder fills the field behind its nil embedded pointer.
+type formJSONHidden struct {
+	*formHidden
+}
+
+type formHidden struct {
+	Key string `form:"key,required"`
+}
+
+func (*formJSONHidden) UnmarshalJSON([]byte) error { return nil }
+
+func Test_OpenAPI_TypedFormTakesOtherBodiesWithoutARequiredField(t *testing.T) {
+	t.Parallel()
+	type badDefault struct {
+		Numbers []int `form:"numbers,default:bad"`
+	}
+	type unsupportedDefault struct {
+		Values map[string]string `form:"values,default:x"`
+	}
+	type jsonTagged struct {
+		Key  string `json:"key" form:"key,required"`
+		Note string `form:"note"`
+	}
+	for name, register := range map[string]func(*fiber.App){
+		"own JSON, parameter": registerLoop[formJSONWithFilter], "own JSON, unfillable": registerLoop[formJSONHidden],
+		"default that does not convert": registerLoop[badDefault], "default of a map": registerLoop[unsupportedDefault],
+		"json tag": registerLoop[jsonTagged],
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			register(app)
+			apptest.Expect(t, app, strictPost("/typed", fiber.MIMEApplicationJSON, "{}"), fiber.StatusNoContent)
+			apptest.Expect(t, app, strictPost("/typed", "", ""), fiber.StatusNoContent)
+		})
+	}
+}
+
+// A form is read by the fields of the body also for a type that decodes its own JSON.
+func Test_OpenAPI_TypedFormWithoutTheFieldsOfParameters(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/notes", func(_ fiber.Ctx, req *formJSONWithFilter) (*userResponse, error) {
+		return &userResponse{Echo: req.Note + req.Filter.Key}, nil
+	})
+	for _, form := range []string{"note=a", "note=a&filter.key=b"} {
+		apptest.ExpectBody(t, app, strictPost("/notes", fiber.MIMEApplicationForm, form), fiber.StatusOK, `{"echo":"a"}`)
+	}
+}
+
+func Test_OpenAPI_TypedFormTakesNoOtherBodyForARequiredField(t *testing.T) {
+	t.Parallel()
+	type hiddenParent struct {
+		Child formKey `form:"child" json:"-" xml:"-"`
+		Note  string  `form:"note"`
+	}
+	type ownJSONChild struct {
+		Child formKeyJSON `form:"child"`
+		Note  string      `form:"note"`
+	}
+	type ownTextChild struct {
+		Child formKeyText `form:"child"`
+		Note  string      `form:"note"`
+	}
+	type requiredPointer struct {
+		Child *formKey `form:"child,required"`
+	}
+	type requiredList struct {
+		Keys []formKey `form:"keys"`
+		Tags []string  `form:"tags,required" cbor:"tags" msgpack:"tags"`
+	}
+	type requiredDefault struct {
+		Key string `form:"key,required,default:x"`
+	}
+	type besideBadDefault struct {
+		Key     string `form:"key,required"`
+		Numbers []int  `form:"numbers,default:bad"`
+	}
+	for name, tc := range map[string]struct {
+		register func(*fiber.App)
+		requires bool
+	}{
+		"required default":   {registerLoop[requiredDefault], true},
+		"beside bad default": {registerLoop[besideBadDefault], true},
+		"hidden parent":      {registerLoop[hiddenParent], true},
+		"own JSON":           {registerLoop[formKeyJSON], true},
+		"own JSON below":     {registerLoop[ownJSONChild], true},
+		"own text below":     {registerLoop[ownTextChild], false},
+		"pointer":            {registerLoop[requiredPointer], true},
+		"list":               {registerLoop[requiredList], true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{CBORDecoder: cbor.Unmarshal, MsgPackDecoder: msgpack.Unmarshal})
+			tc.register(app)
+			empty, other := fiber.StatusNoContent, fiber.StatusNoContent
+			if tc.requires {
+				empty, other = fiber.StatusBadRequest, fiber.StatusUnsupportedMediaType
+			}
+			apptest.Expect(t, app, strictPost("/typed", "", ""), empty)
+			apptest.Expect(t, app, strictPost("/typed", fiber.MIMEApplicationForm, "note=1"), empty)
+			for mediaType, body := range map[string]string{
+				fiber.MIMEApplicationJSON: "{}", fiber.MIMEApplicationXML: "<r/>",
+				fiber.MIMEApplicationCBOR: "\xa0", fiber.MIMEApplicationMsgPack: "\x80",
+			} {
+				apptest.Expect(t, app, strictPost("/typed", mediaType, body), other)
+			}
+		})
+	}
+}
+
+func Test_OpenAPI_TypedFormRequiresWhatItHoldsByValue(t *testing.T) {
+	t.Parallel()
+	type key struct {
+		Key string `form:"key,required"`
+	}
+	type nestedRequest struct {
+		Child key `form:"child"`
+	}
+	type pointerRequest struct {
+		Child  *key `form:"child"`
+		Hidden key  `json:"-" form:"-"`
+	}
+	type fileRequest struct {
+		File *multipart.FileHeader `form:"file,required" xml:"file"`
+	}
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/parent", func(_ fiber.Ctx, _ *FormParent) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/nested", func(_ fiber.Ctx, _ *nestedRequest) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/pointer", func(_ fiber.Ctx, _ *pointerRequest) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/file", func(_ fiber.Ctx, _ *fileRequest) (*Empty, error) { return &Empty{}, nil })
+	for _, tc := range []struct {
+		path, contentType, body string
+		status                  int
+	}{
+		{"/nested", "", "", fiber.StatusBadRequest},
+		{"/nested", fiber.MIMEApplicationForm, "child.key=", fiber.StatusBadRequest},
+		{"/nested", fiber.MIMEApplicationForm, "child.key=a", fiber.StatusNoContent},
+		{"/nested", fiber.MIMEApplicationJSON, "{}", fiber.StatusUnsupportedMediaType},
+		{"/parent", "", "", fiber.StatusBadRequest},
+		{"/pointer", "", "", fiber.StatusNoContent},
+		{"/pointer", fiber.MIMEApplicationJSON, "{}", fiber.StatusNoContent},
+		{"/file", fiber.MIMEApplicationXML, "<r><file>a</file></r>", fiber.StatusUnsupportedMediaType},
+	} {
+		apptest.Expect(t, app, strictPost(tc.path, tc.contentType, tc.body), tc.status)
+	}
+	app.Use(New(Config{Defaults: []Defaults{{Responses: map[int]RouteResponse{415: {Description: "Send a form"}}}}}))
+	responses := omMap(t, fetchJSON(t, app), "paths", "/nested", "post", "responses", "415")
+	require.Equal(t, "Send a form", responses["description"])
+}
+
+type hiddenPaging struct {
+	Page int
+}
+
+func Test_OpenAPI_TypedClearsAnEmbeddedParameterInABodyField(t *testing.T) {
+	t.Parallel()
+	type order struct {
+		Name         string `json:"name"`
+		hiddenPaging `query:"paging"`
+	}
+	type request struct {
+		Order order `json:"order"`
+	}
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *request) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %d", req.Order.Name, req.Order.Page)}, nil
+	})
+	apptest.ExpectBody(t, app, rfJSONPost("/", `{"order":{"name":"a","Page":7}}`), fiber.StatusOK, `{"echo":"a 0"}`)
+}
+
+func Test_OpenAPI_TypedJSONBodyDocumentsNoFile(t *testing.T) {
+	t.Parallel()
+	type attachment struct {
+		File *multipart.FileHeader `json:"file" form:"file"`
+		Note string                `json:"note" form:"note"`
+	}
+	type request struct {
+		attachment
+		Parts []attachment            `json:"parts"`
+		Files []*multipart.FileHeader `json:"files" form:"files"`
+	}
+	type upload struct {
+		Files []*multipart.FileHeader `form:"files"`
+	}
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/json", func(_ fiber.Ctx, _ *request) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/form", func(_ fiber.Ctx, _ *upload) (*Empty, error) { return &Empty{}, nil })
+	app.Use(New())
+	spec := fetchJSON(t, app)
+	properties := func(schema map[string]any) map[string]any {
+		if ref, ok := schema["$ref"].(string); ok {
+			schema = omMap(t, spec, "components", "schemas", ref[strings.LastIndexByte(ref, '/')+1:])
+		}
+		return omMap(t, schema, "properties")
+	}
+	content := omMap(t, spec, "paths", "/json", "post", "requestBody", "content")
+	body := properties(omMap(t, content, fiber.MIMEApplicationJSON, "schema"))
+	require.ElementsMatch(t, []string{"note", "parts"}, slices.Collect(maps.Keys(body)))
+	part := properties(omMap(t, body, "parts", "items"))
+	require.Equal(t, []string{"note"}, slices.Collect(maps.Keys(part)))
+	content = omMap(t, spec, "paths", "/form", "post", "requestBody", "content")
+	require.Contains(t, properties(omMap(t, content, fiber.MIMEMultipartForm, "schema")), "files")
+}
+
+// Structs that lead back to themselves by value, embedded, through a pointer, a list or a map, with and without a
+// required field behind the way back.
+type (
+	loopByPointer struct {
+		Next *loopByPointer `form:"next"`
+		Key  string         `form:"key,required"`
+	}
+	loopByPointerOptional struct {
+		Next *loopByPointerOptional `form:"next"`
+		Name string                 `form:"name"`
+	}
+	LoopEmbedded struct {
+		*LoopEmbedded
+		Key string `form:"key,required"`
+	}
+	LoopEmbeddedNamed struct {
+		*LoopEmbeddedNamed `form:"parent"`
+		Name               string `form:"name"`
+	}
+	LoopValue struct {
+		Child LoopValueChild `form:"child"`
+		Other LoopValueChild `form:"other"`
+	}
+	LoopValueChild struct {
+		*LoopValue
+		Name string `form:"name"`
+	}
+	LoopDeep struct {
+		A LoopDeepA `form:"a"`
+	}
+	LoopDeepA struct{ LoopDeepB }
+	LoopDeepB struct {
+		C LoopDeepC `form:"c"`
+	}
+	LoopDeepC struct {
+		*LoopDeep
+		*LoopDeepA
+		Map  map[string]LoopDeep `form:"map"`
+		Key  string              `form:"key,required"`
+		List []LoopDeep          `form:"list"`
+	}
+	LoopBehindPointer struct {
+		Next *LoopDeepC             `form:"next"`
+		Back LoopBehindPointerChild `form:"back"`
+		List []LoopDeepC            `form:"list"`
+	}
+	LoopBehindPointerChild struct {
+		*LoopBehindPointer
+		Name string `form:"name"`
+	}
+)
+
+// A typed form route refuses an empty body and JSON if the form binder refuses a form without a field of the request.
+func Test_OpenAPI_TypedFormRequiresWhatTheBinderDoesInALoop(t *testing.T) {
+	t.Parallel()
+	for name, register := range map[string]func(*fiber.App){
+		"pointer":              registerLoop[loopByPointer],
+		"optional":             registerLoop[loopByPointerOptional],
+		"embedded":             registerLoop[LoopEmbedded],
+		"embedded and named":   registerLoop[LoopEmbeddedNamed],
+		"value":                registerLoop[LoopValue],
+		"value child":          registerLoop[LoopValueChild],
+		"deep":                 registerLoop[LoopDeep],
+		"deep a":               registerLoop[LoopDeepA],
+		"deep b":               registerLoop[LoopDeepB],
+		"deep c":               registerLoop[LoopDeepC],
+		"behind pointer":       registerLoop[LoopBehindPointer],
+		"behind pointer child": registerLoop[LoopBehindPointerChild],
+		"form parent":          registerLoop[FormParent],
+		"form child":           registerLoop[FormChild],
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			register(app)
+			empty, asJSON := fiber.StatusNoContent, fiber.StatusNoContent
+			if apptest.Do(t, app, strictPost("/binder", fiber.MIMEApplicationForm, "unrelated=1")).StatusCode != fiber.StatusOK {
+				empty, asJSON = fiber.StatusBadRequest, fiber.StatusUnsupportedMediaType
+			}
+			apptest.Expect(t, app, strictPost("/typed", "", ""), empty)
+			apptest.Expect(t, app, strictPost("/typed", fiber.MIMEApplicationJSON, "{}"), asJSON)
+			app.Use(New())
+			fetchJSON(t, app)
+		})
+	}
+}
+
+func registerLoop[T any](app *fiber.App) {
+	app.Post("/binder", func(c fiber.Ctx) error { return c.Bind().Form(new(T)) })
+	Typed(app, fiber.MethodPost, "/typed", func(_ fiber.Ctx, _ *T) (*Empty, error) { return &Empty{}, nil })
 }
