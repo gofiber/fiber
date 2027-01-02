@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
@@ -40,7 +41,7 @@ type streamBody struct {
 	// base is the origin of writeDue. Its monotonic clock reading keeps a step of the wall clock from
 	// moving a deadline.
 	base      time.Time
-	values    context.Context //nolint:containedctx // those of the context that c had in the handler, nil if it had ended
+	ctx       context.Context //nolint:containedctx // the one that c had in the handler, nil if it had ended
 	reader    io.ReadCloser
 	c         fiber.Ctx
 	stream    *Stream
@@ -54,6 +55,7 @@ type streamBody struct {
 	// writeDue is the deadline of the write the server is in, in ns since base plus one; 0 if none.
 	writeDue  atomic.Int64
 	startOnce sync.Once
+	isTimed   bool // timeout.New runs the handler
 	closeOnce sync.Once
 }
 
@@ -72,10 +74,10 @@ func New(config ...Config) fiber.Handler {
 		c.Set("X-Accel-Buffering", "no")
 
 		// A Stream kept past the request must not alias its header buffer.
-		ctx, values := c.Context(), context.Context(nil)
+		ctx, given := c.Context(), context.Context(nil)
 		if ctx.Err() == nil { // or the stream ends at once
-			values = context.WithoutCancel(ctx)
-			ctx = values // until it starts
+			given = ctx
+			ctx = context.WithoutCancel(ctx) // until it starts
 		}
 		stream := newStream(ctx, nil, utils.CopyString(c.Get(fiber.HeaderLastEventID)), c.App().Config().JSONEncoder)
 
@@ -83,7 +85,10 @@ func New(config ...Config) fiber.Handler {
 		requesthold.RunsOn(c.RequestCtx()) // for the contexts in front, if an app called this one's on the request
 
 		var serverShutdown, clientLeft <-chan struct{}
-		body := &streamBody{stream: stream, c: c, values: values, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
+		body := &streamBody{
+			stream: stream, c: c, ctx: given, isTimed: answer.RunOf(c.RequestCtx()) != nil,
+			onDiscard: cfg.OnDiscard, done: make(chan struct{}),
+		}
 		fctx := c.RequestCtx()
 		clientLeft = requesthold.ClientLeft(fctx)
 		// Only on a connection that a server serves, one of the app or, behind FiberApp, of net/http: a deadline on
@@ -163,10 +168,15 @@ func New(config ...Config) fiber.Handler {
 type bodyKey struct{}
 
 func (b *streamBody) start() {
-	// The stream ends with the context that c has now, which is that of the app again behind timeout.New, but not with one that a
-	// middleware in front has canceled as the handlers returned. A deadline that has passed meanwhile counts.
-	if ctx := b.c.Context(); b.values != nil && !errors.Is(ctx.Err(), context.Canceled) {
-		b.stream.ctx, b.stream.cancel = context.WithCancel(streamContext{Context: ctx, values: b.values})
+	// The stream ends with the context of the handler, which a caller may have taken off c again. If a middleware in front
+	// has canceled that as the handlers returned, or is timeout.New, whose deadline is not for the stream, it ends with the
+	// one that c has now.
+	ctx := b.ctx
+	if ctx != nil && (b.isTimed || errors.Is(context.Cause(ctx), context.Canceled)) {
+		ctx = b.c.Context()
+	}
+	if ctx != nil && !errors.Is(context.Cause(ctx), context.Canceled) {
+		b.stream.ctx, b.stream.cancel = context.WithCancel(streamContext{Context: ctx, values: b.ctx})
 	}
 	b.reader = fasthttp.NewStreamReader(func(w *bufio.Writer) {
 		defer close(b.done)
@@ -175,7 +185,7 @@ func (b *streamBody) start() {
 	})
 }
 
-// streamContext ends as its Context does, and has the values of another one, which has no end.
+// streamContext ends as its Context does, and has the values of another one.
 type streamContext struct {
 	context.Context //nolint:containedctx // see above
 	values          context.Context

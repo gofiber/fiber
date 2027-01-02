@@ -1937,6 +1937,33 @@ func Test_SSE_ContextBehindACancelingMiddleware(t *testing.T) {
 	}
 }
 
+// A handler that calls this one may set a context for the stream alone, and take it off c again before the stream starts.
+func Test_SSE_ContextOfACallerEndsTheStream(t *testing.T) {
+	t.Parallel()
+	cause := make(chan error, 1)
+	stream := New(Config{Handler: func(_ fiber.Ctx, stream *Stream) error {
+		select {
+		case <-stream.Context().Done():
+			cause <- context.Cause(stream.Context())
+		case <-time.After(5 * time.Second):
+			cause <- nil
+		}
+		return nil
+	}})
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		parent := c.Context()
+		ctx, cancel := context.WithTimeout(parent, 50*time.Millisecond)
+		t.Cleanup(cancel)
+		c.SetContext(ctx)
+		err := stream(c)
+		c.SetContext(parent)
+		return err
+	})
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.ErrorIs(t, apptest.Recv(t, cause, 6*time.Second, "the handler did not run"), context.DeadlineExceeded)
+}
+
 // The timeout middleware answers a request whose handler set up a stream too late,
 // and once the handler is done the body that was never sent is closed: OnDiscard
 // still gets the stream's request, before its ctx goes back to the pool.
