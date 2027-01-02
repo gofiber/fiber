@@ -86,13 +86,19 @@ func appendVaryAcceptEncoding(c fiber.Ctx) {
 
 // varyLines returns the Vary lines of the response, in any spelling the handler can have given the name.
 func varyLines(c fiber.Ctx) [][]byte {
-	return fieldname.Lines(&c.Response().Header, fiber.HeaderVary, headerlookup.Canonical(c))
+	header := &c.Response().Header
+	return fieldname.Lines(header, fiber.HeaderVary, varyCanonical(c, header))
+}
+
+// varyCanonical is false too if only the response has normalizing switched off.
+func varyCanonical(c fiber.Ctx, header *fasthttp.ResponseHeader) bool {
+	return headerlookup.Canonical(c) && fieldname.Canonical(header)
 }
 
 // setVary replaces the lines varyLines returns with one that holds value.
 func setVary(c fiber.Ctx, value string) {
 	header := &c.Response().Header
-	if !headerlookup.Canonical(c) {
+	if !varyCanonical(c, header) {
 		fieldname.Del(header, fiber.HeaderVary, false)
 	}
 	header.Set(fiber.HeaderVary, value) // in the place of the first line, if there is one

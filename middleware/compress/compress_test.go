@@ -290,6 +290,38 @@ func Test_Compress_Vary_AnySpelling(t *testing.T) {
 	}
 }
 
+// In a store that does not normalize, Vary lines in another case than the
+// canonical spelling are still joined with Accept-Encoding.
+func Test_Compress_VaryAsSpelled(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"vary", "Vary"} {
+		for _, disable := range []bool{true, false} {
+			for _, compressed := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, DisableHeaderNormalizing %v, compressed %v", name, disable, compressed), func(t *testing.T) {
+					t.Parallel()
+					app := fiber.New(fiber.Config{DisableHeaderNormalizing: disable})
+					app.Use(New())
+					app.Get("/", func(c fiber.Ctx) error {
+						c.Response().Header.DisableNormalizing()
+						c.Set(name, "Origin")
+						if compressed {
+							return compressTestSendReadme(c)
+						}
+						return c.SendString("hello")
+					})
+					resp := compressTestGet(t, app, "gzip")
+					wantEncoding := ""
+					if compressed {
+						wantEncoding = "gzip"
+					}
+					require.Equal(t, wantEncoding, resp.Header.Get(fiber.HeaderContentEncoding))
+					require.Equal(t, []string{"Origin, Accept-Encoding"}, resp.Header.Values(fiber.HeaderVary))
+				})
+			}
+		}
+	}
+}
+
 func Test_Compress_Vary_KeepsHeaderOrder(t *testing.T) {
 	t.Parallel()
 	app := compressTestApp(func(c fiber.Ctx) error {

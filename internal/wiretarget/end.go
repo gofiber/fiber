@@ -103,10 +103,15 @@ func (a *TimeoutAnswer) Begin(ctx *fasthttp.RequestCtx) {
 		select {
 		case <-e.done:
 		case <-limit:
-			if e.state.CompareAndSwap(endUsed, endCut) {
+			isCut := e.state.CompareAndSwap(endUsed, endCut)
+			if isCut {
 				// The client would take the timeout response for the rest of the other.
 				_ = ctx.Conn().Close() //nolint:errcheck // what is still to be written to it fails
-				<-e.wrote              // it may have used the writer of the server, see sendHeldBack
+			}
+			if isCut || e.state.Load() == endCut { // maybe by another timeout.New
+				<-e.wrote // it may have used the writer of the server, see sendHeldBack
+			} else {
+				<-e.done // Finish is about to record the response
 			}
 		}
 		a.Mu.Lock()

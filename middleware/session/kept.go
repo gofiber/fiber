@@ -57,6 +57,11 @@ func (s *Session) update(ctx context.Context, key sessionvalue.Key, change func(
 		}
 		stored.keep(key, value)
 		if data, err = stored.encode(); err == nil {
+			// Waited for when ctx ends, as a save is: the lock is let go after it, and a write that is cut short could still
+			// reach the storage after another request has changed or ended the session.
+			if ctx.Done() != nil {
+				ctx = context.WithoutCancel(ctx)
+			}
 			err = s.config.Storage.SetWithContext(ctx, string(name), data, s.lifetime())
 		}
 	}
