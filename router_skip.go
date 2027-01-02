@@ -296,7 +296,7 @@ func (app *App) emitSkip(c *DefaultCtx, allowMask uint64, err error) {
 	if allowMask != 0 {
 		app.appendAllow(c, allowMask)
 	}
-	if catch := app.ErrorHandler(c, err); catch != nil {
+	if catch := app.ErrorHandler(c, err); catch != nil && c.RequestCtx().LastTimeoutErrorResponse() == nil {
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 	}
 	// As after the handlers: an error handler that answers with a 205 sends no content, and the response of a
@@ -320,7 +320,7 @@ func (app *App) emitSkipCustom(c CustomCtx, allowMask uint64, err error, connect
 			}
 		}
 	}
-	if catch := app.ErrorHandler(c, err); catch != nil {
+	if catch := app.ErrorHandler(c, err); catch != nil && c.RequestCtx().LastTimeoutErrorResponse() == nil {
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 	}
 	if !c.IsAbandoned() && finish.Needed(c.RequestCtx().Response.StatusCode(), connect) {
