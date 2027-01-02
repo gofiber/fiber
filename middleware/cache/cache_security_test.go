@@ -24,6 +24,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	internalanswer "github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/clocktest"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
@@ -521,6 +522,25 @@ func Test_Cache_Security_HitKeepsRestrictionOfMiddlewareInFront(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A response that answers an earlier request is stored for no one, and ends no entry.
+func Test_Cache_Security_ReplayedResponseIsNotStored(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error {
+		if c.Get("X-Replay") != "" {
+			internalanswer.MarkReplayed(c.RequestCtx())
+			c.Set(fiber.HeaderCacheControl, "no-store")
+		}
+		return c.SendString("page" + c.Get("X-Replay"))
+	})
+	replay := []string{"X-Replay", "1", fiber.HeaderCacheControl, "no-cache"}
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/", replay...), cacheUnreachable, "page1")
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheMiss, "page")
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/", replay...), cacheUnreachable, "page1")
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheHit, "page")
 }
 
 // What middleware in front sets for one request is not the page's, so it is not stored for the others.
