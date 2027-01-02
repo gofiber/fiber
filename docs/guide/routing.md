@@ -562,6 +562,8 @@ type ConstraintAnalyzer interface {
 }
 ```
 
+`Analyze` runs once for each route that uses the constraint, and may run for several of them at the same time if a mounted app serves while its parent starts. So guard what these calls share, such as a map. `Analyze` must not wait for a request to a route whose constraint is still being analyzed: that request waits for `Analyze`, so neither would finish.
+
 :::note
 `app.RegisterCustomConstraint` accepts `CustomConstraint` values only, so a `ConstraintHandler` cannot be registered directly. Fiber wraps each `CustomConstraint` in a `ConstraintHandler` and passes the arguments from the pattern to its `Execute` method as strings, split on unescaped commas. A custom constraint named `regex` gets its argument unchanged. If your custom constraint also implements `ConstraintAnalyzer`, Fiber calls its `Analyze` method with those arguments when the route is registered, but the values it returns are not handed to `Execute`.
 :::
