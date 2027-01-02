@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"slices"
 	"strings"
@@ -277,13 +278,27 @@ func (b *Bind) returnBindErr(err error, source string) error {
 		var fiberErr *Error
 		if errors.As(retErr, &fiberErr) && fiberErr != nil {
 			if !b.shouldSkipErrHandling { // then returnErr has just made it
-				fiberErr.Message = clipErrorText(fiberErr.Message)
+				if source == BindSourceBody && isConnError(err) {
+					fiberErr.Message = "Bad request: the body could not be read" // err names the addresses of the connection
+				} else {
+					fiberErr.Message = clipErrorText(fiberErr.Message)
+				}
 			}
 			return fiberErr
 		}
 		return newBindError(source, retErr)
 	}
 	return nil
+}
+
+// isConnError reports whether err came from the connection a streamed body is read from. fasthttp puts the text of one
+// into an ErrBrokenChunk, which does not unwrap to it.
+func isConnError(err error) bool {
+	if _, ok := errors.AsType[*net.OpError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[fasthttp.ErrBrokenChunk](err)
+	return ok
 }
 
 // requestBody returns the request body a body binder decodes, and the error that kept it from being read or

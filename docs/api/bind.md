@@ -1114,6 +1114,8 @@ If you want to handle binder errors automatically, you can use `WithAutoHandling
 If binding fails, it will return a `*fiber.Error` with the message `Bad request: ...` and set HTTP status to `400 Bad Request`.
 This function does not panic, so you must still return on error explicitly.
 
+If the connection fails or times out while a [streamed](./fiber.md#streamrequestbody) body is read, the message is `Bad request: the body could not be read`. The error of the connection names its addresses, so only manual handling returns it.
+
 ```go title="Signature"
 func (b *Bind) WithAutoHandling() *Bind
 ```

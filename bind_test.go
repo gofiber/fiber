@@ -2,6 +2,7 @@
 package fiber
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -24,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/schema"
 	"github.com/shamaton/msgpack/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -3403,6 +3406,48 @@ func Test_Bind_StreamedBodyReadError(t *testing.T) {
 				require.ErrorIs(t, bind(c.Bind(), out), reset, "declared=%d", declared)
 				require.Empty(t, out.Name, "declared=%d", declared)
 			}
+		})
+	}
+}
+
+// Test_Bind_StreamedBodyConnError pins that automatic handling answers a body whose connection failed without the
+// addresses of the connection, which the error names.
+func Test_Bind_StreamedBodyConnError(t *testing.T) {
+	t.Parallel()
+	app := New(Config{StreamRequestBody: true, ReadTimeout: 200 * time.Millisecond})
+	app.Use(func(c Ctx) error {
+		var out struct {
+			Name string `json:"name" form:"name"`
+		}
+		if c.Path() == "/all" {
+			return c.Bind().WithAutoHandling().All(&out)
+		}
+		return c.Bind().WithAutoHandling().Body(&out)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx // no context to pass
+	require.NoError(t, err)
+	go func() { assert.NoError(t, app.Listener(ln, ListenConfig{DisableStartupMessage: true})) }()
+	t.Cleanup(func() { assert.NoError(t, app.Shutdown()) })
+
+	for name, tc := range map[string]struct{ path, contentType, body string }{
+		"json":                       {path: "/", contentType: MIMEApplicationJSON},
+		"json, all":                  {path: "/all", contentType: MIMEApplicationJSON},
+		"urlencoded":                 {path: "/", contentType: MIMEApplicationForm},
+		"multipart":                  {path: "/", contentType: MIMEMultipartForm + "; boundary=b"},
+		"stops after a chunk size":   {path: "/", contentType: MIMEApplicationJSON, body: "5\r"},
+		"stops in a multipart chunk": {path: "/", contentType: MIMEMultipartForm + "; boundary=b", body: "50\r\n--b\r\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conn, err := net.Dial("tcp", ln.Addr().String()) //nolint:noctx // no context to pass
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, conn.Close()) }()
+			_, err = fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n%s", tc.path, tc.contentType, tc.body)
+			require.NoError(t, err)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err)
+			require.Equal(t, StatusBadRequest, resp.StatusCode)
+			require.Equal(t, "Bad request: the body could not be read", apptest.Body(t, resp))
 		})
 	}
 }
