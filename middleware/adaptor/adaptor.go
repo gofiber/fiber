@@ -391,6 +391,17 @@ func snapshotHeaders(h http.Header) []headerPair {
 	return pairs
 }
 
+// cookieLines returns the Cookie lines of h, also those that a middleware has stored under another spelling of the name.
+func cookieLines(h http.Header) []string {
+	lines := slices.Clip(h[fiber.HeaderCookie])
+	for key, vals := range h {
+		if key != fiber.HeaderCookie && utils.EqualFold(key, fiber.HeaderCookie) {
+			lines = append(lines, vals...)
+		}
+	}
+	return lines
+}
+
 // clearCopiedHeaders deletes every non-framing header from the fiber request so
 // the copy that follows rebuilds the set as the wrapped middleware left it.
 // Set-then-Add cannot: Set replaces only the first entry, and removals never did.
@@ -553,7 +564,7 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 			}
 
 			// fasthttp does not read each cookie of the line again, so the cookies stay as they are unless the line has changed.
-			if cookies := strings.Join(r.Header[fiber.HeaderCookie], "; "); cookies != string(fhdr.Peek(fiber.HeaderCookie)) {
+			if cookies := strings.Join(cookieLines(r.Header), "; "); cookies != string(fhdr.Peek(fiber.HeaderCookie)) {
 				cookies = utils.CopyString(cookies)
 				fhdr.DelAllCookies()
 				addLine(fhdr, fiber.HeaderCookie, cookies)

@@ -233,6 +233,12 @@ func Test_HTTPMiddleware_KeepsCookies(t *testing.T) {
 		"added":                     {change: add, want: sent + "; d=2"},
 		"added, of many fields":     {change: add, want: sent + "; d=2", more: 100},
 		"removed":                   {change: func(r *http.Request) { r.Header.Del(fiber.HeaderCookie) }},
+		"set in lower case": {want: "a=2", change: func(r *http.Request) {
+			r.Header = http.Header{"cookie": {"a=2"}}
+		}},
+		"added in lower case": {want: sent + "; d=2", change: func(r *http.Request) {
+			r.Header["cookie"] = []string{"d=2"}
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
