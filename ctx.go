@@ -81,6 +81,7 @@ type DefaultCtx struct {
 	pathOriginal           string                       // Original HTTP path
 	flashMessages          redirectionMsgs              // Flash messages
 	path                   []byte                       // HTTP path with the modifications by the configuration
+	overridden             overriddenParams             // Parameters that OverrideParam set
 	detectionPath          []byte                       // Route detection path, with swar.WordLen bytes to spare
 	pathSpare              []byte                       // Buffer the first Path override of a request writes to
 	scan                   pathScan                     // Scan through the filter of the route bucket, for the detection path
@@ -461,9 +462,14 @@ func (c *DefaultCtx) nextKeepingParams() error {
 		kept := c.values
 		values = kept[:]
 	}
+	overridden := c.overridden
+	if c.indexRoute < 0 {
+		c.overridden.bits = 0 // c.route can match again, with the values of the path
+	}
 	matched, err := c.nextRoute()
 	if !matched && !c.isAbandoned.Load() { // others may read the values by now, as in nextDone
 		copy(c.values[:], values)
+		c.overridden = overridden
 	}
 	return err
 }
@@ -738,6 +744,13 @@ func (c *DefaultCtx) OverrideParam(name, value string) {
 		return
 	}
 
+	if i := paramIndex(c, name); i >= 0 {
+		c.setParam(i, value)
+	}
+}
+
+// paramIndex returns the index of the parameter name of the running route, or -1.
+func paramIndex(c *DefaultCtx, name string) int {
 	// Normalize wildcard (*) and plus (+) tokens to their internal
 	// representations (*1, +1) used by the router.
 	if name == "*" || name == "+" {
@@ -745,29 +758,31 @@ func (c *DefaultCtx) OverrideParam(name, value string) {
 	}
 
 	if c.app.config.CaseSensitive {
-		for i, param := range c.route.Params {
-			if param == name {
-				c.setParam(i, value)
-				return
-			}
-		}
-		return
+		return slices.Index(c.route.Params, name)
 	}
-
-	nameBytes := utils.UnsafeBytes(name)
-	for i, param := range c.route.Params {
-		if utils.EqualFold(utils.UnsafeBytes(param), nameBytes) {
-			c.setParam(i, value)
-			return
-		}
-	}
+	return slices.IndexFunc(c.route.Params, func(param string) bool { return utils.EqualFold(param, name) })
 }
+
+// overriddenParams tells which parameters of route hold a value of OverrideParam, which is no text of the path that a
+// reader would have to decode. Those of another route are stale.
+type overriddenParams struct {
+	route *Route
+	bits  uint32
+}
+
+// Every parameter has a bit.
+const _ = uint32(1) << (maxParams - 1)
 
 func (c *DefaultCtx) setParam(i int, value string) {
 	c.values[i] = value
+	if c.overridden.route != c.route {
+		c.overridden = overriddenParams{route: c.route}
+	}
+	c.overridden.bits |= 1 << i
 	// Next restores the parameters a handler had before it restarted the routing.
 	if c.resume != nil && c.resume.route == c.route {
 		c.resume.params[i] = value
+		c.resume.overridden = c.overridden
 	}
 }
 
@@ -1027,6 +1042,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
+	c.overridden.bits = 0
 	c.resume = nil
 	c.underway.Clear()
 	// Reset matched flag
