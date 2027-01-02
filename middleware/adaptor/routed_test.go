@@ -299,6 +299,28 @@ func Test_HTTPMiddleware_SeesRoutedPath(t *testing.T) {
 	}
 }
 
+// An edit of the query alone must not route a path sent with raw bytes in its escaped spelling.
+func Test_HTTPMiddleware_QueryEditKeepsPath(t *testing.T) {
+	t.Parallel()
+	for name, mw := range map[string]func(http.Handler) http.Handler{
+		"semicolons": http.AllowQuerySemicolons,
+		"query":      adaptorTestRewriteRequest(func(r *http.Request) { r.URL.RawQuery = "a=1" }),
+		"no line":    adaptorTestRewriteRequest(func(r *http.Request) { r.RequestURI = "" }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(HTTPMiddleware(mw))
+			app.Get("/%C3%BCber", func(c fiber.Ctx) error { return c.SendString("escaped") })
+			app.Use(func(c fiber.Ctx) error { return c.SendString(c.Path() + "|" + c.Query("a")) })
+
+			adaptorTestRequireRawOK(t, app, "/\u00fcber?a=1&b;c", "/\u00fcber|1")
+			adaptorTestRequireRawOK(t, app, "/a[1]?a=1&b;c", "/a[1]|1")
+			adaptorTestRequireRawOK(t, app, "/%C3%BCber?a=1&b;c", "escaped")
+		})
+	}
+}
+
 // Test_HTTPMiddleware_KeepsCaseAndTrailingSlash pins that the middleware is handed the letter case and the trailing
 // slash the client sent, which the router ignores by default when it matches a route: it reads the c.Path() the
 // handlers behind it read. Folded the way the router folds a path for matching, a name in it such as "John" would
@@ -542,6 +564,7 @@ func Test_FiberHandler_RootsStrippedPath(t *testing.T) {
 			"/api/users/%41?x=1":         "/users/A|/users/%41?x=1|example.com",
 			"/api/x//h/admin/users":      "/x//h/admin/users|/x//h/admin/users|example.com",
 			"/api/x://h/admin/users?x=1": "/x://h/admin/users|/x://h/admin/users?x=1|example.com",
+			"/api/*?owner=me&x=://":      "/*|/*?owner=me&x=://|example.com",
 		} {
 			t.Run(name+" "+target, func(t *testing.T) {
 				t.Parallel()
@@ -550,6 +573,58 @@ func Test_FiberHandler_RootsStrippedPath(t *testing.T) {
 				require.Equal(t, want, rec.Body.String())
 			})
 		}
+	}
+}
+
+// A path without its leading slash is an absolute URL to fasthttp, which loses the query of one with a bad scheme.
+func Test_HTTPMiddleware_RootsStrippedPath(t *testing.T) {
+	t.Parallel()
+	strip := func(prefix string) func(http.Handler) http.Handler {
+		return func(next http.Handler) http.Handler { return http.StripPrefix(prefix, next) }
+	}
+	opaque := func(scheme, opaque string) func(http.Handler) http.Handler {
+		return adaptorTestRewriteRequest(func(r *http.Request) {
+			r.URL = &url.URL{Scheme: scheme, Opaque: opaque, RawQuery: r.URL.RawQuery}
+		})
+	}
+	for _, tc := range []struct {
+		mw                 func(http.Handler) http.Handler
+		name, target, want string
+	}{
+		{name: "plain", mw: strip("/api/"), target: "/api/notes?owner=me", want: "/notes?owner=me|/notes|me"},
+		{name: "scheme in the query", mw: strip("/api/"), target: "/api/notes?owner=me&x=://", want: "/notes?owner=me&x=://|/notes|me"},
+		{name: "asterisk", mw: strip("/api/"), target: "/api/*?owner=me&x=://", want: "/*?owner=me&x=://|/*|me"},
+		{name: "URL as the path", mw: strip("/api/"), target: "/api/http://u:pw@h/x?owner=me", want: "/http://u:pw@h/x?owner=me|/http://u:pw@h/x|me"},
+		{name: "opaque path", mw: opaque("", "notes"), target: "/api?owner=me&x=://", want: "/notes?owner=me&x=://|/notes|me"},
+		{name: "opaque authority", mw: opaque("http", "//example.com/notes"), target: "/api?owner=me", want: "http://example.com/notes?owner=me|/notes|me"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(HTTPMiddleware(tc.mw))
+			app.Use(func(c fiber.Ctx) error {
+				return c.SendString(c.OriginalURL() + "|" + string(c.Request().URI().PathOriginal()) + "|" + c.Query("owner"))
+			})
+			adaptorTestRequireRawOK(t, app, tc.target, tc.want)
+		})
+	}
+}
+
+func Test_HTTPMiddleware_RoutesOpaqueTarget(t *testing.T) {
+	t.Parallel()
+	for opaque, want := range map[string]string{
+		"notes": "/notes", "/notes": "/notes", "//example.com/notes": "/notes", "//example.com": "/",
+	} {
+		t.Run(opaque, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(HTTPMiddleware(adaptorTestRewriteRequest(func(r *http.Request) {
+				r.URL = &url.URL{Scheme: "http", Opaque: opaque, RawQuery: r.URL.RawQuery}
+			})))
+			app.Get("/api", func(c fiber.Ctx) error { return c.SendString("the path before the rewrite") })
+			app.Get(want, func(c fiber.Ctx) error { return c.SendString(c.Path() + "|" + c.Query("owner")) })
+			adaptorTestRequireRawOK(t, app, "/api?owner=me", want+"|me")
+		})
 	}
 }
 
@@ -696,6 +771,32 @@ func Test_Adaptor_KeepsAbsoluteFormHost(t *testing.T) {
 		require.Equal(t, "public.example", seen)
 		require.Equal(t, "public.example", string(fctx.Response.Body()))
 	})
+}
+
+func Test_HTTPMiddleware_KeepsHostSetInFront(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		edit func(r *http.Request)
+		want string
+	}{
+		"untouched": {edit: func(*http.Request) {}, want: "set.example|example.com"},
+		"path":      {edit: func(r *http.Request) { r.URL.Path = "/y" }, want: "set.example|example.com"},
+		"host":      {edit: func(r *http.Request) { r.Host = "mw.example" }, want: "mw.example|mw.example"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Request().Header.SetHost("set.example")
+				return c.Next()
+			})
+			app.Use(HTTPMiddleware(adaptorTestRewriteRequest(tc.edit)))
+			app.Use(func(c fiber.Ctx) error {
+				return c.SendString(string(c.Request().Header.Host()) + "|" + c.Host())
+			})
+			adaptorTestRequireRawOK(t, app, "/x", tc.want)
+		})
+	}
 }
 
 // Test_HTTPMiddleware_ForwardsQueryAsSent pins that a net/http middleware sees

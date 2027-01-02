@@ -1350,6 +1350,40 @@ func Test_Timeout_OnTimeoutSeesCtxAsHandlerGotIt(t *testing.T) {
 	require.Equal(t, "POST /items 1 r1 42 true", apptest.Body(t, resp))
 }
 
+// Test_Timeout_OnTimeoutRoutesByDomain pins that OnTimeout can send the request to the page of another domain, which the
+// timed-out handler asked already, while that handler asks more of them. If they share what the domains answered, the
+// status is 404 and the race detector fails the test.
+func Test_Timeout_OnTimeoutRoutesByDomain(t *testing.T) {
+	t.Parallel()
+	const slow, status = "api.example.com", "status.example.com"
+	app := fiber.New()
+	page := func(c fiber.Ctx) error { return c.SendString(c.Hostname()) }
+	app.Domain("www.example.com").Get("/", page) // answers before the locals are copied for OnTimeout
+	asked, timedOut := make(chan struct{}), make(chan struct{})
+	guard := New(func(c fiber.Ctx) error { return c.Next() }, Config{Timeout: time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+		<-asked
+		close(timedOut)
+		c.Request().SetHost(status)
+		return c.RestartRouting()
+	}})
+	app.Use(func(c fiber.Ctx) error {
+		if c.Hostname() == slow {
+			return guard(c)
+		}
+		return c.Next()
+	})
+	app.Domain(status).Get("/", page)
+	app.Domain(slow).Use(func(c fiber.Ctx) error {
+		close(asked)
+		<-timedOut
+		return c.Next()
+	})
+	for i := range 100 {
+		app.Domain("shop"+strconv.Itoa(i)+".example.com").Get("/", page)
+	}
+	apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHost(slow)), fiber.StatusOK, status)
+}
+
 // Test_Timeout_NestedOuterDeadlineFirst covers a route timeout under a shorter one
 // on app.Use: only the outer middleware times the request out and abandons the ctx.
 func Test_Timeout_NestedOuterDeadlineFirst(t *testing.T) {
@@ -1629,9 +1663,12 @@ func Test_Timeout_OnTimeoutCallsTimeoutHandler(t *testing.T) {
 // OnTimeout panicking, or calling c.Next on its ctx without a route, must not hand ctx back while the handler runs.
 func Test_Timeout_OnTimeoutPanicLeavesCtxToHandler(t *testing.T) {
 	t.Parallel()
-	for name, onTimeout := range map[string]fiber.Handler{
-		"panic": func(fiber.Ctx) error { panic("boom") },
-		"next":  func(c fiber.Ctx) error { return c.Next() },
+	for name, tc := range map[string]struct {
+		onTimeout fiber.Handler
+		want      *fiber.Error
+	}{
+		"panic": {onTimeout: func(fiber.Ctx) error { panic("boom") }, want: fiber.ErrInternalServerError},
+		"next":  {onTimeout: func(c fiber.Ctx) error { return c.Next() }, want: fiber.ErrNotFound},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1645,14 +1682,14 @@ func Test_Timeout_OnTimeoutPanicLeavesCtxToHandler(t *testing.T) {
 				abandoned <- c.IsAbandoned()
 				c.Cookie(&fiber.Cookie{Name: "session", Value: "late"})
 				return nil
-			}, Config{Timeout: 20 * time.Millisecond, OnTimeout: onTimeout}))
+			}, Config{Timeout: 20 * time.Millisecond, OnTimeout: tc.onTimeout}))
 
 			resp := apptest.Do(t, app, "/")
 			close(release)
 			require.True(t, <-abandoned, "ctx was released while the handler still ran")
-			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+			require.Equal(t, tc.want.Code, resp.StatusCode)
 			require.Empty(t, resp.Header.Values(fiber.HeaderSetCookie))
-			require.Equal(t, fiber.ErrInternalServerError.Message, apptest.Body(t, resp))
+			require.Equal(t, tc.want.Message, apptest.Body(t, resp))
 		})
 	}
 }

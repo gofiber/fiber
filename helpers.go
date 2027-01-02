@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/bits"
 	"net"
 	"os"
 	"path/filepath"
@@ -26,7 +25,6 @@ import (
 
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
-	"github.com/gofiber/utils/v2/swar"
 
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/contextvalue"
@@ -195,94 +193,6 @@ func readContent(rf io.ReaderFrom, name string) (int64, error) {
 		return n, fmt.Errorf("failed to read: %w", readErr)
 	}
 	return n, nil
-}
-
-// appendLowerASCII writes the ASCII-lowercased bytes of src into dst[:0],
-// growing dst as needed, in a single pass over src (instead of a copy
-// followed by an in-place case fold). Bytes outside 'A'..'Z', including
-// non-ASCII, are copied unchanged. src and dst must not overlap.
-func appendLowerASCII(dst, src []byte) []byte {
-	n := len(src)
-	// Amortized growth like append: every byte of dst[:n] is overwritten
-	// below, so the grown slice's contents don't matter.
-	dst = slices.Grow(dst[:0], n)[:n]
-	i := 0
-	for ; i+swar.WordLen <= n; i += swar.WordLen {
-		swar.Store8(dst, i, swar.ToLowerWord(swar.Load8(src, i)))
-	}
-	if i == n {
-		return dst
-	}
-	if n >= swar.WordLen {
-		// Finish with one overlapping word; the overlapped bytes are
-		// rewritten with the same values.
-		swar.Store8(dst, n-swar.WordLen, swar.ToLowerWord(swar.Load8(src, n-swar.WordLen)))
-		return dst
-	}
-	for ; i < n; i++ {
-		c := src[i]
-		if c-'A' <= 'Z'-'A' {
-			c |= 0x20
-		}
-		dst[i] = c
-	}
-	return dst
-}
-
-// appendCopyLowerASCII writes src into dst and its ASCII lower-case form into
-// low, reading src once and returning both, together with the number of '/'
-// bytes in src. It backs the default configuration of configDependentPaths,
-// where the detection path is exactly the case fold of the path: doing it as a
-// copy followed by appendLowerASCII reads every byte twice and pays two
-// capacity checks and two loop set-ups, which for the path lengths routers see
-// is most of the cost. Fusing them measured 19-46% faster across 5- to 70-byte
-// paths. The slash count rides along for the same reason: the router needs it
-// for nearly every request, and a separate bytes.Count call cost more than the
-// few instructions it takes per word here.
-//
-// lowerBuf must not alias src.
-func appendCopyLowerASCII(dstBuf, lowerBuf []byte, src string) (dst, lower []byte, slashes int) { //nolint:nonamedreturns // gocritic unnamedResult requires naming the two same-typed slices
-	n := len(src)
-	// Amortized growth like append: every byte of both slices is overwritten
-	// below, so the grown slices' contents don't matter.
-	dst = slices.Grow(dstBuf[:0], n)[:n]
-	lower = slices.Grow(lowerBuf[:0], n)[:n]
-	// Load the overlapping tail before writing dst. If src is a substring of
-	// dstBuf, an earlier store may otherwise overwrite bytes in this word.
-	var tail uint64
-	if n >= swar.WordLen && n%swar.WordLen != 0 {
-		tail = swar.Load8(src, n-swar.WordLen)
-	}
-	i := 0
-	for ; i+swar.WordLen <= n; i += swar.WordLen {
-		w := swar.Load8(src, i)
-		swar.Store8(dst, i, w)
-		swar.Store8(lower, i, swar.ToLowerWord(w))
-		slashes += bits.OnesCount64(swar.MatchByteMask(w, '/'))
-	}
-	if i == n {
-		return dst, lower, slashes
-	}
-	if n >= swar.WordLen {
-		// Finish with one overlapping word; the overlapped bytes are
-		// rewritten with the same values, and shifted out of the count.
-		swar.Store8(dst, n-swar.WordLen, tail)
-		swar.Store8(lower, n-swar.WordLen, swar.ToLowerWord(tail))
-		slashes += bits.OnesCount64(swar.MatchByteMask(tail, '/') >> (8 * (i - (n - swar.WordLen))))
-		return dst, lower, slashes
-	}
-	for ; i < n; i++ {
-		c := src[i]
-		dst[i] = c
-		if c == '/' {
-			slashes++
-		}
-		if c-'A' <= 'Z'-'A' {
-			c |= 0x20
-		}
-		lower[i] = c
-	}
-	return dst, lower, slashes
 }
 
 // defaultString returns the value or a default value if it is set
@@ -700,7 +610,7 @@ func getOffer(header []byte, isAccepted func(spec, offer string, specParams head
 
 			// Optimized quality parsing
 			qIndex := i + 3
-			if bytes.HasPrefix(accept[i:], semicolonQEquals) && bytes.IndexByte(accept[qIndex:], ';') == -1 {
+			if bytes.HasPrefix(accept[i:], semicolonQEquals) && bytes.IndexByte(accept[qIndex:], ';') == -1 && (qIndex >= len(accept) || accept[qIndex] != '"') {
 				// A list element may be followed by optional whitespace before
 				// the comma (RFC 9110 §5.6.1.2), and forEachMediaRange only
 				// trims the leading side. Trim the trailing side here so the
@@ -1416,7 +1326,7 @@ func hasMediaType(ct []byte, mime string) bool {
 
 // bindMediaType returns the request's media type, lowered for comparison against
 // the MIME constants. The request's own bytes are folded only for a form, the
-// one case needing it in place; anything else is compared on a copy.
+// one case needing it in place. The result can alias the header.
 func bindMediaType(h *fasthttp.RequestHeader) string {
 	ct := h.ContentType()
 

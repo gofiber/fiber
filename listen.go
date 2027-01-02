@@ -533,6 +533,12 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 	// prepare the server for the start
 	app.startupProcess()
 
+	// Prefork is not supported for custom listeners
+	if cfg.EnablePrefork {
+		log.Warn("Prefork isn't supported for custom listeners.")
+		cfg.EnablePrefork = false
+	}
+
 	listenData := app.prepareListenData(ln.Addr().String(), getTLSConfig(ln) != nil, &cfg, nil)
 
 	// run hooks
@@ -548,10 +554,6 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 		}
 	}
 
-	// Prefork is not supported for custom listeners
-	if cfg.EnablePrefork {
-		log.Warn("Prefork isn't supported for custom listeners.")
-	}
 	app.hookServer()
 
 	return app.serve(run, ln)
@@ -806,7 +808,7 @@ func (app *App) startupMessage(listenData *ListenData, cfg *ListenConfig) {
 
 func printStartupEntries(out io.Writer, colors *Colors, entries []startupMessageEntry) {
 	// Sort entries by priority (higher priority first)
-	sort.Slice(entries, func(i, j int) bool {
+	sort.SliceStable(entries, func(i, j int) bool {
 		return entries[i].priority > entries[j].priority
 	})
 
@@ -861,7 +863,7 @@ func (app *App) printRoutesMessage() {
 
 	w := tabwriter.NewWriter(out, 1, 1, 1, ' ', 0)
 	// Sort routes by path
-	sort.Slice(routes, func(i, j int) bool {
+	sort.SliceStable(routes, func(i, j int) bool {
 		return routes[i].path < routes[j].path
 	})
 

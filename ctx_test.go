@@ -50,6 +50,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
+	"github.com/gofiber/utils/v2/swar"
 	"github.com/shamaton/msgpack/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -608,6 +609,12 @@ func Test_Ctx_Accepts_HeaderForms(t *testing.T) {
 		{name: "uppercase Q=0", lines: []string{"text/html;Q=0"}, offers: []string{"html"}},
 		// Weight ordering must apply regardless of case.
 		{name: "uppercase Q orders by weight", lines: []string{"text/html;Q=0.2, application/json;q=0.8"}, offers: []string{"html", "json"}, want: "json"},
+		// A quoted weight follows the same parameter parser whether or not a space precedes it.
+		{name: "quoted Q=0", lines: []string{`text/html;q="0"`}, offers: []string{"html"}},
+		{name: "quoted Q=0 after space", lines: []string{`text/html; q="0"`}, offers: []string{"html"}},
+		{name: "quoted Q=0.5", lines: []string{`text/html;q="0.5"`}, offers: []string{"html"}, want: "html"},
+		{name: "quoted Q=0.5 orders by weight", lines: []string{`text/html;q="0.5", application/json;q=0.8`}, offers: []string{"html", "json"}, want: "json"},
+		{name: "empty Q weight", lines: []string{"text/html;q="}, offers: []string{"html"}, want: "html"},
 
 		{name: "repeated field lines", lines: []string{"text/plain;q=0.5", "application/json"}, offers: []string{"text/plain", "application/json"}, want: "application/json"},
 		{name: "no Accept header", offers: []string{".forwarded"}, want: ".forwarded"},
@@ -2141,6 +2148,12 @@ func Test_Ctx_AutoFormat(t *testing.T) {
 	}
 	message := Message{Recipients: []string{"Alice", "Bob"}, Sender: "Carol", Urgency: 3}
 	type broken string
+	type Account struct {
+		Name     string
+		Password string `json:"-"`
+		note     string
+	}
+	account := Account{Name: "Carol", Password: "hidden", note: "hidden"}
 
 	tests := []struct {
 		body        any
@@ -2158,7 +2171,14 @@ func Test_Ctx_AutoFormat(t *testing.T) {
 		{name: "complex number as text", accept: MIMETextPlain, body: complex(1, 1), contentType: MIMETextPlainCharsetUTF8, want: "(1+1i)"},
 		{name: "string as XML", accept: MIMEApplicationXML, body: "Hello, World!", contentType: MIMEApplicationXMLCharsetUTF8, want: `<string>Hello, World!</string>`},
 		{name: "complex number as XML", accept: MIMEApplicationXML, body: complex(1, 1), wantErr: true},
-		{name: "map as text", accept: MIMETextPlain, body: Map{}, contentType: MIMETextPlainCharsetUTF8, want: "map[]"},
+		{name: "map as text", accept: MIMETextPlain, body: Map{}, contentType: MIMETextPlainCharsetUTF8, want: "{}"},
+		{name: "struct as text", accept: MIMETextPlain, body: account, contentType: MIMETextPlainCharsetUTF8, want: `{"Name":"Carol"}`},
+		{name: "pointer as text", accept: MIMETextPlain, body: &account, contentType: MIMETextPlainCharsetUTF8, want: `{"Name":"Carol"}`},
+		{name: "slice as HTML", accept: MIMETextHTML, body: []Account{account}, contentType: MIMETextHTMLCharsetUTF8, want: `<p>[{&#34;Name&#34;:&#34;Carol&#34;}]</p>`},
+		{name: "error as text", accept: MIMETextPlain, body: ErrNotFound, contentType: MIMETextPlainCharsetUTF8, want: "Not Found"},
+		{name: "stringer as text", accept: MIMETextPlain, body: time.Second, contentType: MIMETextPlainCharsetUTF8, want: "1s"},
+		{name: "nil as text", accept: MIMETextPlain, contentType: MIMETextPlainCharsetUTF8, want: "<nil>"},
+		{name: "struct without JSON as text", accept: MIMETextPlain, body: struct{ C chan int }{}, wantErr: true},
 		{name: "unknown media type falls back to text", accept: "broken/accept", body: broken("Hello, World!"), contentType: MIMETextPlainCharsetUTF8, want: "Hello, World!"},
 		{name: "JSON with charset", accept: MIMEApplicationJSONCharsetUTF8, body: "Hello, World!", contentType: MIMEApplicationJSONCharsetUTF8, want: `"Hello, World!"`},
 		{name: "text with charset over HTML", accept: "text/plain; charset=utf-8, text/html;q=0.5", body: "Hello, World!", contentType: MIMETextPlainCharsetUTF8, want: "Hello, World!"},
@@ -2282,9 +2302,7 @@ func Test_Ctx_AutoFormat_XSS_Prevention(t *testing.T) {
 	t.Run("struct", func(t *testing.T) {
 		t.Parallel()
 		body := autoFormatHTML(t, struct{ Value string }{Value: "<script>alert('XSS')</script>"})
-		// When formatted as a string via fmt.Sprintf with %v, the struct becomes something like {<script>...}
-		require.NotContains(t, body, "<script>", "Script tags in struct should be escaped")
-		require.Contains(t, body, "&lt;script&gt;", "Escaped script tags should be present")
+		require.Equal(t, `<p>{&#34;Value&#34;:&#34;\u003cscript\u003ealert(&#39;XSS&#39;)\u003c/script\u003e&#34;}</p>`, body)
 	})
 }
 
@@ -6013,7 +6031,7 @@ func Benchmark_Ctx_Endpoint(b *testing.B) {
 
 // Benchmark_Ctx_Endpoint_SharedPrefix looks ahead in a bucket of 100 resources.
 func Benchmark_Ctx_Endpoint_SharedPrefix(b *testing.B) {
-	app := sharedPrefixApp()
+	app := sharedPrefixApp("/api/v1")
 	app.startupProcess()
 	c := acquireDefaultCtxForRouterBenchmark(b, app, routerBenchCtx(MethodGet, "/api/v1/res99/42"))
 
@@ -6069,8 +6087,8 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 	// and the sweep has to notice if it ever stops doing so.
 	app.Use("/repos", func(c Ctx) error { return c.Next() })
 	registerDummyRoutes(app)
-	// An indexed bucket, in which a Domain route declines ahead of each route that runs.
-	for i := range segIndexMinBucket {
+	// A filtered bucket, in which a Domain route declines ahead of each route that runs.
+	for i := range filterMinBucket {
 		path := "/api/v1/res" + strconv.Itoa(i) + "/:id"
 		app.Domain("www.example.com").Get(path, testEmptyHandler)
 		app.Get(path, testEmptyHandler)
@@ -6090,7 +6108,7 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 	}
 
 	requests := slices.Clone(routesFixture.TestRoutes)
-	for _, i := range []int{0, 1, segIndexMinBucket - 1, segIndexMinBucket} {
+	for _, i := range []int{0, 1, filterMinBucket - 1, filterMinBucket} {
 		requests = append(requests, testRoute{Method: MethodGet, Path: "/api/v1/res" + strconv.Itoa(i) + "/42"})
 	}
 	for _, tr := range requests {
@@ -6106,7 +6124,7 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 			routeName(predicted), routeName(actual))
 	}
 	_, filter := routerTestBucket(app, MethodGet, "/ap")
-	require.NotNil(t, filter.index, "the look-ahead must have gone through a segIndex")
+	require.NotNil(t, filter, "the look-ahead must have gone through a filter")
 }
 
 func routeName(r *Route) any {
@@ -12003,6 +12021,37 @@ func Test_Ctx_OverrideParam(t *testing.T) {
 		})
 	}
 
+	t.Run("use_middleware_params", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Use("/user/:name/:id", func(c Ctx) error {
+			c.OverrideParam("name", "overridden")
+			c.OverrideParam("nonexistent", "ignored")
+			require.Equal(t, "overridden", c.Params("name"))
+			require.Equal(t, "123", c.Params("id"))
+			require.Empty(t, c.Params("nonexistent"))
+			return c.SendString(c.Params("name") + ":" + c.Params("id"))
+		})
+
+		apptest.ExpectBody(t, app, "/user/original/123", StatusOK, "overridden:123")
+	})
+
+	t.Run("after_restart_routing", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Use("/user/:name/:id", func(c Ctx) error {
+			c.Path("/unknown")
+			require.ErrorIs(t, c.RestartRouting(), ErrNotFound)
+			c.Path("/user/original/123")
+			c.OverrideParam("name", "overridden")
+			return c.Next()
+		}, func(c Ctx) error {
+			return c.SendString(c.Params("name") + ":" + c.Params("id"))
+		})
+
+		apptest.ExpectBody(t, app, "/user/original/123", StatusOK, "overridden:123")
+	})
+
 	t.Run("nil_router", func(t *testing.T) {
 		t.Parallel()
 		// Ensure OverrideParam handles nil route context gracefully
@@ -12207,7 +12256,7 @@ func Benchmark_Ctx_OverrideParam(b *testing.B) {
 	c := apptest.CtxAs[*DefaultCtx](b, New())
 	c.values = [maxParams]string{"original", "12345"}
 	c.route = &Route{Params: []string{"name", "id"}}
-	c.setMatched(true)
+	c.isMatched = true
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -12858,36 +12907,43 @@ func Test_Res_Set_CopiesArguments(t *testing.T) {
 	require.Empty(t, c.Res().Get("X-Rewritten!"))
 }
 
-// Test_Ctx_PathSlashCount pins the slash count routing filters on: whether the
-// path's single pass counted it or pathSlashCount counts it later, it must be
-// the number of '/' in the detection path, under every configuration that
-// shapes that path and after trailing slashes are trimmed from it.
-func Test_Ctx_PathSlashCount(t *testing.T) {
+// Test_Ctx_ConfigDependentPaths pins what routing gets of a path under every configuration that shapes it: the path in
+// its own case, the detection path folded and trimmed, with a word to spare behind it, and the slashes of the latter.
+func Test_Ctx_ConfigDependentPaths(t *testing.T) {
 	t.Parallel()
 	paths := []string{
-		"/", "//", "///", "/a", "/a/", "/a//", "/A/B/c", "/a/b/c/", "/a/b/c///",
-		"/ab/cd/ef/gh/ij", "/abcdefgh/ijklmnop/", "/x%2Fy/", "/x%41/", "/./a/../b/", "/a/./b//",
+		"/", "//", "///", "/a", "/a/", "/a//", "/A/B/c", "/a/b/c/", "/a/b/c///", "/Repos/GoFiber/Fiber/Issues/4662",
+		"/ab/cd/ef/gh/ij", "/abcdefgh/ijklmnop/", "/x%2Fy/", "/x%41/", "/./a/../b/", "/a/./b//", "/CAF\xC3\x89/\xC3\x89",
+	}
+	for n := range 12 { // slashes ahead of, at and behind the 64th byte
+		long := "/" + strings.Repeat("Ab/", 18) + strings.Repeat("x", n)
+		paths = append(paths, long, long+"/", long+"///", long+"/Y/z", long+"/Y/z//")
 	}
 	for _, caseSensitive := range []bool{false, true} {
 		for _, strictRouting := range []bool{false, true} {
 			for _, unescape := range []bool{false, true} {
 				app := New(Config{CaseSensitive: caseSensitive, StrictRouting: strictRouting, UnescapePath: unescape})
-				// A parametric route is what makes pathSlashCount count at all.
-				app.Get("/:p", func(c Ctx) error { return c.Next() })
-				app.startupProcess()
-
 				for _, path := range paths {
 					fctx := &fasthttp.RequestCtx{}
-					fctx.Request.Header.SetMethod(MethodGet)
 					fctx.Request.SetRequestURI(path)
-					c, ok := app.AcquireCtx(fctx).(*DefaultCtx)
-					require.True(t, ok)
+					c := app.AcquireCtx(fctx).(*DefaultCtx) //nolint:errcheck,forcetypeassert // default app returns DefaultCtx
+					name := fmt.Sprintf("cs=%v/sr=%v/unescape=%v %q", caseSensitive, strictRouting, unescape, path)
 
-					want := strings.Count(string(c.detectionPath), "/")
-					name := fmt.Sprintf("cs=%v/sr=%v/unescape=%v %q (detection %q)",
-						caseSensitive, strictRouting, unescape, path, c.detectionPath)
-					require.Contains(t, []int32{0, int32(want)}, c.pathSlashes, "cached count: %s", name)
-					require.Equal(t, want, c.pathSlashCount(app), "count: %s", name)
+					want := path
+					if needsPathNormalization(path) {
+						want = string(normalizeRequestPath([]byte(path), unescape))
+					}
+					require.Equal(t, want, string(c.path), name)
+					if !caseSensitive {
+						want = utilsstrings.ToLower(want)
+					}
+					if !strictRouting {
+						want = cmp.Or(strings.TrimRight(want, "/"), "/")
+					}
+					require.Equal(t, want, string(c.detectionPath), name)
+					require.Equal(t, slashesOf(want), c.slashes, name)
+					require.Equal(t, pathHeadWord(want), c.head, name)
+					require.GreaterOrEqual(t, cap(c.detectionPath), len(want)+swar.WordLen, name)
 					app.ReleaseCtx(c)
 				}
 			}

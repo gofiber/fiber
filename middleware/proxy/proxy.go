@@ -155,7 +155,8 @@ func Do(c fiber.Ctx, addr string, clients ...*fasthttp.Client) error {
 // DoRedirects performs the given http request and fills the given http response, following up to maxRedirectsCount redirects.
 // When the redirect count exceeds maxRedirectsCount, ErrTooManyRedirects is returned.
 // An error while following the chain resets the response, so no upstream answer goes out with it.
-// The response the chain ends with also gets the bare no-store, private and no-cache and the Vary names of the redirects followed.
+// The response the chain ends with also gets the bare no-store, private and no-cache and the Vary names of the redirects followed,
+// and loses Access-Control-Allow-Credentials unless each of them sent it for the same origin.
 // This method can be used within a fiber.Handler
 //
 // Each redirect target is re-validated against the active SecurityPolicy.
@@ -388,7 +389,7 @@ func doActionBy(
 	defer hold.end()
 	sent := sendUpload(req, func() error { return action(cli, req, upstream, u) })
 	hold.release()
-	return adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, cli.MaxResponseBodySize, bound)
+	return adoptUpstreamResponse(c.RequestCtx(), upstream, hideAddresses(sent), connect, policy, cli.MaxResponseBodySize, bound)
 }
 
 // forwardRouted forwards the routed path to base for DomainForward and BalancerForward. A path

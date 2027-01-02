@@ -2018,6 +2018,126 @@ func Test_Static_Download_NotFoundLeavesNoAttachment(t *testing.T) {
 	require.Empty(t, resp.Header.Get(fiber.HeaderContentDisposition))
 }
 
+func Test_Static_Download_ListingIsNoAttachment(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for name, content := range map[string]string{"docs/a.txt": "a", "site/index.html": "index"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+	}
+
+	for name, handler := range map[string]fiber.Handler{
+		"os":        New(dir, Config{Browse: true, Download: true, CacheDuration: -1}),
+		"fs":        New("", Config{FS: os.DirFS(dir), Browse: true, Download: true, CacheDuration: -1}),
+		"fs subdir": New(filepath.Base(dir), Config{FS: os.DirFS(filepath.Dir(dir)), Browse: true, Download: true, CacheDuration: -1}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/files*", handler)
+
+			for path, disposition := range map[string]string{
+				"/files":            "",
+				"/files/docs":       "",
+				"/files/docs/":      "",
+				"/files/docs/a.txt": `attachment; filename="a.txt"`,
+				"/files/site":       `attachment; filename="site"`, // its index file
+			} {
+				resp := apptest.Expect(t, app, path, fiber.StatusOK)
+				require.Equal(t, disposition, resp.Header.Get(fiber.HeaderContentDisposition), path)
+			}
+		})
+	}
+}
+
+func Test_Static_Download_ListingFollowsIndexFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	index := filepath.Join(dir, "index.html")
+	app := fiber.New()
+	app.Get("/files*", New(dir, Config{Browse: true, Download: true}))
+
+	// The header has to match what is sent, also when the directory changes between two requests.
+	resp := apptest.Expect(t, app, "/files", fiber.StatusOK)
+	require.Empty(t, resp.Header.Get(fiber.HeaderContentDisposition))
+
+	require.NoError(t, os.WriteFile(index, []byte("index"), 0o600))
+	resp = apptest.ExpectBody(t, app, "/files", fiber.StatusOK, "index")
+	require.Equal(t, `attachment; filename="files"`, resp.Header.Get(fiber.HeaderContentDisposition))
+
+	require.NoError(t, os.Remove(index))
+	resp = apptest.Expect(t, app, "/files", fiber.StatusOK)
+	require.Empty(t, resp.Header.Get(fiber.HeaderContentDisposition))
+	require.Contains(t, apptest.Body(t, resp), "<h1>/files</h1>")
+}
+
+func Test_Static_Download_DanglingIndexOutsideRootIsNoListing(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "docs"), 0o750))
+	if err := os.Symlink(filepath.Join(t.TempDir(), "gone.html"), filepath.Join(dir, "docs", "index.html")); err != nil {
+		t.Skipf("symlinks are not available: %v", err)
+	}
+	app := fiber.New()
+	app.Get("/files*", New(dir, Config{Browse: true, Download: true, CacheDuration: -1}))
+
+	apptest.Expect(t, app, "/files/docs", fiber.StatusNotFound)
+}
+
+// deletedOnOpenFS deletes its index file as soon as it is opened.
+type deletedOnOpenFS struct{ fstest.MapFS }
+
+func (f deletedOnOpenFS) Open(name string) (fs.File, error) {
+	file, err := f.MapFS.Open(name)
+	if name == "docs/index.html" {
+		delete(f.MapFS, name)
+	}
+	return file, err //nolint:wrapcheck // passed on as it is
+}
+
+func Test_Static_Download_FileDeletedWhileServedIsAttachment(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/files*", New("", Config{
+		FS: deletedOnOpenFS{fstest.MapFS{
+			"docs/index.html": {Data: []byte("index")},
+			"docs/a.txt":      {Data: []byte("a")},
+		}},
+		Browse:        true,
+		Download:      true,
+		CacheDuration: -1,
+	}))
+
+	resp := apptest.ExpectBody(t, app, "/files/docs/", fiber.StatusOK, "index")
+	require.Equal(t, `attachment; filename="docs"`, resp.Header.Get(fiber.HeaderContentDisposition))
+}
+
+// replacedOnListFS puts a file in the place of a directory as soon as it is listed.
+type replacedOnListFS struct{ fstest.MapFS }
+
+func (f replacedOnListFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	entries, err := f.MapFS.ReadDir(name)
+	delete(f.MapFS, "docs/a.txt")
+	f.MapFS["docs"] = &fstest.MapFile{Data: bytes.Repeat([]byte("<b>file</b>"), 200)}
+	return entries, err //nolint:wrapcheck // passed on as it is
+}
+
+func Test_Static_Download_DirectoryReplacedWhileListed(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/files*", New("", Config{
+		FS:            replacedOnListFS{fstest.MapFS{"docs/a.txt": {Data: []byte("a")}}},
+		Browse:        true,
+		Download:      true,
+		Compress:      true,
+		CacheDuration: -1,
+	}))
+
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/files/docs/",
+		apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"),
+	), fiber.StatusNotFound)
+}
+
 func Test_Static_Download_KeepsDetectedContentType(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()

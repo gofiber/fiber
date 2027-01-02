@@ -23,44 +23,42 @@ func Test_Path_parseRoute(t *testing.T) {
 		want    routeParser
 	}{
 		{pattern: "/shop/product/::filter/color::color/size::size", want: routeParser{
-			segs: []*routeSegment{
-				{Const: "/shop/product/:", Length: 15},
-				{IsParam: true, ParamName: "filter", ComparePart: "/color:", PartCount: 1},
-				{Const: "/color:", Length: 7},
-				{IsParam: true, ParamName: "color", ComparePart: "/size:", PartCount: 1},
-				{Const: "/size:", Length: 6},
-				{IsParam: true, ParamName: "size", IsLast: true},
+			segs: []routeSegment{
+				{Const: "/shop/product/:"},
+				{IsParam: true, Const: "/color:", PartCount: 1, EndsAtSlash: true},
+				{Const: "/color:"},
+				{IsParam: true, Const: "/size:", PartCount: 1, EndsAtSlash: true},
+				{Const: "/size:"},
+				{IsParam: true, IsLast: true, EndsAtSlash: true},
 			},
 			params:     []string{"filter", "color", "size"},
 			minSlashes: 5,
 			maxSlashes: 5,
 			maxBounded: true,
-			probe:      newConstProbe("/color:", 15, 0),
 		}},
 		{pattern: "/api/v1/:param/abc/*", want: routeParser{
-			segs: []*routeSegment{
-				{Const: "/api/v1/", Length: 8},
-				{IsParam: true, ParamName: "param", ComparePart: "/abc", PartCount: 1},
-				{Const: "/abc/", Length: 5, HasOptionalSlash: true},
-				{IsParam: true, ParamName: "*1", IsGreedy: true, IsOptional: true, IsLast: true},
+			segs: []routeSegment{
+				{Const: "/api/v1/"},
+				{IsParam: true, Const: "/abc", PartCount: 1, EndsAtSlash: true},
+				{Const: "/abc/", HasOptionalSlash: true},
+				{IsParam: true, IsGreedy: true, IsOptional: true, IsLast: true},
 			},
 			params:        []string{"param", "*1"},
 			wildCardCount: 1,
 			minSlashes:    4,
-			probe:         newConstProbe("/abc", 8, 0),
 		}},
 		{pattern: "/v1/some/resource/name\\:customVerb", want: routeParser{
-			segs:       []*routeSegment{{Const: "/v1/some/resource/name:customVerb", Length: 33, IsLast: true}},
+			segs:       []routeSegment{{Const: "/v1/some/resource/name:customVerb", IsLast: true}},
 			params:     nil,
 			minSlashes: 4,
 			maxSlashes: 4,
 			maxBounded: true,
 		}},
 		{pattern: "/v1/some/resource/:name\\:customVerb", want: routeParser{
-			segs: []*routeSegment{
-				{Const: "/v1/some/resource/", Length: 18},
-				{IsParam: true, ParamName: "name", ComparePart: ":customVerb", PartCount: 1},
-				{Const: ":customVerb", Length: 11, IsLast: true},
+			segs: []routeSegment{
+				{Const: "/v1/some/resource/"},
+				{IsParam: true, Const: ":customVerb", PartCount: 1},
+				{Const: ":customVerb", IsLast: true},
 			},
 			params:     []string{"name"},
 			minSlashes: 4,
@@ -69,11 +67,11 @@ func Test_Path_parseRoute(t *testing.T) {
 		}},
 		// heavy test with escaped characters
 		{pattern: "/v1/some/resource/name\\\\:customVerb?\\?/:param/*", want: routeParser{
-			segs: []*routeSegment{
-				{Const: "/v1/some/resource/name:customVerb??/", Length: 36},
-				{IsParam: true, ParamName: "param", ComparePart: "/", PartCount: 1},
-				{Const: "/", Length: 1, HasOptionalSlash: true},
-				{IsParam: true, ParamName: "*1", IsGreedy: true, IsOptional: true, IsLast: true},
+			segs: []routeSegment{
+				{Const: "/v1/some/resource/name:customVerb??/"},
+				{IsParam: true, Const: "/", PartCount: 1, EndsAtSlash: true},
+				{Const: "/", HasOptionalSlash: true},
+				{IsParam: true, IsGreedy: true, IsOptional: true, IsLast: true},
 			},
 			params:        []string{"param", "*1"},
 			wildCardCount: 1,
@@ -81,57 +79,57 @@ func Test_Path_parseRoute(t *testing.T) {
 			constEscapes:  true,
 		}},
 		{pattern: "/api/*/:param/:param2", want: routeParser{
-			segs: []*routeSegment{
-				{Const: "/api/", Length: 5, HasOptionalSlash: true},
-				{IsParam: true, ParamName: "*1", IsGreedy: true, IsOptional: true, ComparePart: "/", PartCount: 2},
-				{Const: "/", Length: 1},
-				{IsParam: true, ParamName: "param", ComparePart: "/", PartCount: 1},
-				{Const: "/", Length: 1},
-				{IsParam: true, ParamName: "param2", IsLast: true},
+			segs: []routeSegment{
+				{Const: "/api/", HasOptionalSlash: true},
+				{IsParam: true, IsGreedy: true, IsOptional: true, Const: "/", PartCount: 2},
+				{Const: "/"},
+				{IsParam: true, Const: "/", PartCount: 1, EndsAtSlash: true},
+				{Const: "/"},
+				{IsParam: true, IsLast: true, EndsAtSlash: true},
 			},
 			params:        []string{"*1", "param", "param2"},
 			wildCardCount: 1,
 			minSlashes:    3,
 		}},
 		{pattern: "/test:optional?:optional2?", want: routeParser{
-			segs: []*routeSegment{
-				{Const: "/test", Length: 5},
-				{IsParam: true, ParamName: "optional", IsOptional: true, CanYield: true, Length: 1},
-				{IsParam: true, ParamName: "optional2", IsOptional: true, IsLast: true},
+			segs: []routeSegment{
+				{Const: "/test"},
+				{IsParam: true, IsOptional: true, CanYield: true, IsOneByte: true},
+				{IsParam: true, IsOptional: true, IsLast: true, EndsAtSlash: true},
 			},
 			params:     []string{"optional", "optional2"},
 			minSlashes: 1,
 			yields:     true,
 		}},
 		{pattern: "/config/+.json", want: routeParser{
-			segs: []*routeSegment{
-				{Const: "/config/", Length: 8},
-				{IsParam: true, ParamName: "+1", IsGreedy: true, IsOptional: false, ComparePart: ".json", PartCount: 1},
-				{Const: ".json", Length: 5, IsLast: true},
+			segs: []routeSegment{
+				{Const: "/config/"},
+				{IsParam: true, IsGreedy: true, Const: ".json", PartCount: 1},
+				{Const: ".json", IsLast: true},
 			},
 			params:     []string{"+1"},
 			plusCount:  1,
 			minSlashes: 2,
 		}},
 		{pattern: "/api/:day.:month?.:year?", want: routeParser{
-			segs: []*routeSegment{
-				{Const: "/api/", Length: 5},
-				{IsParam: true, ParamName: "day", IsOptional: false, ComparePart: ".", PartCount: 2},
-				{Const: ".", Length: 1},
-				{IsParam: true, ParamName: "month", IsOptional: true, ComparePart: ".", PartCount: 1},
-				{Const: ".", Length: 1},
-				{IsParam: true, ParamName: "year", IsOptional: true, IsLast: true},
+			segs: []routeSegment{
+				{Const: "/api/"},
+				{IsParam: true, Const: ".", PartCount: 2},
+				{Const: "."},
+				{IsParam: true, IsOptional: true, Const: ".", PartCount: 1},
+				{Const: "."},
+				{IsParam: true, IsOptional: true, IsLast: true, EndsAtSlash: true},
 			},
 			params:     []string{"day", "month", "year"},
 			minSlashes: 2,
 		}},
 		{pattern: "/*v1*/proxy", want: routeParser{
-			segs: []*routeSegment{
-				{Const: "/", Length: 1, HasOptionalSlash: true},
-				{IsParam: true, ParamName: "*1", IsGreedy: true, IsOptional: true, ComparePart: "v1", PartCount: 1},
-				{Const: "v1", Length: 2},
-				{IsParam: true, ParamName: "*2", IsGreedy: true, IsOptional: true, ComparePart: "/proxy", PartCount: 1},
-				{Const: "/proxy", Length: 6, IsLast: true},
+			segs: []routeSegment{
+				{Const: "/", HasOptionalSlash: true},
+				{IsParam: true, IsGreedy: true, IsOptional: true, Const: "v1", PartCount: 1},
+				{Const: "v1"},
+				{IsParam: true, IsGreedy: true, IsOptional: true, Const: "/proxy", PartCount: 1},
+				{Const: "/proxy", IsLast: true},
 			},
 			params:        []string{"*1", "*2"},
 			wildCardCount: 2,
@@ -139,6 +137,40 @@ func Test_Path_parseRoute(t *testing.T) {
 		}},
 	} {
 		require.Equal(t, tc.want, parseRoute(tc.pattern, regexp.MustCompile), "route: '%s'", tc.pattern)
+	}
+}
+
+// slashesOf is the pathSlashes of path, found a byte at a time.
+func slashesOf(path string) pathSlashes {
+	var s pathSlashes
+	for i := range len(path) {
+		if path[i] != slashDelimiter {
+			continue
+		}
+		s.count++
+		if i < slashBits {
+			s.bits |= 1 << i
+		}
+	}
+	return s
+}
+
+// Test_PathSlashes_Next compares next with a plain search from every byte of paths that end around, or have a slash
+// around, the last byte bits covers, with the slashes known and unknown.
+func Test_PathSlashes_Next(t *testing.T) {
+	t.Parallel()
+	for n := 1; n <= slashBits+8; n++ {
+		for _, tail := range []string{"", "/", "/a", "/a/", "//", "/abcdefgh/ij"} {
+			path := "/" + strings.Repeat("x", n-1) + tail
+			for from := range len(path) + 1 {
+				want := len(path)
+				if i := strings.IndexByte(path[from:], '/'); i != -1 {
+					want = from + i
+				}
+				require.Equal(t, want, slashesOf(path).next(path, from), "%q from %d", path, from)
+				require.Equal(t, want, pathSlashes{}.next(path, from), "%q from %d", path, from)
+			}
+		}
 	}
 }
 
@@ -154,7 +186,7 @@ func Test_Path_matchParams(t *testing.T) {
 			if c.partialCheck {
 				p = &prefix
 			}
-			match := p.getMatch(c.url, c.url, &ctxParams, c.partialCheck)
+			match := p.getMatch(c.url, c.url, &ctxParams, slashesOf(c.url), c.partialCheck)
 			require.Equal(t, c.match, match, "route: '%s', url: '%s'", testCollection.pattern, c.url)
 			if match && len(c.params) > 0 {
 				require.Equal(t, c.params[0:len(c.params)], ctxParams[0:len(c.params)], "route: '%s', url: '%s'", testCollection.pattern, c.url)
@@ -252,8 +284,8 @@ func pathTestPairs(items []string) []string {
 }
 
 // Test_Route_Match_SlashBoundsDifferential generatively proves the slash-count
-// quick-reject and the probe compare in Route.match are transparent: for every
-// generated pattern and path, the filtered Route.match must agree with a raw
+// quick-reject in Route.match and the slash positions it passes on are
+// transparent: for every generated pattern and path, it must agree with a raw
 // getMatch. It needs no hand-authored expectations, so it also binds pattern
 // shapes nobody thought to add to the fixture.
 func Test_Route_Match_SlashBoundsDifferential(t *testing.T) {
@@ -261,7 +293,7 @@ func Test_Route_Match_SlashBoundsDifferential(t *testing.T) {
 	segments := []string{
 		"/api", "/foo/", "/:a", "/:b?", "/*", "/+", "/:a-:b", "/:f.:e?",
 		":tail", "/::c", "/:x:y", "/name\\:verb", "/:p/fixed",
-		// probe shapes
+		// constants behind parameters
 		"/:a/:b/fixed", "/:p/verylongconstantsegment", "/x/:y/z/", "/:q/a/b/c",
 		"/:a?/fixed", "/:x:y/fixed", "/*/fixed", "/:s<int>/x",
 	}
@@ -273,6 +305,7 @@ func Test_Route_Match_SlashBoundsDifferential(t *testing.T) {
 		"/:c", "/api", "/api/foo/bar", "/name:verb", "/fixed",
 		"/a/fixed", "/a/b/fixed", "/fixedx", "/verylongconstantsegment",
 		"/verylongconstantsegmentx", "/x/1/z", "/x/1/z/", "/1/a/b/c", "//fixed",
+		"/" + strings.Repeat("n", slashBits-3), // what follows it lies across the end of pathSlashes.bits
 	}
 	// paths: every ordered pair of pieces (skipping the empty result)
 	paths := slices.DeleteFunc(pathTestPairs(pieces), func(path string) bool { return path == "" })
@@ -283,18 +316,18 @@ func Test_Route_Match_SlashBoundsDifferential(t *testing.T) {
 			// non-parametric routes never take the filtered getMatch path
 			continue
 		}
-		route := &Route{routeParser: parser, Params: parser.params, path: pattern, Path: pattern}
+		route := &Route{routeParser: &parser, Params: parser.params, path: pattern, Path: pattern}
 		for _, use := range []bool{false, true} {
 			route.use = use
 			for _, path := range paths {
-				// 0 is the "count unknown" state and must bypass the filters
-				for _, pathSlashes := range []int{strings.Count(path, "/"), 0} {
+				// the zero value is the "unknown" state, which must bypass the filters
+				for _, slashes := range []pathSlashes{slashesOf(path), {}} {
 					var filteredParams, rawParams [maxParams]string
-					filtered := route.match(path, path, &filteredParams, pathSlashes)
-					raw := parser.getMatch(path, path, &rawParams, use)
+					filtered := route.match(path, path, &filteredParams, slashes)
+					raw := parser.getMatch(path, path, &rawParams, pathSlashes{}, use)
 					if filtered != raw {
-						t.Fatalf("filter changed outcome: pattern %q, path %q, use %v, pathSlashes %d: filtered=%v raw=%v",
-							pattern, path, use, pathSlashes, filtered, raw)
+						t.Fatalf("filter changed outcome: pattern %q, path %q, use %v, slashes %v: filtered=%v raw=%v",
+							pattern, path, use, slashes, filtered, raw)
 					}
 					if raw {
 						require.Equal(t, rawParams[:len(parser.params)], filteredParams[:len(parser.params)],
@@ -317,7 +350,7 @@ func Test_Route_Match_SlashBoundsConsistency(t *testing.T) {
 			continue
 		}
 		route := &Route{
-			routeParser: parser,
+			routeParser: &parser,
 			Params:      parser.params,
 			path:        testCollection.pattern,
 			Path:        testCollection.pattern,
@@ -326,12 +359,12 @@ func Test_Route_Match_SlashBoundsConsistency(t *testing.T) {
 		prefix.markTail()
 		for _, c := range testCollection.testCases {
 			route.use = c.partialCheck
-			route.routeParser = parser
+			route.routeParser = &parser
 			if c.partialCheck {
-				route.routeParser = prefix
+				route.routeParser = &prefix
 			}
 			var ctxParams [maxParams]string
-			match := route.match(c.url, c.url, &ctxParams, strings.Count(c.url, "/"))
+			match := route.match(c.url, c.url, &ctxParams, slashesOf(c.url))
 			require.Equal(t, c.match, match, "route: '%s', url: '%s'", testCollection.pattern, c.url)
 			if match && len(c.params) > 0 {
 				require.Equal(t, c.params[0:len(c.params)], ctxParams[0:len(c.params)], "route: '%s', url: '%s'", testCollection.pattern, c.url)
@@ -475,7 +508,7 @@ func Test_Constraint_NumericArgsIgnoreWhitespace(t *testing.T) {
 			t.Parallel()
 			parser := parseRoute(testCase.pattern, nil)
 			var params [maxParams]string
-			require.Equal(t, testCase.match, parser.getMatch(testCase.path, testCase.path, &params, false))
+			require.Equal(t, testCase.match, parser.getMatch(testCase.path, testCase.path, &params, slashesOf(testCase.path), false))
 		})
 	}
 }
@@ -503,8 +536,23 @@ func Test_Constraint_NameIgnoresWhitespace(t *testing.T) {
 			t.Parallel()
 			parser := parseRoute(testCase.pattern, nil)
 			var params [maxParams]string
-			require.Equal(t, testCase.match, parser.getMatch(testCase.path, testCase.path, &params, false))
+			require.Equal(t, testCase.match, parser.getMatch(testCase.path, testCase.path, &params, slashesOf(testCase.path), false))
 		})
+	}
+}
+
+// A custom constraint can be costly, so it is only asked about a value that the pattern goes on behind.
+func Test_Constraint_AskedOnlyWhereThePatternGoesOn(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	parser := parseRoute("/a/:id<counting>/end", nil, countingConstraint{calls: &calls})
+	var params [maxParams]string
+	for path, want := range map[string]int{"/a/1/end": 1, "/a/1/other": 0, "/a/1/en": 0, "/a//end": 0, "/b/1/end": 0} {
+		for _, slashes := range []pathSlashes{slashesOf(path), {}} {
+			calls = 0
+			require.False(t, parser.getMatch(path, path, &params, slashes, false), path)
+			require.Equal(t, want, calls, path)
+		}
 	}
 }
 
@@ -535,9 +583,10 @@ func Benchmark_Path_matchParams(t *testing.B) {
 			if !c.match {
 				state = "not match"
 			}
+			slashes := slashesOf(c.url)
 			t.Run(testCollection.pattern+"_"+state+"_"+c.url, func(b *testing.B) {
 				for b.Loop() {
-					if match := parser.getMatch(c.url, c.url, &ctxParams, c.partialCheck); match {
+					if match := parser.getMatch(c.url, c.url, &ctxParams, slashes, c.partialCheck); match {
 						matchRes = true
 					}
 				}
@@ -566,11 +615,12 @@ func Benchmark_Path_OptionalMiss(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			parser := parseRoute(tc.pattern, regexp.MustCompile)
 			var params [maxParams]string
-			require.False(b, parser.getMatch(tc.path, tc.path, &params, tc.partialCheck))
+			slashes := slashesOf(tc.path)
+			require.False(b, parser.getMatch(tc.path, tc.path, &params, slashes, tc.partialCheck))
 			b.ReportAllocs()
 			var matched bool
 			for b.Loop() {
-				matched = parser.getMatch(tc.path, tc.path, &params, tc.partialCheck)
+				matched = parser.getMatch(tc.path, tc.path, &params, slashes, tc.partialCheck)
 			}
 			require.False(b, matched)
 		})
@@ -604,9 +654,9 @@ func Benchmark_ConstraintExecution(b *testing.B) {
 
 	for _, tc := range constraintPatterns {
 		b.Run(tc.name, func(b *testing.B) {
-			parser := parseRoute(tc.pattern, regexp.MustCompile)
+			parser, slashes := parseRoute(tc.pattern, regexp.MustCompile), slashesOf(tc.url)
 			for b.Loop() {
-				match = parser.getMatch(tc.url, tc.url, &ctxParams, false)
+				match = parser.getMatch(tc.url, tc.url, &ctxParams, slashes, false)
 			}
 		})
 	}
@@ -756,10 +806,10 @@ func Test_RegexHandler_DefaultCompilerPreservesConstraintField(t *testing.T) {
 	t.Parallel()
 	parser := parseRoute("/api/:id<regex(\\d+)>", regexp.MustCompile)
 	require.Len(t, parser.segs, 2)
-	require.Len(t, parser.segs[1].Constraints, 1)
-	require.NotNil(t, parser.segs[1].Constraints[0].RegexCompiler)
-	require.True(t, parser.segs[1].Constraints[0].matchConstraint("123"))
-	require.False(t, parser.segs[1].Constraints[0].matchConstraint("abc"))
+	require.Len(t, parser.constraintsOf(0), 1)
+	require.NotNil(t, parser.constraints[0][0].RegexCompiler)
+	require.True(t, parser.constraints[0][0].matchConstraint("123"))
+	require.False(t, parser.constraints[0][0].matchConstraint("abc"))
 }
 
 func Test_RegexHandler_CustomCompilerUsesSegmentMatcher(t *testing.T) {
@@ -768,9 +818,9 @@ func Test_RegexHandler_CustomCompilerUsesSegmentMatcher(t *testing.T) {
 		return &matchOnlyRegexCompiler{re: regexp.MustCompile(pattern)}
 	})
 	require.Len(t, parser.segs, 2)
-	require.Len(t, parser.segs[1].Constraints, 1)
-	require.True(t, parser.segs[1].Constraints[0].matchConstraint("123"))
-	require.False(t, parser.segs[1].Constraints[0].matchConstraint("abc"))
+	require.Len(t, parser.constraintsOf(0), 1)
+	require.True(t, parser.constraints[0][0].matchConstraint("123"))
+	require.False(t, parser.constraints[0][0].matchConstraint("abc"))
 }
 
 // Test_RoutePatternMatch_UnrootedPath pins the boundary of the path contract:
@@ -916,174 +966,7 @@ func Test_RouteParser_ConstParamShape(t *testing.T) {
 	}
 }
 
-// Test_RouteParser_Probe pins which patterns get a probe and what it holds.
-func Test_RouteParser_Probe(t *testing.T) {
-	t.Parallel()
-	testCases := []struct {
-		pattern string
-		want    constProbe
-	}{
-		// no parameter, or nothing after it
-		{pattern: "/", want: constProbe{}},
-		{pattern: "/api/v1/const", want: constProbe{}},
-		{pattern: "/api/:id", want: constProbe{}},
-		{pattern: "/api/:id/", want: constProbe{}},
-		{pattern: "/repos/:owner/:repo", want: constProbe{}},
-		// first constant after a parameter; skip counts the lone '/' in between
-		{pattern: "/:p/fixed", want: newConstProbe("/fixed", 1, 0)},
-		{pattern: "/repos/:owner/:repo/issues", want: newConstProbe("/issues", 7, 1)},
-		{pattern: "/repos/:owner/:repo/issues/:number", want: newConstProbe("/issues/", 7, 1)},
-		{pattern: "/:a/:b/:c/fixed", want: newConstProbe("/fixed", 1, 2)},
-		{pattern: "/api/:a/b/:c/dd/:e", want: newConstProbe("/b/", 5, 0)},
-		{pattern: "/api/:a<int>/x", want: newConstProbe("/x", 5, 0)},
-		{pattern: "/v1/some/resource/:name/x", want: newConstProbe("/x", 18, 0)},
-		// longer than a word: the first word is the probe
-		{pattern: "/api/:v/collaborators/:user", want: newConstProbe("/collabo", 5, 0)},
-		// a trailing '/' getMatch may drop is left out of the probe
-		{pattern: "/user/:name/keys/", want: newConstProbe("/keys", 6, 0)},
-		{pattern: "/api/:a/x/:b?/y", want: newConstProbe("/x", 5, 0)},
-		// parameters that do not end at the next '/'
-		{pattern: "/api/*/x", want: constProbe{}},
-		{pattern: "/api/+/x", want: constProbe{}},
-		{pattern: "/api/:a?/x", want: constProbe{}},
-		{pattern: "/api/:a:b/x", want: constProbe{}},
-		{pattern: "/api/:a-:b/x", want: constProbe{}},
-		{pattern: "/files/:name.json/:x", want: constProbe{}},
-		{pattern: "/v1/some/resource/:name\\:customVerb", want: constProbe{}},
-		// a droppable trailing '/' on the leading constant moves the first parameter
-		{pattern: "/api/:a?/:b/x", want: constProbe{}},
-	}
-	for _, tc := range testCases {
-		parser := parseRoute(tc.pattern, regexp.MustCompile)
-		require.Equal(t, tc.want, parser.probe, "route: '%s'", tc.pattern)
-	}
-
-	// reset must not carry a probe over into RoutePatternMatch's pooled parser
-	parser := parseRoute("/:p/fixed", regexp.MustCompile)
-	require.NotZero(t, parser.probe.mask)
-	parser.reset()
-	require.Equal(t, constProbe{}, parser.probe)
-}
-
-// pathTestRejects asserts that probe rejects every one of paths outright when
-// want is set, and rejects none of them otherwise.
-func pathTestRejects(t *testing.T, probe constProbe, want bool, paths ...string) {
-	t.Helper()
-
-	for _, path := range paths {
-		require.Equal(t, want, probe.rejects(path), "path %q", path)
-	}
-}
-
-// Test_ConstProbe_Rejects pins the probe compare and the paths it rejects outright.
-func Test_ConstProbe_Rejects(t *testing.T) {
-	t.Parallel()
-	probe := newConstProbe("/issues/", 7, 1)
-
-	pathTestRejects(t, probe, false, "/repos/a/b/issues/1", "/repos/a/b/issues/")
-	pathTestRejects(t, probe, true, "/repos/a/b/pulls/1")
-	// compared in full
-	pathTestRejects(t, probe, true, "/repos/a/b/issues", "/repos/a/b/issue")
-	// too few slashes, or too short for the leading constant
-	pathTestRejects(t, probe, true, "/repos/a/b", "/repos/a", "/repos/", "/repos", "")
-	// the leading constant's own bytes are not compared here
-	pathTestRejects(t, probe, false, "/xxxxx/a/b/issues/1")
-	// slashes in a later word, in the overlapping tail, and at the end
-	pathTestRejects(t, probe, false, "/repos/abcdefghijklmnop/b/issues/1", "/repos/abcdefghijklmnop/qrstuvwxyz/issues/")
-	pathTestRejects(t, probe, true,
-		"/repos/abcdefghijklmnop/qrstuvwxyz", "/repos/abcdefghijklmnop/qrstuvwxyz/", "/repos/abcdefghijklmnop/",
-		"/repos/abcdefghi/", "/repos/abcdefghi")
-
-	// a short probe masks the lanes past it; skip 0 follows the first parameter
-	short := newConstProbe("/x", 3, 0)
-	pathTestRejects(t, short, false, "/a/b/x", "/a/b/xyz/q")
-	pathTestRejects(t, short, true, "/a/b/y", "/a/b/", "/a/b", "/a/", "/a/bcdefghijklmnop")
-	pathTestRejects(t, short, false, "/a/bcdefghijklmnop/x")
-
-	// every parameter and tail length around the word boundaries
-	deep := newConstProbe("/k", 3, 1)
-	for paramLen := range 20 {
-		for tailLen := range 20 {
-			path := "/a/" + strings.Repeat("p", paramLen) + "/" + strings.Repeat("q", tailLen)
-			require.True(t, deep.rejects(path), "path %q lacks a second slash after the parameter", path)
-			require.False(t, deep.rejects(path+"/k"), "path %q has the constant at the second slash", path+"/k")
-			require.False(t, deep.rejects(path+"/kj"), "path %q: the bytes after the constant are getMatch's business", path+"/kj")
-			require.True(t, deep.rejects(path+"/j"), "path %q has a different byte at the second slash", path+"/j")
-		}
-	}
-}
-
-// Test_ProbeMemo_MatchesProbe pins that sharing locate among the probes of a
-// scan changes no answer: a memo carried across the scan heads of probes at
-// different slashes, in any order and back again, must reject exactly what
-// each probe rejects on its own. Probes that share their from but not their
-// skip, as "/:a/x" and "/:a/:b/x" do, read different slashes, so the memo
-// must tell them apart.
-func Test_ProbeMemo_MatchesProbe(t *testing.T) {
-	t.Parallel()
-	var probes []constProbe
-	var heads []scanHead
-	for _, pattern := range []string{
-		"/repos/:owner/:repo/issues", "/repos/:owner/:repo/pulls/:number",
-		"/repos/:owner/:repo/issues/:number", "/repos/:owner/pulls",
-		"/:p/fixed", "/:a/:b/:c/fixed", "/api/:a/b/:c/dd/:e", "/api/:v/collaborators/:user",
-		"/user/:name/keys/", "/v1/some/resource/:name/x", "/:a/x", "/:a/:b/x",
-	} {
-		probe := parseRoute(pattern, regexp.MustCompile).probe
-		require.NotZero(t, probe.mask, "pattern %q must carry a probe", pattern)
-		var head scanHead
-		head.setProbe(probe)
-		require.NotZero(t, head.probeLen, "pattern %q's probe must fit a scan head", pattern)
-		probes = append(probes, probe)
-		heads = append(heads, head)
-	}
-	paths := []string{
-		"", "/", "/repos", "/repos/a/b", "/repos/a/b/issues", "/repos/a/b/issues/1",
-		"/repos/a/b/pulls/2", "/repos/abcdefghijklmnop/qrstuvwxyz/issues/", "/repos/a/pulls",
-		"/p/fixed", "/a/b/c/fixed", "/api/1/b/2/dd/3", "/api/v1/collaborators/octocat",
-		"/user/bob/keys", "/user/bob/keys/", "/v1/some/resource/n/x", "/a/x", "/a/b/x", "/a/b/y",
-	}
-
-	for _, path := range paths {
-		// Forward, backward and interleaved, so the memo is both hit and
-		// replaced between probes that do and do not share a slash.
-		order := make([]int, 0, 3*len(probes))
-		for i := range probes {
-			order = append(order, i)
-		}
-		for i := range probes {
-			order = append(order, len(probes)-1-i)
-		}
-		for i := range probes {
-			order = append(order, (i*5)%len(probes))
-		}
-
-		var memo probeMemo
-		for _, i := range order {
-			require.Equal(t, probes[i].rejects(path), memo.headRejects(&heads[i], path),
-				"probe %d (from %d, skip %d) on %q", i, probes[i].from, probes[i].skip, path)
-		}
-	}
-}
-
-// Test_wordAt checks every offset of a few strings against a byte loop.
-func Test_wordAt(t *testing.T) {
-	t.Parallel()
-	pack := func(s string) uint64 {
-		var w uint64
-		for i := 0; i < len(s) && i < 8; i++ {
-			w |= uint64(s[i]) << (8 * i)
-		}
-		return w
-	}
-	for _, s := range []string{"", "/", "/a", "/abcdef", "/abcdefg", "/abcdefgh", "/abcdefghi", "/repos/a/b/issues/1"} {
-		for i := 0; i <= len(s); i++ {
-			require.Equal(t, pack(s[i:]), wordAt(s, i), "s=%q i=%d", s, i)
-		}
-	}
-}
-
-// Test_packConst pins the word and mask the prefix filter and probes are built from.
+// Test_packConst pins the word and mask the prefix filter is built from.
 func Test_packConst(t *testing.T) {
 	t.Parallel()
 	word, mask := packConst("")
@@ -1132,8 +1015,8 @@ func Test_RouteParser_ConstParamDifferential(t *testing.T) {
 		for _, path := range paths {
 			for _, partialCheck := range []bool{false, true} {
 				var got, want [maxParams]string
-				gotOK := parser.getMatch(path, path, &got, partialCheck)
-				wantOK := fallback.getMatch(path, path, &want, partialCheck)
+				gotOK := parser.getMatch(path, path, &got, slashesOf(path), partialCheck)
+				wantOK := fallback.getMatch(path, path, &want, slashesOf(path), partialCheck)
 				require.Equal(t, wantOK, gotOK,
 					"outcome diverged: pattern %q, path %q, partialCheck %v", pattern, path, partialCheck)
 				if wantOK {
@@ -1161,8 +1044,8 @@ func Test_RouteParser_ConstParamFixture(t *testing.T) {
 
 		for _, c := range testCollection.testCases {
 			var got, want [maxParams]string
-			gotOK := parser.getMatch(c.url, c.url, &got, c.partialCheck)
-			wantOK := fallback.getMatch(c.url, c.url, &want, c.partialCheck)
+			gotOK := parser.getMatch(c.url, c.url, &got, slashesOf(c.url), c.partialCheck)
+			wantOK := fallback.getMatch(c.url, c.url, &want, slashesOf(c.url), c.partialCheck)
 			require.Equal(t, wantOK, gotOK, "route: '%s', url: '%s'", testCollection.pattern, c.url)
 			if wantOK {
 				require.Equal(t, want[0], got[0], "route: '%s', url: '%s'", testCollection.pattern, c.url)
@@ -1622,16 +1505,9 @@ func Test_RouteParser_AdoptConstraints_Mismatch(t *testing.T) {
 	pretty.parseRoute("/:id<int>/:name", nil)
 	raw.parseRoute("/:id<int>", nil)
 
-	before := make([]int, len(pretty.segs))
-	for i, seg := range pretty.segs {
-		before[i] = len(seg.Constraints)
-	}
-
+	before := pretty.constraints
 	pretty.adoptConstraints(&raw)
-
-	for i, seg := range pretty.segs {
-		require.Len(t, seg.Constraints, before[i])
-	}
+	require.Equal(t, before, pretty.constraints)
 }
 
 func Test_RouteParser_AdoptConstraints_FewerRawSegments(t *testing.T) {

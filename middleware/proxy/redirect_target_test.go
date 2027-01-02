@@ -12,6 +12,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -184,6 +185,7 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 		name         string
 		cacheControl string
 		vary         string
+		targeted     [][2]string // the fields read in place of Cache-Control that are left
 		status       int
 	}{
 		{name: "bare directives and Vary", status: fasthttp.StatusOK, hops: map[string]hop{
@@ -226,8 +228,40 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 		}, cacheControl: "max-age=5"},
 		{name: "nothing restrictive", status: fasthttp.StatusOK, hops: map[string]hop{
 			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "public, max-age=60"}}},
-			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}}},
-		}, cacheControl: "max-age=5"},
+			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}, {"Cdn-Cache-Control", "max-age=60"}}},
+		}, cacheControl: "max-age=5", targeted: [][2]string{{"Cdn-Cache-Control", "max-age=60"}}},
+		{name: "fields read in place of Cache-Control", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "no-cache"}}},
+			"/final": {fields: [][2]string{
+				{"Cache-Control", "max-age=5"},
+				{"Cdn-Cache-Control", "max-age=0, stale-while-revalidate=60"},
+				{"Surrogate-Control", "max-age=60"},
+				{"X-Accel-Expires", "60"},
+				{"Edge-Cache-Control", "max-age=60"},
+				{"Edge-Cache-Control", "no-store"},
+				{"Other-Cache-Control", "private"},
+			}},
+		}, cacheControl: "max-age=5, no-cache", targeted: [][2]string{
+			{"Edge-Cache-Control", "no-store"}, {"Other-Cache-Control", "private"},
+		}},
+		{name: "a restriction in a list over two lines", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/final", fields: [][2]string{{"Cdn-Cache-Control", `ext="a`}, {"Cdn-Cache-Control", `b", no-store`}}},
+			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}, {"Cdn-Cache-Control", "max-age=60"}}},
+		}, cacheControl: "max-age=5, no-store"},
+		{name: "Surrogate-Control with other directives", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "no-cache"}}},
+			"/final": {fields: [][2]string{
+				{"Cache-Control", "max-age=5"}, {"Surrogate-Control", `Max-Age=60+30, content="ESI/1.0, x"`}, {"Surrogate-Control", "no-store-remote"},
+			}},
+		}, cacheControl: "max-age=5, no-cache", targeted: [][2]string{{"Surrogate-Control", `content="ESI/1.0, x", no-store-remote, no-store`}}},
+		{name: "X-Accel-Expires that forbids storing", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "no-store"}}},
+			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}, {"X-Accel-Expires", "0"}}},
+		}, cacheControl: "max-age=5, no-store", targeted: [][2]string{{"X-Accel-Expires", "0"}}},
+		{name: "a restriction for one class of caches", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "max-age=5"}, {"Cdn-Cache-Control", "no-store"}}},
+			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}, {"Cdn-Cache-Control", "max-age=60"}}},
+		}, cacheControl: "max-age=5, no-store"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -256,6 +290,168 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 			require.Equal(t, tc.cacheControl, string(resp.Header.Peek(fiber.HeaderCacheControl)))
 			require.Equal(t, tc.vary, string(resp.Header.Peek(fiber.HeaderVary)))
 			require.Len(t, resp.Header.PeekAll(fiber.HeaderCacheControl), min(1, len(tc.cacheControl)))
+			var targeted [][2]string
+			for k, v := range resp.Header.All() {
+				if freshness.IsTargeted(string(k)) {
+					targeted = append(targeted, [2]string{string(k), string(v)})
+				}
+			}
+			require.Equal(t, tc.targeted, targeted)
+		})
+	}
+}
+
+// The spellings a directive can have in a field that is a dictionary of Structured Fields, for a redirect, whose
+// restriction goes to Cache-Control, and for the last response, which keeps its own. Cache-Control takes the bare one only.
+func Test_Proxy_DoRedirects_TargetedSpellings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		value string // with D for the directive
+		want  bool
+		bare  bool // also a directive in Cache-Control
+	}{
+		{value: "D", want: true, bare: true},
+		{value: "D=?1", want: true},
+		{value: "D=?0"},
+		{value: "D ", want: true, bare: true},
+		{value: "D; note=\"x\"", want: true},
+		{value: "D;note=?0", want: true},
+		{value: "D ;note", want: true},
+		{value: "D=?1;note", want: true},
+		{value: "D=?0;note"},
+		{value: "D=?0 ; note=\"a, D\""},
+		{value: "max-age=60,\tD=?1 , x", want: true},
+		{value: "D, D=?0", want: true, bare: true},
+		{value: "D=?0, D", want: true, bare: true},
+		{value: "D=?0, D=?0"},
+		{value: "D =?1", want: true},
+		{value: "D =?0", want: true},
+		{value: "D= ?0", want: true},
+		{value: "D=?01", want: true},
+		{value: "D=?2", want: true},
+		{value: "D=0", want: true},
+		{value: "D=", want: true},
+		{value: "D=token", want: true},
+		{value: "D=\"Set-Cookie, X-User\"", want: true},
+		{value: "D=(a b)", want: true},
+		{value: "D max-age=60", want: true},
+		{value: "x=\"a, D", want: true},
+		{value: "x=\"a\\\", D", want: true},
+		{value: "x=\"a, D\""},
+		{value: "x=\"a\\\", D\""},
+		{value: "x=D"},
+		{value: "x;D"},
+		{value: "D-remote"},
+		{value: "max-age=60"},
+		{value: ""},
+	} {
+		for _, directive := range []string{"no-store", "private", "no-cache", "No-Store"} {
+			value, name := strings.ReplaceAll(tc.value, "D", directive), strings.ToLower(directive)
+			t.Run(value, func(t *testing.T) {
+				t.Parallel()
+				for _, field := range []string{"CDN-Cache-Control", "Surrogate-Control"} {
+					var hop fasthttp.ResponseHeader
+					hop.Set(field, value)
+					var carried hopCaching
+					carried.collect(&hop)
+					var want []string
+					if tc.want {
+						want = []string{name}
+					}
+					require.Equal(t, want, carried.directives, field)
+				}
+
+				var hop fasthttp.ResponseHeader
+				hop.Set(fiber.HeaderCacheControl, value)
+				var carried hopCaching
+				carried.collect(&hop)
+				require.Equal(t, tc.bare, len(carried.directives) == 1, fiber.HeaderCacheControl)
+
+				if name == "no-cache" { // the last response's own is no reason to keep the field
+					return
+				}
+				var last fasthttp.ResponseHeader
+				last.Set("CDN-Cache-Control", value)
+				(&hopCaching{followed: true, directives: []string{"no-cache"}}).apply(&last)
+				want := ""
+				if tc.want {
+					want = name
+				}
+				require.Equal(t, want, string(last.Peek("CDN-Cache-Control")))
+				require.Equal(t, "no-cache", string(last.Peek(fiber.HeaderCacheControl)))
+			})
+		}
+	}
+}
+
+// What is left of a Surrogate-Control behind a redirect that limits caching.
+func Test_Proxy_DoRedirects_SurrogateControl(t *testing.T) {
+	t.Parallel()
+	for value, want := range map[string]string{
+		`max-age=60`:                           "",
+		`max-age=60;edge, stale-if-error=5`:    "",
+		`no-store`:                             "no-store",
+		`no-store, max-age=60`:                 "no-store",
+		`private, max-age=60`:                  "private, no-store",
+		`content="ESI/1.0"`:                    `content="ESI/1.0", no-store`,
+		`no-store=?0, content="a, max-age=60"`: `content="a, max-age=60", no-store`,
+		`max-age=60, no-store-remote`:          "no-store-remote, no-store",
+		`max-age=60, content="ESI/1.0`:         "",
+		`no-store, content="ESI/1.0`:           "no-store",
+	} {
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+			var last fasthttp.ResponseHeader
+			last.Set("Surrogate-Control", value)
+			(&hopCaching{followed: true, directives: []string{"no-cache"}}).apply(&last)
+			require.Equal(t, want, string(last.Peek("Surrogate-Control")))
+		})
+	}
+}
+
+// A page of another origin may read the response a chain ends with, with the user's credentials, only if every redirect
+// that led to it allows that origin to, as for a browser that follows the chain itself.
+func Test_Proxy_DoRedirects_CrossOriginCredentials(t *testing.T) {
+	t.Parallel()
+	const page, other = "https://app.example", "https://other.example"
+	for _, tc := range []struct {
+		name          string
+		first, second string // the origin that each redirect allows
+		want          string
+	}{
+		{name: "every redirect allows it", first: page, second: page, want: "true"},
+		{name: "no redirect does"},
+		{name: "only the first does", first: page},
+		{name: "only the second does", second: page},
+		{name: "another origin is allowed", first: other, second: other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			upstream := fiber.New()
+			step := func(origin, location string) fiber.Handler {
+				return func(c fiber.Ctx) error {
+					if origin != "" {
+						c.Set(fiber.HeaderAccessControlAllowOrigin, origin)
+						c.Set(fiber.HeaderAccessControlAllowCredentials, "true")
+					}
+					if location == "" {
+						return c.SendString("ok")
+					}
+					return c.Redirect().To(location)
+				}
+			}
+			upstream.Get("/start", step(tc.first, "/next"))
+			upstream.Get("/next", step(tc.second, "/final"))
+			upstream.Get("/final", step(page, ""))
+			addr := listenUpstream(t, upstream)
+
+			app := fiber.New()
+			app.Get("/*", func(c fiber.Ctx) error { return DoRedirects(c, "http://"+addr+c.Path(), 3) })
+			resp := apptest.ExpectBody(t, app, "/start", fiber.StatusOK, "ok")
+			require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderAccessControlAllowCredentials))
+			require.Equal(t, page, resp.Header.Get(fiber.HeaderAccessControlAllowOrigin))
+			resp = apptest.ExpectBody(t, app, "/final", fiber.StatusOK, "ok")
+			require.Equal(t, "true", resp.Header.Get(fiber.HeaderAccessControlAllowCredentials), "no redirect followed")
 		})
 	}
 }

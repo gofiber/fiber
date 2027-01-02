@@ -1809,7 +1809,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Host
 
-Returns the host derived from the [Host](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host) HTTP header. When the request comes from a trusted proxy (see [`TrustProxy`](fiber.md#trustproxy)), the first non-empty value of the `X-Forwarded-Host` header is used instead, reading repeated lines in the order received; when it has none, the `Host` header is used.
+Returns the host derived from the [Host](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host) HTTP header. When the request comes from a trusted proxy (see [`TrustProxy`](fiber.md#trustproxy)), the first non-empty value of the `X-Forwarded-Host` header is used instead, reading repeated lines in the order received; when it has none, the `Host` header is used. A request that has such a value and a comma in its own host is answered with `400 Bad Request` before a handler runs, since the comma would separate values in the forwarded header.
 
 For a `CONNECT` request, the authority of the request target (`example.com:443` in `CONNECT example.com:443 HTTP/1.1`) stands in for the `Host` header ([RFC 9112 §3.3](https://www.rfc-editor.org/rfc/rfc9112#section-3.3)). When the target is a path, the `Host` header is used.
 
@@ -3082,7 +3082,8 @@ app.Get("/non-ascii", func(c fiber.Ctx) error {
 
 Performs content-negotiation on the [Accept](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept) HTTP header. It uses [Accepts](ctx.md#accepts) to select a proper format.
 The supported content types are `text/html`, `text/plain`, `application/json`, `application/vnd.msgpack`, `application/xml`, and `application/cbor`.
-For `text/html` the body is converted to text, HTML-escaped and wrapped in a `<p>` element.
+For `text/plain` the body is converted to text: a string or `[]byte` as it is, an `error`, `fmt.Stringer` or `fmt.Formatter` by its own method, and any other struct, map, slice, array or pointer as JSON, so a field tagged `json:"-"` stays out of it. An `error` from the [`JSONEncoder`](./fiber.md#jsonencoder) is returned.
+For `text/html` that text is HTML-escaped and wrapped in a `<p>` element.
 `application/vnd.msgpack` and `application/cbor` need an encoder in the app config ([`MsgPackEncoder`](./fiber.md#msgpackencoder), [`CBOREncoder`](./fiber.md#cborencoder)); without one, `AutoFormat` returns an error when the client asks for them.
 Because the representation is selected from the Accept header, `Vary: Accept` is added to the response.
 For more flexible content negotiation, use [Format](ctx.md#format).
@@ -3110,6 +3111,10 @@ app.Get("/", func(c fiber.Ctx) error {
     Name string
   }
   user := User{"John Doe"}
+
+  // Accept: text/plain
+  c.AutoFormat(user)
+  // => {"Name":"John Doe"}
 
   // Accept: application/json
   c.AutoFormat(user)
@@ -3523,7 +3528,7 @@ Calling `c.End()` will disallow further writes to the underlying connection.
 :::
 
 :::warning
-`c.End()` sends the body of `SendStream`, `SendStreamWriter` or `SendFile` to its end before it returns. In the function given to `SendStreamWriter` or `Hijack`, which runs once the handler has returned, it does nothing and returns `nil`.
+`c.End()` sends the body of `SendStream`, `SendStreamWriter` or `SendFile` to its end before it returns. Do not call it in the function given to `SendStreamWriter` or `Hijack`, which must not use `c`.
 
 In the handler of the [SSE middleware](../middleware/sse.md) it returns `net.ErrClosed`, and the stream goes on. Return from the handler to end it. It returns `net.ErrClosed` and sends nothing as well once the response was sent, a [timeout](../middleware/timeout.md) has answered, or [`c.Drop()`](#drop) has closed the connection. A timeout that ends while `c.End()` sends a body stream closes the connection.
 
@@ -4554,7 +4559,7 @@ app.Use(func(c fiber.Ctx) error {
 
 ### XML
 
-Converts any interface or string to XML using the standard `encoding/xml` package.
+Converts any interface or string to XML using the standard `encoding/xml` package. The package follows a struct that embeds itself (`type Comment struct { *Comment }`) until the stack overflows, which ends the server. Tag such a field `xml:"-"`.
 
 :::info
 XML also sets the content header to `application/xml; charset=utf-8`.

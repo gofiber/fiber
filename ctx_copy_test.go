@@ -311,6 +311,20 @@ func Test_CopyCtx_CustomCtx(t *testing.T) {
 
 // Test_CopyCtx_Abandoned leaves what a context was built on alone once a handler abandoned the context, as the
 // sse middleware does to go on with it: the handler still reads it, so it is neither reset nor built on again.
+func Test_CopyCtx_NextFindsNoHandler(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Use(func(c Ctx) error {
+		kept := CopyCtx(c)
+		defer kept.Release()
+		cc, done := kept.Ctx()
+		defer done()
+		return cc.Next()
+	})
+	app.Use(func(c Ctx) error { return c.SendString("next") })
+	apptest.Expect(t, app, apptest.Req(MethodGet, "/"), StatusNotFound)
+}
+
 func Test_CopyCtx_Abandoned(t *testing.T) {
 	t.Parallel()
 	k := copyOf(t, New(), nil)
@@ -670,4 +684,29 @@ func Test_CopyCtx_Domain_NoParams(t *testing.T) {
 	c, done := k.Ctx()
 	defer done()
 	require.Empty(t, DomainParam(c, "tenant"))
+}
+
+// Test_CopyCtx_Domain_Declines leaves the answers of the domains that declined a request out of a copy, as those of the
+// ones that matched.
+func Test_CopyCtx_Domain_Declines(t *testing.T) {
+	t.Parallel()
+	declines := func(c Ctx) int {
+		n := 0
+		c.RequestCtx().VisitUserValuesAll(func(_, value any) {
+			if _, ok := value.(declinedDomains); ok {
+				n++
+			}
+		})
+		return n
+	}
+	app := New()
+	app.Domain("www.example.com").Get("/", func(c Ctx) error { return c.SendStatus(StatusAccepted) })
+	app.Domain("api.example.com").Get("/", func(c Ctx) error {
+		k := CopyCtx(c)
+		defer k.Release()
+		copied, done := k.Ctx()
+		defer done()
+		return c.JSON([]int{declines(c), declines(copied)})
+	})
+	apptest.ExpectBody(t, app, apptest.Req(MethodGet, "/", apptest.WithHost("api.example.com")), StatusOK, "[1,0]")
 }

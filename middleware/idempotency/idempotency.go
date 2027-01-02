@@ -99,19 +99,33 @@ var requiredHeaders = []string{
 	fiber.HeaderProxyAuthenticate, fiber.HeaderUpgrade, fiber.HeaderConnection,
 }
 
+// headerLine is a header line earlier middleware wrote.
+type headerLine struct{ name, value []byte }
+
+// takeLine removes the line from lines and reports whether it was one of them.
+func takeLine(lines []headerLine, name, value []byte) ([]headerLine, bool) {
+	for i, line := range lines {
+		if bytes.Equal(line.value, value) && bytes.Equal(line.name, name) {
+			copy(lines[1:i+1], lines[:i]) // those in front of it may still be found
+			return lines[1:], true
+		}
+	}
+	return lines, false
+}
+
 // replacedHeaders returns the names of the headers of which the handler replaced or deleted a line that earlier
-// middleware had set: the lines upstream still counts. It leaves out those whose stored lines a replay adds to the ones
+// middleware had set: the lines left in upstream. It leaves out those whose stored lines a replay adds to the ones
 // it finds: Vary, as a cache needs the fields of both, and the cookies, each of them a header of its own. Content-Type
 // is left out too, as setting the stored one replaces the other.
-func replacedHeaders(upstream map[string]int) []string {
+func replacedHeaders(upstream []headerLine) []string {
 	var names []string
-	for line, count := range upstream {
-		name, _, _ := utils.CutByte(line, 0)
-		if count == 0 || isCookieHeader(name) || utils.EqualFold(name, fiber.HeaderVary) ||
+	for _, line := range upstream {
+		name := utils.UnsafeString(line.name)
+		if isCookieHeader(name) || utils.EqualFold(name, fiber.HeaderVary) ||
 			utils.EqualFold(name, fiber.HeaderContentType) || slices.Contains(names, name) {
 			continue
 		}
-		names = append(names, name)
+		names = append(names, utils.CopyString(name))
 	}
 	return names
 }
@@ -406,14 +420,18 @@ func New(config ...Config) fiber.Handler {
 			return nil
 		}
 
-		// Earlier middleware runs again on a replay. Count its header lines now,
+		// Earlier middleware runs again on a replay. Copy its header lines now,
 		// before downstream handlers can overwrite their backing buffers. Only
-		// new or changed lines belong in the stored response; counts preserve
-		// identical lines that downstream handlers deliberately add again.
-		upstream := make(map[string]int)
-		for k, v := range c.Response().Header.All() {
+		// new or changed lines belong in the stored response; each line is taken
+		// once, which preserves identical lines that downstream handlers
+		// deliberately add again.
+		earlier := fasthttp.AcquireResponse()
+		defer fasthttp.ReleaseResponse(earlier)
+		c.Response().Header.CopyTo(&earlier.Header)
+		upstream := make([]headerLine, 0, 16)
+		for k, v := range earlier.Header.All() {
 			if keepHeader(utils.UnsafeString(k)) {
-				upstream[string(k)+"\x00"+string(v)]++
+				upstream = append(upstream, headerLine{name: k, value: v})
 			}
 		}
 
@@ -479,8 +497,8 @@ func New(config ...Config) fiber.Handler {
 				if !keepHeader(utils.UnsafeString(k)) {
 					continue
 				}
-				if line := string(k) + "\x00" + string(v); upstream[line] > 0 {
-					upstream[line]--
+				var found bool
+				if upstream, found = takeLine(upstream, k, v); found {
 					continue
 				}
 				name := string(k)

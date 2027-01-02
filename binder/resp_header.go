@@ -31,6 +31,7 @@ func (b *RespHeaderBinding) Bind(resp *fasthttp.Response, out any) error {
 		}
 	}
 
+	data.uniteLines()
 	return data.parse(b.Name(), out)
 }
 

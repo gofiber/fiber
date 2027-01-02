@@ -86,7 +86,7 @@ app.Get("/events", sse.New(sse.Config{
 }))
 ```
 
-`stream.Context()` is canceled when the stream ends or a write fails, which makes it convenient to pass into database, broker, or gRPC calls:
+`stream.Context()` is canceled when the stream ends or a write fails, and when `c.Context()` is. A plain cancellation of `c.Context()` after the handlers have returned and before the stream starts is ignored, as a middleware in front may cancel its own context when it returns. Pass it into database, broker, or gRPC calls:
 
 ```go
 app.Get("/events", sse.New(sse.Config{
