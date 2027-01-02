@@ -226,6 +226,55 @@ func Test_Proxy_Balancer_ModifyRequestCanRetarget(t *testing.T) {
 	require.Equal(t, "/other?y=2", apptest.Body(t, resp))
 }
 
+// The Host field that ModifyRequest sets is the one the upstream gets, also when the hook read the URI before.
+func Test_Proxy_Balancer_ModifyRequestSetsHost(t *testing.T) {
+	t.Parallel()
+	upstream := fiber.New()
+	upstream.Use(func(c fiber.Ctx) error { return c.SendString(c.Host() + c.OriginalURL()) })
+	addr := listenUpstream(t, upstream)
+
+	for _, tc := range []struct {
+		hook   func(c fiber.Ctx)
+		name   string
+		want   string
+		noHost bool
+	}{
+		{name: "field", want: "pinned.example", hook: func(c fiber.Ctx) { c.Request().Header.SetHost("pinned.example") }},
+		{name: "field after the host was read", want: "pinned.example", hook: func(c fiber.Ctx) {
+			c.Request().Header.Set(fiber.HeaderXForwardedHost, c.Hostname())
+			c.Request().Header.Set(fiber.HeaderHost, "Pinned.example")
+		}},
+		{name: "field after the query was read, no Host received", noHost: true, want: "pinned.example", hook: func(c fiber.Ctx) {
+			_ = c.Query("x")
+			c.Request().Header.SetHost("pinned.example")
+		}},
+		{name: "field with userinfo after the host was read", want: "pinned.example", hook: func(c fiber.Ctx) {
+			_ = c.Hostname()
+			c.Request().Header.SetHost("svc:pw@pinned.example")
+		}},
+		{name: "URI", want: "uri.example", hook: func(c fiber.Ctx) { c.Request().SetHost("uri.example") }},
+		{name: "URI, then the field", want: "uri.example", hook: func(c fiber.Ctx) {
+			c.Request().SetHost("uri.example")
+			c.Request().Header.SetHost("pinned.example")
+		}},
+		{name: "neither", want: "public.example", hook: func(c fiber.Ctx) { _ = c.Hostname() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(Balancer(Config{Servers: []string{addr}, ModifyRequest: func(c fiber.Ctx) error {
+				tc.hook(c)
+				return nil
+			}}))
+			client := "Public.example"
+			if tc.noHost {
+				client = ""
+			}
+			require.Equal(t, tc.want+"/a?x=1", string(rawRequest(t, app, "/a?x=1", client).Body()))
+		})
+	}
+}
+
 func Test_Proxy_Balancer_ModifyRequestRefuses(t *testing.T) {
 	t.Parallel()
 	var executed atomic.Int32

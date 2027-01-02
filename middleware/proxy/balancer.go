@@ -195,6 +195,10 @@ func Balancer(config ...Config) fiber.Handler {
 			if after := answer.Of(c.IsAbandoned(), c.RequestCtx()); after.Dropped() || after.Ended() != ended {
 				return nil
 			}
+			// fasthttp sends the host of a parsed URI, which is still the client's if the hook read the URI before it set the field.
+			if host := req.Header.Host(); !bytes.Equal(host, originalHost) && utils.EqualFold(req.URI().Host(), originalHost) {
+				req.URI().SetHostBytes(host[bytes.LastIndexByte(host, '@')+1:])
+			}
 		}
 		escapeTarget(req.URI())
 		// Last: a Del in ModifyRequest can move a forwarding line as the strip's can.
