@@ -170,6 +170,50 @@ func Test_Cache_MaxBytes_EntryTakenBackOutIsNotRetracked(t *testing.T) {
 	require.Equal(t, charged(key("/first/100"), 100, textPlain), probe.counted())
 }
 
+// cacheTestISized answers with the number of bytes the X-Size request header names, which no key holds.
+func cacheTestISized(c fiber.Ctx) error {
+	return c.Send(make([]byte, fiber.GetReqHeader[int](c, "X-Size")))
+}
+
+// A response with no room beside the stores in flight is left unstored before any node is popped, its own included,
+// so nothing is put back or read back.
+func Test_Cache_MaxBytes_NoSpaceLeavesTheHeapAlone(t *testing.T) {
+	t.Parallel()
+	key := cacheKeyVersion + "|GET|/entry"
+	app, probe := fiber.New(), &accountingProbe{}
+	var entered atomic.Bool
+	var reads atomic.Int32
+	var refreshed string
+	storage := &hookedStorage{Memory: storagetest.New()}
+	storage.onGet = func(k string) error {
+		if k == key {
+			reads.Add(1)
+		}
+		return nil
+	}
+	// The manifest is written between the reservation and the node.
+	storage.onSet = func(k string, _ time.Duration) error {
+		if strings.HasPrefix(k, manifestKeyPrefix) && entered.CompareAndSwap(false, true) {
+			reads.Store(0)
+			refreshed = cacheTestXCache(cacheTestServe(app.Handler(), "/entry", "X-Size", "1000", fiber.HeaderCacheControl, "no-cache"))
+		}
+		return nil
+	}
+	app.Use(New(Config{KeyGenerator: pathKey, MaxBytes: 1500, Storage: storage, accounting: probe.record}))
+	app.Get("/entry", cacheTestISized)
+	app.Get("/inflight", func(c fiber.Ctx) error {
+		c.Vary(fiber.HeaderAccept)
+		return cacheTestISized(c)
+	})
+
+	require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/entry", "X-Size", "10").cache)
+	require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/inflight", "X-Size", "1000").cache)
+	require.Equal(t, cacheUnreachable, refreshed)
+	require.Equal(t, int32(1), reads.Load(), "only its lookup reads the entry")
+	require.Equal(t, 2, probe.nodes())
+	require.Equal(t, cacheHit, cacheTestCGet(t, app, "/entry").cache)
+}
+
 // The in-memory store offers no seam between the two steps, so this one races
 // for real: distinct keys, every store evicting, then a count of what is held.
 func Test_Cache_MaxBytes_ConcurrentStoresStayWithinLimit(t *testing.T) {

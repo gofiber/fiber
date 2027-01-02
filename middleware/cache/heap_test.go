@@ -64,6 +64,22 @@ func TestIndexedHeapDropsTheOrphansItHandsOver(t *testing.T) {
 	require.Nil(t, h.orphans)
 }
 
+func TestIndexedHeapCountsTheBytesOfItsEntries(t *testing.T) {
+	t.Parallel()
+	h := &indexedHeap{}
+	a := h.put("a", 1, 1, 10, "", purgeTag{})
+	h.put("b", 2, 2, 20, "", purgeTag{})
+	h.put("c", 3, 3, 40, "", purgeTag{})
+	require.Equal(t, uint(70), h.bytes)
+	h.remove(a)
+	require.Equal(t, uint(60), h.bytes)
+	_, ok := h.removeExpired(2)
+	require.True(t, ok)
+	require.Equal(t, uint(40), h.bytes)
+	h.removeFirst()
+	require.Zero(t, h.bytes)
+}
+
 func TestIndexedHeapPutBackNodesLeaveNoOrphans(t *testing.T) {
 	t.Parallel()
 	h := &indexedHeap{}

@@ -1837,6 +1837,12 @@ func New(config ...Config) fiber.Handler {
 				if candidate, removed := removeHeapEntry(key, currentIdx, currentGen); removed {
 					replaced, replacedOK = candidate, true
 				}
+			// What is counted beyond the heap's nodes is reserved by stores in flight, which no eviction frees.
+			if storedBytes-heap.bytes+entrySize > cfg.MaxBytes {
+				mux.Unlock()
+				markUnreachable()
+				return nil
+			}
 			}
 			// Reserve space for the new entry first
 			storedBytes += entrySize
@@ -1846,19 +1852,6 @@ func New(config ...Config) fiber.Handler {
 			var candidates []evictionCandidate
 
 			for storedBytes > cfg.MaxBytes || heap.Len() >= maxEntries {
-				if heap.Len() == 0 {
-					// The rest is reserved by stores still in flight. The popped entries are
-					// still stored, so they go back, in reverse to regain their heap indices.
-					for _, candidate := range slices.Backward(candidates) {
-						retrack(candidate)
-					}
-					storedBytes -= entrySize
-					// Set spaceReserved to false so the deferred cleanup does not unreserve again
-					spaceReserved = false
-					mux.Unlock()
-					markUnreachable()
-					return nil
-				}
 				// Entries a write ended go first, as no request can be served them, then expired ones:
 				// only a request that accepts a stale response can use those.
 				next, found := heap.removeEnded()
