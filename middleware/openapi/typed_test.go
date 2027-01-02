@@ -2810,7 +2810,8 @@ func Test_OpenAPI_TypedFormRequiresWhatItHoldsByValue(t *testing.T) {
 		Child key `form:"child"`
 	}
 	type pointerRequest struct {
-		Child *key `form:"child"`
+		Child  *key `form:"child"`
+		Hidden key  `json:"-" form:"-"`
 	}
 	type fileRequest struct {
 		File *multipart.FileHeader `form:"file,required" xml:"file"`
