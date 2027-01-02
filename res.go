@@ -294,9 +294,9 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	// Consider all existing field lines combined (RFC 9110 Section 5.2) so
 	// the dedup check sees members added on later lines via Header.Add.
 	existing, multiLine := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, field)
-	updated := headerlist.AppendUnique(utils.UnsafeString(existing), values)
+	updated := appendUnique(field, utils.UnsafeString(existing), values)
 	if utils.IndexControlExceptTab(updated) >= 0 {
-		updated = headerlist.AppendUnique(utils.UnsafeString(existing), listMembers(values))
+		updated = appendUnique(field, utils.UnsafeString(existing), listMembers(values))
 	}
 	if updated == "" {
 		return
@@ -305,6 +305,14 @@ func (r *DefaultRes) Append(field string, values ...string) {
 		r.Del(field)
 	}
 	r.Set(field, updated)
+}
+
+// appendUnique calls the appender of field by name: called through a variable, it would move values to the heap.
+func appendUnique(field, list string, values []string) string {
+	if freshness.IsDirectives(field) {
+		return headerlist.AppendDirectives(list, values)
+	}
+	return headerlist.AppendUnique(list, values)
 }
 
 // appendSetCookie adds a Set-Cookie line to header for each value that is not empty and that no line holds yet.

@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/clientip"
 	etagpkg "github.com/gofiber/fiber/v3/internal/etag"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
@@ -994,7 +995,7 @@ func (r *DefaultReq) clientAddress() clientip.Address {
 	if r.IsProxyTrusted() && r.c.app.config.ProxyHeader != "" {
 		return r.headerAddress(r.c.app.config.ProxyHeader)
 	}
-	return clientip.FromPeer(clientip.PeerIP(r.c.fasthttp.RemoteAddr()))
+	return clientip.FromPeer(clientip.PeerIP(clientip.RemoteAddr(r.c.fasthttp)))
 }
 
 // askedIP reports whether IP was called for this request. The clientip reader tells by it whether a context's own IP()
@@ -1009,7 +1010,7 @@ func (r *DefaultReq) askedIP() bool {
 func (r *DefaultReq) headerAddress(header string) clientip.Address {
 	config := &r.c.app.config
 	value := proxyHeaderValue(r, header)
-	ip, transport := clientip.PeerIP(r.c.fasthttp.RemoteAddr())
+	ip, transport := clientip.PeerIP(clientip.RemoteAddr(r.c.fasthttp))
 	if !config.EnableIPValidation {
 		return clientip.Raw(value, transport)
 	}
@@ -1153,10 +1154,14 @@ func (r *DefaultReq) IsPreflight() bool {
 	if r.Method() != MethodOptions {
 		return false
 	}
-	if len(r.headerField(HeaderAccessControlRequestMethod)) == 0 {
-		return false
-	}
-	return len(r.headerField(HeaderOrigin)) > 0
+	// One line of each, as cors answers only such a request: a guard that lets preflights pass leaves the rest to the route.
+	return r.isSentOnce(HeaderAccessControlRequestMethod) && r.isSentOnce(HeaderOrigin)
+}
+
+// isSentOnce reports whether the request has one field line of name, which is not empty.
+func (r *DefaultReq) isSentOnce(name string) bool {
+	lines := fieldname.Lines(&r.c.fasthttp.Request.Header, name, !r.c.app.config.DisableHeaderNormalizing)
+	return len(lines) == 1 && len(lines[0]) > 0
 }
 
 // Secure returns whether a secure connection was established.
@@ -1640,6 +1645,14 @@ func Query[V GenericType](c Ctx, key string, defaultValue ...V) V {
 
 // Range returns a struct containing the type and a slice of ranges.
 func (r *DefaultReq) Range(size int64) (Range, error) {
+	ranges, err := r.parseRange(size)
+	if err != nil {
+		freshness.MarkRange(r.c.fasthttp)
+	}
+	return ranges, err
+}
+
+func (r *DefaultReq) parseRange(size int64) (Range, error) {
 	var (
 		rangeData Range
 		ranges    string
@@ -1911,7 +1924,7 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 	}
 	// The 16-byte form of an IPv4 peer is matched as IPv4: Contains unmaps it.
 	addr, ok := netip.AddrFromSlice(ip)
-	return ok && proxies.Contains(addr)
+	return ok && proxies.Contains(addr) && (!addr.Unmap().IsUnspecified() || !clientip.ReportsNone(r.c.fasthttp))
 }
 
 // IsFromLocal will return true if request came from a loopback IP.

@@ -803,6 +803,12 @@ func DefaultErrorHandler(c Ctx, err error) error {
 	return c.Status(code).SendString(message)
 }
 
+// refusesRange reports whether err is one that Range returns.
+func refusesRange(err error) bool {
+	return errors.Is(err, ErrRequestedRangeNotSatisfiable) || errors.Is(err, ErrRangeMalformed) ||
+		errors.Is(err, ErrRangeUnsupported) || errors.Is(err, ErrRangeTooLarge)
+}
+
 // asFiberError reports whether err is or wraps a *Error and returns it. A direct
 // *Error is matched alloc-free by a type assertion; wrapped or joined errors
 // fall back to errors.As.
@@ -2088,6 +2094,9 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		return err
 	}
 	defer ctx.leaveErrorHandler(runs, wasOver)
+	if refusesRange(err) {
+		freshness.Mark(ctx.RequestCtx()) // no cache keys on Range
+	}
 	if watching.Load() {
 		defer resumeWatch(ctx, pauseWatch(ctx))
 	}
