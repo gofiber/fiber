@@ -1246,6 +1246,11 @@ func (t *validateTarget) apply(key, value string) {
 		t.omitted = true
 		return
 	}
+	if key != ruleOneOf && t.typ != nil && derefType(t.typ) == reflect.TypeFor[time.Duration]() && t.schema[schemaKeyType] == schemaTypeInteger {
+		if d, err := time.ParseDuration(value); err == nil {
+			value = strconv.FormatInt(int64(d), 10)
+		}
+	}
 	// An empty value is allowed after omitempty and omitzero.
 	if t.omitted && !t.zeroMeets(key, value) {
 		switch key {
