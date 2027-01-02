@@ -237,9 +237,9 @@ func New(config ...Config) fiber.Handler {
 		// Store the token in the context
 		fiber.StoreInContext(c, tokenKey, token)
 
-		// The client keeps the token that was stored for it. Without SingleUseToken a request only fails when the storage
-		// itself reports the end of the context.
-		if cfg.SingleUseToken && !endedBefore {
+		// What is written to a session, and for a single-use token, was waited for. The client keeps the token that was
+		// stored for it. Any other request only fails when the storage itself reports the end of the context.
+		if (cfg.SingleUseToken || cfg.Session != nil) && !endedBefore {
 			if err = c.Context().Err(); err != nil {
 				return cfg.ErrorHandler(c, err)
 			}
