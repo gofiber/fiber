@@ -3481,6 +3481,8 @@ Terminates the client connection silently without sending any HTTP headers or re
 Use it to block certain requests without notifying the client, for example to mitigate
 DDoS attacks or to protect sensitive endpoints from unauthorized access.
 
+Requests that the client has sent behind the dropped one on the same connection are not run.
+
 Over [HTTP/2](./fiber.md#http2), it ends the request only: the connection stays open for the client's other requests.
 
 ```go title="Signature"

@@ -2120,6 +2120,8 @@ func (r *DefaultRes) WriteString(s string) (int, error) {
 func (r *DefaultRes) Drop() error {
 	// The untouched response left on the context is never sent: middleware must not take it for the answer.
 	answer.MarkDropped(r.c.fasthttp)
+	// Or the server goes on to the requests that the client has sent behind this one.
+	r.c.fasthttp.Response.SetConnectionClose()
 	//nolint:wrapcheck // error wrapping is avoided to keep the operation lightweight and focused on connection closure.
 	return r.c.fasthttp.Conn().Close()
 }
