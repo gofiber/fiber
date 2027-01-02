@@ -11975,6 +11975,37 @@ func Test_Ctx_OverrideParam(t *testing.T) {
 		})
 	}
 
+	t.Run("use_middleware_params", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Use("/user/:name/:id", func(c Ctx) error {
+			c.OverrideParam("name", "overridden")
+			c.OverrideParam("nonexistent", "ignored")
+			require.Equal(t, "overridden", c.Params("name"))
+			require.Equal(t, "123", c.Params("id"))
+			require.Empty(t, c.Params("nonexistent"))
+			return c.SendString(c.Params("name") + ":" + c.Params("id"))
+		})
+
+		apptest.ExpectBody(t, app, "/user/original/123", StatusOK, "overridden:123")
+	})
+
+	t.Run("after_restart_routing", func(t *testing.T) {
+		t.Parallel()
+		app := New()
+		app.Use("/user/:name/:id", func(c Ctx) error {
+			c.Path("/unknown")
+			require.ErrorIs(t, c.RestartRouting(), ErrNotFound)
+			c.Path("/user/original/123")
+			c.OverrideParam("name", "overridden")
+			return c.Next()
+		}, func(c Ctx) error {
+			return c.SendString(c.Params("name") + ":" + c.Params("id"))
+		})
+
+		apptest.ExpectBody(t, app, "/user/original/123", StatusOK, "overridden:123")
+	})
+
 	t.Run("nil_router", func(t *testing.T) {
 		t.Parallel()
 		// Ensure OverrideParam handles nil route context gracefully

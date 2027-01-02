@@ -729,8 +729,8 @@ func (c *DefaultCtx) IsFinal() bool {
 // OverrideParam overwrites a route parameter value by name.
 // If the parameter name does not exist in the route, this method does nothing.
 func (c *DefaultCtx) OverrideParam(name, value string) {
-	// If no route is matched, there are no parameters to update
-	if !c.Matched() {
+	// If no route is set, there are no parameters to update
+	if c.route == nil {
 		return
 	}
 
@@ -743,7 +743,7 @@ func (c *DefaultCtx) OverrideParam(name, value string) {
 	if c.app.config.CaseSensitive {
 		for i, param := range c.route.Params {
 			if param == name {
-				c.values[i] = value
+				c.setParam(i, value)
 				return
 			}
 		}
@@ -753,9 +753,17 @@ func (c *DefaultCtx) OverrideParam(name, value string) {
 	nameBytes := utils.UnsafeBytes(name)
 	for i, param := range c.route.Params {
 		if utils.EqualFold(utils.UnsafeBytes(param), nameBytes) {
-			c.values[i] = value
+			c.setParam(i, value)
 			return
 		}
+	}
+}
+
+func (c *DefaultCtx) setParam(i int, value string) {
+	c.values[i] = value
+	// Next restores the parameters a handler had before it restarted the routing.
+	if c.resume != nil && c.resume.route == c.route {
+		c.resume.params[i] = value
 	}
 }
 
