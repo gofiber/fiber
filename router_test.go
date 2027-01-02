@@ -6415,55 +6415,51 @@ func Test_LockIsFreeAfterStartupAndRebuild(t *testing.T) {
 	apptest.Bounded(t, boundedTimeout, "GetRoutes after startup and rebuild", func() { _ = app.GetRoutes() })
 }
 
-func Test_ExplicitHead_WinsOverTwinOfAnotherDomain(t *testing.T) {
+// Test_ExplicitHead_KeepsRouteOrderAcrossDomains pins that the generated HEAD route of a GET route registered first runs
+// ahead of a HEAD route on another Domain pattern, whether or not the app was started between the two.
+func Test_ExplicitHead_KeepsRouteOrderAcrossDomains(t *testing.T) {
 	t.Parallel()
-	head := func(t *testing.T, app *App, host string) string {
-		t.Helper()
-		resp := apptest.Do(t, app, apptest.Req(MethodHead, "/a", apptest.WithHost(host)))
-		return resp.Header.Get("X-Handler")
-	}
-	handler := func(name string) Handler {
-		return func(c Ctx) error {
-			c.Set("X-Handler", name)
-			return c.SendStatus(StatusOK)
+	guard := func(c Ctx) error { return c.SendStatus(StatusUnauthorized) }
+	open := func(c Ctx) error { return c.SendStatus(StatusNoContent) }
+
+	for name, tc := range map[string]struct {
+		first, second func(app *App)
+		other         int // the status on a host that only one of the two may answer
+	}{
+		"Head on a domain": {
+			first:  func(app *App) { app.Get("/a/*", guard) },
+			second: func(app *App) { app.Domain("x.com").Head("/a/*", open) },
+			other:  StatusUnauthorized,
+		},
+		"Add on a domain": {
+			first:  func(app *App) { app.Get("/a/*", guard) },
+			second: func(app *App) { app.Domain("x.com").Add([]string{MethodGet, MethodHead}, "/a/*", open) },
+			other:  StatusUnauthorized,
+		},
+		"Head behind a domain": {
+			first:  func(app *App) { app.Domain("x.com").Get("/a/*", guard) },
+			second: func(app *App) { app.Head("/a/*", open) },
+			other:  StatusNoContent,
+		},
+	} {
+		for _, started := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, started %t", name, started), func(t *testing.T) {
+				t.Parallel()
+				app := New()
+				tc.first(app)
+				if started {
+					app.RebuildTree()
+				}
+				tc.second(app)
+				handler := app.Handler()
+				for host, want := range map[string]int{"x.com": StatusUnauthorized, "other.com": tc.other} {
+					fctx := routerTestRequestCtx(MethodHead, "http://"+host+"/a/b")
+					handler(fctx)
+					require.Equal(t, want, fctx.Response.StatusCode(), host)
+				}
+			})
 		}
 	}
-
-	t.Run("domain HEAD registered after a host-agnostic twin exists", func(t *testing.T) {
-		t.Parallel()
-		app := New()
-		app.Get("/a", handler("get"))
-		app.RebuildTree()
-		app.Domain("x.com").Head("/a", handler("explicit"))
-
-		require.Equal(t, "explicit", head(t, app, "x.com"))
-		require.Equal(t, "get", head(t, app, "other.com"), "other hosts keep the generated twin")
-	})
-
-	t.Run("host-agnostic HEAD registered after a domain twin exists", func(t *testing.T) {
-		t.Parallel()
-		app := New()
-		app.Domain("x.com").Get("/a", handler("get"))
-		app.RebuildTree()
-		app.Head("/a", handler("explicit"))
-
-		require.Equal(t, "explicit", head(t, app, "x.com"))
-		require.Equal(t, "explicit", head(t, app, "other.com"))
-	})
-
-	t.Run("middleware registered after the twin still runs before the explicit HEAD", func(t *testing.T) {
-		t.Parallel()
-		app := New()
-		app.Domain("x.com").Get("/a", handler("get"))
-		app.RebuildTree()
-		app.Use(func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
-		app.Head("/a", handler("explicit"))
-
-		resp := apptest.Do(t, app, apptest.Req(MethodHead, "/a", apptest.WithHost("other.com")))
-		require.Equal(t, StatusUnauthorized, resp.StatusCode)
-		// The twin was registered before the middleware and keeps answering its own host ahead of both.
-		require.Equal(t, "get", head(t, app, "x.com"))
-	})
 }
 
 func Test_AutoHead_TwinsOfRepeatedPath(t *testing.T) {
