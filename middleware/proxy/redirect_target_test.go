@@ -216,6 +216,10 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "no-store"}}},
 			"/final": {fields: [][2]string{{"Cache-Control", `public, max-age=60, ext="a, no-store, b"`}}},
 		}, cacheControl: `public, max-age=60, ext="a, no-store, b", no-store`},
+		{name: "a quoted string the final response leaves open", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "no-store"}}},
+			"/final": {fields: [][2]string{{"Cache-Control", `max-age=60, ext="a`}}},
+		}, cacheControl: `no-store, max-age=60, ext="a`},
 		{name: "a quoted argument on a redirect", status: fasthttp.StatusOK, hops: map[string]hop{
 			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", `ext="a, no-store, b"`}}},
 			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}}},

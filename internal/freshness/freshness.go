@@ -87,7 +87,7 @@ func Withhold(h *fasthttp.ResponseHeader) {
 	var fields []field
 	for k, v := range h.All() {
 		name := utils.UnsafeString(k)
-		directives := isDirectives(name)
+		directives := IsDirectives(name)
 		if !directives && !utils.EqualFold(name, fasthttp.HeaderExpires) && !utils.EqualFold(name, accelExpires) {
 			continue
 		}
@@ -127,9 +127,9 @@ func Withhold(h *fasthttp.ResponseHeader) {
 	}
 }
 
-// isDirectives reports whether name is a field whose value is a list of cache directives: Cache-Control, a
+// IsDirectives reports whether name is a field whose value is a list of cache directives: Cache-Control, a
 // Cache-Control written for one class of caches, or Surrogate-Control.
-func isDirectives(name string) bool {
+func IsDirectives(name string) bool {
 	// "Cache-Control" is the suffix without its hyphen.
 	return utils.EqualFold(name, targetedSuffix[1:]) || utils.EqualFold(name, surrogateControl) ||
 		(len(name) > len(targetedSuffix) && utils.EqualFold(name[len(name)-len(targetedSuffix):], targetedSuffix))

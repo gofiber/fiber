@@ -294,9 +294,13 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	// Consider all existing field lines combined (RFC 9110 Section 5.2) so
 	// the dedup check sees members added on later lines via Header.Add.
 	existing, multiLine := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, field)
-	updated := headerlist.AppendUnique(utils.UnsafeString(existing), values)
+	appendUnique := headerlist.AppendUnique
+	if freshness.IsDirectives(field) {
+		appendUnique = headerlist.AppendDirectives
+	}
+	updated := appendUnique(utils.UnsafeString(existing), values)
 	if utils.IndexControlExceptTab(updated) >= 0 {
-		updated = headerlist.AppendUnique(utils.UnsafeString(existing), listMembers(values))
+		updated = appendUnique(utils.UnsafeString(existing), listMembers(values))
 	}
 	if updated == "" {
 		return

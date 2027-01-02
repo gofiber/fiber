@@ -164,12 +164,8 @@ func (k *hopCaching) apply(h *fasthttp.ResponseHeader) {
 	cacheControl := string(headerlist.Join(fieldname.Lines(h, fiber.HeaderCacheControl, canonical)))
 	updated := cacheControl
 	for _, name := range k.directives {
-		switch {
-		case holdsDirective(cacheControl, name):
-		case updated == "":
-			updated = name
-		default:
-			updated += ", " + name
+		if !holdsDirective(cacheControl, name) {
+			updated = headerlist.AddDirective(updated, name)
 		}
 	}
 	if updated != cacheControl {
