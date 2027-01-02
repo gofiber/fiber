@@ -69,7 +69,7 @@ type routeSegment struct {
 	HasOptionalSlash bool // segment has the possibility of an optional slash
 	GreedyTail       bool // a prefix's only greedy parameter, right before its last constant; see findGreedyTailLen
 	PartAtSlash      bool // a '/' follows the ComparePart in the constant behind a greedy parameter; see markPartAtSlash
-	PartAtEnd        bool // with PartAtSlash: the ComparePart may end the path, as the parameter behind it is optional
+	PartAtEnd        bool // with PartAtSlash: the ComparePart may end the path, as all that is behind it is optional
 	ParamTail        bool // a plain parameter that ends where the constant after it ends the segment; see markTail, markParamTails
 	BeforeWildcard   bool // a required parameter directly before a wildcard, as in "/:id<int>*"; it never leaves its path segment
 }
@@ -1152,24 +1152,31 @@ func addParameterMetaInfo(segs []*routeSegment) []*routeSegment {
 // more than once, or a second greedy parameter before its last segment, keeps the guess of findGreedyParamLen.
 func markPartAtSlash(segs []*routeSegment) {
 	var greedy *routeSegment
+	var behind []*routeSegment
 	atSlash := false
-	for _, seg := range segs {
+	for i, seg := range segs {
 		switch {
 		case seg.IsGreedy && !seg.IsLast:
 			if greedy != nil || seg.PartCount != 1 {
 				return
 			}
 			greedy = seg
-		case !seg.IsParam && greedy != nil && greedy.ComparePart != "":
-			atSlash = atSlash || strings.Contains(seg.Const, greedy.ComparePart+"/")
+		case !seg.IsParam && greedy != nil && greedy.ComparePart != "" && strings.Contains(seg.Const, greedy.ComparePart+"/"):
+			atSlash = true
+			behind = segs[i+1:]
 		default:
 			// nothing to compare
 		}
 	}
 	if atSlash {
 		greedy.PartAtSlash = true
-		greedy.PartAtEnd = segs[len(segs)-1].IsOptional
+		greedy.PartAtEnd = len(behind) > 0 && !slices.ContainsFunc(behind, needsText)
 	}
+}
+
+// needsText reports whether the segment matches no empty rest of a path.
+func needsText(seg *routeSegment) bool {
+	return !seg.IsOptional && (!seg.HasOptionalSlash || len(seg.Const) > 1)
 }
 
 // findNextParamPosition search for the next possible parameter start position
@@ -1778,7 +1785,7 @@ func (parser *routeParser) markTail() {
 		g.GreedyTail = true
 	}
 	n := len(parser.segs)
-	if n < 3 || parser.wildCardCount+parser.plusCount != 0 {
+	if n < 3 || parser.guessesGreedy() {
 		return
 	}
 	c, p, last := parser.segs[n-3], parser.segs[n-2], parser.segs[n-1]
@@ -1786,6 +1793,16 @@ func (parser *routeParser) markTail() {
 		endsAtTail(c, p, last.Const) {
 		p.ParamTail = true
 	}
+}
+
+// guessesGreedy reports whether a greedy parameter ends where findGreedyParamLen guesses, or is the last segment.
+func (parser *routeParser) guessesGreedy() bool {
+	for _, seg := range parser.segs {
+		if seg.IsGreedy && !seg.PartAtSlash {
+			return true
+		}
+	}
+	return false
 }
 
 // endsAtTail reports whether p, which follows c, may end where the text after it ends the path segment: a parameter
