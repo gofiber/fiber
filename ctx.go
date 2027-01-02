@@ -110,6 +110,7 @@ type DefaultCtx struct {
 	isNextOK               bool                         // Next has returned without an error, or found no route
 	isChainOver            bool                         // An ErrorHandler runs, for which Next finds no handler
 	errorHandlerRuns       uint8                        // The ErrorHandler that runs, and the runs its restarts have led to
+	refusedRestarts        uint8                        // Restarts of a request the server refused, see maxRefusedRestarts
 	cookieLayers           int                          // The encryptcookie instances of another app in front of this one
 }
 
@@ -477,10 +478,20 @@ func (c *DefaultCtx) nextKeepingParams() error {
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again. Next
 // goes on behind the handler that restarted once RestartRouting has returned.
+//
+// No route handler runs for a request the server refused (see Refusal), so a
+// handler registered with Use that restarts for one runs again. After ten
+// restarts of such a request, RestartRouting returns ErrNotFound.
 func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
 		return ErrNotImplemented
+	}
+	if c.shouldSkipNonUseRoutes { // a Use handler that restarts for a route gets here again instead of there
+		if c.refusedRestarts >= maxRefusedRestarts {
+			return ErrNotFound
+		}
+		c.refusedRestarts++
 	}
 	if c.isChainOver {
 		defer c.setChainOver(c.setChainOver(false))
@@ -1047,7 +1058,8 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.underway.Clear()
 	// Reset matched flag
 	c.isMatched = false
-	c.shouldSkipNonUseRoutes = false
+	c.shouldSkipNonUseRoutes = errorreplay.InChain(fctx) // of an app in front that hands it on
+	c.refusedRestarts = 0
 	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
 	c.sentHead = false
 	c.pathSwapped = false
@@ -1425,12 +1437,18 @@ func (c *DefaultCtx) setChainOver(over bool) bool {
 // that restarts the routing leads to another run, one for each error page that fails.
 const maxErrorHandlerRuns = 10
 
+// maxRefusedRestarts is how often the chain of a request the server refused restarts the routing, and how often its ErrorHandler does.
+const maxRefusedRestarts = 10
+
 // enterErrorHandler notes that an ErrorHandler is about to run, unless ok is false: then its restarts have led to
 // maxErrorHandlerRuns runs, and one more would likely restart as well. Both other results are for leaveErrorHandler.
 func (c *DefaultCtx) enterErrorHandler() (runs uint8, wasOver, ok bool) { //nolint:nonamedreturns // they read better named
 	runs = c.errorHandlerRuns
 	if runs >= maxErrorHandlerRuns {
 		return runs, false, false
+	}
+	if runs == 0 {
+		c.refusedRestarts = 0
 	}
 	c.errorHandlerRuns = runs + 1
 	return runs, c.setChainOver(true), true
