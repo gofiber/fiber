@@ -329,7 +329,7 @@ func callPromoted(v reflect.Value, iface reflect.Type, call func()) (err error) 
 				return
 			}
 			cause, ok := recovered.(runtime.Error)
-			if !ok {
+			if !ok || !strings.Contains(cause.Error(), "nil pointer") && !strings.Contains(cause.Error(), "using nil *") {
 				panic(recovered)
 			}
 			err = fmt.Errorf("openapi: call the %s method of %s with a nil embedded field: %w", iface.Name(), v.Type(), cause)

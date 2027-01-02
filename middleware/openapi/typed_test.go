@@ -2671,6 +2671,9 @@ func (o ownTransform) TransformRequest(fiber.Ctx) error {
 	if o.Name == "" {
 		panic("no name")
 	}
+	if o.Name == "index" {
+		_ = o.Name[len(o.Name)+len(o.Name):] // out of range
+	}
 	return nil
 }
 
@@ -2746,6 +2749,7 @@ func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T)
 	}
 	apptest.ExpectBody(t, app, rfJSONPost("/own", `{"name":"a"}`), fiber.StatusOK, `{"name":"a"}`)
 	apptest.ExpectBody(t, app, rfJSONPost("/own", `{}`), fiber.StatusTeapot, "no name") // a panic of its own goes on
+	apptest.Expect(t, app, rfJSONPost("/own", `{"name":"index"}`), fiber.StatusTeapot)
 	apptest.Expect(t, app, "/nested", fiber.StatusInternalServerError)
 	apptest.Expect(t, app, "/holding", fiber.StatusInternalServerError)
 	apptest.ExpectBody(t, app, "/self", fiber.StatusOK, `{"name":"a"}`)
