@@ -137,6 +137,29 @@ func Withhold(h *fasthttp.ResponseHeader) {
 	}
 }
 
+// Retain puts the lines of src on dst that say who may be given the response: each field of cache directives that keeps it from
+// caches, and Vary. They take the place of what dst has of these fields.
+func Retain(dst, src *fasthttp.ResponseHeader) {
+	var names []string
+	retained := func(name string, v []byte) bool {
+		return utils.EqualFold(name, fasthttp.HeaderVary) || (isDirectives(name) && keepsFromCaches(v))
+	}
+	for k, v := range src.All() {
+		if name := utils.UnsafeString(k); retained(name, v) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	fieldname.DelSet(dst, names)
+	for k, v := range src.All() {
+		if retained(utils.UnsafeString(k), v) {
+			dst.AddBytesKV(k, v)
+		}
+	}
+}
+
 // IsTargeted reports whether name is a field that a cache it is written for reads in place of Cache-Control (RFC 9213
 // Section 2.2): a Cache-Control for one class of caches, Surrogate-Control or X-Accel-Expires.
 func IsTargeted(name string) bool {

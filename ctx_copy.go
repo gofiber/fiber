@@ -82,12 +82,10 @@ func CopyCtx(c Ctx) *CtxCopy {
 			key = strings.Clone(s)
 		}
 		switch v := value.(type) {
-		case string:
-			value = strings.Clone(v)
-		case *domainParams:
-			value = v.clone()
 		case *fieldname.Block:
 			value = v.Clone()
+		default:
+			value = ctxcopy.Own(value)
 		}
 		k.locals = append(k.locals, copiedLocal{key: key, value: value})
 	})

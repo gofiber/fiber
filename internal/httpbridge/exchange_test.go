@@ -3,6 +3,7 @@ package httpbridge
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -128,7 +129,9 @@ func Test_Exchange_Release_Values(t *testing.T) {
 	for name, tc := range map[string]struct {
 		handler fasthttp.RequestHandler
 		stay    bool
+		left    bool // the client of a server of the app
 	}{
+		"hijacked and left":  {handler: func(ctx *fasthttp.RequestCtx) { ctx.Hijack(func(net.Conn) {}) }, left: true},
 		"hijacked":           {handler: func(ctx *fasthttp.RequestCtx) { ctx.Hijack(func(net.Conn) {}) }},
 		"timed out":          {handler: gaveUpOn(func(*fasthttp.RequestCtx) {})},
 		"timed out in there": {handler: gaveUpOn(func(ctx *fasthttp.RequestCtx) { ctx.TimeoutError("later") }), stay: true},
@@ -137,7 +140,16 @@ func Test_Exchange_Release_Values(t *testing.T) {
 			t.Parallel()
 			var isClosed atomic.Bool
 			x := Acquire()
-			x.Begin(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", http.NoBody), new(fasthttp.Server))
+			w, r := httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+			if tc.left {
+				left, leave := context.WithCancel(t.Context())
+				leave()
+				client, conn := net.Pipe()
+				t.Cleanup(func() { require.NoError(t, errors.Join(client.Close(), conn.Close())) })
+				x.BeginStream(w, r.WithContext(left), conn, new(fasthttp.Server), nil)
+			} else {
+				x.Begin(w, r, new(fasthttp.Server))
+			}
 			x.Ctx.SetUserValue("value", apptest.Closer(func() { isClosed.Store(true); panic("in Close") }))
 			tc.handler(&x.Ctx)
 			x.Release(nil)
