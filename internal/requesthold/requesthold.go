@@ -283,7 +283,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				_ = ctx.Response.CloseBodyStream() //nolint:errcheck // the connection is the handler's
 				return
 			}
-			if offered && ctx.Response.IsBodyStream() && sendsNoBody(ctx) {
+			if offered && ctx.Response.IsBodyStream() && SendsNoBody(ctx) {
 				hc.writer.bodiless.Store(true)
 				hc.end()
 			}
@@ -316,9 +316,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	}
 }
 
-// sendsNoBody reports whether the server sends the response on ctx without its body, as fasthttpadaptor asks when a
+// SendsNoBody reports whether the server sends the response on ctx without its body, as fasthttpadaptor asks when a
 // handler flushes it.
-func sendsNoBody(ctx *fasthttp.RequestCtx) bool {
+func SendsNoBody(ctx *fasthttp.RequestCtx) bool {
 	status := ctx.Response.StatusCode()
 	return ctx.IsHead() || ctx.Response.SkipBody || status < fasthttp.StatusOK ||
 		status == fasthttp.StatusNoContent || status == fasthttp.StatusNotModified

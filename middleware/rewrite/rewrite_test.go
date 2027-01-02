@@ -178,6 +178,45 @@ func Benchmark_Rewrite_Parallel(b *testing.B) {
 	}
 }
 
+// Sequential because FewestAllocs uses testing.AllocsPerRun.
+func Test_Rewrite_NoCaptureAllocations(t *testing.T) {
+	app := rewriteTestEchoApp(Config{RuleList: []Rule{{From: "/old", To: "/new/$1"}}})
+	handler := app.Handler()
+	ctx := new(fasthttp.RequestCtx)
+	allocs := apptest.FewestAllocs(200, 1, func() {
+		ctx.Response.Reset()
+		ctx.Request.SetRequestURI("/old")
+		handler(ctx)
+	})
+	require.Equal(t, "/new/$1", string(ctx.Response.Body()))
+	// Only the variadic call to c.Path needs an allocation.
+	require.LessOrEqual(t, allocs, 1.0)
+}
+
+func Benchmark_Rewrite_Handler(b *testing.B) {
+	for _, tc := range []struct{ name, path string }{
+		{"fixed", "/v1/events?limit=20"},
+		{"capture", "/v1/events/42"},
+		{"miss", "/health"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			app := rewriteTestEchoApp(Config{RuleList: []Rule{
+				{From: "/v1/events", To: "/events"},
+				{From: "/v1/events/*", To: "/events/$1"},
+			}})
+			handler := app.Handler()
+			ctx := new(fasthttp.RequestCtx)
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Response.Reset()
+				// Rewriting changes the URI, so restore it for every request.
+				ctx.Request.SetRequestURI(tc.path)
+				handler(ctx)
+			}
+		})
+	}
+}
+
 // rewriteTestEchoApp returns an app that runs the middleware over cfg and then answers the path it sees.
 func rewriteTestEchoApp(cfg Config, appCfg ...fiber.Config) *fiber.App {
 	app := fiber.New(appCfg...)

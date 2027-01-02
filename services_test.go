@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -375,6 +377,26 @@ func Test_LogServices(t *testing.T) {
 		expected := fmt.Sprintf("%sINFO%s    🧩 %s[ %s ] %s%s\n", colors.Green, colors.Reset, stateColor, strings.ToUpper(state), srv.String(), colors.Reset)
 		require.Contains(t, output, expected)
 	}
+}
+
+func Test_LogServices_StartOrder(t *testing.T) {
+	t.Parallel()
+	var services []Service
+	var want []string
+	for i := range 10 {
+		name := fmt.Sprintf("service-%d", 9-i)
+		services = append(services, &mockService{name: name})
+		want = append(want, name)
+	}
+	app := rootMiscAStartedServicesApp(services...)
+	app.state.setService(services[4]) // registered again, it keeps its place
+	app.state.deleteService(services[2])
+	want = slices.Delete(want, 2, 3)
+
+	var buf bytes.Buffer
+	app.logServices(t.Context(), &buf, nil)
+	require.Contains(t, buf.String(), "Services: \t"+DefaultColors.Blue+"9")
+	require.Equal(t, want, regexp.MustCompile(`service-\d`).FindAllString(buf.String(), -1))
 }
 
 func Test_NewConfiguredServicesNil(t *testing.T) {

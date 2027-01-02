@@ -44,6 +44,14 @@ func New(config ...Config) fiber.Handler {
 		}
 		// Rewrite
 		for _, rule := range compiled {
+			// Without captures the destination is exactly the path checked by New.
+			if rule.pattern.NumSubexp() == 0 {
+				if !rule.pattern.MatchString(c.Path()) {
+					continue
+				}
+				c.Path(rule.to)
+				break
+			}
 			captures := rulematch.CaptureTokens(rule.pattern, c.Path(), appconfig.Of(c.App()).UnescapePath)
 			if captures == nil {
 				continue
