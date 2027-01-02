@@ -3,6 +3,7 @@ package limiter
 import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/clientip"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
@@ -121,6 +122,7 @@ func (l lifecycle[H]) New() fiber.Handler {
 			if !check.oneIP(c, client.IP, client.Source) {
 				check.warn(c, client.IP, client.Source)
 				if cfg.RequireClientIP {
+					freshness.Mark(c.RequestCtx())
 					return ErrNoClientIP
 				}
 			}

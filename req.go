@@ -21,6 +21,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/clientip"
 	etagpkg "github.com/gofiber/fiber/v3/internal/etag"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
@@ -1640,6 +1641,14 @@ func Query[V GenericType](c Ctx, key string, defaultValue ...V) V {
 
 // Range returns a struct containing the type and a slice of ranges.
 func (r *DefaultReq) Range(size int64) (Range, error) {
+	ranges, err := r.parseRange(size)
+	if err != nil {
+		freshness.Mark(r.c.fasthttp) // no cache keys on Range
+	}
+	return ranges, err
+}
+
+func (r *DefaultReq) parseRange(size int64) (Range, error) {
 	var (
 		rangeData Range
 		ranges    string

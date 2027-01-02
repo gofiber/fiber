@@ -1,6 +1,6 @@
 // Package finish takes the step that ends a request once nothing writes its response anymore: a 205 goes out without
-// content, and a 412 or a 416 that Ctx.SendFile, the static middleware or the etag middleware answered goes out without
-// the freshness written to it since. A 2xx that answers a CONNECT request goes out without content and its framing.
+// content, and the refusal of one request that Fiber or its middleware answered, such as a 412 or a 403, goes out without
+// the freshness of the page it stands for. A 2xx that answers a CONNECT request goes out without content and its framing.
 //
 // The request handler takes it once the handlers returned, and Ctx.End before it writes the response itself. The
 // adaptor's FiberHandler, which runs a handler without the request handler, takes it as the request handler does.
@@ -15,13 +15,11 @@ import (
 // Needed reports whether Response has anything to do for a response of status. connect says that the client sent a
 // CONNECT request. It is small enough to inline, so that nearly every request makes no call.
 func Needed(status int, connect bool) bool {
-	return (connect && isSuccess(status)) || status == fasthttp.StatusResetContent || status == fasthttp.StatusPreconditionFailed ||
-		status == fasthttp.StatusRequestedRangeNotSatisfiable
+	return (connect && isSuccess(status)) || status == fasthttp.StatusResetContent || status >= fasthttp.StatusBadRequest
 }
 
 // Response leaves the response on ctx as it is to go out, once nothing writes it anymore: a 205 without content, and
-// a 412 or a 416 that Ctx.SendFile, the static middleware or the etag middleware answered without the freshness
-// written to it since, see freshness.Finish. A 2xx to CONNECT has neither content nor framing: what follows its header
+// a refusal that freshness.Mark was called for without its freshness, see freshness.Finish. A 2xx to CONNECT has neither content nor framing: what follows its header
 // section belongs to the tunnel, and a server MUST NOT send Content-Length or Transfer-Encoding in it (RFC 9110
 // Section 9.3.6). Unless a handler hijacked the connection to serve that tunnel, it is closed: nothing sent on it is a
 // request, and a client that waits for content sees its end.
@@ -35,9 +33,22 @@ func Response(ctx *fasthttp.RequestCtx, connect bool) {
 		}
 	case status == fasthttp.StatusResetContent:
 		dropContent(&ctx.Response)
-	case status == fasthttp.StatusPreconditionFailed, status == fasthttp.StatusRequestedRangeNotSatisfiable:
+	case refuses(status):
 		freshness.Finish(ctx)
 	default:
+	}
+}
+
+// refuses reports whether status is one that freshness.Mark is called for. No cache stores any of them without explicit
+// freshness, which one such as 404 could be kept for longer without.
+func refuses(status int) bool {
+	switch status {
+	case fasthttp.StatusBadRequest, fasthttp.StatusUnauthorized, fasthttp.StatusForbidden, fasthttp.StatusProxyAuthRequired,
+		fasthttp.StatusPreconditionFailed, fasthttp.StatusRequestedRangeNotSatisfiable,
+		fasthttp.StatusTooManyRequests, fasthttp.StatusRequestHeaderFieldsTooLarge:
+		return true
+	default:
+		return false
 	}
 }
 

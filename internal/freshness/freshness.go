@@ -9,7 +9,10 @@
 // the response stays: nginx stores a response of any status under "proxy_cache_valid any" unless a field says not
 // to.
 //
-// Ctx.SendFile, the static middleware and the etag middleware call Mark when they answer one. The request handler
+// The same goes for what a guard refuses by the address, the credential or the rate of a client: a 400, 401, 403, 407,
+// 429 or 431.
+//
+// Ctx.SendFile, Ctx.Range and the static, etag, basicauth, keyauth, ipfilter and limiter middleware call Mark when they answer one. The request handler
 // calls Finish for a response that still has such a status once the handlers returned, so that a refusal a handler
 // turns into another answer, such as a fallback page, keeps its fields.
 package freshness
@@ -55,7 +58,7 @@ func Mark(ctx *fasthttp.RequestCtx) {
 
 // Finish withholds the freshness of the response on ctx when Mark was called for it, whatever wrote that freshness:
 // the handler that called SendFile, before the call or once it returned, middleware around the one that refused, or
-// the static middleware's ModifyResponse. The caller calls it for a response that still is a 412 or a 416 when
+// the static middleware's ModifyResponse. The caller calls it for a response that still has one of those statuses when
 // nothing writes it anymore.
 //
 // A response of those statuses that Mark was not called for, one a handler answered itself or one the proxy

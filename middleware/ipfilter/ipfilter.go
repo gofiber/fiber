@@ -9,6 +9,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/clientip"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/iprange"
 	"github.com/gofiber/fiber/v3/log"
 )
@@ -85,25 +86,31 @@ func New(config ...Config) fiber.Handler {
 			if warned.Or(uint32(why))&uint32(why) == 0 {
 				log.Warnf("ipfilter: refusing requests whose client address cannot be judged: %v", why)
 			}
-			return cfg.ErrorHandler(c, ErrNoClientIP)
+			return cfg.refuse(c, ErrNoClientIP)
 		}
 
 		switch {
 		case denied.Contains(addr):
-			return cfg.ErrorHandler(c, ErrForbiddenIP)
+			return cfg.refuse(c, ErrForbiddenIP)
 		case allowed.Contains(addr):
 			return c.Next()
 		case cfg.AllowedIPsFunc != nil:
 			if cfg.AllowedIPsFunc(addr) {
 				return c.Next()
 			}
-			return cfg.ErrorHandler(c, ErrForbiddenIP)
+			return cfg.refuse(c, ErrForbiddenIP)
 		case !allowed.Empty():
-			return cfg.ErrorHandler(c, ErrForbiddenIP)
+			return cfg.refuse(c, ErrForbiddenIP)
 		default:
 			return c.Next()
 		}
 	}
+}
+
+// refuse answers with the ErrorHandler. No cache keys on the address of a client.
+func (cfg *Config) refuse(c fiber.Ctx, err error) error {
+	freshness.Mark(c.RequestCtx())
+	return cfg.ErrorHandler(c, err)
 }
 
 // parseEntries reads the entries of the config field named field, panicking on one

@@ -12,6 +12,7 @@ import (
 	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
@@ -101,6 +102,7 @@ func New(config ...Config) fiber.Handler {
 		// that answers the status of the configured error keeps the challenge, as
 		// one that answers 401 does.
 		if status == fiber.StatusUnauthorized || status == fiber.StatusProxyAuthRequired || status == errorStatus {
+			freshness.Mark(c.RequestCtx())
 			header := fiber.HeaderWWWAuthenticate
 			if status == fiber.StatusProxyAuthRequired {
 				header = fiber.HeaderProxyAuthenticate

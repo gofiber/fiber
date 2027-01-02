@@ -10,6 +10,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/bytepolicy"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/middleware/logger"
@@ -69,6 +70,7 @@ func New(config ...Config) fiber.Handler {
 			return cfg.Unauthorized(c)
 		}
 		if len(rawAuth) > cfg.HeaderLimit {
+			freshness.Mark(c.RequestCtx())
 			return c.SendStatus(fiber.StatusRequestHeaderFieldsTooLarge)
 		}
 		if containsInvalidHeaderChars(rawAuth) {

@@ -37,6 +37,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
 	"github.com/gofiber/fiber/v3/middleware/hostauthorization"
+	"github.com/gofiber/fiber/v3/middleware/ipfilter"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
 	"github.com/gofiber/fiber/v3/middleware/proxy"
@@ -1478,4 +1479,64 @@ func Test_Integration_FiberApp_FieldsInFront(t *testing.T) {
 			require.Subset(t, lists, repeated)
 		})
 	}
+}
+
+// A refusal judges one client by what no cache keys on, so it goes out without the freshness set for the page.
+func Test_Integration_RefusalCarriesNoFreshness(t *testing.T) {
+	t.Parallel()
+	page := func(c fiber.Ctx) error { return c.SendString("page") }
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "public, max-age=300")
+		c.Set("CDN-Cache-Control", "max-age=300")
+		return c.Next()
+	})
+	app.Get("/ip", ipfilter.New(ipfilter.Config{AllowedIPs: []string{"192.0.2.1"}}), page)
+	app.Get("/open", ipfilter.New(ipfilter.Config{DeniedIPs: []string{"192.0.2.1"}}), page)
+	app.Get("/key", keyauth.New(keyauth.Config{Validator: func(fiber.Ctx, string) (bool, error) { return false, nil }}), page)
+	app.Get("/basic", basicauth.New(basicauth.Config{Users: map[string]string{}, HeaderLimit: 100}), page)
+	app.Get("/limit", limiter.New(limiter.Config{Max: 1}), page)
+	app.Get("/range", func(c fiber.Ctx) error {
+		if _, err := c.Range(10); err != nil {
+			return err
+		}
+		return page(c)
+	})
+	app.Get("/own", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusForbidden) })
+
+	for _, tc := range []struct {
+		path, name, value string
+		status            int
+		fresh             bool
+	}{
+		{path: "/ip", status: fiber.StatusForbidden},
+		{path: "/open", status: fiber.StatusOK, fresh: true},
+		{path: "/key", status: fiber.StatusUnauthorized},
+		{path: "/basic", status: fiber.StatusUnauthorized},
+		{path: "/basic", name: fiber.HeaderAuthorization, value: "Basic !", status: fiber.StatusBadRequest},
+		{path: "/basic", name: fiber.HeaderAuthorization, value: strings.Repeat("x", 101), status: fiber.StatusRequestHeaderFieldsTooLarge},
+		{path: "/limit", status: fiber.StatusOK, fresh: true},
+		{path: "/limit", status: fiber.StatusTooManyRequests},
+		{path: "/range", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/range", name: fiber.HeaderRange, value: "bytes=x-", status: fiber.StatusBadRequest},
+		{path: "/range", name: fiber.HeaderRange, value: "bytes=0-1", status: fiber.StatusOK, fresh: true},
+		{path: "/own", status: fiber.StatusForbidden, fresh: true},
+	} {
+		resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, tc.path, apptest.WithHeaderIf(cmp.Or(tc.name, "X-None"), tc.value)))
+		require.Equal(t, tc.status, resp.StatusCode, tc.path)
+		require.Equal(t, tc.fresh, strings.Contains(resp.Header.Get(fiber.HeaderCacheControl), "max-age"), "%s %d", tc.path, tc.status)
+		require.Equal(t, tc.fresh, resp.Header.Get("CDN-Cache-Control") != "", "%s %d", tc.path, tc.status)
+	}
+
+	// The limiter refuses an address it cannot tell.
+	app = fiber.New(fiber.Config{
+		ProxyHeader: fiber.HeaderXForwardedFor, TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
+	})
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "public, max-age=300")
+		return c.Next()
+	}, limiter.New(limiter.Config{RequireClientIP: true}))
+	resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderXForwardedFor, "unknown")))
+	require.Equal(t, fiber.StatusForbidden, resp.StatusCode)
+	require.Empty(t, resp.Header.Get(fiber.HeaderCacheControl))
 }
