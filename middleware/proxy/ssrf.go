@@ -187,6 +187,36 @@ func (e *unresolvableError) Unwrap() []error {
 	return []error{ErrUpstreamHostBlocked, ErrUpstreamHostUnresolvable, e.cause}
 }
 
+// connectionError is a failed connection to an upstream without the addresses of its ends in the text.
+type connectionError struct {
+	cause  error
+	reason string
+}
+
+func (e *connectionError) Error() string { return "proxy: upstream connection failed: " + e.reason }
+
+func (e *connectionError) Unwrap() error { return e.cause }
+
+// hideAddresses keeps the addresses an upstream connection was made to, from and through out of the text of err, which
+// the default error handler sends.
+func hideAddresses(err error) error {
+	reason := ""
+	if dial, ok := errors.AsType[*fasthttp.ErrDialWithUpstream](err); ok {
+		reason = dial.Unwrap().Error()
+	}
+	for op, ok := errors.AsType[*net.OpError](err); ok && op.Err != nil; op, ok = errors.AsType[*net.OpError](op.Err) {
+		reason = op.Err.Error()
+	}
+	if dns, ok := errors.AsType[*net.DNSError](err); ok {
+		reason = dns.Err
+	}
+	// An error of the proxy's own names the host alone already, and callers compare its text.
+	if reason == "" || errors.Is(err, ErrUpstreamHostBlocked) {
+		return err
+	}
+	return &connectionError{cause: err, reason: reason}
+}
+
 // ssrfDialFunc is the (network, address) -> conn signature consumed by
 // dialGuard. It accepts the standard library *net.Dialer's Dial method
 // directly, and lets tests inject a deterministic stub.

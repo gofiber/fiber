@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"golang.org/x/net/dns/dnsmessage"
@@ -882,4 +885,66 @@ func Test_Security_ClientDialer_DialsValidatedIPWithGuardDialer(t *testing.T) {
 	require.NotNil(t, conn)
 	require.Equal(t, "tcp", network)
 	require.Equal(t, "198.51.100.7:8080", address)
+}
+
+// A connection that fails is reported without the addresses it was made between, which the cause still has.
+func Test_Proxy_ConnectionErrorHidesAddresses(t *testing.T) {
+	t.Parallel()
+	ln := proxyTestListen(t)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	policy := proxyTestAllowPrivatePolicy()
+	for name, handler := range map[string]fiber.Handler{
+		"Balancer": Balancer(Config{Servers: []string{addr}, SecurityPolicy: &policy}),
+		"Do": func(c fiber.Ctx) error {
+			return doActionWithPolicy(c, "http://"+addr, normalizePolicy(policy), nil,
+				func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
+					return cli.Do(req, res)
+				})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := handler(c)
+				_, ok := errors.AsType[*net.OpError](err)
+				assert.True(t, ok, "%v", err)
+				return err
+			})
+			body := apptest.Body(t, apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/")))
+			require.Contains(t, body, "proxy: upstream connection failed: ")
+			require.NotContains(t, body, "127.0.0.1")
+		})
+	}
+}
+
+func Test_hideAddresses(t *testing.T) {
+	t.Parallel()
+	inner := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 80}, Err: errors.New("connect: refused")}
+	for name, tc := range map[string]struct {
+		err  error
+		want string // "" for the error itself
+	}{
+		"none":              {},
+		"another error":     {err: io.ErrUnexpectedEOF},
+		"the proxy's own":   {err: &unresolvableError{host: "a.test", cause: &net.DNSError{Err: "no such host", Server: "10.0.0.2:53"}}},
+		"read":              {err: fmt.Errorf("read: %w", &net.OpError{Op: "read", Err: errors.New("reset")}), want: "reset"},
+		"through a proxy":   {err: &net.OpError{Op: "socks connect", Err: inner}, want: "connect: refused"},
+		"lookup":            {err: &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host", Server: "10.0.0.2:53"}}, want: "no such host"},
+		"OpError, no cause": {err: &net.OpError{Op: "read"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got := hideAddresses(tc.err)
+			if tc.want == "" {
+				require.Equal(t, tc.err, got)
+				return
+			}
+			require.EqualError(t, got, "proxy: upstream connection failed: "+tc.want)
+			require.ErrorIs(t, got, tc.err)
+		})
+	}
+	_, err := fasthttpDialers.Load().dialResolvedTimeout("127.0.0.1:1", -time.Second)
+	require.EqualError(t, hideAddresses(err), "proxy: upstream connection failed: "+fasthttp.ErrDialTimeout.Error())
 }
