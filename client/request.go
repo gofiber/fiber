@@ -1273,6 +1273,9 @@ func SetValWithStruct(p WithStruct, tagName string, v any) {
 		if name == "-" {
 			continue
 		}
+		if !isSupportedStructFieldType(field.Type) {
+			continue
+		}
 		if name == "" {
 			name = field.Name
 		}
@@ -1280,5 +1283,29 @@ func SetValWithStruct(p WithStruct, tagName string, v any) {
 		// To cover slice and array, we delete the val then add it.
 		p.Del(name)
 		setVal(name, val)
+	}
+}
+
+func isSupportedStructFieldType(t reflect.Type) bool {
+	slow := t
+	for step := 0; t.Kind() == reflect.Slice || t.Kind() == reflect.Array; step++ {
+		t = t.Elem()
+		if t == slow {
+			return false
+		}
+		if step%2 == 1 {
+			slow = slow.Elem()
+		}
+	}
+	switch t.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128,
+		reflect.Bool,
+		reflect.String:
+		return true
+	default:
+		return false
 	}
 }
