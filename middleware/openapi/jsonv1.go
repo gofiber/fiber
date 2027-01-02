@@ -2,7 +2,9 @@
 
 package openapi
 
-import "reflect"
+import (
+	"reflect"
+)
 
 // unmarshalsJSONFrom reports false: this encoding/json does not call UnmarshalJSONFrom.
 func unmarshalsJSONFrom(reflect.Type) bool { return false }

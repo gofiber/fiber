@@ -2362,13 +2362,13 @@ func Test_OpenAPI_TypedLeavesOutAnUnexportedPointer(t *testing.T) {
 }
 
 type hiddenPriceOrder struct {
+	SKU  string `json:"sku" validate:"required"`
 	Meta struct {
-		Page int    `query:"page"`
 		Note string `json:"note"`
+		Page int    `query:"page"`
 	} `json:"meta"`
-	SKU   string `json:"sku" validate:"required"`
-	Price int    `json:"price" openapi:"-" db:"orders.price"`
-	Limit int    `query:"limit"`
+	Price int `json:"price" openapi:"-" db:"orders.price"`
+	Limit int `query:"limit"`
 }
 
 func Test_OpenAPI_TypedBadRequestDoesNotPrintAStruct(t *testing.T) {
@@ -2405,7 +2405,7 @@ type callerParameter struct {
 }
 
 type taggedEmbedRequest struct {
-	callerParameter `query:"hidden"` //nolint:unused // unexported, so nothing fills it
+	callerParameter `query:"hidden"`
 	CallerParameter `header:"X-Caller"`
 	*CallerCookie   `cookie:"caller"`
 	Name            string `json:"name"`
@@ -2483,15 +2483,15 @@ type uploadRequest struct {
 	Nested struct {
 		Cover *multipart.FileHeader `form:"cover"`
 	} `form:"nested"`
-	Files []*multipart.FileHeader `form:"files"`
 	Title string                  `form:"title"`
+	Files []*multipart.FileHeader `form:"files"`
 }
 
 // selfDecodingUpload decodes its own JSON into itself.
 type selfDecodingUpload uploadRequest
 
 func (u *selfDecodingUpload) UnmarshalJSON(data []byte) error {
-	return json.Unmarshal(data, (*uploadRequest)(u))
+	return json.Unmarshal(data, (*uploadRequest)(u)) //nolint:musttag,wrapcheck // only form tags: JSON fills the fields by their Go names
 }
 
 func Test_OpenAPI_TypedFillsFilesFromAFormOnly(t *testing.T) {
@@ -2676,7 +2676,7 @@ func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T)
 	Typed(app, fiber.MethodPost, "/own", func(_ fiber.Ctx, req *ownTransform) (*ownTransform, error) { return req, nil })
 	shared := &promotedResponse{}
 	Typed(app, fiber.MethodGet, "/shared", func(_ fiber.Ctx, _ *Empty) (*promotedResponse, error) { return shared, nil })
-	Typed(app, fiber.MethodGet, "/interface", func(_ fiber.Ctx, _ *Empty) (*interfaceResponse, error) { return nil, nil })
+	Typed(app, fiber.MethodGet, "/interface", func(_ fiber.Ctx, _ *Empty) (*interfaceResponse, error) { return &interfaceResponse{}, nil })
 	for body, status := range map[string]int{
 		`{"email":"ann@example.com"}`: fiber.StatusNoContent,
 		`{"email":"ann"}`:             fiber.StatusUnprocessableEntity,

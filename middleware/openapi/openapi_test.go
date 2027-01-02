@@ -1771,10 +1771,11 @@ func Test_OpenAPI_DynamicMountPrefixKeepsTheGuard(t *testing.T) {
 		segments := []string{"", "tenants", "projects", "repos", "p", "a.git", "api", "openapi.json", "swagger"}
 		rng := rand.New(rand.NewSource(1))
 		for range 3000 {
-			request := ""
-			for range 1 + rng.Intn(5) {
-				request += "/" + segments[rng.Intn(len(segments))]
+			parts := make([]string, 1+rng.Intn(5))
+			for i := range parts {
+				parts[i] = segments[rng.Intn(len(segments))]
 			}
+			request := "/" + strings.Join(parts, "/")
 			require.NotEqual(t, fiber.StatusOK, apptest.Do(t, app, request).StatusCode, "%s under %s", request, mount)
 		}
 	}
