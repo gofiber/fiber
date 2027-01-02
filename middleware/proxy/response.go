@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,6 +68,8 @@ func adoptUpstreamResponse(ctx *fasthttp.RequestCtx, upstream *fasthttp.Response
 	res := &ctx.Response
 	if err == nil {
 		err = sanitizeUpstreamResponse(upstream, connect, policy, except...)
+	} else {
+		err = hideUpstreamFields(err)
 	}
 	if upstream == res {
 		if err != nil {
@@ -100,6 +103,28 @@ func adoptUpstreamResponse(ctx *fasthttp.RequestCtx, upstream *fasthttp.Response
 	}
 	res.SetBodyStream(body, length)
 	return nil
+}
+
+// unreadableFieldsMarker opens the text of fasthttp's errors for a header or trailer section, which quotes the section.
+// fasthttp has no sentinel for them, and only its own host clients have a setting that leaves the quote out.
+const unreadableFieldsMarker = "error when reading response "
+
+// unreadableFieldsError is such an error without the fields of the upstream in its text.
+type unreadableFieldsError struct {
+	cause error
+}
+
+func (unreadableFieldsError) Error() string { return "proxy: cannot read the header fields of the upstream response" }
+
+func (e unreadableFieldsError) Unwrap() error { return e.cause }
+
+// hideUpstreamFields keeps the fields of a response that was not relayed out of the text of err, which the default error
+// handler answers with.
+func hideUpstreamFields(err error) error {
+	if strings.Contains(err.Error(), unreadableFieldsMarker) {
+		return unreadableFieldsError{cause: err}
+	}
+	return err
 }
 
 // resetUpstreamResponse empties a failed upstream response, whose fields were neither stripped nor seen by
@@ -203,6 +228,7 @@ func (b *upstreamBody) Read(p []byte) (int, error) {
 		if errors.Is(err, io.ErrClosedPipe) && b.timedOut.Load() {
 			err = fasthttp.ErrTimeout
 		}
+		err = hideUpstreamFields(err) // the trailer section is read with the end of the body
 		// Kept with or without a limit: fasthttp's Body hands the caller the error's text, not the error.
 		b.err = err
 	}

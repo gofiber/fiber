@@ -852,6 +852,46 @@ func Test_Proxy_Balancer_FailedStreamLeavesNoHeaders(t *testing.T) {
 	}
 }
 
+// An upstream response whose header or trailer section cannot be read fails with an error that does not quote its fields.
+func Test_Proxy_UnreadableFieldsAreNotQuoted(t *testing.T) {
+	t.Parallel()
+	const hidden = "X-Hidden: hidden-value\r\n"
+	long := "X-Long: " + strings.Repeat("a", 8192) + "\r\n"
+	policy := normalizePolicy(proxyTestAllowPrivatePolicy())
+	send := func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
+		return cli.Do(req, res)
+	}
+	for name, response := range map[string]string{
+		"header past the buffer":  "HTTP/1.1 200 OK\r\n" + hidden + long + "\r\n",
+		"header cut short":        "HTTP/1.1 200 OK\r\n" + hidden,
+		"invalid header value":    "HTTP/1.1 200 OK\r\n" + hidden + "X-Invalid: \x01\r\n\r\n",
+		"trailer past the buffer": "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + hidden + long + "\r\n",
+		"invalid trailer":         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + hidden + "X-Invalid: \x01\r\n\r\n",
+	} {
+		for mode, streamed := range map[string]bool{"buffered": false, "streamed": true} {
+			t.Run(name+", "+mode, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Post("/", func(c fiber.Ctx) error {
+					c.Response().StreamBody = streamed
+					err := doActionWithPolicy(c, "http://203.0.113.5/", policy, nil, send, &fasthttp.Client{
+						Dial: func(string) (net.Conn, error) { return apptest.NewSlowConn(response), nil },
+					})
+					if stream := c.Response().BodyStream(); err == nil && stream != nil {
+						_, err = io.ReadAll(stream)
+					}
+					var unreadable unreadableFieldsError
+					if assert.ErrorAs(t, err, &unreadable) {
+						assert.ErrorContains(t, unreadable.cause, unreadableFieldsMarker)
+					}
+					return err //nolint:wrapcheck // its text is what the client gets
+				})
+				apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/"), fiber.StatusInternalServerError, unreadableFieldsError{}.Error())
+			})
+		}
+	}
+}
+
 // A failed exchange leaves the response empty whichever response the client filled, as fasthttp does for its own.
 func Test_Proxy_FailedExchangeEmptiesTheResponse(t *testing.T) {
 	t.Parallel()
