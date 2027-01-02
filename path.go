@@ -34,6 +34,7 @@ type routeParser struct {
 	constParam    bool            // route is exactly one const segment + one plain trailing param; see matchConstParam
 	yields        bool            // an optional parameter sits directly before another parameter; see matchBacktrack
 	constEscapes  bool            // a constant segment holds a '%', '?' or '#'; see buildRouteURL
+	guessesEnd    bool            // a prefix with a wildcard that is not last; see matchAnyEnd
 	wildCardCount uint8           // number of wildcard parameters, used internally to give the wildcard parameter its number
 	plusCount     uint8           // number of plus parameters, used internally to give the plus parameter its number
 	keys          routeKeys       // what the filter of a route bucket goes by; see computeKeys
@@ -1262,8 +1263,9 @@ func (parser *routeParser) getMatch(detectionPath, path string, params *[maxPara
 	if parser.constParam {
 		return parser.matchConstParam(detectionPath, path, params, slashes, partialCheck)
 	}
-	if parser.yields {
-		return parser.matchBacktrack(detectionPath, path, params, partialCheck)
+	if parser.yields || parser.guessesEnd {
+		return parser.matchBacktrack(detectionPath, path, params, partialCheck) ||
+			(parser.guessesEnd && parser.matchAnyEnd(detectionPath, path, params))
 	}
 
 	// at is where the walk is in detectionPath, and in path, which is never shorter; param counts the parameters.
@@ -1434,6 +1436,94 @@ segments:
 		}
 		segIdx++
 	}
+}
+
+// matchAnyEnd is for a prefix getMatch found no match for: a wildcard ends where the route below the prefix needs it,
+// so "/*/:id<int>" has to cover "/a/1/s" as well. It tries the ends getMatch did not guess, the longest first.
+func (parser *routeParser) matchAnyEnd(detectionPath, path string, params *[maxParams]string) bool {
+	walk := prefixWalk{parser: parser, detectionPath: detectionPath, path: path}
+	if words := len(parser.segs)*(len(detectionPath)+1)/64 + 1; words > len(walk.seen) {
+		walk.seenLong = make([]uint64, words)
+	}
+	return walk.match(params, 0, 0, 0)
+}
+
+// prefixWalk is the state of matchAnyEnd. It visits a segment at most once at each position of the path, which bounds
+// the work by the product of both.
+type prefixWalk struct {
+	parser        *routeParser
+	detectionPath string
+	path          string
+	seenLong      []uint64   // in place of seen where that is too short
+	seen          [32]uint64 // a bit for each segment and position
+}
+
+// visit reports whether segment i is at this position for the first time.
+func (w *prefixWalk) visit(i, at int) bool {
+	seen := w.seenLong
+	if seen == nil {
+		seen = w.seen[:]
+	}
+	bit := i*(len(w.detectionPath)+1) + at
+	first := seen[bit/64]&(1<<(bit%64)) == 0
+	seen[bit/64] |= 1 << (bit % 64)
+	return first
+}
+
+// match reports whether the segments from i on match from position at on; param is the number of the next parameter.
+func (w *prefixWalk) match(params *[maxParams]string, i, param, at int) bool {
+	if i == len(w.parser.segs) {
+		return hasPartialMatchBoundary(w.detectionPath, at)
+	}
+	segment := &w.parser.segs[i]
+	if segment.IsGreedy {
+		return w.matchWildcard(params, i, param, at)
+	}
+	if !w.visit(i, at) {
+		return false
+	}
+	rest := w.detectionPath[at:]
+	if !segment.IsParam {
+		if strings.HasPrefix(rest, segment.Const) {
+			return w.match(params, i+1, param, at+len(segment.Const))
+		}
+		return (segment.HasOptionalSlash || segment.keptSlash()) && rest == segment.Const[:len(segment.Const)-1] &&
+			w.match(params, i+1, param, len(w.detectionPath))
+	}
+	if n := findParamLen(rest, segment); n > 0 {
+		value := w.path[at : at+n]
+		params[param] = value
+		failed := func(c *Constraint) bool { return !c.matchConstraint(value) }
+		if !slices.ContainsFunc(w.parser.constraintsOf(param), failed) && w.match(params, i+1, param+1, at+n) {
+			return true
+		}
+	}
+	params[param] = ""
+	return segment.IsOptional && w.match(params, i+1, param+1, at)
+}
+
+func (w *prefixWalk) matchWildcard(params *[maxParams]string, i, param, at int) bool {
+	segment := &w.parser.segs[i]
+	shortest := at
+	if !segment.IsOptional {
+		shortest++
+	}
+	// From a position seen before, every longer end has been tried.
+	end := shortest
+	for end <= len(w.detectionPath) && w.visit(i, end) {
+		end++
+	}
+	for end--; end >= shortest; end-- {
+		// In a route below the prefix, too, a wildcard ends before its text or with the path.
+		if end < len(w.detectionPath) && !strings.HasPrefix(w.detectionPath[end:], segment.Const) {
+			continue
+		}
+		params[param] = w.path[at:end]
+		if w.match(params, i+1, param+1, end) {
+			return true
+		}
+	}
+	return false
 }
 
 // matchConstParam is getMatch specialized to the "/const/:param" shape, which
@@ -1608,14 +1698,29 @@ func (parser *routeParser) greedyTail() *routeSegment {
 
 // markTail is for prefixes only: an endpoint keeps findParamLen's guess for these shapes.
 func (parser *routeParser) markTail() {
-	if g := parser.greedyTail(); g != nil {
-		g.GreedyTail = true
+	tail := parser.greedyTail()
+	if tail != nil {
+		tail.GreedyTail = true
 	}
 	for i := 1; i < len(parser.segs); i++ {
 		if p := &parser.segs[i-1]; endsAtTail(p, &parser.segs[i]) {
 			p.ParamTail = true
 		}
 	}
+	for i := range parser.segs {
+		// A greedy tail behind a fixed start ends where it has to.
+		if seg := &parser.segs[i]; seg.IsGreedy && !seg.IsLast && (seg != tail || parser.yields) {
+			parser.guessesEnd = true
+		}
+	}
+	if last := len(parser.segs) - 1; parser.guessesEnd && parser.segs[last].keptSlash() {
+		parser.minSlashes-- // matchAnyEnd may drop it
+	}
+}
+
+// keptSlash reports whether the segment is the constant that ends a prefix with the '/' keepsSlash left it.
+func (seg *routeSegment) keptSlash() bool {
+	return !seg.IsParam && seg.IsLast && !seg.HasOptionalSlash && strings.HasSuffix(seg.Const, "/")
 }
 
 // keepsSlash reports whether a StrictRouting prefix keeps its trailing '/', as in v3.6.1: a

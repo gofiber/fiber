@@ -493,7 +493,7 @@ Sub-apps mounted on the [same path](./api/app.md#mounting) each keep their own `
 
 ### Wildcards and parameters in middleware prefixes
 
-A `Use`, `Group` or mount prefix whose only wildcard is followed only by literal text, such as `app.Use("/api/*/admin", mw)`, now covers every path in which that text ends a path segment, such as `/api/acme/admin/admins`, which it skipped before while `/api/:tenant/admin/:page` answered it; other greedy shapes in a prefix keep the v3.6.1 behavior, including the trailing slash with `StrictRouting`, so use a named parameter in the prefix and in the routes below it, as in `/api/:tenant/admin/:id`.
+A `Use`, `Group` or mount prefix whose only wildcard is followed only by literal text, such as `app.Use("/api/*/admin", mw)`, now covers every path in which that text ends a path segment, such as `/api/acme/admin/admins`, which it skipped before while `/api/:tenant/admin/:page` answered it. A prefix with a wildcard elsewhere, such as `app.Use("/*/:id<int>", mw)`, now covers every path that a route below it answers, such as `/a/1/s` for `/*/:id<int>/s`, also with `StrictRouting`. Where the wildcard of the prefix has more than one possible end, the middleware and the route can still read different parameter values, so use a named parameter in both, as in `/api/:tenant/admin/:id`, when the middleware checks a value.
 
 Likewise, a prefix that ends in a named parameter followed by literal text, such as `app.Use("/files/:name.json", mw)`, now covers `/files/a.json.json/raw`, which `/files/:name.json/raw` answered with `name` set to `a.json`. The same goes for a parameter that has a constraint, is optional or shares its segment with other parameters: `app.Use("/t/:team<minLen(1)>-s", mw)` covers `/t/a-s-s/settings`.
 
