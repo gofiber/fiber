@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/extractors"
 	internalanswer "github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
@@ -79,6 +81,39 @@ func performOversizedRequest(t *testing.T, app *fiber.App, configure func(req *f
 
 	require.NoError(t, client.Do(req, resp))
 	return resp
+}
+
+// The ErrorHandler gets the page for a refused request from a route of another app. The middleware in front does not.
+func Test_RefusedRequest_ErrorPageOfAnotherApp(t *testing.T) {
+	t.Parallel()
+	pages := fiber.New()
+	pages.All("/*", func(c fiber.Ctx) error { return c.Status(fiber.StatusRequestEntityTooLarge).SendString("page") })
+	for name, page := range map[string]fiber.Handler{
+		"Handler":  func(c fiber.Ctx) error { pages.Handler()(c.RequestCtx()); return nil },
+		"FiberApp": adaptor.HTTPHandler(adaptor.FiberApp(pages)),
+	} {
+		for _, chain := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, chain %t", name, chain), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{BodyLimit: 16, ErrorHandler: func(c fiber.Ctx, _ error) error { return page(c) }})
+				inChain := make(chan string, 1)
+				if chain {
+					app.Use(func(c fiber.Ctx) error {
+						err := page(c)
+						inChain <- string(c.Response().Body())
+						return err
+					})
+				}
+				app.Post("/", func(c fiber.Ctx) error { return c.SendString("route") })
+				resp := performOversizedRequest(t, app, nil)
+				require.Equal(t, fiber.StatusRequestEntityTooLarge, resp.StatusCode())
+				require.Equal(t, "page", string(resp.Body()))
+				if chain {
+					require.NotEqual(t, "page", <-inChain)
+				}
+			})
+		}
+	}
 }
 
 var integrationEncryptCookieKey = encryptcookie.GenerateKey(32)
@@ -1536,5 +1571,124 @@ func Test_Integration_FiberApp_FieldsInFront(t *testing.T) {
 			}
 			require.Subset(t, lists, repeated)
 		})
+	}
+}
+
+// Test_OverrideParam_IsNotDecoded pins that PathValue and FromParam take a value of OverrideParam as it is, and decode
+// one of the path once, also where the routing was restarted in between.
+func Test_OverrideParam_IsNotDecoded(t *testing.T) {
+	t.Parallel()
+	// decode checks a parameter in its decoded form and hands that on, as an app does that refuses slashes.
+	decode := func(c fiber.Ctx) error {
+		value, err := url.PathUnescape(c.Params("name"))
+		if err != nil {
+			return fiber.ErrBadRequest
+		}
+		c.OverrideParam("name", value)
+		return c.Next()
+	}
+	restart := func(c fiber.Ctx) error {
+		if c.Locals("restarted") != nil {
+			return c.Next()
+		}
+		c.Locals("restarted", true)
+		c.OverrideParam("name", "100%25")
+		return c.RestartRouting()
+	}
+	// No route takes the other path, so the parameters stay.
+	restartElsewhere := func(c fiber.Ctx) error {
+		path := c.Path()
+		c.OverrideParam("name", "..%2Fa")
+		c.Path("/elsewhere")
+		if err := c.RestartRouting(); err == nil {
+			return fiber.ErrTeapot
+		}
+		c.Path(path)
+		return c.Next()
+	}
+	restartAnswered := func(c fiber.Ctx) error {
+		path := c.Path()
+		c.OverrideParam("name", "..%2Fa")
+		c.Path("/answered/b")
+		if err := c.RestartRouting(); err != nil {
+			return err
+		}
+		c.Path(path)
+		return c.Next()
+	}
+	overrideOnReturn := func(c fiber.Ctx) error {
+		path := c.Path()
+		c.Path("/elsewhere")
+		if err := c.RestartRouting(); err == nil {
+			return fiber.ErrTeapot
+		}
+		c.Path(path)
+		c.OverrideParam("name", "..%2Fa")
+		return c.Next()
+	}
+	pass := func(c fiber.Ctx) error { return c.Next() }
+
+	fromParam := func(c fiber.Ctx) error {
+		value, err := extractors.FromParam("name").Extract(c)
+		if err != nil {
+			return err
+		}
+		return c.SendString(value)
+	}
+	pathValue := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(r.PathValue("name"))) //nolint:errcheck // the test reads what arrives
+	}
+
+	for name, tc := range map[string]struct {
+		first fiber.Handler
+		want  string
+	}{
+		"overridden":                  {first: decode, want: "..%2Fa"},
+		"not overridden":              {first: pass, want: "..%2Fa"},
+		"route matched again":         {first: restart, want: "..%2Fa"},
+		"restarted for another path":  {first: restartElsewhere, want: "..%2Fa"},
+		"restarted for another route": {first: restartAnswered, want: "..%2Fa"},
+		"overridden after a restart":  {first: overrideOnReturn, want: "..%2Fa"},
+	} {
+		for kind, last := range map[string]any{"FromParam": fromParam, "PathValue": pathValue} {
+			for _, sensitive := range []bool{false, true} {
+				t.Run(name+" "+kind, func(t *testing.T) {
+					t.Parallel()
+					app := fiber.New(fiber.Config{CaseSensitive: sensitive})
+					app.Get("/answered/:name", func(fiber.Ctx) error { return nil })
+					app.Get("/files/:name", tc.first, last)
+					resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/files/..%252Fa"))
+					require.Equal(t, tc.want, apptest.Body(t, resp))
+				})
+			}
+		}
+	}
+}
+
+// Test_OverrideParam_LastsForItsRun pins that the mark of an overridden parameter stays as long as its value: over a
+// restart that no route answers, but not into the next request on the context.
+func Test_OverrideParam_LastsForItsRun(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/files/:name", func(c fiber.Ctx) error {
+		if c.Query("override") != "" {
+			c.OverrideParam("name", "..%2Fa")
+			c.Path("/elsewhere")
+			if err := c.RestartRouting(); err == nil {
+				return fiber.ErrTeapot
+			}
+		}
+		value, err := extractors.FromParam("name").Extract(c)
+		if err != nil {
+			return err
+		}
+		return c.SendString(value)
+	})
+	handler := app.Handler()
+	fctx := &fasthttp.RequestCtx{}
+	for _, tc := range [][2]string{{"/files/a%2520b?override=1", "..%2Fa"}, {"/files/a%2520b", "a%20b"}} {
+		fctx.Request.SetRequestURI(tc[0])
+		handler(fctx)
+		require.Equal(t, tc[1], string(fctx.Response.Body()), tc[0])
 	}
 }

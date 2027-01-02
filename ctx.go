@@ -81,6 +81,7 @@ type DefaultCtx struct {
 	pathOriginal           string                       // Original HTTP path
 	flashMessages          redirectionMsgs              // Flash messages
 	path                   []byte                       // HTTP path with the modifications by the configuration
+	overridden             overriddenParams             // Parameters that OverrideParam set
 	detectionPath          []byte                       // Route detection path, with swar.WordLen bytes to spare
 	pathSpare              []byte                       // Buffer the first Path override of a request writes to
 	scan                   pathScan                     // Scan through the filter of the route bucket, for the detection path
@@ -109,6 +110,7 @@ type DefaultCtx struct {
 	isNextOK               bool                         // Next has returned without an error, or found no route
 	isChainOver            bool                         // An ErrorHandler runs, for which Next finds no handler
 	errorHandlerRuns       uint8                        // The ErrorHandler that runs, and the runs its restarts have led to
+	refusedRestarts        uint8                        // Restarts of a request the server refused, see maxRefusedRestarts
 	cookieLayers           int                          // The encryptcookie instances of another app in front of this one
 }
 
@@ -461,9 +463,14 @@ func (c *DefaultCtx) nextKeepingParams() error {
 		kept := c.values
 		values = kept[:]
 	}
+	overridden := c.overridden
+	if c.indexRoute < 0 {
+		c.overridden.bits = 0 // c.route can match again, with the values of the path
+	}
 	matched, err := c.nextRoute()
 	if !matched && !c.isAbandoned.Load() { // others may read the values by now, as in nextDone
 		copy(c.values[:], values)
+		c.overridden = overridden
 	}
 	return err
 }
@@ -471,10 +478,20 @@ func (c *DefaultCtx) nextKeepingParams() error {
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again. Next
 // goes on behind the handler that restarted once RestartRouting has returned.
+//
+// No route handler runs for a request the server refused (see Refusal), so a
+// handler registered with Use that restarts for one runs again. After ten
+// restarts of such a request, RestartRouting returns ErrNotFound.
 func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
 		return ErrNotImplemented
+	}
+	if c.shouldSkipNonUseRoutes { // a Use handler that restarts for a route gets here again instead of there
+		if c.refusedRestarts >= maxRefusedRestarts {
+			return ErrNotFound
+		}
+		c.refusedRestarts++
 	}
 	if c.isChainOver {
 		defer c.setChainOver(c.setChainOver(false))
@@ -738,6 +755,13 @@ func (c *DefaultCtx) OverrideParam(name, value string) {
 		return
 	}
 
+	if i := paramIndex(c, name); i >= 0 {
+		c.setParam(i, value)
+	}
+}
+
+// paramIndex returns the index of the parameter name of the running route, or -1.
+func paramIndex(c *DefaultCtx, name string) int {
 	// Normalize wildcard (*) and plus (+) tokens to their internal
 	// representations (*1, +1) used by the router.
 	if name == "*" || name == "+" {
@@ -745,29 +769,31 @@ func (c *DefaultCtx) OverrideParam(name, value string) {
 	}
 
 	if c.app.config.CaseSensitive {
-		for i, param := range c.route.Params {
-			if param == name {
-				c.setParam(i, value)
-				return
-			}
-		}
-		return
+		return slices.Index(c.route.Params, name)
 	}
-
-	nameBytes := utils.UnsafeBytes(name)
-	for i, param := range c.route.Params {
-		if utils.EqualFold(utils.UnsafeBytes(param), nameBytes) {
-			c.setParam(i, value)
-			return
-		}
-	}
+	return slices.IndexFunc(c.route.Params, func(param string) bool { return utils.EqualFold(param, name) })
 }
+
+// overriddenParams tells which parameters of route hold a value of OverrideParam, which is no text of the path that a
+// reader would have to decode. Those of another route are stale.
+type overriddenParams struct {
+	route *Route
+	bits  uint32
+}
+
+// Every parameter has a bit.
+const _ = uint32(1) << (maxParams - 1)
 
 func (c *DefaultCtx) setParam(i int, value string) {
 	c.values[i] = value
+	if c.overridden.route != c.route {
+		c.overridden = overriddenParams{route: c.route}
+	}
+	c.overridden.bits |= 1 << i
 	// Next restores the parameters a handler had before it restarted the routing.
 	if c.resume != nil && c.resume.route == c.route {
 		c.resume.params[i] = value
+		c.resume.overridden = c.overridden
 	}
 }
 
@@ -1027,11 +1053,13 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
+	c.overridden.bits = 0
 	c.resume = nil
 	c.underway.Clear()
 	// Reset matched flag
 	c.isMatched = false
-	c.shouldSkipNonUseRoutes = false
+	c.shouldSkipNonUseRoutes = errorreplay.InChain(fctx) // of an app in front that hands it on
+	c.refusedRestarts = 0
 	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
 	c.sentHead = false
 	c.pathSwapped = false
@@ -1409,12 +1437,18 @@ func (c *DefaultCtx) setChainOver(over bool) bool {
 // that restarts the routing leads to another run, one for each error page that fails.
 const maxErrorHandlerRuns = 10
 
+// maxRefusedRestarts is how often the chain of a request the server refused restarts the routing, and how often its ErrorHandler does.
+const maxRefusedRestarts = 10
+
 // enterErrorHandler notes that an ErrorHandler is about to run, unless ok is false: then its restarts have led to
 // maxErrorHandlerRuns runs, and one more would likely restart as well. Both other results are for leaveErrorHandler.
 func (c *DefaultCtx) enterErrorHandler() (runs uint8, wasOver, ok bool) { //nolint:nonamedreturns // they read better named
 	runs = c.errorHandlerRuns
 	if runs >= maxErrorHandlerRuns {
 		return runs, false, false
+	}
+	if runs == 0 {
+		c.refusedRestarts = 0
 	}
 	c.errorHandlerRuns = runs + 1
 	return runs, c.setChainOver(true), true

@@ -259,6 +259,8 @@ Groups offer `Domain` too: `api.Domain("api.example.com")` keeps the group prefi
 
 `Domain` routes on the hostname the client sends, so it is not access control: any client can send `Host: admin.example.com`. Put authentication in front of a domain's routes as you would for any other route; in the example below it belongs in the `admin.Use` middleware, which only sets a header there.
 
+The router `Domain` returns matches the hostname once per request, and a `Group` of it matches on its own. If the app changes the host while it handles a request, for example with `c.Request().SetHost` before [`c.RestartRouting()`](./ctx.md#restartrouting), middleware registered with `Domain(...).Use` still goes by the earlier host while the routes of the group answer for the new one. Change the host in front of every `Domain` router, or register such middleware on the group as well.
+
 Routes for one path registered through different `Domain` patterns stay separate routes, each with its own name and automatic `HEAD` route, even when they are registered one after another; [`c.Endpoint()`](./ctx.md#endpoint) reports a `Domain` route only for a hostname its pattern matches.
 
 Domain routing has zero performance impact on routes that don't use it: the hostname check is applied as a handler wrapper and does not change the core router.
@@ -810,6 +812,8 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error
 When the request path falls under a mounted sub-app that sets its own `ErrorHandler`, that handler runs instead of the parent's. The deepest mount covering the path wins, and a sub-app that sets none inherits the handler of the nearest mount around it. Sub-apps on the [same path](#mounting) each handle the errors of their own routes and middleware. The mount path, taken from the top-level app down, is compared with the request path as literal text, so a sub-app mounted under a parameter such as `/t/:tenant` is never found, nor is an app mounted inside it: their routes run, but the nearest enclosing mount with a literal path, or the top-level app, supplies the handler. A sub-app mounted through [`Domain`](#domain) matches a parameterized path as a pattern, and contributes its handler only for requests whose hostname matches the pattern.
 
 `ErrorHandler` also runs for a request that the HTTP server refuses while reading it, with a `*fiber.Error` carrying the status Fiber chose, such as `413` for a body over `BodyLimit` or `431` for headers over `ReadBufferSize`. See [Errors Before a Handler Runs](../guide/error-handling.md#errors-before-a-handler-runs) for the full list. When the request method is a known one, middleware registered with `Use` still runs for such a request and sees that status.
+
+If the configured handler returns an error, it has failed: the body of the response is dropped, also one the error handler has written itself, and so are `ETag`, `Content-Disposition` and the cache lifetime that came with it. The client gets a `500 Internal Server Error`. A handler that has answered returns `nil`.
 
 A request whose response fasthttp already holds as a timeout response, as after the [timeout middleware](../middleware/timeout.md) has answered it, is left alone: `ErrorHandler` returns `nil` without running the configured handler, since anything written now would be ignored and the handler that timed out may still be using the context. The error still reaches the outer middleware.
 

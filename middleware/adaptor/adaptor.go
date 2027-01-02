@@ -19,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
+	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
@@ -898,6 +899,9 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 		bodyLength := int64(-1)                                                                      // of the body once it was read
 		if r.Body != nil && refusal == nil && (r.Method != http.MethodConnect || r.ProtoMajor < 2) { // for which it is the tunnel
 			bodyLength, refusal = readBody(x, r, maxBodySize)
+			if refusal != nil && errorreplay.RefusedInFront(r.Context()) { // for its body, which an app in front has dropped
+				bodyLength, refusal = -1, nil
+			}
 		}
 		if !x.SetHeader(r, target, bodyLength) && refusal == nil {
 			refusal = fasthttp.ErrSmallReadBuffer

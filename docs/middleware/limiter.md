@@ -212,6 +212,10 @@ A request counts once, also if a handler sends it through the limiter again with
 
 A request counts while it runs, and a Skip option gives its hit back once it has ended. So within a window, `Max` also limits how many requests a client can run at once, even if `SkipSuccessfulRequests` is set and all of them succeed. One that outlasts its window no longer counts with the fixed window. With `SlidingWindow`, it still counts in part during the next one, as every hit does. A browser that loads a page over HTTP/2 sends up to 100 at once: choose a `Max` with room for that, or put the limiter on the routes that need it, such as the login. A client that was refused for this reason passes again as soon as one of its requests has ended, which can be sooner than `Retry-After` says.
 
+## Requests that fail after the handler ran
+
+`SkipFailedRequests` goes by the status at the end of the request, not by whether the handler ran. Middleware between the limiter and the handler, such as [ETag](./etag.md) for a request with `If-Match`, can turn a successful response into a `412`, which is then not counted although the handler did its work. Register the limiter behind such middleware. Use the option to forgive failures, as in a limit on form submissions, and where the limit has to bound the work of a handler, leave it off or add a second limiter without it.
+
 ## Config
 
 | Property               | Type                      | Description                                                                                 | Default                                  |
