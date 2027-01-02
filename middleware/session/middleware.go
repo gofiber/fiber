@@ -61,8 +61,8 @@ type Middleware struct {
 }
 
 // lifecycle is what has happened to a Middleware, as flags of one word. A
-// middleware goes back to the pool with none of them set (one that has the released
-// or the escaped flag does not go back), and the readers that take no lock
+// middleware goes back to the pool with none of them set (one that has the released,
+// the escaped or the reachable flag does not go back), and the readers that take no lock
 // (FromContext, the walk from an inner middleware) see the same value as the ones
 // that do.
 type lifecycle uint32
@@ -85,6 +85,11 @@ const (
 	// lifeEscaped marks a middleware the request context holds, which
 	// releaseMiddleware must not recycle.
 	lifeEscaped
+	// lifeReachable marks one that an escaped middleware runs inside, which must not be
+	// recycled either: the request context leads to it, and holds it itself once the
+	// inner one has ended, see restoreMiddlewareContext. Their apps can differ, and
+	// with them PassLocalsToContext.
+	lifeReachable
 )
 
 // is reports whether the middleware has every flag of flag.
@@ -226,6 +231,9 @@ func (m *Middleware) serve(c fiber.Ctx, cfg *Config) error {
 
 	filestream.Watch(c.RequestCtx())
 	before := answer.Before(c.RequestCtx())
+	valuesMu.Lock()
+	personalheader.Expect(c.RequestCtx()) // the session ID is written after c.Next
+	valuesMu.Unlock()
 	stackErr := c.Next()
 
 	// A handler timeout.New gave up on may still use m: neither save nor pool it or its session,
@@ -335,6 +343,12 @@ func (m *Middleware) initialize(c fiber.Ctx, cfg *Config, outer *Middleware) err
 	if outer != nil && outer.link(c) {
 		m.outer = outer
 		m.linked = outer
+		if m.is(lifeEscaped) {
+			outer.find(func(cur *Middleware) bool {
+				cur.mark(lifeReachable)
+				return false
+			})
+		}
 	}
 	return nil
 }
@@ -418,7 +432,7 @@ func releaseMiddleware(m *Middleware) {
 		// with the middleware and the session of the request in hand: neither goes back
 		// to the pool, or that code could find the next request's in its place.
 		abandoned = c != nil && outlivesHandlers(c)
-		drop = m.is(lifeEscaped) || abandoned || m.links.Load() > 0 || (c != nil && requesthold.Handed(c.RequestCtx()))
+		drop = m.is(lifeEscaped) || m.is(lifeReachable) || abandoned || m.links.Load() > 0 || (c != nil && requesthold.Handed(c.RequestCtx()))
 		if drop {
 			// First, so a lookup that races the release finds a middleware that is
 			// visibly gone instead of one that is half reset.

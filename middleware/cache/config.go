@@ -164,7 +164,8 @@ type Config struct {
 	// the entry holds one user's response: the response's Vary lists a credential
 	// header, KeyCookies or KeyCredentialHeaders is set, or KeyHeaders names a
 	// credential header (see KeyCredentialHeaders). So is the hit of a request that
-	// carries a body, a QUERY's aside, as no Vary can name the body.
+	// carries a body, a QUERY's aside, as no Vary can name the body, and one that
+	// middleware in front of this one set a cookie on.
 	//
 	// Optional. Default: false
 	DisableCacheControl bool
