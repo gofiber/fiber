@@ -240,6 +240,10 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 		}, cacheControl: "max-age=5, no-cache", targeted: [][2]string{
 			{"Edge-Cache-Control", "max-age=60"}, {"Edge-Cache-Control", "no-store"}, {"Other-Cache-Control", "private"},
 		}},
+		{name: "X-Accel-Expires that forbids storing", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "no-store"}}},
+			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}, {"X-Accel-Expires", "0"}}},
+		}, cacheControl: "max-age=5, no-store", targeted: [][2]string{{"X-Accel-Expires", "0"}}},
 		{name: "a restriction for one class of caches", status: fasthttp.StatusOK, hops: map[string]hop{
 			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "max-age=5"}, {"Cdn-Cache-Control", "no-store"}}},
 			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}, {"Cdn-Cache-Control", "max-age=60"}}},

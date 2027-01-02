@@ -222,7 +222,7 @@ func dropTargeted(h *fasthttp.ResponseHeader, canonical bool) { //nolint:revive 
 	}
 	for _, name := range names {
 		value := utils.UnsafeString(headerlist.Join(fieldname.Lines(h, name, canonical)))
-		if !holdsDirective(value, "no-store") && !holdsDirective(value, "private") {
+		if !holdsDirective(value, "no-store") && !holdsDirective(value, "private") && !freshness.IsZeroAccelExpires(name, value) {
 			fieldname.Del(h, name, canonical)
 		}
 	}
