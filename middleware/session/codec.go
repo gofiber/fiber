@@ -383,14 +383,14 @@ func tooDeep(v any, ifaces, depth int) bool {
 var (
 	gobEncoderType      = reflect.TypeFor[gob.GobEncoder]()
 	binaryMarshalerType = reflect.TypeFor[encoding.BinaryMarshaler]()
-	textMarshalerType   = reflect.TypeFor[encoding.TextMarshaler]()
 	// encodesItself caches the answer of encodesItselfType by type.
 	encodesItself sync.Map
 )
 
 // encodesItselfType reports whether gob writes a value of type t with a method of its own,
-// GobEncode, MarshalBinary or MarshalText, as it does for time.Time. It never looks inside
-// such a value, which can be linked to itself once decoded, and neither does the walk.
+// GobEncode or MarshalBinary, as it does for time.Time. It never looks inside such a value,
+// which can be linked to itself once decoded, and neither does the walk. MarshalText is none
+// of them: gob does not call it (go.dev/issue/6760).
 func encodesItselfType(t reflect.Type) bool {
 	if cached, ok := encodesItself.Load(t); ok {
 		itself, isBool := cached.(bool)
@@ -398,8 +398,7 @@ func encodesItselfType(t reflect.Type) bool {
 	}
 	ptr := reflect.PointerTo(t)
 	itself := t.Implements(gobEncoderType) || ptr.Implements(gobEncoderType) ||
-		t.Implements(binaryMarshalerType) || ptr.Implements(binaryMarshalerType) ||
-		t.Implements(textMarshalerType) || ptr.Implements(textMarshalerType)
+		t.Implements(binaryMarshalerType) || ptr.Implements(binaryMarshalerType)
 	encodesItself.Store(t, itself)
 	return itself
 }

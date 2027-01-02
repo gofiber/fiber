@@ -8,6 +8,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/hostname"
+	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/utils/v2"
 	utilsbytes "github.com/gofiber/utils/v2/bytes"
 )
@@ -51,9 +52,11 @@ func unsafeMethod(method string) bool {
 	}
 }
 
-// slot folds case and trailing slashes, as the router does, and the port (RFC 9110 §4.2.3): better to end too many.
+// slot folds case and trailing slashes, as the router does, the port and the spelling of the host (RFC 9110 §4.2.3): better
+// to end too many.
 func (t *purgeTable) slot(host, path string) uint64 {
 	host, _ = hostname.SplitPort(host)
+	host = ipv6host.Canonical(utils.TrimRight(host, '.'))
 	if path = utils.TrimRight(path, '/'); path == "" {
 		path = "/"
 	}

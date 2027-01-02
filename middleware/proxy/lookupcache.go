@@ -23,7 +23,7 @@ const (
 	lookupCacheMaxAddrs = 32
 
 	// lookupCacheMaxHost is the longest DNS name with its trailing dot. The zone of an IPv6 literal has no
-	// limit and comes back in the answer too, so longer hosts pay a lookup instead of holding a slot.
+	// limit and comes back in the answer too, so a longer host is rejected as an upstream and takes no slot.
 	lookupCacheMaxHost = 254
 )
 

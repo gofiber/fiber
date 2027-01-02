@@ -974,6 +974,120 @@ func Test_StreamedBodyLimit(t *testing.T) {
 	}
 }
 
+func Test_ConvertRequest_BodyOutlivesTheRequest(t *testing.T) {
+	t.Parallel()
+	var kept []*http.Request
+	app := fiber.New()
+	app.Post("/", func(c fiber.Ctx) error {
+		isForServer := len(kept) < 2
+		if !isForServer { // the trailer leaves the request without a length
+			c.Request().Header.Set("X-Sum", "1")
+			if err := c.Request().Header.SetTrailer("X-Sum"); err != nil {
+				return err
+			}
+		}
+		r, err := ConvertRequest(c, isForServer)
+		kept = append(kept, r)
+		return err
+	})
+	bodies := []string{"first", "other", "third", "final"}
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Request.KeepBodyBuffer = true // as the server keeps it
+	for _, body := range bodies {
+		fctx.Request.SetRequestURI("http://example.com/")
+		fctx.Request.Header.SetMethod(fiber.MethodPost)
+		fctx.Request.SetBodyString(body)
+		app.Handler()(fctx)
+		require.Equal(t, fiber.StatusOK, fctx.Response.StatusCode())
+		fctx.Request.Reset()
+		fctx.Response.Reset()
+	}
+	require.Equal(t, int64(-1), kept[3].ContentLength)
+	for i, r := range kept {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, bodies[i], string(body))
+	}
+}
+
+// The Use middleware runs for a refused request as well, and must not take the body the server dropped for an empty one.
+func Test_RefusedRequest_BodyFails(t *testing.T) {
+	t.Parallel()
+	const put = "PUT /doc HTTP/1.1\r\nHost: example.com\r\n"
+	requests := []struct {
+		raw, want string
+		status    int
+	}{
+		{raw: put + "Content-Length: 3\r\n\r\nnew", status: fiber.StatusOK, want: `"new" 3 <nil>`},
+		{raw: put + "Content-Length: 99999\r\n\r\n", status: fiber.StatusRequestEntityTooLarge, want: `"" -1 unexpected EOF`},
+		{raw: put + "Transfer-Encoding: chunked\r\n\r\n3\r\nnew\r\nzz\r\n", status: fiber.StatusBadRequest, want: `"" -1 unexpected EOF`},
+		{raw: put + "Transfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n", status: fiber.StatusRequestEntityTooLarge, want: `"" -1 unexpected EOF`},
+		{
+			raw:    "CONNECT /doc HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n",
+			status: fiber.StatusRequestEntityTooLarge, want: `"" -1 unexpected EOF`,
+		},
+		{raw: "DELETE /doc HTTP/1.1\r\nHost: a@b\r\n\r\n", status: fiber.StatusBadRequest, want: `"" 0 <nil>`},
+	}
+	for name, mount := range map[string]func(h http.Handler) fiber.Handler{
+		"HTTPHandler": HTTPHandler,
+		"HTTPMiddleware": func(h http.Handler) fiber.Handler {
+			return HTTPMiddleware(func(http.Handler) http.Handler { return h })
+		},
+		"ConvertRequest": func(h http.Handler) fiber.Handler {
+			return func(c fiber.Ctx) error {
+				r, err := ConvertRequest(c, true)
+				if err == nil {
+					h.ServeHTTP(httptest.NewRecorder(), r)
+				}
+				return err
+			}
+		},
+	} {
+		for _, isFiberApp := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s FiberApp=%t", name, isFiberApp), func(t *testing.T) {
+				t.Parallel()
+				read := make(chan string, 1)
+				app := fiber.New(fiber.Config{BodyLimit: 8})
+				app.Use(mount(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					assert.NoError(t, r.Body.Close())
+					read <- fmt.Sprintf("%q %d %v", body, r.ContentLength, err)
+				})))
+				var dial func() net.Conn
+				if isFiberApp {
+					server := httptest.NewServer(FiberApp(app))
+					t.Cleanup(server.Close)
+					dial = func() net.Conn {
+						conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
+						require.NoError(t, err)
+						return conn
+					}
+				} else {
+					ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+					dial = func() net.Conn { return apptest.Dial(t, ln) }
+				}
+				for _, tc := range requests {
+					if isFiberApp && strings.Contains(tc.raw, "a@b") {
+						continue // net/http's server refuses it
+					}
+					conn := dial()
+					_, err := io.WriteString(conn, tc.raw)
+					require.NoError(t, err)
+					if tcp, ok := conn.(*net.TCPConn); ok {
+						require.NoError(t, tcp.CloseWrite()) // net/http's server answers once it has read the rest of the body
+						t.Cleanup(func() { assert.NoError(t, tcp.Close()) })
+					}
+					resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+					require.NoError(t, err)
+					require.NoError(t, resp.Body.Close())
+					require.Equal(t, tc.status, resp.StatusCode, tc.raw)
+					require.Equal(t, tc.want, apptest.Recv(t, read, 5*time.Second, tc.raw), tc.raw)
+				}
+			})
+		}
+	}
+}
+
 func Test_StreamedTrailerCap(t *testing.T) {
 	t.Parallel()
 	echo := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1593,7 +1707,7 @@ func TestUnixSocketAdaptor(t *testing.T) {
 }
 
 // Test_FiberApp_ProxyHeaderLinesKeepReceivedOrder checks that a removed header line cannot move the line a
-// front proxy appended in front of the client's: fasthttp moves the store's last line into the removed slot.
+// front proxy appended in front of the client's.
 func Test_FiberApp_ProxyHeaderLinesKeepReceivedOrder(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{
@@ -2479,6 +2593,27 @@ func Test_FiberApp_Hijack(t *testing.T) {
 		panics := apptest.Req(http.MethodGet, "/panic")
 		require.PanicsWithValue(t, "after hijack", func() { handler.ServeHTTP(httptest.NewRecorder(), panics) })
 		require.Equal(t, "false", adaptorTestServe(handler, apptest.Req(http.MethodGet, "/")).Body.String())
+	}
+}
+
+// A handler such as that of a WebSocket server learns only from a failed write that its client is gone.
+func Test_FiberApp_HijackedWritesFail(t *testing.T) {
+	t.Parallel()
+	failed := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		for err == nil && t.Context().Err() == nil {
+			time.Sleep(time.Millisecond)
+			_, err = conn.Write([]byte("tick"))
+		}
+		failed <- err
+	}))
+	for _, target := range []string{"http://example.com/", "https://example.com/"} {
+		require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+			FiberApp(app).ServeHTTP(httptest.NewRecorder(), apptest.Req(http.MethodGet, target))
+		})
+		require.ErrorIs(t, apptest.Recv(t, failed, 5*time.Second, target), net.ErrClosed)
 	}
 }
 
@@ -3420,6 +3555,45 @@ func Test_HTTPMiddleware_KeepsEarlierViews(t *testing.T) {
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, token+"|"+cookie)
 }
 
+// What a handler read of the query, the host or the request line keeps its bytes when another target is set.
+func Test_Adaptor_KeepsEarlierTargetViews(t *testing.T) {
+	t.Parallel()
+	rewrite := func(edit func(r *http.Request)) fiber.Handler { return HTTPMiddleware(adaptorTestRewriteRequest(edit)) }
+	convert := func(c fiber.Ctx) error {
+		_, err := ConvertRequest(c, true)
+		return err
+	}
+	const target, unrouted = "/?key=first&b=second", "/a/../?key=first&b=second"
+
+	for name, tc := range map[string]struct {
+		handler fiber.Handler
+		target  string
+	}{
+		"semicolons":     {HTTPMiddleware(http.AllowQuerySemicolons), "/?a=1;b=second&key=first"},
+		"query":          {rewrite(func(r *http.Request) { r.URL.RawQuery = "b=second" }), target},
+		"host":           {rewrite(func(r *http.Request) { r.Host = "other.example" }), target},
+		"routed path":    {rewrite(func(*http.Request) {}), unrouted},
+		"ConvertRequest": {convert, unrouted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				key, host, line := c.Query("key"), c.Hostname(), c.OriginalURL()
+				if err := c.Next(); err != nil {
+					return err
+				}
+				// The arguments of the new target are parsed once one of them is read.
+				return c.SendString(c.Query("b") + "|" + key + "|" + host + "|" + line)
+			}, tc.handler)
+			app.Get("/", func(fiber.Ctx) error { return nil })
+
+			req := apptest.Req(fiber.MethodGet, tc.target, apptest.WithHost("first.example"))
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "second|first|first.example|"+tc.target)
+		})
+	}
+}
+
 // Test_FiberApp_HostIsRequestHost pins that the Fiber request has one host, r.Host, whatever r.Header holds under
 // Host, as net/http's HTTP/2 server leaves a "host" field sent next to ":authority" there.
 func Test_FiberApp_HostIsRequestHost(t *testing.T) {
@@ -3613,7 +3787,7 @@ func Test_FiberApp_GETOnly(t *testing.T) {
 }
 
 // Test_HTTP_RepeatedHeaderLinesKeepReceivedOrder pins that a net/http handler reads the lines of a repeated header in
-// the order they were received, as c.IP() does, after fasthttp moved the store's last line into a removed one's slot.
+// the order they were received, as c.IP() does, after another line was removed.
 func Test_HTTP_RepeatedHeaderLinesKeepReceivedOrder(t *testing.T) {
 	t.Parallel()
 	const (
