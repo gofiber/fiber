@@ -47,6 +47,8 @@ type Deleter interface {
 	Del(key string)
 	PeekAll(key string) [][]byte
 	NormalizingDisabled() bool
+	DisableNormalizing() bool
+	EnableNormalizing() bool
 	PeekTrailerKeys() [][]byte
 	All() iter.Seq2[[]byte, []byte]
 }
@@ -730,9 +732,7 @@ func DelWithin(h Deleter, name string, canonical bool, budget int) int {
 	// Collected before deleting, like DelOthers, rather than rescanning after
 	// each removal: ResponseHeader.All reports a default Content-Type whenever
 	// the slot is empty, so a rescan would keep finding the name it just
-	// deleted. A name stored non-canonically in a normalizing store is the same
-	// shape, since Del normalizes the key before matching and so cannot remove
-	// it at all.
+	// deleted.
 	var others []string
 	for k := range h.All() {
 		// One Del per spelling, not per line: each Del scans every line.
@@ -748,7 +748,7 @@ func DelWithin(h Deleter, name string, canonical bool, budget int) int {
 	}
 
 	for _, k := range others {
-		h.Del(k)
+		delStored(h, k)
 	}
 	return budget - len(others)
 }
@@ -766,8 +766,20 @@ func DelOthers(h Deleter, name string) {
 	}
 
 	for _, k := range others {
-		h.Del(k)
+		delStored(h, k)
 	}
+}
+
+// delStored removes the lines stored under exactly name. A store that normalizes looks a name up in its
+// canonical form, which misses one stored while normalizing was off or with SetCanonical.
+func delStored(h Deleter, name string) {
+	if h.NormalizingDisabled() || IsCanonical(name) {
+		h.Del(name)
+		return
+	}
+	h.DisableNormalizing()
+	h.Del(name)
+	h.EnableNormalizing()
 }
 
 // DelSet removes every field line matching any of names in a single pass, which
@@ -803,7 +815,7 @@ func DelSetWithin(h Deleter, names []string, spare int) bool {
 	}
 
 	for _, name := range removed {
-		h.Del(name)
+		delStored(h, name)
 	}
 	return true
 }

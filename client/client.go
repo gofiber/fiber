@@ -99,7 +99,7 @@ func (c *Client) DoDeadline(req *fasthttp.Request, resp *fasthttp.Response, dead
 }
 
 // DoRedirects executes the request following redirects up to maxRedirects.
-// It honors SetRedirectSensitiveHeaders.
+// It honors SetRedirectSensitiveHeaders. On an error, the body stream of the last redirect is closed.
 func (c *Client) DoRedirects(req *fasthttp.Request, resp *fasthttp.Response, maxRedirects int) error {
 	opts := c.redirectOptionsFor(maxRedirects, crosshost.HeaderNames{})
 	return c.transport.DoRedirects(req, resp, &opts)
