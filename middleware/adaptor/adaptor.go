@@ -190,7 +190,7 @@ func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 	if err := fasthttpadaptor.ConvertRequest(c.RequestCtx(), &req, forServer); err != nil {
 		return nil, err //nolint:wrapcheck // This must not be wrapped
 	}
-	fieldname.OrderValues(fieldname.Received(c.Request()), req.Header)
+	fieldname.OrderValues(c.Request(), req.Header)
 	attachRoute(c, &req)
 	return &req, nil
 }
