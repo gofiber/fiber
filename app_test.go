@@ -1262,8 +1262,14 @@ func Test_App_ErrorHandler_MissingFileDropsTheBody(t *testing.T) {
 			app := New(Config{ErrorHandler: func(c Ctx, _ error) error {
 				return c.Status(StatusNotFound).SendFile(filepath.Join(dir, name))
 			}})
-			app.Get("/", func(c Ctx) error { return errors.Join(c.JSON("TOP-SECRET"), ErrForbidden) })
+			app.Get("/", func(c Ctx) error {
+				c.Set(HeaderETag, `"secret"`)
+				c.Set(HeaderContentDisposition, `attachment; filename="secret.json"`)
+				return errors.Join(c.JSON("TOP-SECRET"), ErrForbidden)
+			})
 			resp := apptest.ExpectBody(t, app, "/", StatusNotFound, "")
+			require.Empty(t, resp.Header.Get(HeaderETag))
+			require.Empty(t, resp.Header.Get(HeaderContentDisposition))
 			require.NotEqual(t, MIMEApplicationJSONCharsetUTF8, resp.Header.Get(HeaderContentType))
 		})
 	}

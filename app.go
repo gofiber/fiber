@@ -2145,7 +2145,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	return runErrorHandler(app.config.ErrorHandler, ctx, err)
 }
 
-// droppedFields describe a body that runErrorHandler drops, next to those of filestream.DropBodyFields.
+// droppedFields describe a body that runErrorHandler or SendFile drops, next to those of filestream.DropBodyFields.
 var droppedFields = []string{HeaderETag, HeaderContentDisposition}
 
 // runErrorHandler runs handler for err. If it fails, the caller answers with a bare 500: the body that is dropped for it
