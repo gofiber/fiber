@@ -3500,7 +3500,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### End
 
-End immediately flushes the current response and closes the underlying connection. The response carries `Connection: close`, and the answer to a `HEAD` request ends after its header block. `End` writes straight to the connection, so it is not for a client that pipelines requests: the responses the server still holds for the earlier requests on the connection are lost.
+End immediately flushes the current response and closes the underlying connection. The response carries `Connection: close`, and the answer to a `HEAD` request ends after its header block. If a client has sent several requests at once, the responses to the earlier ones are sent first.
 
 Over [HTTP/2](./fiber.md#http2), the connection stays open for the client's other requests. There, and behind [`adaptor.FiberApp`](../middleware/adaptor.md), the response goes out at once and nothing can change it any more, but the client sees its end only when the handlers return.
 
