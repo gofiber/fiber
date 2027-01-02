@@ -2617,3 +2617,26 @@ func Test_Timeout_OnTimeoutIsAsPersonalAsTheHandler(t *testing.T) {
 		})
 	}
 }
+
+// The handler that was given up on may still write to the connection, also when a fasthttp handler answers while OnTimeout runs.
+func Test_Timeout_FastHTTPAnswerClosesConnection(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	answered := make(chan struct{})
+	app.Get("/", New(func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		time.Sleep(20 * time.Millisecond) // OnTimeout runs
+		c.RequestCtx().TimeoutError("fasthttp")
+		close(answered)
+		return nil
+	}, Config{Timeout: 5 * time.Millisecond, OnTimeout: func(fiber.Ctx) error { <-answered; return nil }}))
+
+	conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+	_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	reply, err := io.ReadAll(conn) // ends as the server closes the connection
+	require.NoError(t, err)
+	require.Contains(t, string(reply), "fasthttp")
+	require.Contains(t, string(reply), "Connection: close")
+}

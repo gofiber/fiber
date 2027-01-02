@@ -1475,6 +1475,45 @@ func Test_abandonTimedOut(t *testing.T) {
 	}
 }
 
+// Test_Adapter_FastHTTP_TimedOutHandlerClosesConnection pins that the timeout response of a fasthttp handler is the last one on its
+// connection, which the handler that was given up on may still write to. An HTTP/2 connection stays open.
+func Test_Adapter_FastHTTP_TimedOutHandlerClosesConnection(t *testing.T) {
+	t.Parallel()
+	for name, outer := range map[string]time.Duration{"alone": 0, "behind another that gives up first": 20 * time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			timeout := 20 * time.Millisecond
+			if outer > 0 {
+				timeout = 60 * time.Millisecond
+			}
+			returned := make(chan struct{}, 2)
+			api := New()
+			api.Get("/fast", func(c Ctx) error { return c.SendString("fast") })
+			api.Get("/", fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) {
+				time.Sleep(150 * time.Millisecond)
+				returned <- struct{}{}
+			}, timeout, "timeout"))
+			app := api
+			if outer > 0 {
+				app = New()
+				app.Use(fasthttp.TimeoutHandler(api.Handler(), outer, "timeout"))
+			}
+
+			const get = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+			responses, after := rawExchange(t, startRawServer(t, app), get+get, 1)
+			require.Equal(t, StatusRequestTimeout, responses[0].status)
+			require.True(t, responses[0].closes)
+			require.Equal(t, connClosed, after)
+			apptest.Recv(t, returned, 5*time.Second)
+			require.Empty(t, returned, "the request behind ran")
+
+			client, url := protocolClient(t, true), listenHTTP2(t, app)
+			require.Contains(t, exchange(t, client, MethodGet, url, nil, nil), "] 408 ")
+			require.Contains(t, exchange(t, client, MethodGet, url+"/fast", nil, nil), "] 200 ")
+		})
+	}
+}
+
 // Test_Adapter_FastHTTP_FlushedHandlerKeepsPathViews pins that a net/http handler that goes on reads the path values that a guard has
 // left for it in the Locals, whatever is requested meanwhile.
 func Test_Adapter_FastHTTP_FlushedHandlerKeepsPathViews(t *testing.T) {

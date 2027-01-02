@@ -268,6 +268,8 @@ func sendTimeoutResponse(ctx fiber.Ctx, req *request, resp *fasthttp.Response, i
 			resp.Header.Del(fiber.HeaderTransferEncoding)
 		}
 		req.answer.Set(ctx.RequestCtx(), resp)
+	} else {
+		held = wiretarget.CloseAfterTimeout(ctx.RequestCtx(), held)
 	}
 	// The copy carries no body stream, and nothing else closes one OnTimeout left on resp.
 	_ = resp.CloseBodyStream() //nolint:errcheck // the stream is never sent, so its error has no reader

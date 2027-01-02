@@ -92,6 +92,22 @@ func (a *TimeoutAnswer) Adopt(ctx *fasthttp.RequestCtx, resp *fasthttp.Response)
 	return true
 }
 
+// CloseAfterTimeout makes resp, the timeout response of ctx, the last one on its connection, which a handler that was given up on may
+// still write to. It replaces resp, since the server may be reading it if a fasthttp.TimeoutHandler gave up on the app.
+func CloseAfterTimeout(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) *fasthttp.Response {
+	held := timeoutResponse(ctx)
+	if held == nil || resp.ConnectionClose() {
+		return resp
+	}
+	closing := new(fasthttp.Response)
+	resp.CopyTo(closing)
+	closing.SetConnectionClose()
+	if !held.CompareAndSwap(resp, closing) {
+		return resp
+	}
+	return closing
+}
+
 // What fasthttp keeps in a RequestCtx to tell when to close a request that timed out. Bridge until it has accessors.
 var (
 	// timeoutHandlers is the number of handlers that a fasthttp.TimeoutHandler runs, less one once fasthttp's server has
@@ -102,7 +118,9 @@ var (
 	// requestServer is the server of the request. A custom one, which sets the RequestCtx up itself, never lets go of the
 	// request in that count, whatever ConnRequestNum says.
 	requestServer = field[fasthttp.RequestCtx, *fasthttp.Server]("s")
-	customServer  = sync.OnceValue(func() *fasthttp.Server {
+	// timeoutResponse is what LastTimeoutErrorResponse returns.
+	timeoutResponse = field[fasthttp.RequestCtx, atomic.Pointer[fasthttp.Response]]("timeoutResponse")
+	customServer    = sync.OnceValue(func() *fasthttp.Server {
 		ctx := new(fasthttp.RequestCtx)
 		ctx.Init2(nil, nil, false)
 		return *requestServer(ctx)

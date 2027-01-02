@@ -300,6 +300,7 @@ func abandonTimedOut(c Ctx, front wiretarget.TimeoutInFront) error {
 	if resp == nil {
 		return nil
 	}
+	resp = wiretarget.CloseAfterTimeout(fctx, resp)
 	// Nothing tells when the handler is done, so c is left to the garbage collector, as fasthttp leaves the RequestCtx.
 	c.Abandon()
 	front.Run.GiveUp()
