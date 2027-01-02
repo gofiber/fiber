@@ -380,8 +380,12 @@ func (handler *Handler) DeleteToken(c fiber.Ctx) error {
 	if cookieToken == "" {
 		return handler.config.ErrorHandler(c, ErrTokenNotFound)
 	}
+	token := TokenFromContext(c)
+	if token == "" {
+		token = cookieToken
+	}
 	// Remove the token from storage
-	if err := deleteTokenFromStorage(c, cookieToken, &handler.config, handler.sessionManager, handler.storageManager); err != nil {
+	if err := deleteTokenFromStorage(c, token, &handler.config, handler.sessionManager, handler.storageManager); err != nil {
 		return handler.config.ErrorHandler(c, err)
 	}
 	// Expire the cookie

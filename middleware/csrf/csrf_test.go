@@ -2531,3 +2531,69 @@ func Test_CSRF_SessionModeWarnsOnceAboutAMiddlewareWhoseStoreHasACodec(t *testin
 	}
 	require.Equal(t, 1, strings.Count(buf.String(), "has a Codec"), buf.String())
 }
+
+func Test_CSRF_DeleteToken_RevokesContextToken(t *testing.T) {
+	t.Parallel()
+	t.Run("single use POST logout", func(t *testing.T) {
+		t.Parallel()
+		storage := storagetest.New()
+		app := fiber.New()
+		app.Use(New(Config{Storage: storage, SingleUseToken: true}))
+		app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+		app.Post("/protected", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+		var rotated string
+		app.Post("/logout", func(c fiber.Ctx) error {
+			rotated = TokenFromContext(c)
+			return HandlerFromContext(c).DeleteToken(c)
+		})
+
+		resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+		token1 := responseCookie(t, resp, ConfigDefault.CookieName).Value
+		require.NotEmpty(t, token1)
+
+		logout := apptest.Req(fiber.MethodPost, "/logout",
+			apptest.WithHeader(fiber.HeaderCookie, ConfigDefault.CookieName+"="+token1),
+			apptest.WithHeader(HeaderName, token1),
+		)
+		apptest.Expect(t, app, logout, fiber.StatusOK)
+		require.NotEmpty(t, rotated)
+		require.NotEqual(t, token1, rotated)
+
+		// The rotated token created during POST /logout must be revoked from storage.
+		_, exists := storage.Data[storagePrefix+rotated]
+		require.False(t, exists)
+
+		replay := apptest.Req(fiber.MethodPost, "/protected",
+			apptest.WithHeader(fiber.HeaderCookie, ConfigDefault.CookieName+"="+rotated),
+			apptest.WithHeader(HeaderName, rotated),
+		)
+		apptest.Expect(t, app, replay, fiber.StatusForbidden)
+	})
+
+	t.Run("stale cookie on GET logout", func(t *testing.T) {
+		t.Parallel()
+		storage := storagetest.New()
+		app := fiber.New()
+		app.Use(New(Config{Storage: storage}))
+		app.Post("/protected", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+		var minted string
+		app.Get("/logout", func(c fiber.Ctx) error {
+			minted = TokenFromContext(c)
+			return HandlerFromContext(c).DeleteToken(c)
+		})
+
+		logout := apptest.Req(fiber.MethodGet, "/logout",
+			apptest.WithHeader(fiber.HeaderCookie, ConfigDefault.CookieName+"=stale"),
+		)
+		apptest.Expect(t, app, logout, fiber.StatusOK)
+		require.NotEmpty(t, minted)
+
+		replay := apptest.Req(fiber.MethodPost, "/protected",
+			apptest.WithHeader(fiber.HeaderCookie, ConfigDefault.CookieName+"="+minted),
+			apptest.WithHeader(HeaderName, minted),
+		)
+		apptest.Expect(t, app, replay, fiber.StatusForbidden)
+	})
+}
