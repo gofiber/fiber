@@ -36,6 +36,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/appconfig"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
+	"github.com/gofiber/fiber/v3/internal/ctxsettings"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/utils/v2"
 	"github.com/gofiber/utils/v2/simd"
@@ -571,7 +572,8 @@ func FromParam(param string) Extractor {
 		// literal "%20" sent as "%2520" would arrive as a space. Decode
 		// only when the router left the value raw, which keeps the number
 		// of decodes at one whatever the config says.
-		if appconfig.Of(c.App()).UnescapePath {
+		// A value of OverrideParam is not text of the path.
+		if appconfig.Of(c.App()).UnescapePath || ctxsettings.IsParamOverridden(c, param) {
 			return value, nil
 		}
 		unescapedValue, err := url.PathUnescape(value)

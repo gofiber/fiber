@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
+	"github.com/gofiber/fiber/v3/internal/ctxsettings"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
@@ -70,6 +71,7 @@ type Context struct {
 	holders     atomic.Int32             // who has yet to Release the context when it is not the handler alone (see Share)
 	aborted     atomic.Bool              // the handler panicked with http.ErrAbortHandler before any hijack, so nothing is sent
 	served      atomic.Bool              // a server of the app waits for the rest of the response, see noServer
+	overridden  uint32                   // the values that OverrideParam set, by index, if they hold a '%'
 	unescape    bool                     // the router decoded the values already (UnescapePath)
 	readsLocals bool                     // user ends in the user values of the request, which Value reads the copy of instead
 	ends        bool                     // a handler was given the context, which ends with it; any other never ends
@@ -376,6 +378,11 @@ func offerValues(c Ctx, pattern string, names []string, unescape bool) *Context 
 	if len(names) > 0 {
 		hc.names = names
 		hc.values = copyValues(c, names, hc.inlineV[:0], hc.inlineB[:0])
+		for i, name := range names {
+			if strings.IndexByte(hc.values[i], '%') >= 0 && ctxsettings.IsParamOverridden(c, name) {
+				hc.overridden |= 1 << i
+			}
+		}
 	}
 	c.RequestCtx().SetUserValue(handoffKey{}, hc)
 	if hc.user != nil {
@@ -569,7 +576,7 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 	setContext(c, r) //nolint:contextcheck // the request gets a context of its own on purpose, see Context
 	for i, name := range c.names {
 		value := c.values[i]
-		if !c.unescape && strings.IndexByte(value, '%') >= 0 {
+		if !c.unescape && c.overridden&(1<<i) == 0 && strings.IndexByte(value, '%') >= 0 {
 			// The adaptors refuse a path whose "%" begins no escape, so this only fails for a caller that does not.
 			if decoded, err := url.PathUnescape(value); err == nil {
 				value = decoded

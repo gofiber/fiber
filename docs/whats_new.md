@@ -893,7 +893,7 @@ A custom constraint named `regex` gets its pattern as written, like the built-in
 - **IsMiddleware**: Indicates if the current handler was registered as middleware.
 - **Refusal**: Returns the error the server refused the request with while reading it, such as `fiber.ErrRequestEntityTooLarge`, or `nil`. Middleware runs for such a request without its route, and can now tell.
 - **HasBody**: Checks whether the request includes a body.
-- **OverrideParam**: Overwrites the value of an existing route parameter, or does nothing if the parameter does not exist
+- **OverrideParam**: Overwrites the value of an existing route parameter, or does nothing if the parameter does not exist. `extractors.FromParam` and `r.PathValue` take that value as it is, and percent-decode only one of the path
 - **IsWebSocket**: Reports if the request attempts a WebSocket upgrade.
 - **IsPreflight**: Identifies CORS preflight requests before handlers run.
 - **ID**: Returns the connection-unique identifier of the request, without depending on a header.
