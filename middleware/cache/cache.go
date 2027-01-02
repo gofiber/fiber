@@ -1783,9 +1783,9 @@ func New(config ...Config) fiber.Handler {
 			remainingExpiration = 0
 		}
 
-		// Two overlapping writes of a key could leave the entry of one counted at the size of the other. Freed after
-		// the cleanup below, which may put the replaced node back.
-		if cfg.MaxBytes > 0 && cfg.Storage != nil {
+		// Two overlapping writes of a key could leave the metadata of one with the body of the other, or the entry of one
+		// counted at the size of the other. Freed after the cleanup below, which may put the replaced node back.
+		if cfg.Storage != nil {
 			if _, busy := storing.LoadOrStore(key, struct{}{}); busy {
 				markUnreachable()
 				return nil

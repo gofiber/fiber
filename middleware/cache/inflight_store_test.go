@@ -207,6 +207,27 @@ func Test_Cache_MaxBytes_KeyBeingStoredIsNotStoredAgain(t *testing.T) {
 	}
 }
 
+// Without a limit overlapping stores must not mix either: a hit reads metadata and body of one response or none.
+func Test_Cache_DisableMaxBytes_KeyBeingStoredIsNotStoredAgain(t *testing.T) {
+	t.Parallel()
+	key := cacheKeyVersion + "|GET|/entry"
+	app := fiber.New()
+	var entered atomic.Bool
+	var overlapping string
+	storage := &hookedStorage{Memory: storagetest.New(), onSet: func(k string, _ time.Duration) error {
+		if k == key && entered.CompareAndSwap(false, true) {
+			overlapping = cacheTestXCache(cacheTestServe(app.Handler(), "/entry", "X-Size", "10"))
+		}
+		return nil
+	}}
+	app.Use(New(Config{KeyGenerator: pathKey, DisableMaxBytes: true, Storage: storage}))
+	app.Get("/entry", cacheTestISized)
+
+	require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/entry", "X-Size", "1000").cache)
+	require.Equal(t, cacheUnreachable, overlapping)
+	require.Equal(t, cacheHit, cacheTestCGet(t, app, "/entry").cache)
+}
+
 // A failed eviction puts its node back when the key has an entry again, which a store whose own node was evicted
 // meanwhile may have written: the restored node, of the old size, neither stands in for that store's nor blocks it.
 func Test_Cache_MaxBytes_RestoredNodeDoesNotTrackAnotherStore(t *testing.T) {
