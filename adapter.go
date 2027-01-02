@@ -238,24 +238,28 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 		if h == nil {
 			return nil, false
 		}
+		wiretarget.UseTimeouts() // h may be a fasthttp.TimeoutHandler
 		return func(c Ctx) error {
 			front := wiretarget.TimeoutInFrontOf(c.RequestCtx())
 			// Like a net/http handler, it reads the path the router matched, not the request line as it arrived.
 			if !serveNative(c, h, front) {
 				return ErrNotFound
 			}
+			holdForStream(c.RequestCtx())
 			return abandonTimedOut(c, front)
 		}, true
 	case func(*fasthttp.RequestCtx) error: // (17) fasthttp handler with error return
 		if h == nil {
 			return nil, false
 		}
+		wiretarget.UseTimeouts()
 		return func(c Ctx) error {
 			var err error
 			front := wiretarget.TimeoutInFrontOf(c.RequestCtx())
 			if !serveNative(c, func(ctx *fasthttp.RequestCtx) { err = h(ctx) }, front) {
 				return ErrNotFound
 			}
+			holdForStream(c.RequestCtx())
 			if timeoutErr := abandonTimedOut(c, front); timeoutErr != nil {
 				return timeoutErr
 			}
@@ -263,6 +267,15 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 		}, true
 	default:
 		return nil, false
+	}
+}
+
+// holdForStream records that the fasthttp handler may go on: one of fasthttpadaptor that flushed or hijacked does, and uses what the
+// handlers in front left in the Locals, such as a path that c.Params returned.
+func holdForStream(fctx *fasthttp.RequestCtx) {
+	// A handler that timed out may still write the response.
+	if fctx.LastTimeoutErrorResponse() == nil && (fctx.Response.IsBodyStream() || fctx.Hijacked()) {
+		requesthold.RunsOn(fctx)
 	}
 }
 
@@ -289,10 +302,11 @@ func abandonTimedOut(c Ctx, front wiretarget.TimeoutInFront) error {
 	if resp == nil {
 		return nil
 	}
+	resp = wiretarget.CloseAfterTimeout(fctx, resp)
 	// Nothing tells when the handler is done, so c is left to the garbage collector, as fasthttp leaves the RequestCtx.
 	c.Abandon()
 	front.Run.GiveUp()
-	c.timeoutWatch().GiveUp(resp.StatusCode()) // there is none in a process without a timeout.New
+	c.timeoutWatch().GiveUp(resp.StatusCode())
 	return NewError(resp.StatusCode())
 }
 

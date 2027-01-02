@@ -120,9 +120,8 @@ func (*App) prepareDefaultCtx(rawCtx any, fctx *fasthttp.RequestCtx) (*DefaultCt
 func (app *App) ReleaseCtx(c CustomCtx) {
 	if c.IsAbandoned() {
 		// If reclamation was armed (see ScheduleReclaim), signal that the request
-		// handler is done so the reclaimer can return the ctx to the pool. The ctx
-		// is still not pooled here; the reclaimer does that once the handler also
-		// finishes. Otherwise (e.g. SSE) leave it unreleased as before.
+		// handler is done so the reclaimer can release the ctx, once the
+		// handler also finishes. Otherwise (e.g. SSE) leave it unreleased as before.
 		c.signalReleased()
 		return
 	}
