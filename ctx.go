@@ -482,7 +482,7 @@ func (c *DefaultCtx) nextKeepingParams() error {
 // No route handler runs for a request the server refused (see Refusal), so a
 // handler registered with Use that restarts for one runs again. After ten
 // restarts of such a request, RestartRouting returns ErrNotFound, and at once for
-// one that no middleware has run for.
+// one whose header section cannot be used.
 func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
