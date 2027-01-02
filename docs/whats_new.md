@@ -846,7 +846,7 @@ A custom constraint named `regex` gets its pattern as written, like the built-in
 
 ### New Methods
 
-- **AutoFormat**: Similar to Express.js, automatically formats the response based on the request's `Accept` header.
+- **AutoFormat**: Similar to Express.js, automatically formats the response based on the request's `Accept` header. For `text/plain` and `text/html` it writes a struct, map, slice, array or pointer as JSON, where it used to print every field with `%v`, unexported ones and those tagged `json:"-"` too. An `error`, `fmt.Stringer` or `fmt.Formatter` still writes its own text.
 - **Deadline**: For implementing `context.Context`.
 - **Done**: For implementing `context.Context`.
 - **Err**: For implementing `context.Context`.
@@ -1325,6 +1325,9 @@ Fiber v3 introduces a new binding mechanism that binds request data to structs f
 - `Bind().MergeNested(true)` makes `Bind().All()` merge nested structs field by field, so a later source fills the fields of a nested struct that an earlier source set only in part, such as `address.zip` from the query after `address.city` from the body. It is off by default, which keeps such a struct as a whole, and `Bind().MergesNested()` reports the setting. [Learn more](./api/bind.md#mergenested).
 - Support `map[string]T` struct fields in query and form binding: `attributes[color]=red` or `attributes.color=red` fills `Attributes map[string]string`, and maps of slices keep repeated values. [Learn more](./api/bind.md#map-fields).
 - With `EnableSplittingOnParsers`, the header and response header binders read a comma-separated value as an HTTP list: the spaces and tabs around each element are removed and empty elements are skipped, so `X-Ids: 1, 2` binds `[]int{1, 2}`. This also applies to a `map[string][]string`, whose elements no longer keep a leading space. [Learn more](./api/bind.md#header).
+- With `DisableHeaderNormalizing`, the header binders take lines whose names differ only in letter case for one header. A struct field used to get the lines of one spelling only, unlike `c.GetAll()`.
+- The message of a failed bind ends after 4,096 bytes with `...`, as does the one of a multipart form that cannot be parsed. Decoders quote what they reject, so the message, which goes into the default response and the log, could be several times as long as the body. [Learn more](./api/bind.md#inspecting-the-underlying-error).
+- An XML body bound into a type that holds a struct which embeds itself, or a slice of itself, fails the bind. `encoding/xml` follows it until the stack overflows, which ended the server. [Learn more](./api/bind.md#body).
 
 A key bound into a struct can have at most 64 segments (`items[0][sku]` has three). A deeper key fails the bind with `binder.ErrKeyTooDeep`; map destinations are not limited. In a struct with a slice of structs inside a slice element or below a field of its own type, an index that can grow such a slice, such as the `3` in `items[0][variants][3][sku]`, counts as its value plus one elements of the largest such slice element, and keys that add up to more than 8 MiB fail the bind with `binder.ErrTooManyElements`. [Learn more](./api/bind.md#nested-and-array-form-fields).
 
