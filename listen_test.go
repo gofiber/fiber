@@ -625,6 +625,29 @@ func Test_Listener(t *testing.T) {
 	require.NoError(t, app.Listener(ln))
 }
 
+func Test_Listener_ReportsPreforkDisabled(t *testing.T) {
+	t.Parallel()
+	ln := fasthttputil.NewInmemoryListener()
+	defer func() { require.NoError(t, ln.Close()) }()
+
+	app := New()
+	var data ListenData
+	app.Hooks().OnListen(func(d ListenData) error {
+		data = d
+		return nil
+	})
+
+	errStop := errors.New("stop")
+	err := app.Listener(ln, ListenConfig{
+		EnablePrefork:         true,
+		DisableStartupMessage: true,
+		BeforeServeFunc:       func(*App) error { return errStop },
+	})
+	require.ErrorIs(t, err, errStop)
+	require.False(t, data.Prefork)
+	require.Equal(t, 1, data.ProcessCount)
+}
+
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_App_Listener_TLS_Listener(t *testing.T) {
 	config := &tls.Config{Certificates: []tls.Certificate{rootMiscBTestCert(t)}}
