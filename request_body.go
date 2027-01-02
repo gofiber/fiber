@@ -109,6 +109,9 @@ func (app *App) hookStreamedBody() {
 	app.bodyHook = func(fctx *fasthttp.RequestCtx) {
 		upload, size := uploadOf(&fctx.Request)
 		handler(fctx)
+		if _, ok := fctx.Conn().(*httpbridge.StreamConn); ok {
+			return // other requests share the connection, see refuseBody
+		}
 		if size >= 0 && size <= min(streamedBodyHead, app.server.MaxRequestBodySize) {
 			return // nothing is left on the connection
 		}

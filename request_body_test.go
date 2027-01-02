@@ -250,6 +250,38 @@ func Test_App_RequestBody_EarlyAnswerLeftAlone(t *testing.T) {
 	}
 }
 
+// Over HTTP/2, an early answer with "Connection: close" must not end the other requests on its connection.
+func Test_App_RequestBody_EarlyAnswerOverHTTP2(t *testing.T) {
+	t.Parallel()
+	app, started, finish := New(Config{StreamRequestBody: true}), make(chan struct{}), make(chan struct{})
+	app.Get("/", func(c Ctx) error {
+		close(started)
+		<-finish
+		return c.SendString("whole")
+	})
+	app.Post("/", func(c Ctx) error {
+		c.Set(HeaderConnection, "close")
+		return c.SendStatus(StatusUnauthorized)
+	})
+	url, client := listenHTTP2(t, app), protocolClient(t, true)
+	other := make(chan error, 1)
+	go func() {
+		resp, err := client.Get(url) //nolint:noctx // the client has a timeout
+		if err == nil {
+			err = resp.Body.Close()
+		}
+		other <- err
+	}()
+	<-started
+	resp, err := client.Post(url, MIMEOctetStream, strings.NewReader(strings.Repeat("a", 1<<20))) //nolint:noctx // as above
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, StatusUnauthorized, resp.StatusCode)
+	time.Sleep(refusedBodyIdle/10 + 200*time.Millisecond) // for as long as the server waits for the rest of a body
+	close(finish)
+	require.NoError(t, apptest.Recv(t, other, 5*time.Second, "no answer"))
+}
+
 // A second start does not wrap the handler again, and an app whose server no longer streams gets the bodies in memory.
 func Test_App_RequestBody_StreamHook_Reinstalled(t *testing.T) {
 	t.Parallel()
