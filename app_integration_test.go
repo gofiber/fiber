@@ -1395,6 +1395,65 @@ func Test_Integration_SSEBehindAHandler_KeepsParamsInLocals(t *testing.T) {
 	require.Equal(t, "first", apptest.Recv(t, read, 5*time.Second))
 }
 
+// A comma separates the values of X-Forwarded-Host but may be part of a host, so a name a proxy copies into both fields is
+// one host to c.Host() and another to what reads the Host field.
+func Test_Integration_HostWithComma(t *testing.T) {
+	t.Parallel()
+	const name = "shop.example,.other.example"
+	trusted := fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}}
+	for _, tc := range []struct {
+		config    fiber.Config
+		name      string
+		host      string
+		forwarded string
+		status    int
+		limit     bool // the body is over the limit
+	}{
+		{name: "copied by a trusted proxy", config: trusted, host: name, forwarded: name, status: fiber.StatusBadRequest},
+		{name: "in front of a port", config: trusted, host: name + ":80", forwarded: name, status: fiber.StatusBadRequest},
+		{name: "on a request over the limit", config: trusted, host: name, forwarded: name, limit: true, status: fiber.StatusRequestEntityTooLarge},
+		{name: "a chain of proxies", config: trusted, host: "shop.example", forwarded: "shop.example, other.example", status: fiber.StatusOK},
+		{name: "no forwarded host", config: trusted, host: name, status: fiber.StatusForbidden},
+		{name: "an empty forwarded host", config: trusted, host: name, forwarded: " , ", status: fiber.StatusForbidden},
+		{name: "no trusted proxy", host: name, forwarded: name, status: fiber.StatusForbidden},
+	} {
+		for kind, newApp := range map[string]func(fiber.Config) *fiber.App{
+			"default": func(cfg fiber.Config) *fiber.App { return fiber.New(cfg) },
+			"custom":  func(cfg fiber.Config) *fiber.App { return fiber.NewWithCustomCtx(newIntegrationCustomCtx, cfg) },
+		} {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+				config := tc.config
+				config.BodyLimit = 8
+				app := newApp(config)
+				served := ""
+				app.Use(
+					hostauthorization.New(hostauthorization.Config{AllowedHosts: []string{"shop.example"}}),
+					cache.New(),
+					func(c fiber.Ctx) error {
+						served = string(c.Request().Header.Host())
+						return c.SendString(served)
+					},
+				)
+				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHost(tc.host), apptest.WithHeaderIf(fiber.HeaderXForwardedHost, tc.forwarded))
+				if tc.limit {
+					req.Body, req.ContentLength = io.NopCloser(strings.NewReader(strings.Repeat("x", 64))), 64
+				}
+				resp, err := app.Test(req)
+				if tc.limit {
+					require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, tc.status, resp.StatusCode)
+				}
+				if tc.status != fiber.StatusOK {
+					require.Empty(t, served)
+				}
+			})
+		}
+	}
+}
+
 // A client is told to ask again on another connection also for a request that this server refuses to read. What it has against
 // it says nothing about the server that the request is for.
 func Test_Integration_HostAuthorization_RequestOverLimit(t *testing.T) {
