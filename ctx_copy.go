@@ -14,6 +14,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/contextvalue"
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
 // CtxCopy is what a request held when CopyCtx copied its Ctx: the
@@ -30,8 +31,8 @@ import (
 // Local is copied, and so are a string key and the params DomainParam returns,
 // since one read of the request, as Ctx.Get returns it, points into memory the
 // next request reuses; a string inside another value or of a type of its own,
-// or a []byte, is not. A *session.Session in a Local is left out, as is what a
-// middleware pools with the request.
+// or a []byte, is not. A *session.Session in a Local or in the context is left
+// out, as is what a middleware pools with the request.
 //
 // The context of Ctx.Context is the request's too, so it is canceled when that
 // is, as timeout.New does once its handler returned: give work that goes on
@@ -76,6 +77,9 @@ func CopyCtx(c Ctx) *CtxCopy {
 		if ctxcopy.Omits(value) {
 			return
 		}
+		if ctx, ok := value.(context.Context); ok && key == userContextKey {
+			value = ctxcopy.Context{Context: ctx}
+		}
 		// A string read of the request, as c.Get returns one, points into memory the next request reuses.
 		if s, ok := key.(string); ok {
 			key = strings.Clone(s)
@@ -91,7 +95,7 @@ func CopyCtx(c Ctx) *CtxCopy {
 	// The default Ctx keeps the context of c.Context() among the Locals, which were just copied. A custom Ctx may
 	// keep it elsewhere, such as in a field of its own.
 	if _, isDefault := c.(*DefaultCtx); !isDefault {
-		k.ctx = c.Context()
+		k.ctx = ctxcopy.Context{Context: c.Context()}
 	}
 	return k
 }
@@ -123,7 +127,7 @@ func (k *CtxCopy) Ctx() (c Ctx, done func()) { //nolint:nonamedreturns // the na
 	k.header.CopyTo(&fctx.Request.Header)
 	k.uri.CopyTo(fctx.Request.URI())
 	for i := range k.locals {
-		fctx.SetUserValue(k.locals[i].key, k.locals[i].value)
+		requesthold.Lend(fctx, k.locals[i].key, k.locals[i].value)
 	}
 	acquired := app.AcquireCtx(fctx)
 	if k.ctx != nil {
@@ -167,6 +171,10 @@ var copiedCtxPool sync.Pool
 // release gives back c, the Ctx built on cc, and cc.
 func (cc *copiedCtx) release(app *App, c CustomCtx) {
 	fctx := &cc.fctx
+	if !c.IsAbandoned() && goesOn(fctx) {
+		cc.leave(app, c)
+		return
+	}
 	switch {
 	case !c.IsAbandoned():
 		// The response first, while the Ctx is still the handler's: closing its body stream may read the Ctx and its
@@ -199,10 +207,35 @@ func (cc *copiedCtx) release(app *App, c CustomCtx) {
 	fctx.Request.Reset()
 	cc.conn = copyConn{}
 	cc.tls = tlsCopyConn{}
-	if fctx.Hijacked() || fctx.LastTimeoutErrorResponse() != nil {
-		return // a hijack and a timeout response stay on a RequestCtx through its reset, so it is not built on again
+	if fctx.Hijacked() {
+		return // a hijack stays on a RequestCtx through its reset, so it is not built on again
 	}
 	copiedCtxPool.Put(cc)
+}
+
+// goesOn reports whether a handler may still use fctx, though it has answered: one whose response is a stream, as that of a net/http
+// handler which flushed, one of net/http that took the connection over, and one that a timeout response answered for.
+func goesOn(fctx *fasthttp.RequestCtx) bool {
+	return fctx.LastTimeoutErrorResponse() != nil || fctx.Response.IsBodyStream() || fctx.Hijacked() && requesthold.Held(fctx)
+}
+
+// leave gives c back with a handler still on cc: both are left to the garbage collector. Only what that would not give back is closed,
+// once a net/http handler is done with it. After a timeout response the reclaim does that, if the handler scheduled one.
+func (cc *copiedCtx) leave(app *App, c CustomCtx) {
+	fctx := &cc.fctx
+	if fctx.LastTimeoutErrorResponse() == nil {
+		_ = fctx.Response.CloseBodyStream() //nolint:errcheck // the response is never sent
+		if requesthold.Pending(fctx) {
+			go func() {
+				requesthold.Wait(fctx)
+				fctx.Request.RemoveMultipartFormFiles()
+			}()
+		} else {
+			fctx.Request.RemoveMultipartFormFiles()
+		}
+	}
+	c.Abandon()
+	app.ReleaseCtx(c)
 }
 
 // dropLocals takes the user values off fctx, what a Ctx of a copy was built on, without closing them, as its reset
