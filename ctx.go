@@ -401,6 +401,9 @@ func (c *DefaultCtx) Next() error {
 	if c.resume != nil {
 		c.resume.restore(c)
 	}
+	if c.route == nil { // the Ctx of a CtxCopy is in no chain
+		return ErrNotFound
+	}
 	// Increment handler index
 	c.indexHandler++
 

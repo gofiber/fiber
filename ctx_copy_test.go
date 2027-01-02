@@ -311,6 +311,20 @@ func Test_CopyCtx_CustomCtx(t *testing.T) {
 
 // Test_CopyCtx_Abandoned leaves what a context was built on alone once a handler abandoned the context, as the
 // sse middleware does to go on with it: the handler still reads it, so it is neither reset nor built on again.
+func Test_CopyCtx_NextFindsNoHandler(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Use(func(c Ctx) error {
+		kept := CopyCtx(c)
+		defer kept.Release()
+		cc, done := kept.Ctx()
+		defer done()
+		return cc.Next()
+	})
+	app.Use(func(c Ctx) error { return c.SendString("next") })
+	apptest.Expect(t, app, apptest.Req(MethodGet, "/"), StatusNotFound)
+}
+
 func Test_CopyCtx_Abandoned(t *testing.T) {
 	t.Parallel()
 	k := copyOf(t, New(), nil)

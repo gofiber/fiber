@@ -643,6 +643,51 @@ func Test_Proxy_RefusedRequestIsNotForwarded(t *testing.T) {
 	}
 }
 
+// A helper that an ErrorHandler calls, or that runs on a copy of a request, is in no chain it could pass the request on in.
+func Test_Proxy_RefusedRequestOutsideAChain(t *testing.T) {
+	t.Parallel()
+	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString("forwarded") })
+	for _, tc := range realIPHandlers() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			forward := tc.build(addr)
+
+			app := fiber.New(fiber.Config{
+				BodyLimit:    8,
+				ErrorHandler: func(c fiber.Ctx, _ error) error { return forward(c) },
+			})
+			raw := "POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 64\r\n\r\n"
+			require.NotContains(t, sendRefused(t, app, raw), "forwarded")
+
+			app = fiber.New(fiber.Config{BodyLimit: 8})
+			results := make(chan error, 1)
+			app.Use(func(c fiber.Ctx) error {
+				kept := fiber.CopyCtx(c)
+				defer kept.Release()
+				cc, done := kept.Ctx()
+				defer done()
+				results <- forward(cc)
+				return c.Next()
+			})
+			require.NotContains(t, sendRefused(t, app, raw), "forwarded")
+			require.ErrorIs(t, apptest.Recv(t, results, 5*time.Second), fiber.ErrNotFound)
+		})
+	}
+}
+
+// sendRefused sends raw over a connection to app and returns what the client reads until the server closes it.
+func sendRefused(t *testing.T, app *fiber.App, raw string) string {
+	t.Helper()
+	conn, err := net.Dial("tcp", listenUpstream(t, app))
+	require.NoError(t, err)
+	defer conn.Close() //nolint:errcheck // best-effort close
+	_, err = io.WriteString(conn, raw)
+	require.NoError(t, err)
+	answer, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	return string(answer)
+}
+
 // Test_Proxy_RealIPOverwritesClientClaims checks that every helper that writes
 // X-Real-IP leaves the upstream exactly one line, the address Fiber saw, however
 // many lines the client sent.
