@@ -1281,10 +1281,9 @@ func (r *DefaultReq) Method(override ...string) string {
 	}
 	// The old index is a position in another tree, so place this route in the
 	// new one or Next would skip routes registered after it.
-	r.c.indexRoute = app.routeIndexInTree(methodInt, int(r.c.treePathHash), r.c.route, r.c.indexRoute)
 	r.c.methodInt = methodInt
-	// Method changed; invalidate the lookahead index
-	r.c.firstMatchIndex = -1
+	r.c.tree = nil
+	r.c.indexRoute = app.routeIndexInTree(r.c)
 
 	// On the request too: a net/http handler or an upstream runs the method the routes and csrf decided on.
 	header := &r.c.fasthttp.Request.Header
@@ -1411,11 +1410,9 @@ func (r *DefaultReq) Path(override ...string) string {
 		if r.c.app.config.UnescapePath { // as it stands, a "?" that is part of a name would begin the query
 			r.c.fasthttp.Request.URI().SetPathBytes(utils.AppendPathSegmentsEscape(nil, r.c.path))
 		}
-		// The detection path/tree hash changed; invalidate the lookahead index.
-		r.c.firstMatchIndex = -1
 		// The new path may live in another bucket, so place this route there for
 		// Next to resume after it.
-		r.c.indexRoute = r.c.app.routeIndexInTree(r.c.methodInt, int(r.c.treePathHash), r.c.route, r.c.indexRoute)
+		r.c.indexRoute = r.c.app.routeIndexInTree(r.c)
 	}
 	return r.c.app.toString(r.c.path)
 }

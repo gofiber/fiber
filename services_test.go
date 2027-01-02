@@ -344,7 +344,7 @@ func Test_ShutdownServices(t *testing.T) {
 		t.Run("cancellation", func(t *testing.T) {
 			t.Parallel()
 			// The service takes longer to terminate than the context lasts.
-			app := rootMiscAStartedServicesApp(&mockService{name: "slow-dep", terminateDelay: time.Hour})
+			app := rootMiscAStartedServicesApp(&mockService{name: "slow-dep", terminateDelay: 5 * time.Second})
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
 
@@ -352,6 +352,52 @@ func Test_ShutdownServices(t *testing.T) {
 			require.Equal(t, 1, app.state.ServicesLen())
 		})
 	})
+}
+
+func Test_ShutdownServices_MountedApps(t *testing.T) {
+	t.Parallel()
+	var order []string
+	newApp := func(name string) *App {
+		return New(Config{
+			Services: []Service{&mockService{name: name}},
+			ServicesShutdownContextProvider: func() context.Context {
+				order = append(order, name)
+				return context.Background()
+			},
+		})
+	}
+	app, sub, nested, group, domain := newApp("app"), newApp("sub"), newApp("nested"), newApp("group"), newApp("domain")
+	sub.Use("/nested", nested)
+	domain.Use("/sub", sub)
+	app.Use("/nested", nested)
+	app.Group("/group").Use(group)
+	app.Domain("api.example.com").Use(domain)
+
+	require.NoError(t, app.Shutdown())
+	for _, a := range []*App{app, sub, nested, group, domain} {
+		require.Zero(t, a.state.ServicesLen())
+	}
+	// Each app comes after the apps mounted on it.
+	require.Equal(t, []string{"nested", "sub", "domain", "group", "app"}, order)
+}
+
+func Test_ShutdownServices_MountedAppWithoutProvider(t *testing.T) {
+	t.Parallel()
+	own := &mockService{name: "own"}
+	app := New(Config{
+		Services: []Service{own},
+		ServicesShutdownContextProvider: func() context.Context {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			context.AfterFunc(ctx, cancel)
+			return ctx
+		},
+	})
+	sub := New(Config{Services: []Service{&mockService{name: "slow", terminateDelay: 5 * time.Second}}})
+	app.Use("/sub", sub)
+
+	require.NoError(t, app.Shutdown())
+	require.True(t, own.terminated)
+	require.Equal(t, 1, sub.state.ServicesLen())
 }
 
 func Test_LogServices(t *testing.T) {

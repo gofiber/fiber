@@ -4045,3 +4045,24 @@ func Test_Proxy_IfRangeBehindCompress(t *testing.T) {
 		})
 	}
 }
+
+func Test_Proxy_DoRedirects_LowercaseLocationWithoutNormalizing(t *testing.T) {
+	t.Parallel()
+	upstream := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	upstream.Get("/start", func(c fiber.Ctx) error {
+		c.Response().Header.Set("location", "/final")
+		return c.SendStatus(fiber.StatusFound)
+	})
+	upstream.Get("/final", func(c fiber.Ctx) error {
+		return c.SendString("reached")
+	})
+	addr := listenUpstream(t, upstream)
+
+	cli := &fasthttp.Client{DisableHeaderNamesNormalizing: true}
+	app := fiber.New()
+	app.Get("/go", func(c fiber.Ctx) error {
+		return DoRedirects(c, "http://"+addr+"/start", 3, cli)
+	})
+
+	apptest.ExpectBody(t, app, "/go", fiber.StatusOK, "reached")
+}
