@@ -28,6 +28,7 @@ type routeParser struct {
 	segs          []routeSegment  // the parsed segments of the route
 	params        []string        // that parameter names the parsed route
 	constraints   [][]*Constraint // the constraints of each parameter; nil when none has any
+	unresolved    []byte          // the constraints the app does not know, with the index of their parameter; see patternKey
 	minSlashes    int32           // minimum number of '/' a matching detection path can contain
 	maxSlashes    int32           // maximum number of '/' a matching detection path can contain; only valid when maxBounded is true
 	maxBounded    bool            // false when a parameter can swallow '/', making the maximum unknowable; false also disables the max check
@@ -311,7 +312,7 @@ func (parser *routeParser) adoptConstraints(raw *routeParser) {
 	if len(parser.params) != len(raw.params) {
 		return
 	}
-	parser.constraints = raw.constraints
+	parser.constraints, parser.unresolved = raw.constraints, raw.unresolved
 	// ParamTail and constParam depend on the constraints, so both are decided again.
 	parser.markParamTails()
 	parser.constParam = parser.isConstParamShape()
@@ -409,7 +410,7 @@ func (parser *routeParser) patternKey() string {
 			}
 		}
 	}
-	return string(key)
+	return string(append(key, parser.unresolved...))
 }
 
 // applyStrictRouting makes a trailing slash on the last constant segment
@@ -1139,6 +1140,8 @@ func (parser *routeParser) analyseParameterPart(pattern string, parseConstraints
 					handler = findConstraintHandler(resolveConstraintName(rawName), regexHandler, customConstraints)
 				}
 				if handler == nil {
+					// An app this one is mounted on may resolve it, which patternKey has to account for until then.
+					parser.unresolved = strconv.AppendQuote(strconv.AppendInt(parser.unresolved, int64(len(parser.params)), 10), c)
 					continue
 				}
 
