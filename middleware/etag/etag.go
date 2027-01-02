@@ -165,7 +165,7 @@ func New(config ...Config) fiber.Handler {
 			return answerUnmodified(c)
 		}
 		body := tagSource(c)
-		if len(body) == 0 {
+		if len(body) == 0 || uint64(len(body)) > math.MaxUint32 {
 			// A file server among the handlers sent a file and left its If-Match here, and the response holds no tag
 			// the request names now: the request is refused, as the file server refuses it without this middleware,
 			// also when a handler between them gave the file another body after the file server returned.
@@ -174,10 +174,6 @@ func New(config ...Config) fiber.Handler {
 				return nil
 			}
 			return answerUnmodified(c)
-		}
-
-		if uint64(len(body)) > uint64(math.MaxUint32) {
-			return c.SendStatus(fiber.StatusRequestEntityTooLarge)
 		}
 
 		var buf [maxTagLen]byte
@@ -239,15 +235,16 @@ func answerUnmodified(c fiber.Ctx) error {
 
 // tagSource returns the content of the response the entity tag is made of, or nil for a response the middleware makes
 // no tag of: one without content, Server-Sent Events or a stream of unknown length, which hashing would materialize and
-// so break real-time delivery, and a stream that fails or delivers other than it declares, since Body keeps a read
-// error as the body.
+// so break real-time delivery, a stream longer than a tag can tell, which it need not read, and one that fails or
+// delivers other than it declares, since Body keeps a read error as the body.
 func tagSource(c fiber.Ctx) []byte {
 	resp := c.Response()
 	if mediatype.IsEventStream(resp.Header.ContentType()) {
 		return nil
 	}
 	if resp.IsBodyStream() {
-		if length := resp.Header.ContentLength(); length < 0 || !sizedstream.Read(c.RequestCtx(), length) {
+		length := resp.Header.ContentLength()
+		if length < 0 || int64(length) > math.MaxUint32 || !sizedstream.Read(c.RequestCtx(), length) {
 			return nil
 		}
 	}
@@ -256,14 +253,15 @@ func tagSource(c fiber.Ctx) []byte {
 
 // refuse answers 412 Precondition Failed in place of the response (RFC 9110 Section 13.1.1): without the
 // representation, and so without the fields that describe its content, since a coding left on an empty body fails
-// the client that undoes it. The freshness the response was given, by a handler or by the cache middleware on a
-// hit, is withheld as well if the response still refuses the request once the handlers returned: no cache keys on
-// If-Match, so a shared cache would keep the refusal for every client that asks for the response, see
-// freshness.Mark.
+// the client that undoes it, and a HEAD would name the length left there. The freshness the response was given, by a
+// handler or by the cache middleware on a hit, is withheld as well if the response still refuses the request once the
+// handlers returned: no cache keys on If-Match, so a shared cache would keep the refusal for every client that asks
+// for the response, see freshness.Mark.
 func refuse(c fiber.Ctx) {
 	c.Res().ResetBody()
 	respHeader := &c.Response().Header
 	respHeader.Del(fiber.HeaderContentType)
+	respHeader.Del(fiber.HeaderContentLength)
 	fieldname.Del(respHeader, fiber.HeaderContentEncoding, headerlookup.Canonical(c) && fieldname.Canonical(respHeader))
 	freshness.Mark(c.RequestCtx())
 	c.Status(fiber.StatusPreconditionFailed)

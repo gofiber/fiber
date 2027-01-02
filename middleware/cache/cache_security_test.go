@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -27,6 +28,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -3267,6 +3269,134 @@ func Test_Cache_DroppedRequestIsNotStored(t *testing.T) {
 	}
 }
 
+// Test_Cache_ResponseWithoutType pins that a hit names no Content-Type if the stored response had none, as one that the
+// proxy middleware passes on can: the client is to find out, and not to take an image for text. One without a body has none
+// either, unless the handler has set it.
+func Test_Cache_ResponseWithoutType(t *testing.T) {
+	t.Parallel()
+	setTrailer := func(c fiber.Ctx) error { return c.Response().Header.SetTrailer("X-Checksum") }
+	for name, tc := range map[string]struct {
+		handler     fiber.Handler
+		contentType string
+		method      string
+		status      int
+		isHTTP10    bool
+	}{
+		"length of a HEAD": {status: fiber.StatusOK, method: fiber.MethodHead, handler: func(c fiber.Ctx) error {
+			c.Response().Header.SetNoDefaultContentType(true)
+			c.Response().Header.SetContentLength(4)
+			return nil
+		}},
+		"default type of a HEAD": {
+			status: fiber.StatusOK, method: fiber.MethodHead, contentType: fiber.MIMETextPlainCharsetUTF8,
+			handler: func(c fiber.Ctx) error { c.Response().Header.SetContentLength(4); return nil },
+		},
+		"default type of a HEAD that is overridden": {
+			status: fiber.StatusOK, method: fiber.MethodHead, contentType: fiber.MIMETextPlainCharsetUTF8,
+			handler: func(c fiber.Ctx) error {
+				c.Response().Header.SetContentLength(4)
+				c.Method(fiber.MethodGet)
+				return nil
+			},
+		},
+		"with a body": {status: fiber.StatusOK, handler: func(c fiber.Ctx) error {
+			c.Response().Header.SetNoDefaultContentType(true)
+			return c.SendString("page")
+		}},
+		"trailers, which need chunks": {status: fiber.StatusOK, contentType: fiber.MIMETextPlainCharsetUTF8, handler: setTrailer},
+		"trailers over HTTP/1.0":      {status: fiber.StatusOK, isHTTP10: true, handler: setTrailer},
+		"trailers of a HEAD":          {status: fiber.StatusOK, method: fiber.MethodHead, handler: setTrailer},
+		"a body that the status forbids": {status: fiber.StatusNoContent, handler: func(c fiber.Ctx) error {
+			return c.Status(fiber.StatusNoContent).SendString("page")
+		}},
+		"without a body":          {status: fiber.StatusNoContent, handler: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) }},
+		"redirect":                {status: fiber.StatusMovedPermanently, handler: func(c fiber.Ctx) error { return c.Redirect().Status(fiber.StatusMovedPermanently).To("/new") }},
+		"set, but without a body": {status: fiber.StatusOK, contentType: fiber.MIMETextPlainCharsetUTF8, handler: func(c fiber.Ctx) error { c.Type("txt"); return nil }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(Config{StoreResponseHeaders: true})) // the Content-Length of a HEAD among them
+			app.Get("/", tc.handler)
+			for _, want := range []string{cacheMiss, cacheHit} {
+				req := apptest.Req(cmp.Or(tc.method, fiber.MethodGet), "/")
+				if tc.isHTTP10 {
+					req.ProtoMinor = 0
+				}
+				resp := apptest.Expect(t, app, req, tc.status)
+				require.Equal(t, want, resp.Header.Get("X-Cache"))
+				require.Equal(t, tc.contentType, resp.Header.Get(fiber.HeaderContentType), want)
+			}
+		})
+	}
+}
+
+// c.End sends a stream to its end, so nothing of it is left to store.
+func Test_Cache_EndedStreamIsNotStored(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error { return errors.Join(c.SendStream(strings.NewReader("page")), c.End()) })
+	for range 2 {
+		require.Equal(t, "page", cacheTestCGet(t, app, "/").body)
+	}
+}
+
+// Test_Cache_StoresWhatEndSent pins that the cache stores the response as c.End has sent it, whatever the handler does after that, also
+// if it goes on until a timeout has answered, and none whose body stream c.End has taken.
+func Test_Cache_StoresWhatEndSent(t *testing.T) {
+	t.Parallel()
+	wait := func(c fiber.Ctx) fiber.Ctx {
+		for !c.IsAbandoned() { // the timeout has answered then
+			time.Sleep(time.Millisecond)
+		}
+		return c
+	}
+	for name, tc := range map[string]struct {
+		handler fiber.Handler
+		want    string // the state of the next request
+	}{
+		"changed after it": {want: cacheHit, handler: func(c fiber.Ctx) error {
+			return errors.Join(c.SendString("page"), c.End(), c.JSON("late"))
+		}},
+		"changed in place": {want: cacheHit, handler: func(c fiber.Ctx) error {
+			err := errors.Join(c.SendString("page"), c.End())
+			copy(c.Response().Body(), "late")
+			return err
+		}},
+		"changed after a timeout": {want: cacheHit, handler: func(c fiber.Ctx) error {
+			return errors.Join(c.SendString("page"), c.End(), wait(c).JSON("late"))
+		}},
+		"a stream": {want: cacheMiss, handler: func(c fiber.Ctx) error {
+			defer wait(c)
+			return errors.Join(c.SendStream(strings.NewReader("page")), c.End())
+		}},
+		"a stream that the timeout cuts off": {want: cacheMiss, handler: func(c fiber.Ctx) error {
+			require.NoError(t, c.SendStreamWriter(func(w *bufio.Writer) { wait(c); fmt.Fprint(w, "page") }))
+			require.Error(t, c.End())
+			return nil
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			first, judged := true, make(chan struct{}, 2)
+			app := fiber.New()
+			app.Use(timeout.New(func(c fiber.Ctx) error { return c.Next() }, timeout.Config{Timeout: 100 * time.Millisecond}),
+				func(c fiber.Ctx) error { defer func() { judged <- struct{}{} }(); return c.Next() }, New())
+			app.Get("/", func(c fiber.Ctx) error {
+				if first {
+					first = false
+					return tc.handler(c)
+				}
+				return c.SendString("page")
+			})
+			cacheTestCGet(t, app, "/")
+			apptest.Recv(t, judged, 5*time.Second)
+			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), tc.want, "page")
+		})
+	}
+}
+
 // What a hijack handler writes after the response is not in it, so a hijack fasthttp did answer is not stored
 // either.
 func Test_Cache_HijackAfterResponseIsNotStored(t *testing.T) {
@@ -3280,4 +3410,32 @@ func Test_Cache_HijackAfterResponseIsNotStored(t *testing.T) {
 
 	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheUnreachable, "page")
 	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheUnreachable, "page")
+}
+
+// Test_Cache_HandlerStoppedByShutdown pins that what a net/http handler has answered that was told to stop, as the server shuts
+// down, is not stored: a storage that outlives the app would give the half of a page to everybody.
+func Test_Cache_HandlerStoppedByShutdown(t *testing.T) {
+	t.Parallel()
+	storage, started := storagetest.New(), make(chan struct{})
+	newApp := func(handler http.HandlerFunc) *fiber.App {
+		app := fiber.New()
+		app.Get("/", New(Config{Storage: storage}), adaptor.HTTPHandlerFunc(handler))
+		return app
+	}
+	stopped := newApp(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.WriteString(w, "half ")
+		assert.NoError(t, err)
+		close(started)
+		<-r.Context().Done()
+	})
+	conn := apptest.Dial(t, apptest.Serve(t, stopped, fiber.ListenConfig{DisableStartupMessage: true}))
+	require.NoError(t, apptest.Req(fiber.MethodGet, "/").Write(conn))
+	apptest.Recv(t, started, 10*time.Second)
+	require.NoError(t, stopped.Shutdown())
+
+	next := newApp(func(w http.ResponseWriter, _ *http.Request) {
+		_, err := io.WriteString(w, "half of it, and the rest")
+		assert.NoError(t, err)
+	})
+	apptest.ExpectBody(t, next, "/", fiber.StatusOK, "half of it, and the rest")
 }

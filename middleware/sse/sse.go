@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -39,6 +41,7 @@ type streamBody struct {
 	// base is the origin of writeDue. Its monotonic clock reading keeps a step of the wall clock from
 	// moving a deadline.
 	base      time.Time
+	ctx       context.Context //nolint:containedctx // the one that c had in the handler, nil if it had ended
 	reader    io.ReadCloser
 	c         fiber.Ctx
 	stream    *Stream
@@ -52,6 +55,7 @@ type streamBody struct {
 	// writeDue is the deadline of the write the server is in, in ns since base plus one; 0 if none.
 	writeDue  atomic.Int64
 	startOnce sync.Once
+	isTimed   bool // timeout.New runs the handler
 	closeOnce sync.Once
 }
 
@@ -70,27 +74,38 @@ func New(config ...Config) fiber.Handler {
 		c.Set("X-Accel-Buffering", "no")
 
 		// A Stream kept past the request must not alias its header buffer.
-		stream := newStream(c.Context(), nil, utils.CopyString(c.Get(fiber.HeaderLastEventID)), c.App().Config().JSONEncoder)
+		ctx, given := c.Context(), context.Context(nil)
+		if ctx.Err() == nil { // or the stream ends at once
+			given = ctx
+			ctx = context.WithoutCancel(ctx) // until it starts
+		}
+		stream := newStream(ctx, nil, utils.CopyString(c.Get(fiber.HeaderLastEventID)), c.App().Config().JSONEncoder)
 
 		c.Abandon()
 		requesthold.RunsOn(c.RequestCtx()) // for the contexts in front, if an app called this one's on the request
 
-		var serverShutdown <-chan struct{}
-		body := &streamBody{stream: stream, c: c, onDiscard: cfg.OnDiscard, done: make(chan struct{})}
-		// Only on a connection that a server of the app serves: a deadline on the connection of a
-		// context built with Init panics, and Done panics on a context that no server set up.
-		if fctx := c.RequestCtx(); requesthold.Served(fctx) {
+		var serverShutdown, clientLeft <-chan struct{}
+		body := &streamBody{
+			stream: stream, c: c, ctx: given, isTimed: answer.RunOf(c.RequestCtx()) != nil,
+			onDiscard: cfg.OnDiscard, done: make(chan struct{}),
+		}
+		fctx := c.RequestCtx()
+		clientLeft = requesthold.ClientLeft(fctx)
+		// Only on a connection that a server serves, one of the app or, behind FiberApp, of net/http: a deadline on
+		// the connection of a context built with Init panics, and Done panics on a context that no server set up.
+		isServed := requesthold.Served(fctx)
+		if isServed && !cfg.KeepOpenOnShutdown {
 			// The server closes this channel when its shutdown begins, which also covers
 			// app.Server().Shutdown. One already closed says nothing: fasthttp leaves it
 			// closed after a shutdown that gave up waiting.
-			if done := requesthold.ServerDone(fctx); !cfg.KeepOpenOnShutdown && !isClosed(done) {
+			if done := requesthold.ServerDone(fctx); !isClosed(done) {
 				serverShutdown = done
 			}
-			if cfg.WriteTimeout > 0 {
-				body.base = time.Now()
-				body.fctx = fctx
-				body.writeTimeout = cfg.WriteTimeout
-			}
+		}
+		if cfg.WriteTimeout > 0 && (isServed || requesthold.Bridged(fctx)) {
+			body.base = time.Now()
+			body.fctx = fctx
+			body.writeTimeout = cfg.WriteTimeout
 		}
 		body.run = func() {
 			var streamErr error
@@ -126,6 +141,9 @@ func New(config ...Config) fiber.Handler {
 			if !cfg.KeepOpenOnShutdown {
 				stream.watchShutdown(c.App().ShutdownSignal(), serverShutdown)
 			}
+			if clientLeft != nil {
+				go body.endWithRequest(clientLeft)
+			}
 
 			if !cfg.DisableHeartbeat {
 				stopHeartbeat := stream.startHeartbeat(cfg.HeartbeatInterval)
@@ -139,16 +157,66 @@ func New(config ...Config) fiber.Handler {
 				streamErr = stream.Err()
 			}
 		}
+		// The server closes the values of a request as it resets it, which it does before it closes the stream of a response
+		// that it has not sent: OnDiscard reads the request.
+		wiretarget.SetBeforeAnswer(c.RequestCtx(), bodyKey{}, body)
 		return c.SendStream(body)
 	}
 }
 
+// bodyKey is of the user value that is the body of the stream.
+type bodyKey struct{}
+
 func (b *streamBody) start() {
+	// The stream ends with the context of the handler, which a caller may have taken off c again. If a middleware in front
+	// has canceled that as the handlers returned, or is timeout.New, whose deadline is not for the stream, it ends with the
+	// one that c has now.
+	ctx := b.ctx
+	if ctx != nil && (b.isTimed || errors.Is(context.Cause(ctx), context.Canceled)) {
+		ctx = b.c.Context()
+	}
+	if ctx != nil && !errors.Is(context.Cause(ctx), context.Canceled) {
+		b.stream.ctx, b.stream.cancel = context.WithCancel(streamContext{Context: ctx, values: b.ctx})
+	}
 	b.reader = fasthttp.NewStreamReader(func(w *bufio.Writer) {
 		defer close(b.done)
 		b.stream.w = w
 		b.run()
 	})
+}
+
+// streamContext ends as its Context does, and has the values of another one.
+type streamContext struct {
+	context.Context //nolint:containedctx // see above
+	values          context.Context
+}
+
+func (c streamContext) Value(key any) any {
+	if key == endKey {
+		return c.Context.Value(key)
+	}
+	return c.values.Value(key)
+}
+
+// endKey is the key under which the context package asks a context for the one that it ends with. Without an answer, it takes a goroutine
+// to follow the end, and does not learn its cause.
+var endKey = func() any {
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	asked := &askedContext{Context: ended}
+	_ = context.Cause(asked) //nolint:errcheck // only the key counts
+	return asked.key
+}()
+
+// askedContext notes the key that it was asked for last.
+type askedContext struct {
+	context.Context //nolint:containedctx // see above
+	key             any
+}
+
+func (c *askedContext) Value(key any) any {
+	c.key = key
+	return nil
 }
 
 func (b *streamBody) Read(p []byte) (int, error) {
@@ -186,6 +254,20 @@ func (b *streamBody) armWriteDeadline() {
 func (b *streamBody) writeTimedOut() bool {
 	due := b.writeDue.Load()
 	return due != 0 && int64(time.Since(b.base))+1 >= due
+}
+
+// endWithRequest ends the stream once left is closed, as the client gives up the request over HTTP/2, or the server a client
+// that did not take a write. Without it, a stream that waits would learn that with its next event only. It returns when the
+// stream ends either way.
+func (b *streamBody) endWithRequest(left <-chan struct{}) {
+	select {
+	case <-left:
+		if b.writeTimedOut() {
+			b.stream.timedOut.Store(true)
+		}
+		b.stream.abort()
+	case <-b.stream.done:
+	}
 }
 
 func (b *streamBody) Close() error {
@@ -261,8 +343,9 @@ func (s *Stream) Context() context.Context {
 	return s.ctx
 }
 
-// Done returns a channel closed when a write fails, the server closes the
-// response body, the app begins to shut down, or the handler returns.
+// Done returns a channel closed when a write fails, the client leaves over HTTP/2,
+// the server closes the response body, the app begins to shut down, or the handler
+// returns.
 func (s *Stream) Done() <-chan struct{} {
 	return s.done
 }
@@ -273,8 +356,9 @@ func (s *Stream) LastEventID() string {
 }
 
 // Err returns the error that ended the stream: the first error a write returned,
-// ErrWriteTimeout, ErrShutdown, or "sse: stream closed" when the server closed the response
-// body. It is nil while the stream is open and after a normal handler return.
+// ErrWriteTimeout, ErrShutdown, or "sse: stream closed" when the client left over HTTP/2 or the
+// server closed the response body. It is nil while the stream is open and after a normal handler
+// return.
 func (s *Stream) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

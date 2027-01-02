@@ -3,6 +3,7 @@ package earlydata
 import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
 // The contextKey type is unexported to prevent collisions with context keys defined in
@@ -31,14 +32,16 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		// Continue stack if request is not an early-data request
-		if !cfg.IsEarlyData(c) {
-			return c.Next()
-		}
+		if !requesthold.IsEarly(c.RequestCtx()) { // which needs no field, nor trust in who has set it
+			// Continue stack if request is not an early-data request
+			if !cfg.IsEarlyData(c) {
+				return c.Next()
+			}
 
-		// Abort if we can't trust the early-data header
-		if !c.IsProxyTrusted() {
-			return cfg.Error
+			// Abort if we can't trust the early-data header
+			if !c.IsProxyTrusted() {
+				return cfg.Error
+			}
 		}
 
 		// Continue stack if we allow early-data for this request

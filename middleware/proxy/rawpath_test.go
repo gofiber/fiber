@@ -7,6 +7,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 func Test_Proxy_Do_KeepsEscapedSlashBesideBytesAPathCannotHold(t *testing.T) {
@@ -46,4 +47,50 @@ func Test_Proxy_BalancerForward_KeepsEscapedSlashInTheBasePath(t *testing.T) {
 	app := fiber.New()
 	app.Use(BalancerForward([]string{"http://" + echoTarget(t) + `/pre|fix%2Fx`}))
 	apptest.ExpectBody(t, app, "/y", fiber.StatusOK, "/pre%7Cfix%2Fx/y")
+}
+
+// Test_Proxy_Balancer_EscapesWhatEndsTheTarget pins that the target stays whole if ModifyRequest writes into it what c.Query
+// returns: a space would end it in the request line (RFC 9112 Section 3.2).
+func Test_Proxy_Balancer_EscapesWhatEndsTheTarget(t *testing.T) {
+	t.Parallel()
+	addr := echoTarget(t)
+	for want, hook := range map[string]func(req *fasthttp.Request, value string){
+		"/?q=a%20b:\xfc":    func(req *fasthttp.Request, value string) { req.URI().SetQueryString("q=" + value) },
+		"/new?q=a%20b:\xfc": func(req *fasthttp.Request, value string) { req.SetRequestURI("/new?q=" + value) },
+		"/a%20b:\xfc":       func(req *fasthttp.Request, value string) { req.SetRequestURI("/" + value) },
+		"/?q=a+b%3A%FC&x=1": func(req *fasthttp.Request, value string) {
+			req.URI().SetQueryString("q=" + value)
+			req.URI().QueryArgs().Set("x", "1") // sent in place of the query, and escaped by fasthttp
+		},
+	} {
+		t.Run(want, func(t *testing.T) {
+			t.Parallel()
+			policy := proxyTestAllowPrivatePolicy()
+			app := fiber.New()
+			app.Use(Balancer(Config{Servers: []string{addr}, SecurityPolicy: &policy, ModifyRequest: func(c fiber.Ctx) error {
+				hook(c.Request(), "a b:\xfc")
+				return nil
+			}}))
+			apptest.ExpectBody(t, app, "/", fiber.StatusOK, want)
+		})
+	}
+}
+
+// Test_Proxy_Do_EncodesASpaceInTheQuery pins that a space in the query of an address, as c.Query returns one, does not end
+// the target in the request line (RFC 9112 Section 3.2), nor does one in a Location.
+func Test_Proxy_Do_EncodesASpaceInTheQuery(t *testing.T) {
+	t.Parallel()
+	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error {
+		if c.Query("redirect") != "" {
+			c.Set(fiber.HeaderLocation, "/?q=c d")
+			return c.SendStatus(fiber.StatusFound)
+		}
+		return c.SendString(c.OriginalURL())
+	})
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		return DoRedirects(c, "http://"+addr+"/?"+c.Query("name")+"="+c.Query("q"), 1)
+	})
+	apptest.ExpectBody(t, app, "/?name=q&q=a%20b", fiber.StatusOK, "/?q=a%20b")
+	apptest.ExpectBody(t, app, "/?name=redirect&q=a%20b", fiber.StatusOK, "/?q=c%20d")
 }

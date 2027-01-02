@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -660,6 +661,13 @@ func Test_Static_FS_RootLeadingSlash(t *testing.T) {
 	}
 }
 
+// noDescriptorFS opens no file, as the file system of a process that has no file descriptor left does.
+type noDescriptorFS struct{ fstest.MapFS }
+
+func (noDescriptorFS) Open(name string) (fs.File, error) {
+	return nil, &fs.PathError{Op: "open", Path: name, Err: syscall.EMFILE}
+}
+
 func Test_isFile(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -671,6 +679,11 @@ func Test_isFile(t *testing.T) {
 	}{
 		{name: "file", path: "index.html", filesystem: os.DirFS("../../.github"), expected: true},
 		{name: "file", path: "index2.html", filesystem: os.DirFS("../../.github"), gotError: fs.ErrNotExist},
+		// The answer is kept, so it must not depend on what the process can open for the moment.
+		{
+			name: "file, no descriptor left", path: "index.html", expected: true,
+			filesystem: noDescriptorFS{fstest.MapFS{"index.html": {}}},
+		},
 		{name: "directory", path: ".", filesystem: os.DirFS("../../.github"), expected: false},
 		{name: "directory", path: "not_exists", filesystem: os.DirFS("../../.github"), gotError: fs.ErrNotExist},
 		{name: "directory", path: ".", filesystem: os.DirFS(testCSSDir), expected: false},
@@ -2864,6 +2877,73 @@ func Test_Static_PathChangedOnTheRoute(t *testing.T) {
 		for target, want := range targets {
 			staticTestExpectRaw(t, h, target, want, "target=%s", target)
 		}
+	}
+}
+
+// OverrideParam may replace the value of the wildcard that names the file; its length then does not say where the
+// name begins in the path, which would serve a file that neither of them names.
+func Test_Static_OverriddenWildcard(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{
+		"a/b/c.txt": "a/b/c.txt", "b/c.txt": "b/c.txt", "c.txt": "c.txt", "d.txt": "d.txt",
+	})
+	file := filepath.Join(root, "d.txt")
+
+	for _, tc := range []struct {
+		name, route, target, move, value, root, body string
+		want                                         int
+	}{
+		{name: "another name", route: "/:dir/*", target: "/x/a/b/c.txt", value: "d.txt", want: fiber.StatusNotFound},
+		{name: "end of the path", route: "/:dir/*", target: "/x/v1/b/c.txt", value: "b/c.txt", want: fiber.StatusOK, body: "b/c.txt"},
+		{name: "absolute-form", route: "/:dir/*/*", target: "http://example.com/x/a/b/c.txt", value: "b/d.txt", want: fiber.StatusNotFound},
+		{name: "moved path", route: "/:dir/*/*", target: "/x/a/d.txt", move: "/x/a/b/c.txt", value: "b/d.txt", want: fiber.StatusNotFound},
+		{name: "file root", route: "/:dir/*", target: "/x/a/b/c.txt", value: "c", root: file, want: fiber.StatusOK, body: "d.txt"},
+		{name: "file root, moved path", route: "/:dir/*", target: "/x/a.txt", move: "/y/c.txt", value: "b", root: file, want: fiber.StatusOK, body: "d.txt"},
+		{name: "file root, off the route", route: "/a/:dir/*", target: "/a/x/a.txt", move: "/b/x/c.txt", value: "b", root: file, want: fiber.StatusNotFound},
+		{name: "constant prefix", route: "/x/*", target: "/x/b/c.txt", value: "d.txt", want: fiber.StatusOK, body: "b/c.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			served := root
+			if tc.root != "" {
+				served = tc.root
+			}
+			app := fiber.New()
+			app.Get(tc.route, func(c fiber.Ctx) error {
+				if tc.move != "" {
+					c.Path(tc.move)
+				}
+				params := c.Route().Params
+				c.OverrideParam(params[len(params)-1], tc.value)
+				return c.Next()
+			}, New(served))
+
+			var fctx fasthttp.RequestCtx
+			fctx.Request.SetRequestURI(tc.target)
+			app.Handler()(&fctx)
+			require.Equal(t, tc.want, fctx.Response.StatusCode())
+			if tc.body != "" {
+				require.Equal(t, tc.body, string(fctx.Response.Body()))
+			}
+		})
+	}
+
+	// a path moved to a name of the same length is no override, however the client spelled the old one
+	for target, cfg := range map[string]fiber.Config{
+		"/x/%63.txt":   {},
+		"/x/%2525%20a": {UnescapePath: true},
+		"/x//////":     {StrictRouting: true},
+	} {
+		t.Run(target, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(cfg)
+			app.Get("/:dir/*", func(c fiber.Ctx) error {
+				c.Path("/x/d.txt")
+				return c.Next()
+			}, New(root))
+			resp := staticTestExpectRaw(t, app.Handler(), target, fiber.StatusOK)
+			require.Equal(t, "d.txt", string(resp.Body()))
+		})
 	}
 }
 

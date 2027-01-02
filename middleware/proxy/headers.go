@@ -11,6 +11,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -317,6 +318,18 @@ func dropDatedRange(c fiber.Ctx, req *fasthttp.Request, normalized bool) (restor
 	restore = restoreLines(&req.Header, normalized, fiber.HeaderRange, fiber.HeaderIfRange)
 	fieldname.Del(&req.Header, fiber.HeaderRange, normalized)
 	fieldname.Del(&req.Header, fiber.HeaderIfRange, normalized)
+	return restore
+}
+
+// markEarly has the upstream know that the client has sent the request before its TLS handshake was complete, so that it can
+// refuse one that may be replayed (RFC 8470 Section 5.1). It returns the func that puts the field back, as dropDatedRange does.
+func markEarly(c fiber.Ctx, req *fasthttp.Request, normalized bool) (restore func()) { //nolint:revive,nonamedreturns // as for dropDatedRange
+	if !requesthold.IsEarly(c.RequestCtx()) {
+		return nil
+	}
+	restore = restoreLines(&req.Header, normalized, fiber.HeaderEarlyData)
+	fieldname.Del(&req.Header, fiber.HeaderEarlyData, normalized)
+	req.Header.Set(fiber.HeaderEarlyData, "1")
 	return restore
 }
 

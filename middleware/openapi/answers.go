@@ -78,18 +78,20 @@ func (s *learnedStore) Respond(c fiber.Ctx, note *requestwatch.Note) {
 	if entry == nil {
 		return
 	}
-	resp := c.Response()
+	after := answer.Of(c.IsAbandoned(), c.RequestCtx())
+	resp := after.Response()
 	seen := learnedResponse{status: resp.StatusCode(), own: c.Route() == entry.route}
 	switch {
 	case seen.status < 100 || seen.status > 599:
 		return
-	case answer.Of(c.IsAbandoned(), c.RequestCtx()).Unsent() && seen.status != fiber.StatusSwitchingProtocols:
+	case after.Unsent() && seen.status != fiber.StatusSwitchingProtocols:
 		return // the answer of a handler that took over the connection is unknown, except for an upgrade, such as to a WebSocket
 	case !seen.own && (seen.status < 300 || seen.status == fiber.StatusNotModified):
 		return // the Use handler sent a file or a page of its own, or a copy of an earlier answer of the route
 	default:
 	}
-	if (resp.IsBodyStream() || len(resp.Body()) > 0) && !bodylessStatus(seen.status) && c.Method() != fiber.MethodHead {
+	hasContent := resp.IsBodyStream() || len(resp.Body()) > 0 || (!after.TimedOut() && after.Gone())
+	if hasContent && !bodylessStatus(seen.status) && c.Method() != fiber.MethodHead {
 		seen.mediaType = cmp.Or(baseMediaType(utils.UnsafeString(resp.Header.ContentType())), anyMediaType)
 		encoded := sentValue(resp, note)
 		retyped := encoded != nil && !utils.EqualFold(encoded.mediaType, seen.mediaType)

@@ -570,6 +570,7 @@ func TestWrapHTTPHandler_StreamedBodyReadError(t *testing.T) {
 	}{
 		{name: "broken chunk", err: errors.New("broken chunk"), want: ErrBadRequest},
 		{name: "error with a status", err: ErrRequestHeaderFieldsTooLarge, want: ErrRequestHeaderFieldsTooLarge},
+		{name: "stalled upload", err: os.ErrDeadlineExceeded, want: ErrRequestTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
