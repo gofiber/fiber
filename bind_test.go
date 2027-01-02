@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"reflect"
 	"strconv"
 	"strings"
@@ -374,6 +375,23 @@ func Test_Bind_LongErrorText(t *testing.T) {
 			require.Len(t, err.Error(), maxErrorText+len("..."))
 		})
 	}
+}
+
+// Test_Bind_LongErrorText_Cut pins that the cut keeps characters whole, and the error that errors.As finds.
+func Test_Bind_LongErrorText_Cut(t *testing.T) {
+	t.Parallel()
+	for _, first := range []string{"", "a", "aa"} {
+		text := (&BindError{Source: BindSourceBody, Err: errors.New(first + strings.Repeat("\u20ac", maxErrorText))}).Error()
+		require.True(t, utf8.ValidString(text))
+		require.LessOrEqual(t, len(text), maxErrorText+len("..."))
+	}
+
+	c := apptest.Ctx(t, New())
+	body := "--b\r\n" + strings.Repeat("x", 2*maxErrorText) + "\r\n\r\n\r\n--b--\r\n"
+	(&RequestConfig{ContentType: MIMEMultipartForm + "; boundary=b", Body: []byte(body)}).ApplyTo(c)
+	_, err := c.MultipartForm()
+	var malformed textproto.ProtocolError
+	require.ErrorAs(t, err, &malformed)
 }
 
 func Test_BindError_ErrorFormat(t *testing.T) {

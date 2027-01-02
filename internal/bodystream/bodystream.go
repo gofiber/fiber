@@ -116,16 +116,14 @@ type boundedReader struct {
 }
 
 func (b *boundedReader) Read(p []byte) (int, error) {
-	if b.left < 0 {
-		return 0, fasthttp.ErrBodyTooLarge
-	}
 	if len(p) > b.left {
 		p = p[:b.left+1] // one more shows that the stream runs longer
 	}
 	n, err := b.r.Read(p)
-	if b.left -= n; b.left < 0 {
-		return n - 1, fasthttp.ErrBodyTooLarge
+	if n > b.left {
+		return b.left, fasthttp.ErrBodyTooLarge
 	}
+	b.left -= n
 	return n, err //nolint:wrapcheck // the stream's own error
 }
 
