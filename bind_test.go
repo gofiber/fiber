@@ -17,6 +17,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/gofiber/fiber/v3/binder"
@@ -328,6 +329,50 @@ func Test_BindError_OutlivesRequest(t *testing.T) {
 	}
 }
 
+// Test_Bind_LongErrorText pins that the message for a rejected body is short, however much of it the decoder quotes.
+func Test_Bind_LongErrorText(t *testing.T) {
+	t.Parallel()
+	filler := strings.Repeat("\x7f", 1<<16)
+	for name, tc := range map[string]struct {
+		read        func(c Ctx) error
+		contentType string
+		body        string
+	}{
+		"xml": {
+			contentType: MIMEApplicationXML, body: `<?xml version="` + filler + `"?><a/>`,
+			read: func(c Ctx) error { return c.Bind().Body(new(struct{})) },
+		},
+		"xml with auto handling": {
+			contentType: MIMEApplicationXML, body: `<?xml version="` + filler + `"?><a/>`,
+			read: func(c Ctx) error { return c.Bind().WithAutoHandling().Body(new(struct{})) },
+		},
+		"form key": {
+			contentType: MIMEApplicationForm, body: "limits." + strings.Repeat("k", 1<<16) + "=x",
+			read: func(c Ctx) error {
+				return c.Bind().Form(new(struct {
+					Limits map[string]int `form:"limits"`
+				}))
+			},
+		},
+		"MultipartForm": {
+			contentType: MIMEMultipartForm + "; boundary=b", body: "--b\r\n" + filler + "\r\n\r\n\r\n--b--\r\n",
+			read: func(c Ctx) error {
+				_, err := c.MultipartForm()
+				return err
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+			(&RequestConfig{ContentType: tc.contentType, Body: []byte(tc.body)}).ApplyTo(c)
+			err := tc.read(c)
+			require.Error(t, err)
+			require.Len(t, err.Error(), maxErrorText+len("..."))
+		})
+	}
+}
+
 func Test_BindError_ErrorFormat(t *testing.T) {
 	t.Parallel()
 	t.Run("with field", func(t *testing.T) {
@@ -369,6 +414,16 @@ func Test_BindError_ErrorFormat(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("long text", func(t *testing.T) {
+		t.Parallel()
+		long := errors.New(strings.Repeat("é", maxErrorText))
+		be := &BindError{Source: BindSourceBody, Err: long}
+		require.LessOrEqual(t, len(be.Error()), maxErrorText+len("..."))
+		require.True(t, utf8.ValidString(be.Error()), "no character is cut in two")
+		require.True(t, strings.HasSuffix(be.Error(), "é..."))
+		require.Equal(t, long, be.Err)
+	})
 
 	t.Run("field not in the MultiError", func(t *testing.T) {
 		t.Parallel()

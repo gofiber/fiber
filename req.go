@@ -1357,7 +1357,7 @@ func (r *DefaultReq) MultipartForm() (*multipart.Form, error) {
 		}
 	}
 	form, err := bodystream.MultipartForm(&r.c.fasthttp.Request, limit)
-	return form, formError(err)
+	return form, clipError(formError(err))
 }
 
 // refuseForm returns the error for a form whose Content-Encoding is not undone. If the app takes no compressed body, it

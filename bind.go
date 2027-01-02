@@ -72,7 +72,12 @@ type BindError struct {
 	Field  string // struct field or tag key that failed (best-effort, may be empty)
 }
 
+// Error returns the message, cut to about 4 KiB. Err keeps the whole text.
 func (e *BindError) Error() string {
+	return clipErrorText(e.text())
+}
+
+func (e *BindError) text() string {
 	if e.Field == "" {
 		return fmt.Sprintf("bind from %s: %v", e.Source, e.Err)
 	}
@@ -271,6 +276,9 @@ func (b *Bind) returnBindErr(err error, source string) error {
 		}
 		var fiberErr *Error
 		if errors.As(retErr, &fiberErr) && fiberErr != nil {
+			if !b.shouldSkipErrHandling { // then returnErr has just made it
+				fiberErr.Message = clipErrorText(fiberErr.Message)
+			}
 			return fiberErr
 		}
 		return newBindError(source, retErr)
