@@ -271,8 +271,9 @@ func (x *Exchange) SetHeader(r *http.Request, target string, bodyLength int64) b
 	}
 	switch {
 	case bodyLength < 0:
-		// The stream of the body notes this as well, but a request refused over its body has none.
-		if r.ContentLength < 0 && r.Method != http.MethodConnect {
+		// The stream of the body notes this as well, but a request refused over its body has none. For a CONNECT
+		// over HTTP/2 that stream is the tunnel.
+		if r.ContentLength < 0 && (r.Method != http.MethodConnect || r.ProtoMajor < 2) {
 			req.Header.SetContentLength(-1)
 		}
 	case bodyLength == 0 && (r.Method == http.MethodGet || r.Method == http.MethodHead) && len(req.Header.PeekCanonical(contentLengthKey)) == 0:

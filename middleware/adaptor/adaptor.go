@@ -2,6 +2,7 @@ package adaptor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -195,7 +196,7 @@ func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 	if err := fasthttpadaptor.ConvertRequest(c.RequestCtx(), &req, forServer); err != nil {
 		return nil, err //nolint:wrapcheck // This must not be wrapped
 	}
-	if req.ContentLength > 0 {
+	if req.ContentLength != 0 { // -1 with trailers
 		// An http.Transport may still send it once the handler has returned, and the next request overwrites the buffer.
 		req.Body = io.NopCloser(bytes.NewReader(bytes.Clone(c.Request().Body())))
 	}
@@ -552,23 +553,16 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 			host := append(hostBuf[:0], r.Host...)
 			// A rewrite of r.URL (http.StripPrefix) leaves RequestURI untouched; route the URL.
 			requestURI := r.RequestURI
-			newPath := ""
+			rewritten, given := false, ""
 			if r.URL != nil {
-				if rewritten := r.URL.RequestURI(); rewritten != "" && rewritten != requestURI {
-					requestURI = rewritten
-					// Not compared with c.Path(), which may hold raw bytes that the line given to the middleware has escaped.
-					given, _, _ := bytes.Cut(fhdr.RequestURI(), []byte{'?'})
-					if escaped := r.URL.EscapedPath(); escaped != string(given) {
-						// Clone now: r.URL aliases the storage SetRequestURI overwrites.
-						newPath = strings.Clone(escaped)
-					}
+				if uri := r.URL.RequestURI(); uri != "" && uri != requestURI {
+					requestURI, rewritten = uri, true
+					path, _, _ := bytes.Cut(fhdr.RequestURI(), []byte{'?'})
+					given = string(path)
 				}
 				// As in requestTarget. An Opaque that begins with "//" is the one that asks for an absolute URL.
 				if requestURI[0] != '/' && !strings.HasPrefix(r.URL.Opaque, "//") {
 					requestURI = "/" + requestURI
-				}
-				if newPath != "" && newPath[0] != '/' {
-					newPath = "/" + newPath
 				}
 			}
 			// Most middleware changes neither. An earlier handler may have set another Host header than the URI has.
@@ -585,8 +579,11 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 			// Only a genuine rewrite re-routes. The decoded path differs from the raw
 			// one for every escaped or non-canonical request, and overriding it there
 			// re-buckets the tree, resuming the chain past middleware that already ran.
-			if newPath != "" && newPath != c.Path() {
-				c.Path(newPath)
+			if rewritten {
+				// Not compared with c.Path() alone, which may hold raw bytes that the line given to the middleware has escaped.
+				if path := cmp.Or(string(freq.URI().PathOriginal()), "/"); path != given && path != c.Path() {
+					c.Path(path)
+				}
 			}
 
 			// fasthttp does not read each cookie of the line again, so the cookies stay as they are unless the line has changed.

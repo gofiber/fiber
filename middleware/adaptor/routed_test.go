@@ -610,6 +610,24 @@ func Test_HTTPMiddleware_RootsStrippedPath(t *testing.T) {
 	}
 }
 
+func Test_HTTPMiddleware_RoutesOpaqueTarget(t *testing.T) {
+	t.Parallel()
+	for opaque, want := range map[string]string{
+		"notes": "/notes", "/notes": "/notes", "//example.com/notes": "/notes", "//example.com": "/",
+	} {
+		t.Run(opaque, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(HTTPMiddleware(adaptorTestRewriteRequest(func(r *http.Request) {
+				r.URL = &url.URL{Scheme: "http", Opaque: opaque, RawQuery: r.URL.RawQuery}
+			})))
+			app.Get("/api", func(c fiber.Ctx) error { return c.SendString("the path before the rewrite") })
+			app.Get(want, func(c fiber.Ctx) error { return c.SendString(c.Path() + "|" + c.Query("owner")) })
+			adaptorTestRequireRawOK(t, app, "/api?owner=me", want+"|me")
+		})
+	}
+}
+
 // Test_HTTPMiddleware_RejectsAuthorityTarget pins that a routed target
 // fasthttp would read as an authority, one that begins with "//" and holds
 // "://", is refused rather than set on the request, where the next parse

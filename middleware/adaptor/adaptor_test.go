@@ -979,11 +979,18 @@ func Test_ConvertRequest_BodyOutlivesTheRequest(t *testing.T) {
 	var kept []*http.Request
 	app := fiber.New()
 	app.Post("/", func(c fiber.Ctx) error {
-		r, err := ConvertRequest(c, true)
+		isForServer := len(kept) < 2
+		if !isForServer { // the trailer leaves the request without a length
+			c.Request().Header.Set("X-Sum", "1")
+			if err := c.Request().Header.SetTrailer("X-Sum"); err != nil {
+				return err
+			}
+		}
+		r, err := ConvertRequest(c, isForServer)
 		kept = append(kept, r)
 		return err
 	})
-	bodies := []string{"first", "other"}
+	bodies := []string{"first", "other", "third", "final"}
 	fctx := new(fasthttp.RequestCtx)
 	fctx.Request.KeepBodyBuffer = true // as the server keeps it
 	for _, body := range bodies {
@@ -995,6 +1002,7 @@ func Test_ConvertRequest_BodyOutlivesTheRequest(t *testing.T) {
 		fctx.Request.Reset()
 		fctx.Response.Reset()
 	}
+	require.Equal(t, int64(-1), kept[3].ContentLength)
 	for i, r := range kept {
 		body, err := io.ReadAll(r.Body)
 		require.NoError(t, err)
@@ -1014,6 +1022,10 @@ func Test_RefusedRequest_BodyFails(t *testing.T) {
 		{raw: put + "Content-Length: 99999\r\n\r\n", status: fiber.StatusRequestEntityTooLarge, want: `"" -1 unexpected EOF`},
 		{raw: put + "Transfer-Encoding: chunked\r\n\r\n3\r\nnew\r\nzz\r\n", status: fiber.StatusBadRequest, want: `"" -1 unexpected EOF`},
 		{raw: put + "Transfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n", status: fiber.StatusRequestEntityTooLarge, want: `"" -1 unexpected EOF`},
+		{
+			raw:    "CONNECT /doc HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n",
+			status: fiber.StatusRequestEntityTooLarge, want: `"" -1 unexpected EOF`,
+		},
 		{raw: "DELETE /doc HTTP/1.1\r\nHost: a@b\r\n\r\n", status: fiber.StatusBadRequest, want: `"" 0 <nil>`},
 	}
 	for name, mount := range map[string]func(h http.Handler) fiber.Handler{
