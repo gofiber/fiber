@@ -539,6 +539,13 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 					// Clone now: r.URL aliases the storage SetRequestURI overwrites.
 					newPath = strings.Clone(r.URL.EscapedPath())
 				}
+				// As in requestTarget. An Opaque that begins with "//" is the one that asks for an absolute URL.
+				if requestURI[0] != '/' && !strings.HasPrefix(r.URL.Opaque, "//") {
+					requestURI = "/" + requestURI
+				}
+				if newPath != "" && newPath[0] != '/' {
+					newPath = "/" + newPath
+				}
 			}
 			// The Host header goes first: a target that begins with "//" is a path read with it, which the
 			// rewrite may have left holding "://" (wiretarget.RestoreTarget reads it as one, as Reset does).
@@ -683,7 +690,7 @@ func requestTarget(r *http.Request) string {
 	if r.Method != http.MethodConnect || r.URL.Path != "" {
 		target := r.URL.RequestURI()
 		// fasthttp reads a path without its leading slash, as http.StripPrefix("/api/", h) leaves one, as an absolute URL.
-		if r.URL.Opaque == "" && r.URL.Path != "*" && target[0] != '/' {
+		if r.URL.Opaque == "" && target != "*" && target[0] != '/' {
 			target = "/" + target
 		}
 		return target

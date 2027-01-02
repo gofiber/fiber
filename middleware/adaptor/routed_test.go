@@ -542,6 +542,7 @@ func Test_FiberHandler_RootsStrippedPath(t *testing.T) {
 			"/api/users/%41?x=1":         "/users/A|/users/%41?x=1|example.com",
 			"/api/x//h/admin/users":      "/x//h/admin/users|/x//h/admin/users|example.com",
 			"/api/x://h/admin/users?x=1": "/x://h/admin/users|/x://h/admin/users?x=1|example.com",
+			"/api/*?owner=me&x=://":      "/*|/*?owner=me&x=://|example.com",
 		} {
 			t.Run(name+" "+target, func(t *testing.T) {
 				t.Parallel()
@@ -550,6 +551,40 @@ func Test_FiberHandler_RootsStrippedPath(t *testing.T) {
 				require.Equal(t, want, rec.Body.String())
 			})
 		}
+	}
+}
+
+// A path without its leading slash is an absolute URL to fasthttp, which loses the query of one with a bad scheme.
+func Test_HTTPMiddleware_RootsStrippedPath(t *testing.T) {
+	t.Parallel()
+	strip := func(prefix string) func(http.Handler) http.Handler {
+		return func(next http.Handler) http.Handler { return http.StripPrefix(prefix, next) }
+	}
+	opaque := func(scheme, opaque string) func(http.Handler) http.Handler {
+		return adaptorTestRewriteRequest(func(r *http.Request) {
+			r.URL = &url.URL{Scheme: scheme, Opaque: opaque, RawQuery: r.URL.RawQuery}
+		})
+	}
+	for _, tc := range []struct {
+		mw                 func(http.Handler) http.Handler
+		name, target, want string
+	}{
+		{name: "plain", mw: strip("/api/"), target: "/api/notes?owner=me", want: "/notes?owner=me|/notes|me"},
+		{name: "scheme in the query", mw: strip("/api/"), target: "/api/notes?owner=me&x=://", want: "/notes?owner=me&x=://|/notes|me"},
+		{name: "asterisk", mw: strip("/api/"), target: "/api/*?owner=me&x=://", want: "/*?owner=me&x=://|/*|me"},
+		{name: "URL as the path", mw: strip("/api/"), target: "/api/http://u:pw@h/x?owner=me", want: "/http://u:pw@h/x?owner=me|/http://u:pw@h/x|me"},
+		{name: "opaque path", mw: opaque("", "notes"), target: "/api?owner=me&x=://", want: "/notes?owner=me&x=://|/notes|me"},
+		{name: "opaque authority", mw: opaque("http", "//example.com/notes"), target: "/api?owner=me", want: "http://example.com/notes?owner=me|/notes|me"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(HTTPMiddleware(tc.mw))
+			app.Use(func(c fiber.Ctx) error {
+				return c.SendString(c.OriginalURL() + "|" + string(c.Request().URI().PathOriginal()) + "|" + c.Query("owner"))
+			})
+			adaptorTestRequireRawOK(t, app, tc.target, tc.want)
+		})
 	}
 }
 
