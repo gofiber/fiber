@@ -6524,3 +6524,39 @@ func Test_RemoveRoute_HandlerCountPerUseRegistration(t *testing.T) {
 	app.RemoveRoute("/x")
 	require.Equal(t, uint32(1), app.HandlersCount())
 }
+
+// Test_App_HandOn_KeepsChangedPath pins that an app routes the path that the app in front set before it handed the
+// request on, also for a request line that fasthttp takes the host from, which each of them reads as a path.
+func Test_App_HandOn_KeepsChangedPath(t *testing.T) {
+	t.Parallel()
+	inner := New()
+	inner.Use(func(c Ctx) error { return c.SendString(c.Host() + " " + c.Path() + " " + c.Query("q")) })
+	const host = " HTTP/1.1\r\nHost: a\r\n\r\n"
+	const noHost = " HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+
+	for name, tc := range map[string]struct {
+		change     func(c Ctx)
+		line, want string
+	}{
+		"path":              {line: "//../admin" + host, want: "a /public/admin ", change: func(c Ctx) { c.Path("/public/admin") }},
+		"path, no host":     {line: "//x/admin" + noHost, want: " /public/admin ", change: func(c Ctx) { c.Path("/public/admin") }},
+		"path, scheme":      {line: "//x/admin?q=://" + host, want: "a /public/admin ://", change: func(c Ctx) { c.Path("/public/admin") }},
+		"query":             {line: "//x/admin?q=://" + host, want: "a //x/admin 2", change: func(c Ctx) { c.RequestCtx().URI().SetQueryString("q=2") }},
+		"nothing":           {line: "//x/admin" + noHost, want: " //x/admin ", change: func(Ctx) {}},
+		"nothing, scheme":   {line: "//x/admin?q=://" + host, want: "a //x/admin ://", change: func(Ctx) {}},
+		"the line, no host": {line: "//x/admin" + noHost, want: " //x/admin ", change: func(c Ctx) { c.Request().SetRequestURI("//x/admin") }},
+		"another line":      {line: "/x" + noHost, want: " //y/admin ", change: func(c Ctx) { c.Request().SetRequestURI("//y/admin") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Use(func(c Ctx) error {
+				tc.change(c)
+				inner.Handler()(c.RequestCtx())
+				return nil
+			})
+			responses, _ := rawExchange(t, startRawServer(t, app), "GET "+tc.line, 1)
+			require.Equal(t, tc.want, responses[0].body)
+		})
+	}
+}
