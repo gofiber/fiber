@@ -185,6 +185,12 @@ func (m *domainMatcher) match(hostname string) (bool, []string) { //nolint:gocri
 		return false, nil
 	}
 
+	// parseDomainPattern already validated each literal label. An ASCII
+	// case-insensitive match also checks the label boundaries.
+	if len(m.paramIdx) == 0 {
+		return utils.EqualFold(hostname, m.pattern), nil
+	}
+
 	// Domain names are case-insensitive per RFC 4343; lowercase after cheap validation
 	hostname = utilsstrings.ToLower(hostname)
 
@@ -229,11 +235,6 @@ func (m *domainMatcher) match(hostname string) (bool, []string) { //nolint:gocri
 		if patternPart != parts[i] {
 			return false, nil
 		}
-	}
-
-	// No parameters to capture; avoid allocating an empty slice.
-	if len(m.paramIdx) == 0 {
-		return true, nil
 	}
 
 	// Second pass: now that constants are confirmed, allocate and fill paramValues.

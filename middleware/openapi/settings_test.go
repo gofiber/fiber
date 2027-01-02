@@ -318,6 +318,14 @@ func Test_OpenAPI_HealthcheckSettings(t *testing.T) {
 		require.NoError(t, json.Unmarshal(data, &configured))
 		require.Equal(t, []string{produces}, mediaTypes(configured, "/json", "200"), "the config wins, also with the default")
 	}
+	data, err := Generate(app, Config{HealthcheckProduces: "Text/Plain; charset=utf-8"})
+	require.NoError(t, err)
+	var mixedCase map[string]any
+	require.NoError(t, json.Unmarshal(data, &mixedCase))
+	content := requireMap(t, rfResp(t, mixedCase, "/json", "get", "200")["content"])
+	mtObj := requireMap(t, content["Text/Plain; charset=utf-8"])
+	schema := requireMap(t, mtObj["schema"])
+	require.Equal(t, "string", schema["type"], "text/* media types must be matched case-insensitively")
 }
 
 // Test_OpenAPI_SettingsAddUp pins that a route behind two instances of one middleware documents what both of them do,
