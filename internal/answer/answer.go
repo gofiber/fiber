@@ -8,6 +8,7 @@
 //     timeout the response is still the one the client gets.
 //   - Dropped: the connection was closed without a response, as c.Drop() does.
 //   - Ended: c.End() has sent the response already, whatever the handlers have done to it since.
+//   - Replayed: the response answers an earlier request, as one of the idempotency middleware does.
 //
 // A middleware that reads or writes the response after c.Next() asks before and after:
 //
@@ -116,6 +117,9 @@ func (a Answer) NoFinal(status int) bool {
 // in it, so every hijack counts.
 func (a Answer) Unsent() bool { return a.ctx.Hijacked() || dropped(a.ctx) }
 
+// Replayed reports whether the response is one stored for an earlier request, whose query, body or user may be another.
+func (a Answer) Replayed() bool { return a.ctx.UserValue(replayKey{}) != nil }
+
 // Gone reports whether c.End has taken the body stream of the response, sent or not, so that nothing is left of it to store. Only a
 // caller whose handlers are done asks, see Unfinished.
 func (a Answer) Gone() bool {
@@ -165,6 +169,7 @@ type (
 	dropKey   struct{}
 	hijackKey struct{}
 	endedKey  struct{}
+	replayKey struct{}
 )
 
 // CombineKeeps makes middleware/combine leave the response on record when it undoes what a handler did that refused the request.
@@ -203,5 +208,8 @@ func MarkDropped(ctx *fasthttp.RequestCtx) { ctx.SetUserValue(dropKey{}, true) }
 
 // MarkHijack records that a hijack of ctx sends no response, whatever the handler passes to HijackSetNoResponse.
 func MarkHijack(ctx *fasthttp.RequestCtx) { ctx.SetUserValue(hijackKey{}, true) }
+
+// MarkReplayed records that the response on ctx was stored for an earlier request.
+func MarkReplayed(ctx *fasthttp.RequestCtx) { ctx.SetUserValue(replayKey{}, true) }
 
 func dropped(ctx *fasthttp.RequestCtx) bool { return ctx.UserValue(dropKey{}) != nil }

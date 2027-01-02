@@ -25,6 +25,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
@@ -667,6 +668,39 @@ func Test_New_NextSkip(t *testing.T) {
 
 	require.Equal(t, "1", body1)
 	require.Equal(t, "2", body2)
+}
+
+// A replay answers the request that stored it, so a cache in front neither stores it for this one nor ends an entry by it.
+func Test_New_ReplayIsNotCached(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(cache.New(cache.Config{Methods: []string{fiber.MethodPost}}), New())
+	app.Post("/", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, c.Get("X-Answer", "max-age=60"))
+		return c.SendString(c.Query("q"))
+	})
+	otherKey := strings.Repeat("1", len(validKey))
+
+	for _, step := range []struct {
+		query, key, answer string
+		wantCache, want    string
+	}{
+		{query: "a", key: validKey, wantCache: "miss", want: "a"},
+		{query: "b", key: validKey, wantCache: "unreachable", want: "a"},
+		{query: "b", wantCache: "miss", want: "b"},
+		{query: "b", key: validKey, wantCache: "unreachable", want: "a"},
+		{query: "c", key: otherKey, answer: "no-store", wantCache: "unreachable", want: "c"},
+		{query: "b", key: otherKey, wantCache: "unreachable", want: "c"},
+		{query: "b", wantCache: "hit", want: "b"},
+	} {
+		opts := []apptest.Option{apptest.WithHeaderIf("X-Answer", step.answer)}
+		if step.key != "" {
+			opts = append(opts, apptest.WithHeader(fiber.HeaderCacheControl, "no-cache"))
+		}
+		resp, body := idempotencyTestPost(t, app, "/?q="+step.query, step.key, opts...)
+		require.Equal(t, step.wantCache, resp.Header.Get("X-Cache"), "%+v", step)
+		require.Equal(t, step.want, body, "%+v", step)
+	}
 }
 
 // The client chooses the key, so it must not reach an entry another middleware

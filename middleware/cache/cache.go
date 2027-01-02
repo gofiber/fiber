@@ -1398,6 +1398,11 @@ func New(config ...Config) fiber.Handler {
 			markUnreachable()
 			return nil
 		}
+		// The entries of this request's key are not its own, nor is its status a verdict on them.
+		if after.Replayed() {
+			markUnreachable()
+			return nil
+		}
 		if ended := after.Ended(); ended != nil {
 			cookielayer.PutBack(c.RequestCtx(), ended)
 		}
