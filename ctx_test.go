@@ -50,6 +50,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
+	"github.com/gofiber/utils/v2/swar"
 	"github.com/shamaton/msgpack/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -5991,7 +5992,7 @@ func Benchmark_Ctx_Endpoint(b *testing.B) {
 
 // Benchmark_Ctx_Endpoint_SharedPrefix looks ahead in a bucket of 100 resources.
 func Benchmark_Ctx_Endpoint_SharedPrefix(b *testing.B) {
-	app := sharedPrefixApp()
+	app := sharedPrefixApp("/api/v1")
 	app.startupProcess()
 	c := acquireDefaultCtxForRouterBenchmark(b, app, routerBenchCtx(MethodGet, "/api/v1/res99/42"))
 
@@ -6047,8 +6048,8 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 	// and the sweep has to notice if it ever stops doing so.
 	app.Use("/repos", func(c Ctx) error { return c.Next() })
 	registerDummyRoutes(app)
-	// An indexed bucket, in which a Domain route declines ahead of each route that runs.
-	for i := range segIndexMinBucket {
+	// A filtered bucket, in which a Domain route declines ahead of each route that runs.
+	for i := range filterMinBucket {
 		path := "/api/v1/res" + strconv.Itoa(i) + "/:id"
 		app.Domain("www.example.com").Get(path, testEmptyHandler)
 		app.Get(path, testEmptyHandler)
@@ -6068,7 +6069,7 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 	}
 
 	requests := slices.Clone(routesFixture.TestRoutes)
-	for _, i := range []int{0, 1, segIndexMinBucket - 1, segIndexMinBucket} {
+	for _, i := range []int{0, 1, filterMinBucket - 1, filterMinBucket} {
 		requests = append(requests, testRoute{Method: MethodGet, Path: "/api/v1/res" + strconv.Itoa(i) + "/42"})
 	}
 	for _, tr := range requests {
@@ -6084,7 +6085,7 @@ func Test_Ctx_Endpoint_MatchesTheRouteThatRuns(t *testing.T) {
 			routeName(predicted), routeName(actual))
 	}
 	_, filter := routerTestBucket(app, MethodGet, "/ap")
-	require.NotNil(t, filter.index, "the look-ahead must have gone through a segIndex")
+	require.NotNil(t, filter, "the look-ahead must have gone through a filter")
 }
 
 func routeName(r *Route) any {
@@ -12172,7 +12173,7 @@ func Benchmark_Ctx_OverrideParam(b *testing.B) {
 	c := apptest.CtxAs[*DefaultCtx](b, New())
 	c.values = [maxParams]string{"original", "12345"}
 	c.route = &Route{Params: []string{"name", "id"}}
-	c.setMatched(true)
+	c.isMatched = true
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -12823,36 +12824,43 @@ func Test_Res_Set_CopiesArguments(t *testing.T) {
 	require.Empty(t, c.Res().Get("X-Rewritten!"))
 }
 
-// Test_Ctx_PathSlashCount pins the slash count routing filters on: whether the
-// path's single pass counted it or pathSlashCount counts it later, it must be
-// the number of '/' in the detection path, under every configuration that
-// shapes that path and after trailing slashes are trimmed from it.
-func Test_Ctx_PathSlashCount(t *testing.T) {
+// Test_Ctx_ConfigDependentPaths pins what routing gets of a path under every configuration that shapes it: the path in
+// its own case, the detection path folded and trimmed, with a word to spare behind it, and the slashes of the latter.
+func Test_Ctx_ConfigDependentPaths(t *testing.T) {
 	t.Parallel()
 	paths := []string{
-		"/", "//", "///", "/a", "/a/", "/a//", "/A/B/c", "/a/b/c/", "/a/b/c///",
-		"/ab/cd/ef/gh/ij", "/abcdefgh/ijklmnop/", "/x%2Fy/", "/x%41/", "/./a/../b/", "/a/./b//",
+		"/", "//", "///", "/a", "/a/", "/a//", "/A/B/c", "/a/b/c/", "/a/b/c///", "/Repos/GoFiber/Fiber/Issues/4662",
+		"/ab/cd/ef/gh/ij", "/abcdefgh/ijklmnop/", "/x%2Fy/", "/x%41/", "/./a/../b/", "/a/./b//", "/CAF\xC3\x89/\xC3\x89",
+	}
+	for n := range 12 { // slashes ahead of, at and behind the 64th byte
+		long := "/" + strings.Repeat("Ab/", 18) + strings.Repeat("x", n)
+		paths = append(paths, long, long+"/", long+"///", long+"/Y/z", long+"/Y/z//")
 	}
 	for _, caseSensitive := range []bool{false, true} {
 		for _, strictRouting := range []bool{false, true} {
 			for _, unescape := range []bool{false, true} {
 				app := New(Config{CaseSensitive: caseSensitive, StrictRouting: strictRouting, UnescapePath: unescape})
-				// A parametric route is what makes pathSlashCount count at all.
-				app.Get("/:p", func(c Ctx) error { return c.Next() })
-				app.startupProcess()
-
 				for _, path := range paths {
 					fctx := &fasthttp.RequestCtx{}
-					fctx.Request.Header.SetMethod(MethodGet)
 					fctx.Request.SetRequestURI(path)
-					c, ok := app.AcquireCtx(fctx).(*DefaultCtx)
-					require.True(t, ok)
+					c := app.AcquireCtx(fctx).(*DefaultCtx) //nolint:errcheck,forcetypeassert // default app returns DefaultCtx
+					name := fmt.Sprintf("cs=%v/sr=%v/unescape=%v %q", caseSensitive, strictRouting, unescape, path)
 
-					want := strings.Count(string(c.detectionPath), "/")
-					name := fmt.Sprintf("cs=%v/sr=%v/unescape=%v %q (detection %q)",
-						caseSensitive, strictRouting, unescape, path, c.detectionPath)
-					require.Contains(t, []int32{0, int32(want)}, c.pathSlashes, "cached count: %s", name)
-					require.Equal(t, want, c.pathSlashCount(app), "count: %s", name)
+					want := path
+					if needsPathNormalization(path) {
+						want = string(normalizeRequestPath([]byte(path), unescape))
+					}
+					require.Equal(t, want, string(c.path), name)
+					if !caseSensitive {
+						want = utilsstrings.ToLower(want)
+					}
+					if !strictRouting {
+						want = cmp.Or(strings.TrimRight(want, "/"), "/")
+					}
+					require.Equal(t, want, string(c.detectionPath), name)
+					require.Equal(t, slashesOf(want), c.slashes, name)
+					require.Equal(t, pathHeadWord(want), c.head, name)
+					require.GreaterOrEqual(t, cap(c.detectionPath), len(want)+swar.WordLen, name)
 					app.ReleaseCtx(c)
 				}
 			}
