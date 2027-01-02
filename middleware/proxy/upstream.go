@@ -27,7 +27,9 @@ func parseUpstream(raw string) (*url.URL, error) {
 	if raw == "" {
 		return nil, ErrUpstreamHostInvalid
 	}
-	if !strings.Contains(raw, "://") {
+	// A "://" in the path or the query, which can be the client's, ends no scheme: net/url would read the user name or
+	// the host in front of it as one, and the error for a scheme quotes it.
+	if scheme, _, found := strings.Cut(raw, "://"); !found || utils.IndexAny3(scheme, '/', '?', '#') >= 0 {
 		raw = "http://" + raw
 	}
 	u, err := url.Parse(raw)
@@ -38,6 +40,9 @@ func parseUpstream(raw string) (*url.URL, error) {
 			urlErr.URL, urlErr.Err = redact.Placeholder, errMalformedAddress
 		}
 		return nil, fmt.Errorf("%w: %w", ErrUpstreamHostInvalid, err)
+	}
+	if u.Opaque != "" { // "user:pass@host" with a "://" right behind it: no host, and the user for a scheme
+		return nil, ErrUpstreamHostInvalid
 	}
 	// net/url ignores a RawPath it would not write ("/café") and writes Path again, which turns a
 	// "%2F" into a separator. Escaping only the bytes a path cannot hold keeps every escape the
@@ -178,7 +183,7 @@ func validateUpstreamForBalancer(raw string, policy SecurityPolicy) (*url.URL, e
 	if err != nil {
 		return nil, err
 	}
-	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, fmt.Errorf("%w: %q", ErrUpstreamNotOrigin, raw)
 	}
 	if policy.AllowPrivateIPs {

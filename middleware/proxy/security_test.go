@@ -2132,6 +2132,43 @@ func Test_Security_Do_UnparsableAddressStaysOutOfTheAnswer(t *testing.T) {
 	}
 }
 
+func Test_Security_ValidateUpstream_SchemelessAddressHoldingSchemeSeparator(t *testing.T) {
+	t.Parallel()
+	policy := proxyTestAllowPrivatePolicy()
+	for _, base := range []string{
+		"t0ken:x@backend.internal:8080", "t0ken@backend.internal", "backend.internal:8080", "backend.internal",
+	} {
+		for _, rest := range []string{"/a://b", "/a?next=://", "?next=https://example.com", "/a#://", "#://"} {
+			u, err := validateUpstream(base+rest, policy, nil)
+			require.NoError(t, err, base+rest)
+			require.Equal(t, "http://"+base+rest, u.String())
+			require.Equal(t, "backend.internal", u.Hostname(), base+rest)
+		}
+	}
+
+	// Right behind the authority, as an absolute-form c.OriginalURL() would be, it leaves no host.
+	for _, raw := range []string{
+		"t0ken:x@backend.internal:8080http://example.com/", "t0ken:x@backend.internala.example://b/", "t0ken:://",
+		"t0ken@backend.internala://b/", "backend.internal:8080://", `t0ken:x@backend.internal\a://b`,
+	} {
+		_, err := validateUpstream(raw, policy, nil)
+		require.ErrorIs(t, err, ErrUpstreamHostInvalid, raw)
+		require.NotContains(t, err.Error(), "t0ken", raw)
+		require.NotContains(t, err.Error(), "backend.internal", raw)
+	}
+}
+
+func Test_Security_Do_SchemelessAddressForwardsSchemeSeparator(t *testing.T) {
+	t.Parallel()
+	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString(c.Query("next")) })
+
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		return Do(c, "t0ken:x@"+addr+c.Path()+"?"+string(c.Request().URI().QueryString()))
+	})
+	apptest.ExpectBody(t, app, "/?next=https://example.com/", fiber.StatusOK, "https://example.com/")
+}
+
 // Test_Security_ValidateUpstreamForBalancer_Schemes pins the scheme of each accepted Balancer server
 // form; Test_Proxy_Balancer_RejectsNonOriginServer pins what is refused.
 func Test_Security_ValidateUpstreamForBalancer_Schemes(t *testing.T) {
