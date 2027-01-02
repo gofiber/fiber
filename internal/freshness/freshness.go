@@ -15,6 +15,7 @@
 package freshness
 
 import (
+	"slices"
 	"time"
 
 	"github.com/gofiber/utils/v2"
@@ -122,6 +123,61 @@ func Withhold(h *fasthttp.ResponseHeader) {
 	if len(withheld) > 0 {
 		fieldname.DelSet(h, withheld)
 	}
+}
+
+// RestrictsAny reports whether h has a field that Restricts.
+func RestrictsAny(h *fasthttp.ResponseHeader) bool {
+	for name := range h.All() {
+		if Restricts(h, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// Restricts reports whether name is a field written for the caches in front of the app, which they read in place of
+// Cache-Control, and keeps them from storing or reusing the response of h, by what Withhold goes by.
+func Restricts(h *fasthttp.ResponseHeader, name []byte) bool {
+	field := utils.UnsafeString(name)
+	if utils.EqualFold(field, accelExpires) {
+		lines := fieldname.Lines(h, field, false)
+		return len(lines) > 0 && !slices.ContainsFunc(lines, func(v []byte) bool { return !isZero(headerlist.TrimOWS(v)) })
+	}
+	return IsTargeted(field) && keepsFromCaches(headerlist.Join(fieldname.Lines(h, field, false)))
+}
+
+// Retain puts the lines of src on dst that say who may be given the response: each field of cache directives that keeps it from
+// caches, and Vary. They take the place of what dst has of these fields.
+func Retain(dst, src *fasthttp.ResponseHeader) {
+	var names []string
+	retained := func(name string, v []byte) bool {
+		return utils.EqualFold(name, fasthttp.HeaderVary) || (isDirectives(name) && keepsFromCaches(v))
+	}
+	for k, v := range src.All() {
+		if name := utils.UnsafeString(k); retained(name, v) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	fieldname.DelSet(dst, names)
+	for k, v := range src.All() {
+		if retained(utils.UnsafeString(k), v) {
+			dst.AddBytesKV(k, v)
+		}
+	}
+}
+
+// IsTargeted reports whether name is a field that a cache it is written for reads in place of Cache-Control (RFC 9213
+// Section 2.2): a Cache-Control for one class of caches, Surrogate-Control or X-Accel-Expires.
+func IsTargeted(name string) bool {
+	return utils.EqualFold(name, accelExpires) || (isDirectives(name) && !utils.EqualFold(name, targetedSuffix[1:]))
+}
+
+// IsZeroAccelExpires reports whether value, of the field name, keeps nginx from storing the response.
+func IsZeroAccelExpires(name, value string) bool {
+	return utils.EqualFold(name, accelExpires) && isZero(utils.UnsafeBytes(value))
 }
 
 // isDirectives reports whether name is a field whose value is a list of cache directives: Cache-Control, a

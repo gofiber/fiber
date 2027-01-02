@@ -31,10 +31,12 @@ import (
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/finish"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/iprange"
 	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -2179,6 +2181,7 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	app.answerRefusedRequest(rctx, err)
 
 	if timeoutResp := rctx.LastTimeoutErrorResponse(); timeoutResp != nil {
+		go httpbridge.LogPanic("the reset of a refused request", func() { wiretarget.CloseTimedOut(rctx) }) // no server does it
 		if requesthold.Bridged(fctx) {
 			// This keeps the connection, which the handler may still use, from another request. fasthttp's server closes its own.
 			fctx.TimeoutErrorWithResponse(timeoutResp)
@@ -2314,8 +2317,9 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	c.setSkipNonUseRoutes(true)
 	// A method GETOnly refuses is not replayed: a Use handler that ends the chain would carry it out.
 	methodRefused := app.getOnlyRefuses(fctx)
-	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names.
-	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
+	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names. A host
+	// they refuse is not replayed either: the chain would check one name and a Use handler read another.
+	if !methodRefused && c.getMethodInt() != -1 && !c.defaultCtx().cutsHost() && dropTrailers(&fctx.Request) {
 		_, nextErr := app.next(c.defaultCtx())
 		if nextErr != nil && !errors.Is(nextErr, ErrNotFound) && !errors.Is(nextErr, ErrMethodNotAllowed) {
 			log.Errorf("serverErrorHandler: middleware traversal failed: %v", nextErr)

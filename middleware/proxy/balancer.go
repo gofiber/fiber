@@ -193,6 +193,8 @@ func Balancer(config ...Config) fiber.Handler {
 		// Modify request. The client and whatever is in front of it go by the method that arrived, so a CONNECT
 		// stays one for the answer even if the hook sends the upstream another method.
 		connect := req.Header.IsConnect()
+		// What the hook chooses to stream is for this exchange, not for one the handler tries after it failed.
+		streamBody, streamBodyIf := res.StreamBody, res.StreamBodyIf
 		if cfg.ModifyRequest != nil {
 			before := answer.Of(false, c.RequestCtx()) // what the hook did counts, even if a timeout has answered since
 			dropped, ended := before.Dropped(), before.Ended()
@@ -257,23 +259,27 @@ func Balancer(config ...Config) fiber.Handler {
 		sent := sendUpload(req, func() error { return lbc.Do(req, upstream) })
 		hold.release()
 		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, hideAddresses(sent), connect, policy, streamLimit, timeout, keepHeaders...); err != nil {
+			res.StreamBody, res.StreamBodyIf = streamBody, streamBodyIf
 			return err
 		}
 
 		// Modify response
 		if cfg.ModifyResponse != nil {
 			body, streamed := res.BodyStream().(*upstreamBody)
-			if err := cfg.ModifyResponse(c); err != nil {
-				return err
-			}
+			err := cfg.ModifyResponse(c)
 			// A hook whose read of the stream failed, past the bound or because the upstream broke off, fails
 			// the request, unless it set a response of its own since: the stream would end the response early,
 			// and fasthttp's Body replaces a body whose read failed with the error's text.
 			if streamed && body.failureStands(res) {
 				// As in adoptUpstreamResponse: the failed response's fields are not the error's.
+				fieldname.DetachResponse(&res.Header) // the hook's error may quote a field
 				resetUpstreamResponse(res)
-				return body.err
+				res.StreamBody, res.StreamBodyIf = streamBody, streamBodyIf
+				if err == nil {
+					err = body.err
+				}
 			}
+			return err
 		}
 
 		// Return nil to end proxying if no error

@@ -1,8 +1,11 @@
 package adaptor
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -169,11 +172,14 @@ func LocalContextFromHTTPRequest(r *http.Request) (context.Context, bool) {
 // wiretarget.HasStrayPercent), as net/http's server answers it: URL.Path
 // would be the same for "/100%" and "/100%25", which the router keeps apart.
 // A streamed body over the app's BodyLimit returns
-// fiber.ErrRequestEntityTooLarge. The lines of a repeated header are in the
-// order they were received. The request is given what the request of an
+// fiber.ErrRequestEntityTooLarge. The body is a copy. The lines of a repeated
+// header are in the order they were received. The request is given what the request of an
 // adapted handler is: the params of the route as path values, its path as
 // the pattern unless c runs a middleware, and a context that answers with
 // c.Locals as they are now, then with c.Context(), and that never ends.
+//
+// Call RemoveAll on the MultipartForm of the request once it has been parsed,
+// as net/http's server does after a handler: nothing else removes its files.
 func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 	if wiretarget.StrayPercent(c) {
 		return nil, fiber.ErrBadRequest
@@ -189,6 +195,10 @@ func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 	var req http.Request
 	if err := fasthttpadaptor.ConvertRequest(c.RequestCtx(), &req, forServer); err != nil {
 		return nil, err //nolint:wrapcheck // This must not be wrapped
+	}
+	if req.ContentLength != 0 { // -1 with trailers
+		// An http.Transport may still send it once the handler has returned, and the next request overwrites the buffer.
+		req.Body = io.NopCloser(bytes.NewReader(bytes.Clone(c.Request().Body())))
 	}
 	fieldname.OrderValues(c.Request(), req.Header)
 	attachRoute(c, &req)
@@ -543,24 +553,37 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 			host := append(hostBuf[:0], r.Host...)
 			// A rewrite of r.URL (http.StripPrefix) leaves RequestURI untouched; route the URL.
 			requestURI := r.RequestURI
-			newPath := ""
+			rewritten, given := false, ""
 			if r.URL != nil {
-				if rewritten := r.URL.RequestURI(); rewritten != "" && rewritten != requestURI {
-					requestURI = rewritten
-					// Clone now: r.URL aliases the storage SetRequestURI overwrites.
-					newPath = strings.Clone(r.URL.EscapedPath())
+				if uri := r.URL.RequestURI(); uri != "" && uri != requestURI {
+					requestURI, rewritten = uri, true
+					path, _, _ := bytes.Cut(fhdr.RequestURI(), []byte{'?'})
+					given = string(path)
+				}
+				// As in requestTarget. An Opaque that begins with "//" is the one that asks for an absolute URL.
+				if requestURI[0] != '/' && !strings.HasPrefix(r.URL.Opaque, "//") {
+					requestURI = "/" + requestURI
 				}
 			}
-			// The Host header goes first: a target that begins with "//" is a path read with it, which the
-			// rewrite may have left holding "://" (wiretarget.RestoreTarget reads it as one, as Reset does).
-			fhdr.SetHostBytes(host)
-			wiretarget.RestoreTarget(c.RequestCtx(), requestURI)
-			freq.URI().SetHostBytes(host)
+			// Most middleware changes neither. An earlier handler may have set another Host header than the URI has.
+			newHost := !bytes.Equal(host, freq.URI().Host())
+			if newHost || requestURI != string(fhdr.RequestURI()) {
+				// The Host header goes first: a target that begins with "//" is a path read with it, which the
+				// rewrite may have left holding "://" (wiretarget.RestoreTarget reads it as one, as Reset does).
+				if newHost {
+					fhdr.SetHostBytes(host)
+				}
+				wiretarget.RestoreTarget(c.RequestCtx(), requestURI)
+				freq.URI().SetHostBytes(host)
+			}
 			// Only a genuine rewrite re-routes. The decoded path differs from the raw
 			// one for every escaped or non-canonical request, and overriding it there
 			// re-buckets the tree, resuming the chain past middleware that already ran.
-			if newPath != "" && newPath != c.Path() {
-				c.Path(newPath)
+			if rewritten {
+				// Not compared with c.Path() alone, which may hold raw bytes that the line given to the middleware has escaped.
+				if path := cmp.Or(string(freq.URI().PathOriginal()), "/"); path != given && path != c.Path() {
+					c.Path(path)
+				}
 			}
 
 			// fasthttp does not read each cookie of the line again, so the cookies stay as they are unless the line has changed.
@@ -694,7 +717,7 @@ func requestTarget(r *http.Request) string {
 	if r.Method != http.MethodConnect || r.URL.Path != "" {
 		target := r.URL.RequestURI()
 		// fasthttp reads a path without its leading slash, as http.StripPrefix("/api/", h) leaves one, as an absolute URL.
-		if r.URL.Opaque == "" && r.URL.Path != "*" && target[0] != '/' {
+		if r.URL.Opaque == "" && target != "*" && target[0] != '/' {
 			target = "/" + target
 		}
 		return target

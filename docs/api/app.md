@@ -797,7 +797,7 @@ func serve(app *fiber.App, ctx *fasthttp.RequestCtx, handler fiber.Handler) {
 }
 ```
 
-Release every context you acquire, and don't use it afterwards: the next request reuses it. `ReleaseCtx` does not return an abandoned context (see [`Abandon`](./ctx.md#abandon)) to the pool, which is how the [timeout middleware](../middleware/timeout.md) keeps a context away from the pool while its handler is still running. When [`ScheduleReclaim`](./ctx.md#abandon) armed the context, the call only tells the reclaimer that the request handler is done, and the reclaimer pools it once the other goroutine finishes too.
+Release every context you acquire, and don't use it afterwards: the next request reuses it. `ReleaseCtx` does not return an abandoned context (see [`Abandon`](./ctx.md#abandon)) to the pool, which is how the [timeout middleware](../middleware/timeout.md) keeps a context away from the pool while its handler is still running. When [`ScheduleReclaim`](./ctx.md#abandon) armed the context, the call only tells the reclaimer that the request handler is done, and the reclaimer releases it once the other goroutine finishes too. Such a context is left to the garbage collector, so that a late `ForceRelease` cannot reach the next request.
 
 ## ErrorHandler
 

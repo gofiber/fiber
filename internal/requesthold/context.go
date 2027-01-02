@@ -3,6 +3,7 @@ package requesthold
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/ctxcopy"
+	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -431,9 +434,8 @@ func (e *panicError) Stack() []byte {
 // connection into it, which then skipped parsing its target and was routed as "/".
 //
 // Any other panic is recorded and panicked again. fasthttpadaptor then cuts the stream of a handler that flushed, which
-// it does not let hijack the connection after, and logs the panic only while the server has not closed that stream. It
-// takes the panic of one that did not flush to the goroutine that ran the adaptor, which still waits for the handler,
-// where contain answers for it. Either way the RequestCtx is still the request's when fasthttpadaptor reads it.
+// it does not let hijack the connection after. It takes the panic of one that did not flush to the goroutine that ran
+// the adaptor, which still waits for the handler, where contain answers for it.
 func (c *Context) recordPanic(rec any) {
 	if rec == nil {
 		return
@@ -457,6 +459,11 @@ func (c *Context) recordPanic(rec any) {
 			cause = fmt.Errorf("%v", rec)
 		}
 		c.panicked = &panicError{cause: cause, stack: stack}
+	}
+	if c.writer.carried.flushed {
+		// The one value fasthttpadaptor does not log. Its log builds the URL in the buffers of the request's URI, which
+		// the Fiber handlers in front go on to use.
+		rec = http.ErrAbortHandler
 	}
 	panic(rec)
 }
@@ -541,16 +548,20 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *Context {
 // handTo copies the user values of ctx into c and makes c the context of r, with the path values and the pattern. r
 // is changed in place rather than copied as WithContext copies it: fasthttpadaptor removes the temporary files of a
 // multipart form parsed on the request it built once the handler returned, as net/http's server does, which it would
-// not do for a copy, and the copy would cost an allocation per request.
+// not do for a copy, and the copy would cost an allocation per request. Strings are copied: a handler behind a bridge that gave up on
+// it still reads them once the request of ctx is over.
 func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 	if string(ctx.Request.Header.Protocol()) == "HTTP/3" { // as httpbridge names it, which fasthttpadaptor takes for HTTP/1.1
 		r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/3.0", 3, 0
+	}
+	if errorreplay.Active(ctx) {
+		failDroppedBody(ctx, r)
 	}
 	c.local = ctx.LocalAddr()
 	c.locals = c.inlineL[:0]
 	ctx.VisitUserValuesAll(func(key, value any) {
 		if _, isHold := key.(holdKey); !isHold {
-			c.locals = append(c.locals, local{key: key, value: value})
+			c.locals = append(c.locals, local{key: key, value: ctxcopy.Own(value)})
 		}
 	})
 	ctx.SetUserValue(handedKey{}, true)
@@ -576,6 +587,24 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 	}
 	r.Pattern = c.pattern
 }
+
+// failDroppedBody has the reads of r.Body fail if the server refused the request over its body and dropped that, as
+// net/http's server has them for an upload that breaks off. Otherwise r would read as complete, with an empty body.
+// The declared length is left out: it may be any number.
+func failDroppedBody(ctx *fasthttp.RequestCtx, r *http.Request) {
+	declared := ctx.Request.Header.ContentLength()
+	if r.ContentLength != 0 || declared == 0 || declared == -2 || r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return
+	}
+	r.Body, r.ContentLength, r.TransferEncoding = droppedBody{}, -1, []string{"chunked"}
+	r.Header.Del(fasthttp.HeaderContentLength)
+}
+
+type droppedBody struct{}
+
+func (droppedBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func (droppedBody) Close() error { return nil }
 
 // handedKey is the user value that marks a request whose user values the context of a net/http request holds.
 type handedKey struct{}
