@@ -1265,9 +1265,11 @@ func Test_App_ErrorHandler_MissingFileDropsTheBody(t *testing.T) {
 			app.Get("/", func(c Ctx) error {
 				c.Set(HeaderETag, `"secret"`)
 				c.Set(HeaderContentDisposition, `attachment; filename="secret.json"`)
+				c.Set(HeaderCacheControl, "public, max-age=3600")
 				return errors.Join(c.JSON("TOP-SECRET"), ErrForbidden)
 			})
 			resp := apptest.ExpectBody(t, app, "/", StatusNotFound, "")
+			require.Empty(t, resp.Header.Get(HeaderCacheControl))
 			require.Empty(t, resp.Header.Get(HeaderETag))
 			require.Empty(t, resp.Header.Get(HeaderContentDisposition))
 			require.NotEqual(t, MIMEApplicationJSONCharsetUTF8, resp.Header.Get(HeaderContentType))

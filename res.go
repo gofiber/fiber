@@ -1787,6 +1787,7 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		response.Header.SetContentType("")
 		filestream.DropBodyFields(&response.Header)
 		fieldname.DelSet(&response.Header, droppedFields)
+		freshness.Withhold(&response.Header)
 	}
 
 	// A file that goes out compressed to the clients that take it is selected by Accept-Encoding whatever this one
