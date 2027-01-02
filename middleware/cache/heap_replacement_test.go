@@ -115,9 +115,9 @@ func Test_Cache_ConcurrentReloadsReplaceSameKeyHeapNode(t *testing.T) {
 	r.requireSettled(t)
 }
 
-// A request can reserve space, wait on storage, and then observe another
-// request's completed store. The final heap insertion must replace that node.
-func Test_Cache_ConcurrentReloadAfterReservationReplacesHeapNode(t *testing.T) {
+// A reload of a key another one is still storing is served without being stored,
+// so the key keeps one heap node.
+func Test_Cache_ConcurrentReloadAfterReservationKeepsOneHeapNode(t *testing.T) {
 	t.Parallel()
 	for _, failBody := range []bool{false, true} {
 		t.Run("failBody="+strconv.FormatBool(failBody), func(t *testing.T) {
@@ -139,7 +139,7 @@ func Test_Cache_ConcurrentReloadAfterReservationReplacesHeapNode(t *testing.T) {
 
 			r.second.open()
 			apptest.Recv(t, blocked, 5*time.Second, "the second manifest write did not start")
-			r.first.finish(t)
+			require.Equal(t, cacheUnreachable, r.first.finish(t).Header.Get("X-Cache"))
 			failBodySet.Store(failBody)
 			close(release)
 			second := r.second.finish(t)

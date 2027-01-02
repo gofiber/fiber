@@ -175,6 +175,113 @@ func cacheTestISized(c fiber.Ctx) error {
 	return c.Send(make([]byte, fiber.GetReqHeader[int](c, "X-Size")))
 }
 
+// An entry is counted at the size of what its Storage holds: a response for a key still being written is not stored.
+func Test_Cache_MaxBytes_KeyBeingStoredIsNotStoredAgain(t *testing.T) {
+	t.Parallel()
+	key := cacheKeyVersion + "|GET|/entry"
+	for name, parkedAt := range map[string]string{"body": bodyKey(key), "metadata": key} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, probe := fiber.New(), &accountingProbe{}
+			var entered atomic.Bool
+			var overlapping string
+			storage := &hookedStorage{Memory: storagetest.New(), onSet: func(k string, _ time.Duration) error {
+				if k == parkedAt && entered.CompareAndSwap(false, true) {
+					overlapping = cacheTestXCache(cacheTestServe(app.Handler(), "/entry", "X-Size", "10"))
+				}
+				return nil
+			}}
+			app.Use(New(Config{KeyGenerator: pathKey, MaxBytes: 2000, Storage: storage, accounting: probe.record}))
+			app.Get("/entry", cacheTestISized)
+
+			require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/entry", "X-Size", "1000").cache)
+			require.Equal(t, cacheUnreachable, overlapping)
+			require.Equal(t, 1, bodiesOfSize(storage.Memory, 1000))
+			cacheTestBRequireAccounting(t, probe, charged(key, 1000, textPlain), 1)
+			require.Equal(t, cacheHit, cacheTestCGet(t, app, "/entry").cache)
+
+			refreshed := cacheTestCGet(t, app, "/entry", "X-Size", "10", fiber.HeaderCacheControl, "no-cache")
+			require.Equal(t, cacheMiss, refreshed.cache)
+			cacheTestBRequireAccounting(t, probe, charged(key, 10, textPlain), 1)
+		})
+	}
+}
+
+// A failed eviction puts its node back when the key has an entry again, which a store whose own node was evicted
+// meanwhile may have written: the restored node, of the old size, neither stands in for that store's nor blocks it.
+func Test_Cache_MaxBytes_RestoredNodeDoesNotTrackAnotherStore(t *testing.T) {
+	t.Parallel()
+	key := cacheKeyVersion + "|GET|/entry"
+	second := charged(cacheKeyVersion+"|GET|/second", 10, textPlain)
+	for _, takeBackFails := range []bool{false, true} {
+		t.Run("takeBackFails="+strconv.FormatBool(takeBackFails), func(t *testing.T) {
+			t.Parallel()
+			gate := newCacheTestGate(true)
+			storage := &hookedStorage{Memory: storagetest.New()}
+			app, probe := fiber.New(), &accountingProbe{}
+			app.Use(New(Config{
+				ExpirationGenerator: stableAscendingExpiration(),
+				KeyGenerator:        pathKey,
+				MaxBytes:            charged(key, 1000, textPlain) + charged(cacheKeyVersion+"|GET|/first", 1000, textPlain),
+				Storage:             storage,
+				accounting:          probe.record,
+			}))
+			app.Get("/*", cacheTestISized)
+			handler := app.Handler()
+			require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/entry", "X-Size", "10").cache)
+			require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/other", "X-Size", "1000").cache)
+
+			// /second evicts the refresh's node before its body is written. The delete /first is parked in then fails,
+			// before the refresh writes its metadata or while it fails to take its entry back out.
+			first := make(chan string, 1)
+			var firstCache, secondCache string
+			var written atomic.Bool
+			failFirst := func() {
+				close(gate.release)
+				firstCache = <-first
+			}
+			storage.onSet = func(k string, _ time.Duration) error {
+				switch k {
+				case bodyKey(key):
+					secondCache = cacheTestXCache(cacheTestServe(handler, "/second", "X-Size", "10"))
+				case key:
+					written.Store(true)
+					if !takeBackFails {
+						failFirst()
+					}
+				default:
+				}
+				return nil
+			}
+			storage.onDelete = func(k string) error {
+				if k == key && gate.park() {
+					return errors.New("storage unavailable")
+				}
+				if k == bodyKey(key) && takeBackFails && written.Load() {
+					failFirst()
+					return errors.New("storage unavailable")
+				}
+				return nil
+			}
+
+			go func() { first <- cacheTestXCache(cacheTestServe(handler, "/first", "X-Size", "1000")) }()
+			apptest.Recv(t, gate.entered, 5*time.Second, "the eviction of /entry did not start")
+			refreshed := cacheTestServe(handler, "/entry", "X-Size", "1000", fiber.HeaderCacheControl, "no-cache")
+
+			require.Equal(t, cacheUnreachable, firstCache)
+			require.Equal(t, cacheMiss, secondCache)
+			if takeBackFails {
+				require.Equal(t, 1, bodiesOfSize(storage.Memory, 1000))
+				cacheTestBRequireAccounting(t, probe, second+charged(key, 1000, textPlain), 2)
+				return
+			}
+			require.Equal(t, cacheUnreachable, cacheTestXCache(refreshed), "the entry it stored was taken back out")
+			require.Zero(t, bodiesOfSize(storage.Memory, 1000))
+			cacheTestBRequireAccounting(t, probe, second, 1)
+		})
+	}
+}
+
 // A response with no room beside the stores in flight is left unstored before any node is popped, its own included,
 // so nothing is put back or read back.
 func Test_Cache_MaxBytes_NoSpaceLeavesTheHeapAlone(t *testing.T) {

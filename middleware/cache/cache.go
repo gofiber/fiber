@@ -414,6 +414,9 @@ func New(config ...Config) fiber.Handler {
 	evicting := make(map[poppedNode]bool)
 	evictingKeys := make(map[string]evictingKey)
 
+	// storing holds the keys being written to an external Storage, outside the lock.
+	var storing sync.Map
+
 	// trackEvicting and untrackEvicting record and forget an eviction's popped nodes. The caller holds mux.
 	trackEvicting := func(candidates []evictionCandidate) {
 		for _, candidate := range candidates {
@@ -1780,6 +1783,16 @@ func New(config ...Config) fiber.Handler {
 			remainingExpiration = 0
 		}
 
+		// Two overlapping writes of a key could leave the entry of one counted at the size of the other. Freed after
+		// the cleanup below, which may put the replaced node back.
+		if cfg.MaxBytes > 0 && cfg.Storage != nil {
+			if _, busy := storing.LoadOrStore(key, struct{}{}); busy {
+				markUnreachable()
+				return nil
+			}
+			defer storing.Delete(key)
+		}
+
 		// Eviction loop: atomically reserve space for the new entry and evict old entries.
 		// It runs only once the response is known to be stored.
 		// Strategy:
@@ -1824,6 +1837,12 @@ func New(config ...Config) fiber.Handler {
 
 		if cfg.MaxBytes > 0 {
 			mux.Lock()
+			// What is counted beyond the heap's nodes is reserved by stores in flight, which no eviction frees.
+			if storedBytes-heap.bytes+entrySize > cfg.MaxBytes {
+				mux.Unlock()
+				markUnreachable()
+				return nil
+			}
 			// Remove the entry this request read. Another request may already
 			// have replaced it, so also remove the current node for this key.
 			if oldHeapIdx >= 0 {
@@ -1837,12 +1856,6 @@ func New(config ...Config) fiber.Handler {
 				if candidate, removed := removeHeapEntry(key, currentIdx, currentGen); removed {
 					replaced, replacedOK = candidate, true
 				}
-			// What is counted beyond the heap's nodes is reserved by stores in flight, which no eviction frees.
-			if storedBytes-heap.bytes+entrySize > cfg.MaxBytes {
-				mux.Unlock()
-				markUnreachable()
-				return nil
-			}
 			}
 			// Reserve space for the new entry first
 			storedBytes += entrySize
@@ -2075,10 +2088,17 @@ func New(config ...Config) fiber.Handler {
 			// its delete before the entry existed. Take the entry back out then, or nothing counts it.
 			if cfg.MaxBytes > 0 {
 				mux.Lock()
-				_, tracked := heap.findKey(key)
+				// Its own node: a failed eviction may have put back the one of the entry overwritten.
+				idx, tracked := heap.findKey(key)
+				tracked = tracked && heap.generation(idx) == heapGen
 				mux.Unlock()
 				if !tracked {
 					delErr := deleteKey(reqCtx, key)
+					mux.Lock()
+					if idx, ok := heap.findKey(key); ok && heap.generation(idx) != heapGen {
+						removeHeapEntry(key, idx, heap.generation(idx))
+					}
+					mux.Unlock()
 					if delErr == nil {
 						// Gone now, so an eviction that popped the node and then fails must not put it back.
 						mux.Lock()
