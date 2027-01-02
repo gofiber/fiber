@@ -3838,3 +3838,97 @@ func Test_Static_EmptyRoot(t *testing.T) {
 	app.Get("/*", New("", Config{FS: os.DirFS(testCSSDir)}))
 	staticTestExpect(t, app, "/style.css", fiber.StatusOK, fiber.MIMETextCSSCharsetUTF8)
 }
+
+// staticTestLang is a custom constraint, and the matcher of a RegexHandler, that takes any word but "api".
+type staticTestLang string
+
+func (l staticTestLang) Name() string                     { return string(l) }
+func (staticTestLang) Execute(s string, _ ...string) bool { return s != "api" }
+func (staticTestLang) MatchString(s string) bool          { return s != "api" }
+
+// Test_Static_MovedPath_RouteConstraints pins that a path a handler moved is matched with the constraints of the route:
+// those of the app it was registered on, whose patterns another RegexHandler may not compile.
+func Test_Static_MovedPath_RouteConstraints(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"pub.txt": "PUB"})
+	move := func(c fiber.Ctx) error {
+		c.Path(strings.NewReplacer("/fr/", "/de/", "/old/", "/api/").Replace(c.Path()))
+		return c.Next()
+	}
+	regex := func() *fiber.App {
+		app := fiber.New(fiber.Config{RegexHandler: func(string) staticTestLang { return "" }})
+		app.Get(`/:l<regex(^(?!api)[a-z]+$)>/*`, move, New(root))
+		return app
+	}
+
+	for name, register := range map[string]func(app *fiber.App){
+		"mounted":     func(app *fiber.App) { app.Use("/docs", regex()) },
+		"on a domain": func(app *fiber.App) { app.Domain("example.com").Use("/docs", regex()) },
+		"custom": func(app *fiber.App) {
+			app.RegisterCustomConstraint(staticTestLang("lang"))
+			app.Get("/docs/:l<lang>/*", move, New(root))
+		},
+		"custom int": func(app *fiber.App) {
+			app.RegisterCustomConstraint(staticTestLang("int"))
+			app.Get("/docs/:l<int>/*", move, New(root))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			register(app)
+			h := app.Handler()
+			for path, want := range map[string]int{
+				"/docs/en/pub.txt":  fiber.StatusOK,
+				"/docs/fr/pub.txt":  fiber.StatusOK,
+				"/docs/api/pub.txt": fiber.StatusNotFound,
+				"/docs/old/pub.txt": fiber.StatusNotFound,
+			} {
+				staticTestExpectRaw(t, h, path, want, path)
+				staticTestExpectRaw(t, h, "http://example.com"+path, want, path)
+			}
+		})
+	}
+}
+
+// Test_Static_StrictRouting_EncodedSlash pins that a directory named with an encoded slash, which the router tells from
+// one in the path, is redirected like one without.
+func Test_Static_StrictRouting_EncodedSlash(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"index.html": "INDEX", "sub/a.txt": "A"})
+	app := fiber.New(fiber.Config{StrictRouting: true})
+	app.Get("/:lang/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusUnauthorized) })
+	app.Get("/:lang/*", New(root))
+	h := app.Handler()
+
+	resp := staticTestExpectRaw(t, h, "/en%2F?a=1", fiber.StatusFound)
+	require.Equal(t, "/en%2F/?a=1", string(resp.Header.Peek(fiber.HeaderLocation)))
+	staticTestExpectRaw(t, h, "/en%2F/", fiber.StatusUnauthorized)
+	staticTestExpectRaw(t, h, "/en/index.html", fiber.StatusOK)
+}
+
+// Test_Static_MissKeepsContentType pins that a miss leaves the type that middleware set ahead to the handler behind.
+func Test_Static_MissKeepsContentType(t *testing.T) {
+	t.Parallel()
+	root := staticTestRoot(t, map[string]string{"dir/a.txt": "A"})
+	uploads := staticTestRoot(t, map[string]string{"page.html": "<p>", "dir": "<p>", "x~1": "<p>"})
+	for _, typ := range []string{fiber.MIMEOctetStream, ""} {
+		app := fiber.New()
+		app.Use(func(c fiber.Ctx) error {
+			if typ != "" {
+				c.Set(fiber.HeaderContentType, typ)
+			}
+			return c.Next()
+		})
+		app.Use(New(root))
+		app.Get("/:name", func(c fiber.Ctx) error { return c.SendFile(filepath.Join(uploads, c.Params("name"))) })
+		h := app.Handler()
+		// not found, a directory without an index, and a name static refuses
+		for path, own := range map[string]string{"/page.html": "text/html; charset=utf-8", "/dir": "", "/x~1": ""} {
+			resp := staticTestExpectRaw(t, h, path, fiber.StatusOK, path)
+			if typ != "" || own != "" {
+				require.Equal(t, cmp.Or(typ, own), string(resp.Header.ContentType()), path)
+			}
+		}
+	}
+}

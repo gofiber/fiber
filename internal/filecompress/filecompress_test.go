@@ -840,6 +840,23 @@ func Test_Handler_Siblings(t *testing.T) {
 
 // A copy that the app adds or replaces while the server runs is found, also for a file that has gone out as it is
 // stored so far.
+// Test_Handler_SiblingByItsName pins that a copy the app made, asked for by its own name in another encoding, is
+// compressed once as any other file.
+func Test_Handler_SiblingByItsName(t *testing.T) {
+	t.Parallel()
+	files := testFS(t, testRoot(t, map[string]string{"data.csv": testPage, "data.csv.gz": testPage}))
+	files.CompressedFileSuffixes = map[string]string{"gzip": ".gz", "br": ".br2"}
+	handler := newHandler(files, newCopies(maxKept))
+	request := func() *fasthttp.Response {
+		return serve(handler, fasthttp.MethodGet, "/data.csv.gz", testEncoding, "br")
+	}
+	resp := request()
+	require.Equal(t, "br", string(resp.Header.ContentEncoding()))
+	require.Equal(t, testPage, decoded(t, resp))
+	first := copyOf(t, request())
+	require.Same(t, first, copyOf(t, request()))
+}
+
 func Test_Handler_SiblingAddedLater(t *testing.T) {
 	t.Parallel()
 	for name, content := range map[string]string{"compressed so far": testPage, "stored so far": "a{}"} {
