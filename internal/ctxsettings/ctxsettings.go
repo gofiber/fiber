@@ -17,6 +17,8 @@ type Accessor interface {
 	Save(c any) any
 	// Restore puts back the settings of c that Save returned.
 	Restore(c, settings any)
+	// IsParamOverridden reports whether the value of the route parameter name was set with OverrideParam.
+	IsParamOverridden(c any, name string) bool
 }
 
 var (
@@ -39,6 +41,12 @@ func SetAccessor(a Accessor) {
 // Save returns the settings of c, which must be a fiber.Ctx, or nil if there are none.
 func Save(c any) any {
 	return accessor.Save(c)
+}
+
+// IsParamOverridden reports whether the value of the route parameter name of c, a fiber.Ctx, was set with OverrideParam,
+// and so is not text of the path, which may be escaped.
+func IsParamOverridden(c any, name string) bool {
+	return accessor != nil && accessor.IsParamOverridden(c, name) // the tests of a package can run without fiber
 }
 
 // Restore puts back the settings of c that Save returned.

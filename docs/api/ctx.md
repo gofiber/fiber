@@ -666,6 +666,8 @@ Overwrites the value of an existing route parameter.
 
 :::note
 If the parameter does not exist, this method does nothing.
+
+The value is taken as it is. [`extractors.FromParam`](../guide/extractors.md) and `r.PathValue` of a `net/http` handler, which decode a parameter that comes from the path, do not decode it.
 :::
 
 ```go title="Signature"
