@@ -2,49 +2,83 @@ package cache
 
 import (
 	"sync"
+	"time"
 )
 
-// storingKeys are the keys that requests are writing to an external Storage, each from one request at a time.
+// storingKeys lets one request at a time write a key to an external Storage, whose body and metadata are two writes, and
+// keeps an older response from replacing a newer one. Its times are those of the purgeTable clock.
 type storingKeys struct {
-	keys map[string]*storingKey
-	mu   sync.Mutex
+	ended   *purgeTable // when each key was last written
+	began   *purgeTable // when the newest request that wrote it began
+	writing map[string]*storingKey
+	mu      sync.Mutex
 }
 
+// storingKey is a request that writes a key, or waits to.
 type storingKey struct {
-	answered uint64 // when the handler of the request that writes returned
-	outdated bool
+	next     *storingKey // the newest refresh that came meanwhile, which waits
+	turn     chan bool   // tells a request that waits whether it may write
+	began    uint64
+	answered uint64 // when its handler returned
+	refresh  bool   // it asked for a fresh response
 }
 
-// begin reports whether the request may write key. One that may not, and began after the handler of the one that writes
-// had returned, may have a newer response: what is being written is outdated then. Requests that ran side by side are not
-// told apart, so that a burst of misses leaves an entry.
-func (s *storingKeys) begin(key string, began, answered uint64) bool {
+func newStoringKeys(now func() time.Time) *storingKeys {
+	return &storingKeys{ended: newPurgeTable(now), began: newPurgeTable(now), writing: make(map[string]*storingKey)}
+}
+
+// follows reports whether k may have a newer response than earlier. Those that ran side by side are not told apart.
+func (k *storingKey) follows(earlier *storingKey) bool { return k.began >= earlier.answered }
+
+// begin reports whether a request may write key, which end has to follow. While another one writes, the newest of those
+// that ask for a fresh response waits for its turn. Any other could have been served the entry being written, and gives up:
+// a page asked for all the time would be written over and over otherwise. The same goes for an entry written since.
+func (s *storingKeys) begin(key string, request *storingKey) bool {
+	return s.claim(key, request) && (request.turn == nil || <-request.turn)
+}
+
+// claim reports whether request may write key, now or, when it has a turn, once told.
+func (s *storingKeys) claim(key string, request *storingKey) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if writing := s.keys[key]; writing != nil {
-		writing.outdated = writing.outdated || began >= writing.answered
+	if s.superseded(key, request) {
 		return false
 	}
-	if s.keys == nil {
-		s.keys = make(map[string]*storingKey)
+	current := s.writing[key]
+	if current == nil {
+		s.writing[key] = request
+		return true
 	}
-	s.keys[key] = &storingKey{answered: answered}
+	if !request.refresh || !request.follows(current) || (current.next != nil && !request.follows(current.next)) {
+		return false
+	}
+	if current.next != nil {
+		current.next.turn <- false
+	}
+	request.turn = make(chan bool, 1)
+	current.next = request
 	return true
 }
 
-// finished ends the write of key unless it is outdated: its entry has to be removed before end.
-func (s *storingKeys) finished(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.keys[key].outdated {
-		return false
+// superseded reports whether key was written meanwhile, for a refresh by a request that began after its handler returned.
+// The stamp is one later than asked about, as one taken at the same time settles nothing.
+func (s *storingKeys) superseded(key string, request *storingKey) bool {
+	if request.refresh {
+		return s.began.ends(s.began.slot("", key), request.answered+1)
 	}
-	delete(s.keys, key)
-	return true
+	return s.ended.ends(s.ended.slot("", key), request.began+1)
 }
 
-func (s *storingKeys) end(key string) {
+func (s *storingKeys) end(key string, now uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.keys, key)
+	current := s.writing[key]
+	s.ended.mark(s.ended.slot("", key), now)
+	s.began.mark(s.began.slot("", key), current.began)
+	if current.next == nil {
+		delete(s.writing, key)
+		return
+	}
+	s.writing[key] = current.next
+	current.next.turn <- true
 }

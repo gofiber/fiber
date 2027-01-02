@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -175,67 +176,142 @@ func cacheTestISized(c fiber.Ctx) error {
 	return c.Send(make([]byte, fiber.GetReqHeader[int](c, "X-Size")))
 }
 
-// A request that came once the response being written was made may have a newer one, which that entry must not outlive.
-func Test_Cache_EntryOutdatedWhileStoredIsRemoved(t *testing.T) {
+type cacheTestIParkedStorage struct {
+	*storagetest.Memory
+	gate *cacheTestGate
+	ran  chan int32
+}
+
+// cacheTestIParked serves GET /entry with the number of the handler run over a Storage that parks the first write of
+// parkedAt, and reports each run.
+func cacheTestIParked(t *testing.T, parkedAt string, cfg *Config) (*fiber.App, cacheTestIParkedStorage) {
+	t.Helper()
+	storage := cacheTestIParkedStorage{Memory: storagetest.New(), gate: newCacheTestGate(true), ran: make(chan int32, 16)}
+	hooked := &hookedStorage{Memory: storage.Memory, onSet: func(k string, _ time.Duration) error {
+		if k == parkedAt {
+			storage.gate.park()
+		}
+		return nil
+	}}
+	cfg.KeyGenerator, cfg.Storage = pathKey, hooked
+	app := fiber.New()
+	app.Use(New(*cfg))
+	var runs atomic.Int32
+	app.Get("/entry", func(c fiber.Ctx) error {
+		run := runs.Add(1)
+		storage.ran <- run
+		return c.SendString(strings.Repeat("x", int(run)))
+	})
+	return app, storage
+}
+
+// A page asked for all the time is asked for while it is written as well, and one write has to settle it. A request for a
+// fresh response may have a newer one, which is written last.
+func Test_Cache_EntryRemainsWhenRequestedWhileStored(t *testing.T) {
 	t.Parallel()
 	key := cacheKeyVersion + "|GET|/entry"
 	for _, limit := range []bool{false, true} {
 		for name, parkedAt := range map[string]string{"body": bodyKey(key), "metadata": key} {
-			t.Run(name+"/MaxBytes="+strconv.FormatBool(limit), func(t *testing.T) {
-				t.Parallel()
-				app, probe := fiber.New(), &accountingProbe{}
-				var size atomic.Int32
-				size.Store(1000)
-				var overlapping string
-				storage := &hookedStorage{Memory: storagetest.New(), onSet: func(k string, _ time.Duration) error {
-					if k == parkedAt && size.CompareAndSwap(1000, 10) {
-						overlapping = cacheTestXCache(cacheTestServe(app.Handler(), "/entry", fiber.HeaderCacheControl, "no-cache"))
+			for cacheControl, refresh := range map[string]bool{"": false, "max-age=60": false, "no-cache": true, "max-age=0": true} {
+				t.Run(name+"/MaxBytes="+strconv.FormatBool(limit)+"/"+cacheControl, func(t *testing.T) {
+					t.Parallel()
+					probe := &accountingProbe{}
+					app, storage := cacheTestIParked(t, parkedAt, &Config{MaxBytes: 2000, DisableMaxBytes: !limit, accounting: probe.record})
+					handler := app.Handler()
+					first, later := make(chan string, 1), make(chan string, 4)
+					go func() { first <- cacheTestXCache(cacheTestServe(handler, "/entry")) }()
+					apptest.Recv(t, storage.gate.entered, 5*time.Second, "the first write did not start")
+					apptest.Recv(t, storage.ran, 5*time.Second, "the handler did not run")
+					for range 4 {
+						go func() {
+							later <- cacheTestXCache(cacheTestServe(handler, "/entry", fiber.HeaderCacheControl, cacheControl))
+						}()
+						apptest.Recv(t, storage.ran, 5*time.Second, "the handler did not run")
 					}
-					return nil
-				}}
-				app.Use(New(Config{KeyGenerator: pathKey, MaxBytes: 2000, DisableMaxBytes: !limit, Storage: storage, accounting: probe.record}))
-				app.Get("/entry", func(c fiber.Ctx) error { return c.Send(make([]byte, size.Load())) })
+					if !refresh {
+						for range 4 {
+							require.Equal(t, cacheUnreachable, apptest.Recv(t, later, 5*time.Second, "a request waited for the write"))
+						}
+					}
+					close(storage.gate.release)
+					require.Equal(t, cacheMiss, apptest.Recv(t, first, 5*time.Second, "the first request did not finish"))
+					if refresh {
+						for range 4 {
+							apptest.Recv(t, later, 5*time.Second, "a request did not finish")
+						}
+					}
 
-				require.Equal(t, cacheUnreachable, cacheTestCGet(t, app, "/entry").cache)
-				require.Equal(t, cacheUnreachable, overlapping)
-				require.Zero(t, bodiesOfSize(storage.Memory, 1000))
-				require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/entry").cache)
-				require.Equal(t, cacheHit, cacheTestCGet(t, app, "/entry").cache)
-				require.Equal(t, 1, bodiesOfSize(storage.Memory, 10))
-				if limit {
-					cacheTestBRequireAccounting(t, probe, charged(key, 10, textPlain), 1)
-				}
-			})
+					got := cacheTestCGet(t, app, "/entry")
+					require.Equal(t, cacheHit, got.cache)
+					require.Equal(t, refresh, got.body != "x", "the first response was replaced")
+					require.Equal(t, 1, bodiesOfSize(storage.Memory, len(got.body)))
+					if limit {
+						cacheTestBRequireAccounting(t, probe, charged(key, len(got.body), textPlain), 1)
+					}
+				})
+			}
 		}
 	}
 }
 
-// Misses that ran side by side are as good as each other: one is kept.
+// A response that is held up before it is written, here by the expiration, is older than one stored meanwhile.
+func Test_Cache_OlderResponseDoesNotReplaceANewerEntry(t *testing.T) {
+	t.Parallel()
+	gate := newCacheTestGate(true)
+	app, storage := cacheTestIParked(t, "", &Config{ExpirationGenerator: func(fiber.Ctx, *Config) time.Duration {
+		gate.park()
+		return time.Minute
+	}})
+	close(storage.gate.release)
+	older := make(chan string, 1)
+	go func() { older <- cacheTestXCache(cacheTestServe(app.Handler(), "/entry")) }()
+	apptest.Recv(t, gate.entered, 5*time.Second, "the older response was not made")
+	require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/entry").cache)
+	close(gate.release)
+	require.Equal(t, cacheUnreachable, apptest.Recv(t, older, 5*time.Second, "the older request did not finish"))
+	require.Equal(t, "xx", cacheTestCGet(t, app, "/entry").body)
+}
+
 func Test_storingKeys(t *testing.T) {
 	t.Parallel()
-	for name, tc := range map[string]struct {
-		began    uint64
-		finished bool
-	}{
-		"side by side":     {began: 4, finished: true},
-		"at the same time": {began: 5},
-		"later":            {began: 6},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			var storing storingKeys
-			require.True(t, storing.begin("a", 1, 5))
-			require.True(t, storing.begin("b", 9, 10), "another key")
-			require.False(t, storing.begin("a", tc.began, 9))
-			require.False(t, storing.begin("a", 2, 9), "one side by side keeps what a later one said")
-			require.Equal(t, tc.finished, storing.finished("a"))
-			if !tc.finished {
-				require.False(t, storing.begin("a", 20, 21), "its entry is being removed")
-				storing.end("a")
-			}
-			require.True(t, storing.begin("a", 22, 23))
-		})
-	}
+	synctest.Test(t, func(t *testing.T) {
+		storing := newStoringKeys(time.Now)
+		plain := func(key string, began, answered uint64) bool {
+			return storing.begin(key, &storingKey{began: began, answered: answered})
+		}
+		refresh := func(began, answered uint64) bool {
+			return storing.begin("a", &storingKey{began: began, answered: answered, refresh: true})
+		}
+		wait := func(began, answered uint64) <-chan bool {
+			told := make(chan bool, 1)
+			go func() { told <- refresh(began, answered) }()
+			synctest.Wait()
+			require.Empty(t, told)
+			return told
+		}
+
+		require.True(t, plain("a", 1, 5))
+		require.True(t, plain("b", 9, 10), "another key")
+		require.False(t, plain("a", 5, 9), "the entry being written would do")
+		require.False(t, refresh(4, 9), "side by side with the one that writes")
+		second := wait(5, 20)
+		require.False(t, refresh(6, 21), "side by side with the one that waits")
+		third := wait(20, 30)
+		require.False(t, <-second)
+		storing.end("a", 31)
+		require.True(t, <-third)
+		fourth := wait(31, 40)
+		storing.end("a", 41)
+		require.True(t, <-fourth)
+		storing.end("a", 45)
+		require.NotContains(t, storing.writing, "a")
+
+		require.False(t, refresh(1, 30), "older than what was written last")
+		require.False(t, plain("a", 44, 50), "written since it began")
+		require.True(t, refresh(1, 31))
+		storing.end("a", 50)
+		require.True(t, plain("a", 50, 51))
+	})
 }
 
 // A failed eviction puts its node back when the key has an entry again, which a store whose own node was evicted

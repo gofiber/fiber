@@ -415,7 +415,7 @@ func New(config ...Config) fiber.Handler {
 	evictingKeys := make(map[string]evictingKey)
 
 	// storing holds the keys being written to an external Storage, outside the lock.
-	var storing storingKeys
+	storing := newStoringKeys(cfg.now)
 
 	// trackEvicting and untrackEvicting record and forget an eviction's popped nodes. The caller holds mux.
 	trackEvicting := func(candidates []evictionCandidate) {
@@ -1794,18 +1794,12 @@ func New(config ...Config) fiber.Handler {
 		// Two overlapping writes of a key could leave the metadata of one with the body of the other, or the entry of one
 		// counted at the size of the other. Freed after the cleanup below, which may put the replaced node back.
 		if cfg.Storage != nil {
-			if !storing.begin(key, began, answered) {
+			refresh := reqDirectives.noCache || (reqDirectives.maxAgeSet && reqDirectives.maxAge == 0)
+			if !storing.begin(key, &storingKey{began: began, answered: answered, refresh: refresh}) {
 				markUnreachable()
 				return nil
 			}
-			defer func() {
-				if storing.finished(key) {
-					return
-				}
-				defer storing.end(key)
-				dropReplacement()
-				c.Set(cfg.CacheHeader, cacheUnreachable)
-			}()
+			defer func() { storing.end(key, purges.stamp()) }()
 		}
 
 		// Eviction loop: atomically reserve space for the new entry and evict old entries.
