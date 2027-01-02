@@ -972,6 +972,17 @@ func (head *cachedID) Close() error {
 // CtxCopyOmits leaves the IDs out of a copy of the request (see fiber.CopyCtx): they go back to the pool as it ends.
 func (*cachedID) CtxCopyOmits() bool { return true }
 
+// CtxCopyClone returns a list of its own for OnTimeout of a timeout.New, which runs next to the handler.
+func (head *cachedID) CtxCopyClone() any {
+	valuesMu.Lock()
+	defer valuesMu.Unlock()
+	var clone *cachedID
+	for link, entry := &clone, head; entry != nil; link, entry = &(*link).next, entry.next {
+		*link = &cachedID{store: entry.store, sessionIdentity: entry.sessionIdentity}
+	}
+	return clone
+}
+
 // refusedBy returns the storage key of the record the request named and a store could not
 // read, as the newest entry says that is of s or names id, the session s has found: s
 // itself could not read it, or the store that issued id in its place. It is empty when

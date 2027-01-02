@@ -225,6 +225,7 @@ func (m *Middleware) serve(c fiber.Ctx, cfg *Config) error {
 	defer m.endIfUnwound(&finished, c)
 
 	filestream.Watch(c.RequestCtx())
+	before := answer.Before(c.RequestCtx())
 	valuesMu.Lock()
 	personalheader.Expect(c.RequestCtx()) // the session ID is written after c.Next
 	valuesMu.Unlock()
@@ -232,7 +233,8 @@ func (m *Middleware) serve(c fiber.Ctx, cfg *Config) error {
 
 	// A handler timeout.New gave up on may still use m: neither save nor pool it or its session,
 	// but detach both from the request, whose context is reused once such handlers are done.
-	if answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
+	// So may one a fasthttp.TimeoutHandler gave up on while a timeout.New in front is answering.
+	if after := before.After(c.IsAbandoned()); after.TimedOut() || after.Unfinished() {
 		m.detachSoon(nil)
 		finished = true
 		return stackErr

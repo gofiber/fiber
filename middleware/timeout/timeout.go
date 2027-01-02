@@ -3,6 +3,7 @@ package timeout
 import (
 	"context"
 	"errors"
+	"io"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -13,8 +14,13 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/cookielayer"
+	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
+	"github.com/gofiber/fiber/v3/internal/personalheader"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
@@ -264,6 +270,8 @@ func sendTimeoutResponse(ctx fiber.Ctx, req *request, resp *fasthttp.Response, i
 			resp.Header.Del(fiber.HeaderTransferEncoding)
 		}
 		req.answer.Set(ctx.RequestCtx(), resp)
+	} else {
+		held = wiretarget.CloseAfterTimeout(ctx.RequestCtx(), held)
 	}
 	// The copy carries no body stream, and nothing else closes one OnTimeout left on resp.
 	_ = resp.CloseBodyStream() //nolint:errcheck // the stream is never sent, so its error has no reader
@@ -300,7 +308,10 @@ func handleTimeout(
 	default:
 		var resp *fasthttp.Response
 		if cfg.OnTimeout != nil {
-			resp, timeoutErr = snap.runOnTimeout(ctx, cfg)
+			var fctx *fasthttp.RequestCtx
+			fctx, timeoutErr = snap.runOnTimeout(ctx, cfg)
+			resp = &fctx.Response
+			defer closeLocals(fctx)
 		} else {
 			resp, timeoutErr = snap.unavailable()
 		}
@@ -390,17 +401,21 @@ func takeSnapshot(fctx *fasthttp.RequestCtx) *snapshot {
 	fctx.Request.URI().CopyTo(&snap.uri)
 	fctx.Request.Header.CopyTo(&snap.req)
 	fctx.VisitUserValuesAll(func(key, value any) {
-		snap.locals = append(snap.locals, local{key: key, value: value})
+		_, closes := value.(io.Closer)
+		if _, clones := value.(ctxcopy.Cloner); closes && !clones && ctxcopy.Omits(value) {
+			return // state of Fiber's for one goroutine, which the request returns to a pool
+		}
+		snap.locals = append(snap.locals, local{key: key, value: ctxcopy.Own(value)})
 	})
 	return snap
 }
 
-// runOnTimeout runs OnTimeout on a ctx of its own and returns the response it wrote.
+// runOnTimeout runs OnTimeout on a ctx of its own and returns that, with the response it wrote.
 // A panic there answers 500, so handleTimeout still hands fasthttp a response and abandons ctx.
-func (s *snapshot) runOnTimeout(ctx fiber.Ctx, cfg Config) (resp *fasthttp.Response, err error) { //nolint:nonamedreturns // Uses recover() to overwrite the error
+func (s *snapshot) runOnTimeout(ctx fiber.Ctx, cfg Config) (fctx *fasthttp.RequestCtx, err error) { //nolint:nonamedreturns // Uses recover() to overwrite the error
 	orig := ctx.RequestCtx()
-	fctx := new(fasthttp.RequestCtx)
-	resp = &fctx.Response
+	fctx = new(fasthttp.RequestCtx)
+	resp := &fctx.Response
 	defer func() {
 		if p := recover(); p != nil {
 			answerPanic(resp, "OnTimeout", p)
@@ -419,13 +434,25 @@ func (s *snapshot) runOnTimeout(ctx fiber.Ctx, cfg Config) (resp *fasthttp.Respo
 	s.uri.CopyTo(fctx.Request.URI())
 	s.resp.CopyTo(&fctx.Response.Header)
 	for _, l := range s.locals {
-		fctx.SetUserValue(l.key, l.value)
+		requesthold.Lend(fctx, l.key, l.value)
 	}
 
 	app := ctx.App()
 	c := app.AcquireCtx(fctx)
-	defer app.ReleaseCtx(c)
-	return resp, cfg.OnTimeout(c)
+	defer func() {
+		// Kept out of the pool: the error and the response may hold views of it, as c.Path returns one.
+		c.Abandon()
+		app.ReleaseCtx(c)
+	}()
+	return fctx, cfg.OnTimeout(c)
+}
+
+// closeLocals closes what OnTimeout has stored in the locals of fctx, as the server does after the response of any other request.
+func closeLocals(fctx *fasthttp.RequestCtx) {
+	// An app that OnTimeout called and that timed out may have left a handler which still uses them.
+	if fctx.LastTimeoutErrorResponse() == nil {
+		go httpbridge.LogPanic("the close of a local of OnTimeout", fctx.ResetUserValues) // a Close may take its time
+	}
 }
 
 // unavailable returns the default answer, which the caller gives its status and body. It is no part of the response of ctx, which the
@@ -444,7 +471,12 @@ func (s *snapshot) unavailable() (*fasthttp.Response, error) {
 func (s *snapshot) restoreHeader(ctx fiber.Ctx, resp *fasthttp.Response) {
 	// The close flag is about the connection, not the response the handler gave up on.
 	closeConn := resp.ConnectionClose()
+	var left fasthttp.ResponseHeader
+	resp.Header.CopyTo(&left)
 	s.resp.CopyTo(&resp.Header)
+	// OnTimeout still has the locals of the handler, so its response can be as personal as the one of the handler was.
+	freshness.Retain(&resp.Header, &left)
+	personalheader.MarkResponse(ctx.RequestCtx())
 	if closeConn {
 		resp.SetConnectionClose()
 	}
