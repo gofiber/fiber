@@ -3609,9 +3609,15 @@ func Test_Proxy_RetryConnectionErrors(t *testing.T) {
 	require.NotNil(t, newHostClient(mustParseTestURL(t, "http://upstream.example:8080"), &cfg, DefaultSecurityPolicy()).RetryIfErr)
 }
 
-// cgiVariable returns the name a CGI gateway hands name on under, less the HTTP_ in front (RFC 3875 Section 4.1.18).
+// cgiVariable returns the name a CGI gateway hands name on under, less the HTTP_ in front (RFC 3875 Section 4.1.18), for
+// one that reads any punctuation as "_".
 func cgiVariable(name []byte) string {
-	return strings.ReplaceAll(strings.ToUpper(string(name)), "-", "_")
+	return strings.Map(func(r rune) rune {
+		if strings.ContainsRune("!#$%&'*+-.^`|~", r) {
+			return '_'
+		}
+		return r
+	}, strings.ToUpper(string(name)))
 }
 
 func Test_Proxy_RealIPAliasesRemoved(t *testing.T) {
@@ -3638,7 +3644,8 @@ func Test_Proxy_RealIPAliasesRemoved(t *testing.T) {
 					send = sendRawUnnormalized
 				}
 				body := send(t, app, rawGet+"X_Real_IP: 6.6.6.6\r\nx_real-ip: 6.6.6.6\r\nX-REAL_IP: 6.6.6.6\r\n"+
-					"X_Real_IP: 6.6.6.6\r\nX_Real_IPs: kept\r\nX-Real-IP: 6.6.6.6\r\n\r\n")
+					"X_Real_IP: 6.6.6.6\r\nX.Real.IP: 6.6.6.6\r\nx~real|ip: 6.6.6.6\r\nX-Real!IP: 6.6.6.6\r\n"+
+					"X_Real_IPs: kept\r\nX-Real-IP: 6.6.6.6\r\n\r\n")
 				require.Equal(t, "upstream", body)
 				lines := apptest.Recv(t, seen, 5*time.Second)
 				require.Len(t, lines, 2, "one X-Real-IP, and the field that is not one: %v", lines)
@@ -3646,6 +3653,16 @@ func Test_Proxy_RealIPAliasesRemoved(t *testing.T) {
 				require.NotContains(t, lines, "X_REAL_IP=6.6.6.6")
 			})
 		}
+	}
+}
+
+func Test_Proxy_IsRealIPAlias(t *testing.T) {
+	t.Parallel()
+	for name, want := range map[string]bool{
+		"X_Real_IP": true, "x-real.ip": true, "X!Real-IP": true, "X~REAL|IP": true,
+		"X-Real-IP": false, "x-real-ip": false, "XaReal-IP": false, "X-Real9IP": false, "X-Real-I_": false, "X_Real_IPs": false,
+	} {
+		require.Equal(t, want, isRealIPAlias([]byte(name)), name)
 	}
 }
 
