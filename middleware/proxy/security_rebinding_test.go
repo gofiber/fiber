@@ -890,9 +890,8 @@ func Test_Security_ClientDialer_DialsValidatedIPWithGuardDialer(t *testing.T) {
 // A connection that fails is reported without the addresses it was made between, which the cause still has.
 func Test_Proxy_ConnectionErrorHidesAddresses(t *testing.T) {
 	t.Parallel()
-	ln := proxyTestListen(t)
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
+	// A port that was just closed can go to the server of a parallel test.
+	const addr = "127.0.0.1:1"
 	policy := proxyTestAllowPrivatePolicy()
 	for name, handler := range map[string]fiber.Handler{
 		"Balancer": Balancer(Config{Servers: []string{addr}, SecurityPolicy: &policy}),

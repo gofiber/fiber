@@ -10,10 +10,12 @@ import (
 	"github.com/gofiber/fiber/v3/internal/crosshost"
 	"github.com/gofiber/fiber/v3/internal/escapedpath"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/redirectbody"
 	"github.com/gofiber/fiber/v3/internal/schemehost"
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
 )
 
@@ -120,23 +122,38 @@ func followRedirects(cli *fasthttp.Client, req *fasthttp.Request, resp *fasthttp
 }
 
 // hopCaching keeps the restrictive caching of the followed redirects, their bare no-store, private and
-// no-cache and their Vary names, for the response a chain ends with, which depends on them.
+// no-cache and their Vary names, for the response a chain ends with, which depends on them. So does whether a page of
+// another origin may read it with the user's credentials: a browser asks that of every redirect it follows.
 type hopCaching struct {
-	directives []string
-	vary       []string
+	credentialsFor string // the origin every redirect so far allowed credentials for, or ""
+	directives     []string
+	vary           []string
+	followed       bool
 }
 
 // maxCarriedVary bounds the Vary names of a chain: one that names more varies on "*", which stands for any field.
 const maxCarriedVary = 64
 
+const noStore = "no-store"
+
 // restrictiveDirectives are carried only bare: a field-qualified one names a field of the hop itself.
-var restrictiveDirectives = [...]string{"no-store", "private", "no-cache"}
+var restrictiveDirectives = [...]string{noStore, "private", "no-cache"}
 
 func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
 	canonical := fieldname.Canonical(h)
-	for _, line := range fieldname.Lines(h, fiber.HeaderCacheControl, canonical) {
+	if origin := credentialsFor(h, canonical); !k.followed {
+		k.followed, k.credentialsFor = true, origin
+	} else if origin != k.credentialsFor {
+		k.credentialsFor = ""
+	}
+	for _, field := range append(targetedNames(h), fiber.HeaderCacheControl) {
+		value := utils.UnsafeString(headerlist.Join(fieldname.Lines(h, field, canonical)))
+		holds := restricts
+		if field == fiber.HeaderCacheControl {
+			holds = holdsDirective
+		}
 		for _, name := range restrictiveDirectives {
-			if holdsDirective(utils.UnsafeString(line), name) && !slices.Contains(k.directives, name) {
+			if holds(value, name) && !slices.Contains(k.directives, name) {
 				k.directives = append(k.directives, name)
 			}
 		}
@@ -157,10 +174,13 @@ func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
 }
 
 func (k *hopCaching) apply(h *fasthttp.ResponseHeader) {
-	if len(k.directives) == 0 && len(k.vary) == 0 {
+	if !k.followed {
 		return
 	}
 	canonical := fieldname.Canonical(h)
+	if origin := credentialsFor(h, canonical); origin != "" && origin != k.credentialsFor {
+		fieldname.Del(h, fiber.HeaderAccessControlAllowCredentials, canonical)
+	}
 	cacheControl := string(headerlist.Join(fieldname.Lines(h, fiber.HeaderCacheControl, canonical)))
 	updated := cacheControl
 	for _, name := range k.directives {
@@ -171,6 +191,9 @@ func (k *hopCaching) apply(h *fasthttp.ResponseHeader) {
 		default:
 			updated += ", " + name
 		}
+	}
+	if len(k.directives) > 0 {
+		dropTargeted(h, canonical)
 	}
 	if updated != cacheControl {
 		fieldname.Del(h, fiber.HeaderCacheControl, canonical)
@@ -185,7 +208,111 @@ func (k *hopCaching) apply(h *fasthttp.ResponseHeader) {
 	}
 }
 
-// holdsDirective reports whether cacheControl holds name as a bare directive. A comma or a directive inside a
+// credentialsFor returns the origin h lets read the response to a request with credentials, or "" without one.
+func credentialsFor(h *fasthttp.ResponseHeader, canonical bool) string { //nolint:revive // flag-parameter: canonical is a property of the header store
+	if string(headerlist.Join(fieldname.Lines(h, fiber.HeaderAccessControlAllowCredentials, canonical))) != "true" {
+		return ""
+	}
+	return string(headerlist.Join(fieldname.Lines(h, fiber.HeaderAccessControlAllowOrigin, canonical)))
+}
+
+// targetedNames returns the names of the fields of h that caches read in place of Cache-Control, each once.
+func targetedNames(h *fasthttp.ResponseHeader) []string {
+	var names []string
+	for field := range h.All() {
+		if name := utils.UnsafeString(field); freshness.IsTargeted(name) && !fieldname.ContainsFold(names, name) {
+			names = append(names, strings.Clone(name))
+		}
+	}
+	return names
+}
+
+// dropTargeted removes the fields that caches read in place of Cache-Control, and so of the directives carried there.
+// One that restricts storing is left with that directive alone, spelled as every cache reads it, and a
+// Surrogate-Control with no-store and what it says besides, such as how to process the body.
+func dropTargeted(h *fasthttp.ResponseHeader, canonical bool) { //nolint:revive // flag-parameter: canonical is a property of the header store
+	for _, name := range targetedNames(h) {
+		value := utils.UnsafeString(headerlist.Join(fieldname.Lines(h, name, canonical)))
+		if freshness.IsZeroAccelExpires(name, value) {
+			continue
+		}
+		kept := ""
+		switch {
+		case restricts(value, noStore):
+			kept = noStore
+		case restricts(value, "private"):
+			kept = "private"
+		default:
+		}
+		if utils.EqualFold(name, "Surrogate-Control") && !endsInQuotes(value) {
+			if others := withoutStorage(value); others != "" {
+				kept = others + ", " + noStore
+			}
+		}
+		fieldname.Del(h, name, canonical)
+		if kept != "" {
+			h.Set(name, kept)
+		}
+	}
+}
+
+// withoutStorage returns a copy of list without no-store and the directives on how long a response is fresh or stale.
+func withoutStorage(list string) string {
+	var kept []string
+	for directive := range headerlist.AllQuotedPairs(list) {
+		key := utilsstrings.ToLower(directiveKey(directive))
+		if key != noStore && key != "max-age" && key != "s-maxage" && !strings.HasPrefix(key, "stale-") {
+			kept = append(kept, directive)
+		}
+	}
+	return strings.Join(kept, ", ")
+}
+
+// directiveKey returns the name of directive, which ends before its value, its parameters or a blank.
+func directiveKey(directive string) string {
+	if end := strings.IndexAny(directive, "=; \t"); end >= 0 {
+		return directive[:end]
+	}
+	return directive
+}
+
+// restricts reports whether a cache may take list, of a targeted field, to hold the directive name. Such a field is a
+// dictionary of Structured Fields (RFC 9213 Section 2.1), but not every cache reads it as one: only a plain "=?0" is no
+// directive, while a value that is no boolean, a key given twice and a name behind an open quote count.
+func restricts(list, name string) bool {
+	directives := headerlist.AllQuotedPairs(list)
+	if endsInQuotes(list) {
+		directives = headerlist.All(list)
+	}
+	for directive := range directives {
+		key := directiveKey(directive)
+		if !utils.EqualFold(key, name) {
+			continue
+		}
+		value, _, _ := strings.Cut(directive[len(key):], ";")
+		if strings.TrimRight(value, " \t") != "=?0" {
+			return true
+		}
+	}
+	return false
+}
+
+// endsInQuotes reports whether list leaves a quoted string open.
+func endsInQuotes(list string) bool {
+	open := false
+	for i := 0; i < len(list); i++ {
+		switch {
+		case list[i] == '"':
+			open = !open
+		case open && list[i] == '\\':
+			i++
+		default:
+		}
+	}
+	return open
+}
+
+// holdsDirective reports whether cacheControl, the value of Cache-Control itself, holds name as a bare directive. A comma or a directive inside a
 // quoted argument, as in ext="a, no-store", separates or names nothing.
 func holdsDirective(cacheControl, name string) bool {
 	for directive := range headerlist.AllQuotedPairs(cacheControl) {
