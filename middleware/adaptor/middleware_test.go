@@ -13,6 +13,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/middleware/combine"
 	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/sse"
@@ -197,6 +198,23 @@ func Test_HTTPMiddleware_ClosesOwnValues(t *testing.T) {
 			require.Zero(t, shared.closed.Load())
 		})
 	}
+}
+
+// Test_HTTPMiddleware_InheritedStream pins that a body stream which a handler in front has left on the response is not read for a
+// cache in front, which asks for the whole response, if the net/http middleware writes nothing: the stream may never end.
+func Test_HTTPMiddleware_InheritedStream(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		whole, body := requesthold.Whole(1<<20), strings.NewReader("stream")
+		whole.Ask(c.RequestCtx())
+		c.Response().SetBodyStream(body, -1)
+		err := c.Next()
+		assert.True(t, c.Response().IsBodyStream())
+		assert.Equal(t, len("stream"), body.Len())
+		return err
+	}, HTTPMiddleware(func(next http.Handler) http.Handler { return next }), func(fiber.Ctx) error { return nil })
+	apptest.ExpectBody(t, app, "/", fiber.StatusOK, "stream")
 }
 
 // Test_HTTPMiddleware_KeepsCookies pins that the handlers behind a net/http middleware get the cookies as the client sent them or as
