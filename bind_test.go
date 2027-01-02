@@ -2937,6 +2937,79 @@ func Test_Bind_All_MergeNested(t *testing.T) {
 	})
 }
 
+// mergePerson reaches itself through two pointers, so a value of it can be a tree.
+type mergePerson struct {
+	Mother, Father *mergePerson
+	Name           string
+}
+
+// mergeTree returns a complete tree of the given levels below a chain of links.
+func mergeTree(links, levels int) *mergePerson {
+	if links > 0 {
+		return &mergePerson{Mother: mergeTree(links-1, levels)}
+	}
+	if levels == 0 {
+		return &mergePerson{}
+	}
+	return &mergePerson{Mother: mergeTree(0, levels-1), Father: mergeTree(0, levels-1)}
+}
+
+func Test_Bind_All_MergeNested_DeepValue(t *testing.T) {
+	t.Parallel()
+	const levels = 14
+	// fastest returns the shortest of three merges of one tree into another.
+	fastest := func(links int) time.Duration {
+		sent, out := mergeTree(links, levels), mergeTree(links, levels)
+		leaf, sentLeaf := out, sent
+		for leaf.Mother != nil {
+			leaf, sentLeaf = leaf.Mother, sentLeaf.Mother
+		}
+		sentLeaf.Name = "leaf"
+		c := apptest.Ctx(t, New(Config{JSONDecoder: func(_ []byte, v any) error {
+			person, ok := v.(*mergePerson)
+			require.True(t, ok)
+			*person = *sent
+			return nil
+		}}))
+		(&RequestConfig{ContentType: MIMEApplicationJSON, Body: []byte(`{}`)}).ApplyTo(c)
+
+		best := time.Hour
+		for range 3 {
+			start := time.Now()
+			require.NoError(t, c.Bind().MergeNested(true).All(out))
+			best = min(best, time.Since(start))
+		}
+		t.Logf("%d links: %s", links, best)
+		require.Equal(t, "leaf", leaf.Name, "the merge reaches the leaves")
+		return best
+	}
+	require.Less(t, fastest(9000), 10*fastest(0), "the depth of a pointer must not add to the cost of following it")
+}
+
+// MergeClock is mergeClock under an exported name, which an embedded field needs to be set as a whole.
+type MergeClock = mergeClock
+
+func Test_Bind_All_EmbeddedTextUnmarshalerStaysWhole(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	(&RequestConfig{Query: "mergeclock=09:00:00", Cookies: map[string]string{"MergeClock": "10:30:15"}}).ApplyTo(c)
+
+	value := new(struct{ MergeClock })
+	require.NoError(t, c.Bind().All(value))
+	require.Equal(t, MergeClock{Hour: 9}, value.MergeClock, "no source sent 09:30:15")
+	pointer := new(struct{ *MergeClock })
+	require.NoError(t, c.Bind().All(pointer))
+	require.Equal(t, &MergeClock{Hour: 9}, pointer.MergeClock)
+
+	for _, merge := range []bool{false, true} {
+		body := apptest.Ctx(t, New())
+		(&RequestConfig{ContentType: MIMEApplicationJSON, Body: []byte(`"10:30:15"`)}).ApplyTo(body)
+		unexported := new(struct{ mergeClock })
+		require.NoError(t, body.Bind().MergeNested(merge).All(unexported))
+		require.Equal(t, mergeClock{Hour: 10, Minute: 30, Second: 15}, unexported.mergeClock, "still filled from the body")
+	}
+}
+
 func Test_isReachable(t *testing.T) {
 	t.Parallel()
 	type Embedded struct{ Name string }
