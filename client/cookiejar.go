@@ -45,6 +45,15 @@ const (
 	// exported Get, which promises every stored cookie matching the URI.
 	maxCookiesPerRequest = 64
 
+	// maxCookieScopeLen bounds, in bytes, the host and the default-path a cookie is stored for. Each cookie
+	// holds a copy of both, and as they come from the URL, no header size limit applies to them. It is the
+	// length RFC 6265bis Section 5.6 grants the Domain and Path attributes.
+	maxCookieScopeLen = 1024
+
+	// maxSecureChecks bounds the stored cookies one plain-HTTP response is compared with, which takes place
+	// under the lock: a full jar four times over. A response that needs more sets no further cookies.
+	maxSecureChecks = 4 * maxCookieJarHosts * maxCookiesPerHost
+
 	// defaultCookiePathStr is the path assumed for a cookie that carries no
 	// usable Path attribute and for a request with no path
 	// (RFC 6265 Section 5.1.4).
@@ -369,7 +378,8 @@ type matchedCookie struct {
 // A cookie with no usable Path attribute is scoped to the URI's default-path
 // (RFC 6265 Section 5.1.4), the same rule applied to a Set-Cookie received for
 // that URI: cookies set against "/a/b" are scoped to "/a", not to the whole
-// host. Set an explicit Path on the cookie to widen it.
+// host. Set an explicit Path on the cookie to widen it. A cookie without one is
+// skipped when the default-path exceeds 1024 bytes, and every cookie is when the host does.
 //
 // A Max-Age on the cookie counts from this call and wins over Expires, and a
 // negative one deletes the stored cookie (RFC 6265 Section 5.3). The jar keeps the
@@ -401,6 +411,9 @@ func (cj *CookieJar) SetByHost(host []byte, cookies ...*fasthttp.Cookie) {
 // that carry no usable Path attribute; a nil requestPath yields "/".
 func (cj *CookieJar) setByHostAndPath(host, requestPath []byte, cookies ...*fasthttp.Cookie) {
 	hostStr := normalizeCookieHost(utils.UnsafeString(host))
+	if len(hostStr) > maxCookieScopeLen {
+		return
+	}
 	hostKey := utils.CopyString(hostStr)
 
 	cj.mu.Lock()
@@ -461,6 +474,9 @@ func (cj *CookieJar) setByHostAndPath(host, requestPath []byte, cookies ...*fast
 		// matching parseCookiesFromResp (RFC 6265 Sections 5.1.4 and 5.2.4).
 		rawPath := cookie.Path()
 		if len(rawPath) == 0 || rawPath[0] != '/' {
+			if len(defaultPath) > maxCookieScopeLen {
+				continue
+			}
 			rawPath = defaultPath
 		}
 
@@ -655,8 +671,9 @@ func (cj *CookieJar) readRedirect(req *fasthttp.Request, resp *fasthttp.Response
 // The cookies req was given before the first hop are left as they are under every other name:
 // a chain does not pick its cookies anew for each hop. A hop carries at most maxCookiesPerRequest
 // cookies of the jar all the same, as the first one does (limitRedirectCookies): caller tells the
-// cookies the caller gave the request, which it keeps, from the jar's.
-func (cj *CookieJar) writeRedirectCookies(req *fasthttp.Request, caller cookieCaller) {
+// cookies the caller gave the request, which it keeps, from the jar's. cookies are those
+// the jar sends to the URI of req, the most specific first; they are released.
+func writeRedirectCookies(req *fasthttp.Request, cookies []*fasthttp.Cookie, caller cookieCaller) {
 	names, noted := req.UserValue(redirectCookiesKey{}).(*cookieNames)
 	if !noted {
 		return
@@ -666,8 +683,6 @@ func (cj *CookieJar) writeRedirectCookies(req *fasthttp.Request, caller cookieCa
 	defer fasthttp.ReleaseRequest(own)
 	complete := caller != nil && caller.callerCookies(own)
 
-	uri := req.URI()
-	cookies := cj.getByHostAndPath(uri.Host(), uri.Path(), bytes.Equal(uri.Scheme(), httpsScheme))
 	// As in dumpCookiesToReq: the most specific cookie of a name, and no cookie past maxCookiesPerRequest.
 	sent := cookies[:min(len(cookies), maxCookiesPerRequest)]
 	for _, name := range *names {
@@ -857,24 +872,31 @@ type secureGuard struct {
 	domain string           // the domain keys were collected for
 	keys   []string         // related storage keys that hold a Secure cookie
 	names  cookieNameFilter // names of the Secure cookies under keys
+	checks int              // stored cookies looked at for the response so far
 	loaded bool
 }
 
 // covers reports whether g was collected for domain or a parent of it, whose related keys include domain's.
+// An exhausted guard covers every domain, as it refuses every cookie.
 func (g *secureGuard) covers(domain string) bool {
-	return g.loaded && domainMatch(domain, g.domain)
+	return g.loaded && (g.exhausted() || domainMatch(domain, g.domain))
 }
 
-// secureGuardLocked collects the guard for domain, appending its keys to keys.
+func (g *secureGuard) exhausted() bool {
+	return g.checks > maxSecureChecks
+}
+
+// secureGuardLocked collects the guard for domain, appending its keys to keys and counting on from checks.
 // Domains are compared by name alone, as in the draft: no public suffix lookup.
 // The keys are taken by namesRelated, wider than domainsRelated, so that the
 // guard holds every key a domain below this one is checked against.
-func (cj *CookieJar) secureGuardLocked(keys []string, domain string) secureGuard {
-	g := secureGuard{domain: domain, keys: keys, loaded: true}
+func (cj *CookieJar) secureGuardLocked(keys []string, domain string, checks int) secureGuard {
+	g := secureGuard{domain: domain, keys: keys, checks: checks, loaded: true}
 	for key, cookies := range cj.hostCookies {
 		if !namesRelated(domain, key) {
 			continue
 		}
+		g.checks += len(cookies)
 		held := false
 		for _, sc := range cookies {
 			if sc.cookie.Secure() {
@@ -891,8 +913,11 @@ func (cj *CookieJar) secureGuardLocked(keys []string, domain string) secureGuard
 
 // overlaysSecureLocked reports whether c, a cookie without Secure for domain,
 // would overlay a Secure cookie the jar holds (RFC 6265bis Section 5.7): one of
-// the same name, a related domain and a path that covers c's.
+// the same name, a related domain and a path that covers c's. An exhausted g reports that it would.
 func (cj *CookieJar) overlaysSecureLocked(c *fasthttp.Cookie, domain string, g *secureGuard, now time.Time) bool {
+	if g.exhausted() {
+		return true
+	}
 	if !g.names.mayHold(c.Key()) {
 		return false
 	}
@@ -900,7 +925,12 @@ func (cj *CookieJar) overlaysSecureLocked(c *fasthttp.Cookie, domain string, g *
 		if !domainsRelated(domain, key) {
 			continue
 		}
-		for _, sc := range cj.hostCookies[key] {
+		cookies := cj.hostCookies[key]
+		g.checks += len(cookies)
+		if g.exhausted() {
+			return true
+		}
+		for _, sc := range cookies {
 			held := sc.cookie
 			if !held.Secure() || !bytes.Equal(held.Key(), c.Key()) || !pathMatch(c.Path(), held.Path()) {
 				continue
@@ -925,6 +955,9 @@ func (cj *CookieJar) parseCookiesFromResp(host, path []byte, secure bool, resp *
 // refuses notes none, so it changes neither the jar nor what those requests carry.
 func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *fasthttp.Response, changed *cookieNames) { //nolint:revive // secure is the scheme the response came over, not a control-flow flag
 	hostStr := normalizeCookieHost(utils.UnsafeString(host))
+	if len(hostStr) > maxCookieScopeLen {
+		return
+	}
 	hostKey := utils.CopyString(hostStr)
 
 	cj.mu.Lock()
@@ -971,6 +1004,10 @@ func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *
 		// relative "Path=admin" would be stored as-is and could never match a
 		// request path, permanently occupying one of the per-host slots.
 		if p := tmp.Path(); len(p) == 0 || p[0] != '/' {
+			if len(defaultPath) > maxCookieScopeLen {
+				fasthttp.ReleaseCookie(tmp)
+				continue
+			}
 			setDefaultCookiePath(tmp, defaultPath)
 		} else if bytes.IndexByte(p, '%') != -1 {
 			decodeCookiePath(tmp)
@@ -1002,7 +1039,7 @@ func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *
 		// cookie either. key is the cookie's domain.
 		if !secure && cj.hadSecure {
 			if !guard.covers(key) {
-				guard = cj.secureGuardLocked(guardBuf[:0], key)
+				guard = cj.secureGuardLocked(guardBuf[:0], key, guard.checks)
 			}
 			if cj.overlaysSecureLocked(tmp, key, &guard, now) {
 				fasthttp.ReleaseCookie(tmp)
