@@ -1494,6 +1494,17 @@ func Test_Integration_RefusalCarriesNoFreshness(t *testing.T) {
 	app.Get("/ip", ipfilter.New(ipfilter.Config{AllowedIPs: []string{"192.0.2.1"}}), page)
 	app.Get("/open", ipfilter.New(ipfilter.Config{DeniedIPs: []string{"192.0.2.1"}}), page)
 	app.Get("/key", keyauth.New(keyauth.Config{Validator: func(fiber.Ctx, string) (bool, error) { return false, nil }}), page)
+	for path, status := range map[string]int{"/key403": fiber.StatusForbidden, "/keyend": fiber.StatusUnauthorized} {
+		app.Get(path, keyauth.New(keyauth.Config{
+			Validator: func(fiber.Ctx, string) (bool, error) { return false, nil },
+			ErrorHandler: func(c fiber.Ctx, _ error) error {
+				if err := c.SendStatus(status); err != nil || status == fiber.StatusForbidden {
+					return err
+				}
+				return c.End()
+			},
+		}), page)
+	}
 	app.Get("/basic", basicauth.New(basicauth.Config{Users: map[string]string{}, HeaderLimit: 100}), page)
 	app.Get("/limit", limiter.New(limiter.Config{Max: 1}), page)
 	app.Get("/range", func(c fiber.Ctx) error {
@@ -1512,6 +1523,8 @@ func Test_Integration_RefusalCarriesNoFreshness(t *testing.T) {
 		{path: "/ip", status: fiber.StatusForbidden},
 		{path: "/open", status: fiber.StatusOK, fresh: true},
 		{path: "/key", status: fiber.StatusUnauthorized},
+		{path: "/key403", status: fiber.StatusForbidden},
+		{path: "/keyend", status: fiber.StatusUnauthorized},
 		{path: "/basic", status: fiber.StatusUnauthorized},
 		{path: "/basic", name: fiber.HeaderAuthorization, value: "Basic !", status: fiber.StatusBadRequest},
 		{path: "/basic", name: fiber.HeaderAuthorization, value: strings.Repeat("x", 101), status: fiber.StatusRequestHeaderFieldsTooLarge},

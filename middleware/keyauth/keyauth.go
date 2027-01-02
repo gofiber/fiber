@@ -85,6 +85,7 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
+		freshness.Mark(c.RequestCtx()) // whatever status the ErrorHandler answers with, and before it may send the response
 		// Execute the error handler first
 		before := answer.Before(c.RequestCtx())
 		handlerErr := cfg.ErrorHandler(c, err)
@@ -105,7 +106,6 @@ func New(config ...Config) fiber.Handler {
 		// that answers the status of the configured error keeps the challenge, as
 		// one that answers 401 does.
 		if status == fiber.StatusUnauthorized || status == fiber.StatusProxyAuthRequired || status == errorStatus {
-			freshness.Mark(c.RequestCtx())
 			header := fiber.HeaderWWWAuthenticate
 			if status == fiber.StatusProxyAuthRequired {
 				header = fiber.HeaderProxyAuthenticate

@@ -1895,7 +1895,7 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 		return false
 	}
 
-	ip, transport := clientip.PeerIP(clientip.RemoteAddr(r.c.fasthttp))
+	ip, transport := clientip.PeerIP(r.c.fasthttp.RemoteAddr())
 	switch transport {
 	case clientip.OnIP:
 		// A UDP peer is trusted by its own address, as c.IP() and IsFromLocal read it, and not by
@@ -1924,7 +1924,7 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 	}
 	// The 16-byte form of an IPv4 peer is matched as IPv4: Contains unmaps it.
 	addr, ok := netip.AddrFromSlice(ip)
-	return ok && proxies.Contains(addr)
+	return ok && proxies.Contains(addr) && (!ip.IsUnspecified() || clientip.RemoteAddr(r.c.fasthttp) != nil)
 }
 
 // IsFromLocal will return true if request came from a loopback IP.
