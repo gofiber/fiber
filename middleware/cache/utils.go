@@ -193,7 +193,7 @@ func collectKeyField(h *fasthttp.RequestHeader, name string) bool {
 
 // droppedReceivedCookie reports whether the request was received with a cookie fasthttp's collection
 // leaves out, one whose value holds a quote or a backslash: code reading the Cookie field still sees it,
-// a key read off the collected cookies does not.
+// a key read off the collected cookies does not. A folded Cookie field counts, as a value may go on across its lines.
 func droppedReceivedCookie(req *fasthttp.Request) bool {
 	cookie := false
 	for line := range bytes.Lines(fieldname.Received(req)) {
@@ -203,6 +203,8 @@ func droppedReceivedCookie(req *fasthttp.Request) bool {
 			name, value, ok := bytes.Cut(line, []byte(":"))
 			cookie = ok && utils.EqualFold(utils.UnsafeString(name), fiber.HeaderCookie)
 			line = value
+		} else if cookie {
+			return true
 		}
 		if !cookie {
 			continue

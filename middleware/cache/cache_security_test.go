@@ -3152,6 +3152,12 @@ func Test_Cache_HandlerReadsTheCookiesOfTheKey(t *testing.T) {
 					return c.Next()
 				}, New(cfg))
 				app.Get("/", func(c fiber.Ctx) error {
+			// A field folded over two lines may split a value.
+			wire := cacheTestCWire{t: t, app: app}
+			for _, fold := range []string{"Cookie: session=tok\r\n \"\"", "Cookie:\r\n\tsession=tok", "cookie: a=1;\r\n session=tok"} {
+				require.Equal(t, cacheUnreachable, wire.target("/?folded", fold).cache, "%q", fold)
+			}
+			cacheTestCRequireReply(t, wire.target("/?folded", "X-Note: a\r\n b"), cacheMiss, "cookie=")
 					c.Request().Header.Set("X-Written", "later")
 					c.Set(fiber.HeaderVary, fiber.HeaderCookie)
 					return c.SendString(fmt.Sprintf("%q", c.GetAll(fiber.HeaderCookie)))
