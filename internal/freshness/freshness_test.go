@@ -142,3 +142,38 @@ func Test_Finish(t *testing.T) {
 		})
 	}
 }
+
+func Test_Private(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		lines []string
+		want  []string
+	}{
+		"none":               {want: []string{"private"}},
+		"max-age":            {lines: []string{"max-age=60"}, want: []string{"private, max-age=60"}},
+		"no-cache":           {lines: []string{"no-cache"}, want: []string{"private, no-cache"}},
+		"two lines":          {lines: []string{"max-age=60", "immutable"}, want: []string{"private, max-age=60, immutable"}},
+		"quoted":             {lines: []string{`ext="public", max-age=60`}, want: []string{`private, ext="public", max-age=60`}},
+		"no-store":           {lines: []string{"No-Store"}, want: []string{"No-Store"}},
+		"private":            {lines: []string{"max-age=60, private"}, want: []string{"max-age=60, private"}},
+		"private for fields": {lines: []string{`private="X-A"`}, want: []string{`private, private="X-A"`}},
+		"public":             {lines: []string{"public, max-age=60"}, want: []string{"public, max-age=60"}},
+		"s-maxage":           {lines: []string{"max-age=0", "s-maxage=60"}, want: []string{"max-age=0", "s-maxage=60"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var h fasthttp.ResponseHeader
+			for _, line := range tc.lines {
+				h.Add(fasthttp.HeaderCacheControl, line)
+			}
+			for range 2 { // a session can be saved more than once
+				Private(&h)
+				var got []string
+				for _, line := range h.PeekAll(fasthttp.HeaderCacheControl) {
+					got = append(got, string(line))
+				}
+				require.Equal(t, tc.want, got)
+			}
+		})
+	}
+}

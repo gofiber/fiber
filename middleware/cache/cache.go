@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -1358,6 +1359,13 @@ func New(config ...Config) fiber.Handler {
 		// Continue stack, return err to Fiber if exist
 		storable.Ask(c.RequestCtx()) // a larger response is not stored, and need not be in memory
 		requesthold.GoOn(c.RequestCtx())
+		if personalheader.Cached(c.RequestCtx()) {
+			defer func() {
+				if personalheader.Marked(c.RequestCtx()) != nil && !answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
+					freshness.Private(&c.Response().Header)
+				}
+			}()
+		}
 		if err := c.Next(); err != nil {
 			// A handler that returns the refusal (fiber.ErrUnauthorized) writes no status.
 			if scope.entry && errorRefusesCredential(err) {

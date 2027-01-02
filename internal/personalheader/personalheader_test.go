@@ -62,3 +62,14 @@ func Test_Mark(t *testing.T) {
 		require.Nil(t, Marked(rctx))
 	})
 }
+
+// Test_Cached pins that only the outermost of several caches is told to add "private".
+func Test_Cached(t *testing.T) {
+	t.Parallel()
+	require.False(t, IsCached(nil))
+	rctx := &fasthttp.RequestCtx{}
+	require.False(t, IsCached(rctx))
+	require.True(t, Cached(rctx))
+	require.True(t, IsCached(rctx))
+	require.False(t, Cached(rctx))
+}

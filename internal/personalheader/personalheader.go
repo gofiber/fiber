@@ -112,3 +112,21 @@ func Marked(rctx *fasthttp.RequestCtx) *Names {
 	}
 	return names
 }
+
+// cacheKey is the request value Cached sets.
+type cacheKey struct{}
+
+// Cached records that middleware in front stores the response, without the marked headers, and adds "private" itself
+// afterwards: written before, it would not store the response. It reports false if another one in front said so already.
+func Cached(rctx *fasthttp.RequestCtx) bool {
+	if IsCached(rctx) {
+		return false
+	}
+	rctx.SetUserValue(cacheKey{}, true)
+	return true
+}
+
+// IsCached reports whether Cached was called for the request of rctx.
+func IsCached(rctx *fasthttp.RequestCtx) bool {
+	return rctx != nil && rctx.UserValue(cacheKey{}) != nil
+}
