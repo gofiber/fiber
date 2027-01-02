@@ -97,6 +97,8 @@ Changes to the Fiber app include:
   failed read of a streamed body is an error for `Body()` and the body binders also when the body declared its
   length, and a multipart body that failed to parse is not read again: `MultipartForm`, `FormFile` and `Bind().Form()`
   return the same error on every later call. A `fasthttp.RequestHandler` route still reads the stream unbounded.
+  `c.Request().Body()` is empty once a handler has read the stream or sent `c.Request()` with a fasthttp client of its
+  own, now also for a body of up to 8 KiB.
 - **Request bodies**: The memory a request body takes grows with the data that has arrived. It used to be the whole
   length the client declared, up to `BodyLimit`, before any of it was there. Handlers find the body in memory as before.
   [`StartTime`](./api/ctx.md#starttime) is now taken before the body is read, unless that is a multipart form, so
