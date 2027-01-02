@@ -238,6 +238,18 @@ func Test_keyLog(t *testing.T) {
 	})
 }
 
+// A record takes none of MaxBytes, so its key is bounded however long the custom key is.
+func Test_refusalRecords_keyBoundsACustomKey(t *testing.T) {
+	t.Parallel()
+	records := cacheTestCRecords(&Config{KeyGenerator: pathKey})
+	c := requestAt(t, "/", map[string]string{fiber.HeaderAuthorization: "Bearer a"})
+	long := strings.Repeat("x", 1<<20)
+	key := recordKeyOf(records, c, long+"1", nil, true)
+	require.Less(t, len(key), 256)
+	require.NotEqual(t, key, recordKeyOf(records, c, long+"2", nil, true))
+	require.Contains(t, recordKeyOf(records, c, "/short", nil, true), "|/short")
+}
+
 func Test_refusalLimit(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
