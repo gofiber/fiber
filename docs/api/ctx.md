@@ -1404,7 +1404,7 @@ Returns the request body as a stream. It is only non-`nil` when [`StreamRequestB
 Reading from the returned reader consumes the body, so a later [`Body`](#body) call will not see it.
 :::
 
-The reader works for as long as the request does. Once the request is over, for example because the client has left, a read by the callback of [`SendStreamWriter`](#sendstreamwriter) or by a goroutine that the handler started returns an error that wraps `io.ErrUnexpectedEOF`, or `io.EOF` if the body was read to its end before. If a goroutine is still reading when the handler returns without a streamed response, its read is interrupted, and the connection is closed after the response.
+The reader works for as long as the request does. Once the request is over, for example because the client has left, a read by the callback of [`SendStreamWriter`](#sendstreamwriter) or by a goroutine that the handler started returns an error that wraps `io.ErrUnexpectedEOF`, or `io.EOF` if the body was read to its end before. If a goroutine is still reading when the handler returns without a streamed response, its read is interrupted, and over HTTP/1.1 the connection is closed after the response.
 
 ```go title="Signature"
 func (c fiber.Ctx) BodyStream() io.Reader
