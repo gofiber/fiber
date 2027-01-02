@@ -18,6 +18,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 )
 
 const (
@@ -111,7 +112,9 @@ func New(config ...Config) fiber.Handler {
 		if iconLen > 0 {
 			c.Set(fiber.HeaderContentLength, iconLenHeader)
 			c.Set(fiber.HeaderContentType, iconType)
-			c.Set(fiber.HeaderCacheControl, cfg.CacheControl)
+			if !fieldname.Has(&c.RequestCtx().Response.Header, fiber.HeaderCacheControl) {
+				c.Set(fiber.HeaderCacheControl, cfg.CacheControl)
+			}
 			return c.Status(fiber.StatusOK).Send(iconData)
 		}
 

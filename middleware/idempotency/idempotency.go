@@ -255,6 +255,7 @@ func New(config ...Config) fiber.Handler {
 				return true, ErrReusedIdempotencyKey
 			}
 
+			answer.MarkReplayed(c.RequestCtx())
 			_ = c.Status(res.StatusCode)
 
 			for _, header := range res.Replaced {

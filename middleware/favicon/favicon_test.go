@@ -181,6 +181,17 @@ func Test_Favicon_RefusedRequestCarriesNoCacheControl(t *testing.T) {
 	require.Empty(t, resp.Header.Get(fiber.HeaderCacheControl))
 }
 
+func Test_Favicon_KeepsAnEarlierCacheControl(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "private")
+		return c.Next()
+	}, New(Config{Data: []byte("icon")}))
+	resp := apptest.ExpectBody(t, app, "/favicon.ico", fiber.StatusOK, "icon")
+	require.Equal(t, []string{"private"}, resp.Header.Values(fiber.HeaderCacheControl))
+}
+
 // Test_Favicon_AppendInFront pins that a middleware that appends to the body does not write into the icon's memory,
 // which all requests share.
 func Test_Favicon_AppendInFront(t *testing.T) {

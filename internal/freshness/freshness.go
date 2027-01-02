@@ -18,6 +18,7 @@
 package freshness
 
 import (
+	"slices"
 	"time"
 
 	"github.com/gofiber/utils/v2"
@@ -135,6 +136,27 @@ func Withhold(h *fasthttp.ResponseHeader) {
 	if len(withheld) > 0 {
 		fieldname.DelSet(h, withheld)
 	}
+}
+
+// RestrictsAny reports whether h has a field that Restricts.
+func RestrictsAny(h *fasthttp.ResponseHeader) bool {
+	for name := range h.All() {
+		if Restricts(h, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// Restricts reports whether name is a field written for the caches in front of the app, which they read in place of
+// Cache-Control, and keeps them from storing or reusing the response of h, by what Withhold goes by.
+func Restricts(h *fasthttp.ResponseHeader, name []byte) bool {
+	field := utils.UnsafeString(name)
+	if utils.EqualFold(field, accelExpires) {
+		lines := fieldname.Lines(h, field, false)
+		return len(lines) > 0 && !slices.ContainsFunc(lines, func(v []byte) bool { return !isZero(headerlist.TrimOWS(v)) })
+	}
+	return IsTargeted(field) && keepsFromCaches(headerlist.Join(fieldname.Lines(h, field, false)))
 }
 
 // Retain puts the lines of src on dst that say who may be given the response: each field of cache directives that keeps it from

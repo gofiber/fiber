@@ -4548,6 +4548,30 @@ func Benchmark_Cache_Miss(b *testing.B) {
 	require.Greater(b, len(fctx.Response.Body()), 30000)
 }
 
+// Benchmark_Cache_MissKeyCookies measures a stored miss keyed by one cookie of several.
+func Benchmark_Cache_MissKeyCookies(b *testing.B) {
+	app := fiber.New()
+	app.Use(New(Config{KeyCookies: []string{"lang"}}))
+	app.Get("/*", func(c fiber.Ctx) error { return c.SendString("body") })
+	h := app.Handler()
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.Header.SetMethod(fiber.MethodGet)
+	fctx.Request.Header.Set(fiber.HeaderCookie, "theme=dark; lang=de; _ga=GA1.1.123456789.1700000000; consent=analytics")
+
+	b.ReportAllocs()
+
+	n := 0
+	uri := make([]byte, 0, 24)
+	for b.Loop() {
+		n++
+		uri = strconv.AppendInt(append(uri[:0], '/'), int64(n), 10)
+		fctx.Request.SetRequestURIBytes(uri)
+		h(fctx)
+	}
+
+	require.Equal(b, cacheMiss, string(fctx.Response.Header.Peek("X-Cache")))
+}
+
 // Benchmark_Cache_MissAuthorization measures a stored miss that carries a credential.
 func Benchmark_Cache_MissAuthorization(b *testing.B) {
 	app := fiber.New()
@@ -5751,6 +5775,78 @@ func Test_Cache_HitMergesTheKeyVaryWithoutAllocating(t *testing.T) {
 	merged := hitAllocs(Config{Expiration: time.Hour}, "Origin, "+keyVaryHeaders)
 	unmerged := hitAllocs(Config{Expiration: time.Hour, DisableCacheControl: true}, "Origin")
 	require.Equal(t, unmerged, merged)
+}
+
+// Middleware in front runs again on a hit: what it writes for this client alone makes the hit private, and what it names in
+// Vary stays beside the names the entry was stored with.
+func Test_Cache_HitKeepsWhatMiddlewareInFrontSaysOfTheClient(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		inFront  fiber.Handler // for a request that sends X-Known
+		want     string
+		wantVary string
+	}{
+		"cookie": {want: "private", inFront: func(c fiber.Ctx) error {
+			c.Cookie(&fiber.Cookie{Name: "id", Value: "1"})
+			return c.Next()
+		}},
+		"Set-Cookie2": {want: "private", inFront: func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderSetCookie2, "id=1")
+			return c.Next()
+		}},
+		"marked response": {want: "private", inFront: func(c fiber.Ctx) error {
+			personalheader.MarkResponse(c.RequestCtx())
+			return c.Next()
+		}},
+		"marked header": {want: "private", inFront: func(c fiber.Ctx) error {
+			personalheader.Mark(c.RequestCtx(), personalheader.New("X-Session"))
+			return c.Next()
+		}},
+		"Vary": {want: "public", wantVary: "X-Known, accept", inFront: func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderVary, "X-Known, accept")
+			return c.Next()
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				if c.Get("X-Known") == "" {
+					return c.Next()
+				}
+				return tc.inFront(c)
+			}, New(Config{KeyHeaders: []string{fiber.HeaderAccept}}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendString("page") })
+			app.Get("/varies", func(c fiber.Ctx) error {
+				c.Vary("X-Lang")
+				return c.SendString("page")
+			})
+
+			for path, vary := range map[string]string{"/": "Accept", "/varies": "X-Lang, Accept"} {
+				get := func(opts ...apptest.Option) *http.Response {
+					return apptest.Do(t, app, apptest.Req(fiber.MethodGet, path, opts...))
+				}
+				require.Equal(t, cacheMiss, get().Header.Get("X-Cache"))
+
+				plain := get()
+				require.Equal(t, cacheHit, plain.Header.Get("X-Cache"))
+				require.Contains(t, plain.Header.Get(fiber.HeaderCacheControl), "public")
+				require.Equal(t, vary, plain.Header.Get(fiber.HeaderVary))
+
+				known := get(apptest.WithHeader("X-Known", "1"))
+				require.Equal(t, cacheHit, known.Header.Get("X-Cache"))
+				require.Contains(t, known.Header.Get(fiber.HeaderCacheControl), tc.want)
+				switch {
+				case tc.wantVary == "":
+					require.Equal(t, vary, known.Header.Get(fiber.HeaderVary))
+				case path == "/":
+					require.Equal(t, tc.wantVary, known.Header.Get(fiber.HeaderVary))
+				default:
+					require.Equal(t, "X-Lang, "+tc.wantVary, known.Header.Get(fiber.HeaderVary))
+				}
+			}
+		})
+	}
 }
 
 // keyVaryHeaders is what a hit names in its Vary for the default KeyHeaders.

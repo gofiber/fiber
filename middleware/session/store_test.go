@@ -2075,6 +2075,54 @@ func Test_Session_MultipleStores_RetainedContext(t *testing.T) {
 	require.Nil(t, storeB.FromContext(ctx))
 }
 
+// The apps that serve one request can differ in PassLocalsToContext. A context of the inner one, kept once its middleware has ended, leads
+// to those of the apps around it.
+func Test_Session_MultipleStores_RetainedContextOfAnotherApp(t *testing.T) {
+	t.Parallel()
+	for _, middlePasses := range []bool{false, true} {
+		t.Run(strconv.FormatBool(middlePasses), func(t *testing.T) {
+			t.Parallel()
+			inner, middle, outer := fiber.New(fiber.Config{PassLocalsToContext: true}), fiber.New(fiber.Config{PassLocalsToContext: middlePasses}), fiber.New()
+			var kept []context.Context
+			var held []*Middleware
+			keep := func(c fiber.Ctx) error {
+				err := c.Next()
+				kept = append(kept, c.Context())
+				return err
+			}
+			hold := func(next *fiber.App) fiber.Handler {
+				return func(c fiber.Ctx) error {
+					held = append(held, FromContext(c))
+					if next != nil {
+						next.Handler()(c.RequestCtx())
+					}
+					return nil
+				}
+			}
+			storeA := useCookieStore(outer, "a_sid")
+			outer.Use(hold(middle))
+			middle.Use(keep)
+			storeB := useCookieStore(middle, "b_sid")
+			middle.Use(hold(inner))
+			inner.Use(keep)
+			useCookieStore(inner, "c_sid")
+			inner.Use(hold(nil))
+
+			apptest.Do(t, outer, "/")
+			require.Len(t, held, 3)
+			for _, m := range held {
+				require.True(t, m.is(lifeReleased), "a middleware that the context leads to was recycled")
+			}
+			require.Len(t, kept, 2)
+			for _, ctx := range kept {
+				require.Nil(t, FromContext(ctx))
+				require.Nil(t, storeA.FromContext(ctx))
+				require.Nil(t, storeB.FromContext(ctx))
+			}
+		})
+	}
+}
+
 // Each middleware saves its own session and reports a failed save to its own ErrorHandler; the
 // failure of one does not stop the other from saving.
 func Test_Session_MultipleStores_SaveErrorsGoToTheirOwnHandler(t *testing.T) {
