@@ -2653,6 +2653,9 @@ func (o ownTransform) TransformRequest(fiber.Ctx) error {
 	if o.ContactRef != nil {
 		return errors.New("the request sent no contact")
 	}
+	if o.Name == "" {
+		panic("no name")
+	}
 	return nil
 }
 
@@ -2662,6 +2665,16 @@ func (o ownTransform) OpenAPISchema() map[string]any {
 	return map[string]any{"type": "object", "title": fmt.Sprintf("own %t", o.ContactRef == nil)}
 }
 
+// RingA and RingB embed each other.
+type RingA struct {
+	*RingB
+}
+
+type RingB struct {
+	*RingA
+	*ContactRef
+}
+
 func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T) {
 	t.Parallel()
 	type signupRequest struct {
@@ -2669,12 +2682,26 @@ func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T)
 		Name string `json:"name"`
 	}
 	type promotedResponse struct{ *ContactRef }
+	type nestedResponse struct{ promotedResponse }
 	type interfaceResponse struct{ SchemaProvider }
+	type ringResponse struct {
+		Ring RingA `json:"ring"`
+	}
 	app := fiber.New()
+	app.Use(func(c fiber.Ctx) (err error) { //nolint:nonamedreturns // set by the deferred function
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				err = fiber.NewError(fiber.StatusTeapot, fmt.Sprint(recovered))
+			}
+		}()
+		return c.Next()
+	})
 	Typed(app, fiber.MethodPost, "/signup", func(_ fiber.Ctx, _ *signupRequest) (*Empty, error) { return &Empty{}, nil })
 	Typed(app, fiber.MethodPost, "/own", func(_ fiber.Ctx, req *ownTransform) (*ownTransform, error) { return req, nil })
 	shared := &promotedResponse{}
 	Typed(app, fiber.MethodGet, "/shared", func(_ fiber.Ctx, _ *Empty) (*promotedResponse, error) { return shared, nil })
+	Typed(app, fiber.MethodGet, "/nested", func(_ fiber.Ctx, _ *Empty) (*nestedResponse, error) { return &nestedResponse{}, nil })
+	Typed(app, fiber.MethodGet, "/ring", func(_ fiber.Ctx, _ *Empty) (*ringResponse, error) { return &ringResponse{}, nil })
 	Typed(app, fiber.MethodGet, "/interface", func(_ fiber.Ctx, _ *Empty) (*interfaceResponse, error) { return &interfaceResponse{}, nil })
 	for body, status := range map[string]int{
 		`{"email":"ann@example.com"}`: fiber.StatusNoContent,
@@ -2686,6 +2713,8 @@ func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T)
 		apptest.Expect(t, app, rfJSONPost("/signup", body), status)
 	}
 	apptest.ExpectBody(t, app, rfJSONPost("/own", `{"name":"a"}`), fiber.StatusOK, `{"name":"a"}`)
+	apptest.ExpectBody(t, app, rfJSONPost("/own", `{}`), fiber.StatusTeapot, "no name") // a panic of its own goes on
+	apptest.Expect(t, app, "/nested", fiber.StatusInternalServerError)
 
 	// The handler's value is not written to, which the race detector checks.
 	var wg sync.WaitGroup
@@ -2704,6 +2733,7 @@ func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T)
 	document := string(fetchSpecBody(t, app))
 	require.Contains(t, document, `"title":"contact"`)
 	require.Contains(t, document, `"title":"own true"`)
+	require.Contains(t, document, `"RingA":{"title":"contact","type":"object"}`)
 }
 
 func Test_OpenAPI_TypedFormWithoutABody(t *testing.T) {

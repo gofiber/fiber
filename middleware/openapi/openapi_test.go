@@ -1706,6 +1706,7 @@ func Test_OpenAPI_DynamicMountPrefix(t *testing.T) {
 		{"the document as the parameter behind an optional one", "/:region?/:shop", "/eu/openapi.json", fiber.StatusNotFound},
 		{"the document as the parameter of a mixed segment", "/:genus.:species", "/a/openapi.json", fiber.StatusNotFound},
 		{"constraint with a slash", "/:id<regex(^[^/.]{1,9}$)>", "/acme/openapi.json", fiber.StatusOK},
+		{"escaped byte", `/v1\:x/:tenant`, "/v1:x/acme/openapi.json", fiber.StatusOK},
 		{"pinned on the document", "/:tenant/openapi.json", "/acme/openapi.json", fiber.StatusOK},
 		{"pinned on the ui", "/:tenant/swagger", "/acme/swagger", fiber.StatusOK},
 		{"pinned on the ui, its document", "/:tenant/swagger", "/acme/swagger/openapi.json", fiber.StatusOK},
