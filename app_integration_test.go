@@ -1513,6 +1513,15 @@ func Test_Integration_RefusalCarriesNoFreshness(t *testing.T) {
 		}
 		return page(c)
 	})
+	app.Get("/rangeown", func(c fiber.Ctx) error {
+		_, err := c.Range(10)
+		require.Error(t, err)
+		return c.SendStatus(fiber.StatusBadRequest)
+	})
+	app.Get("/limit503", limiter.New(limiter.Config{
+		Max: 1, KeyGenerator: func(fiber.Ctx) string { return "503" },
+		LimitReached: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusServiceUnavailable) },
+	}), page)
 	app.Get("/own", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusForbidden) })
 
 	for _, tc := range []struct {
@@ -1533,6 +1542,9 @@ func Test_Integration_RefusalCarriesNoFreshness(t *testing.T) {
 		{path: "/range", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusRequestedRangeNotSatisfiable},
 		{path: "/range", name: fiber.HeaderRange, value: "bytes=x-", status: fiber.StatusBadRequest},
 		{path: "/range", name: fiber.HeaderRange, value: "bytes=0-1", status: fiber.StatusOK, fresh: true},
+		{path: "/rangeown", status: fiber.StatusBadRequest, fresh: true},
+		{path: "/limit503", status: fiber.StatusOK, fresh: true},
+		{path: "/limit503", status: fiber.StatusServiceUnavailable},
 		{path: "/own", status: fiber.StatusForbidden, fresh: true},
 	} {
 		resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, tc.path, apptest.WithHeaderIf(cmp.Or(tc.name, "X-None"), tc.value)))

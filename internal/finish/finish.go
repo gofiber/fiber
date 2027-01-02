@@ -45,7 +45,8 @@ func refuses(status int) bool {
 	switch status {
 	case fasthttp.StatusBadRequest, fasthttp.StatusUnauthorized, fasthttp.StatusForbidden, fasthttp.StatusProxyAuthRequired,
 		fasthttp.StatusPreconditionFailed, fasthttp.StatusRequestedRangeNotSatisfiable,
-		fasthttp.StatusTooManyRequests, fasthttp.StatusRequestHeaderFieldsTooLarge:
+		fasthttp.StatusTooManyRequests, fasthttp.StatusRequestHeaderFieldsTooLarge,
+		fasthttp.StatusServiceUnavailable:
 		return true
 	default:
 		return false

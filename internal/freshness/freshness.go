@@ -10,9 +10,9 @@
 // to.
 //
 // The same goes for what a guard refuses by the address, the credential or the rate of a client: a 400, 401, 403, 407,
-// 429 or 431.
+// 429 or 431, or a 503 that a limiter answers in place of a 429.
 //
-// Ctx.SendFile, Ctx.Range and the static, etag, basicauth, keyauth, ipfilter and limiter middleware call Mark when they answer one. The request handler
+// Ctx.SendFile, the error handler for an error of Ctx.Range, and the static, etag, basicauth, keyauth, ipfilter and limiter middleware call Mark when they answer one. The request handler
 // calls Finish for a response that still has such a status once the handlers returned, so that a refusal a handler
 // turns into another answer, such as a fallback page, keeps its fields.
 package freshness

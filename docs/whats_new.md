@@ -2010,7 +2010,7 @@ A new `HeaderLimit` option restricts the maximum length of the `Authorization` h
 The `Authorizer` function now receives the current `fiber.Ctx` as a third argument, so credential checks can use the request context.
 Custom `Unauthorized` and `BadRequest` handlers run with the `401` or `400` status already set, and `Unauthorized` also with the challenge, `Cache-Control: no-store` and `Vary: Authorization`, so one that only writes a body, such as `c.SendFile`, no longer answers a refused request with `200`. A browser shows its login prompt for that challenge; a handler that answers script requests without it deletes it with `c.Response().Header.Del(fiber.HeaderWWWAuthenticate)`.
 
-The refusals of BasicAuth, KeyAuth, IPFilter and Limiter and the errors of `c.Range` no longer carry a `Cache-Control` or another field set ahead of them that lets a shared cache store the response: the cache would send the refusal of one client to all. See [Refusals and Shared Caches](./guide/error-handling.md#refusals-and-shared-caches).
+The refusals of BasicAuth, KeyAuth, IPFilter and Limiter and the errors of `c.Range` a handler returns no longer carry a `Cache-Control` or another field set ahead of them that lets a shared cache store the response: the cache would send the refusal of one client to all. See [Refusals and Shared Caches](./guide/error-handling.md#refusals-and-shared-caches).
 
 ### Cache
 

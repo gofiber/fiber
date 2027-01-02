@@ -30,6 +30,7 @@ func Test_Response(t *testing.T) {
 		{name: "407", status: fasthttp.StatusProxyAuthRequired, needed: true, body: "content", length: "7"},
 		{name: "429", status: fasthttp.StatusTooManyRequests, needed: true, body: "content", length: "7"},
 		{name: "431", status: fasthttp.StatusRequestHeaderFieldsTooLarge, needed: true, body: "content", length: "7"},
+		{name: "503", status: fasthttp.StatusServiceUnavailable, needed: true, body: "content", length: "7"},
 		{name: "404", status: fasthttp.StatusNotFound, needed: true, body: "content", length: "7", cacheControl: fresh},
 		{name: "200", status: fasthttp.StatusOK, body: "content", length: "7", cacheControl: fresh},
 		{name: "200 to CONNECT", status: fasthttp.StatusOK, connect: true, needed: true, cacheControl: fresh},

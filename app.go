@@ -31,6 +31,7 @@ import (
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/finish"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/iprange"
 	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
@@ -806,6 +807,12 @@ func DefaultErrorHandler(c Ctx, err error) error {
 		h.Del(HeaderContentEncoding)
 	}
 	return c.Status(code).SendString(message)
+}
+
+// refusesRange reports whether err is one that Range returns.
+func refusesRange(err error) bool {
+	return errors.Is(err, ErrRequestedRangeNotSatisfiable) || errors.Is(err, ErrRangeMalformed) ||
+		errors.Is(err, ErrRangeUnsupported) || errors.Is(err, ErrRangeTooLarge)
 }
 
 // asFiberError reports whether err is or wraps a *Error and returns it. A direct
@@ -2089,6 +2096,9 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 		return err
 	}
 	defer ctx.leaveErrorHandler(runs, wasOver)
+	if refusesRange(err) {
+		freshness.Mark(ctx.RequestCtx()) // no cache keys on Range
+	}
 	if watching.Load() {
 		defer resumeWatch(ctx, pauseWatch(ctx))
 	}
