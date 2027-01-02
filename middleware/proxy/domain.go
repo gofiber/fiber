@@ -2,10 +2,12 @@ package proxy
 
 import (
 	"net"
+	"strings"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	hostnamepkg "github.com/gofiber/fiber/v3/internal/hostname"
+	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
@@ -21,8 +23,18 @@ func foldHostnameLabel(hostname string) string {
 	return hostnamepkg.ToASCII(utilsstrings.ToLower(hostname))
 }
 
+// canonicalHost returns what all spellings of a host without a port have in common, as hostauthorization reads it.
+func canonicalHost(host string) string {
+	literal := strings.Trim(host, "[]")
+	if addr, ok := ipv6host.Parse(literal); ok {
+		return ipv6host.String(addr.Unmap(), literal)
+	}
+	return utils.TrimRight(host, '.')
+}
+
 // DomainForward performs an http request based on the given domain and populates the given http response.
-// This method will return a fiber.Handler.
+// This method will return a fiber.Handler. It answers a Host that spells hostname in another way, such as with a final
+// dot, with fiber.ErrMisdirectedRequest, and leaves every other host to the next handler.
 //
 // The upstream addr is validated at handler construction: scheme allowlist,
 // SSRF block, and URL parsing all run once. Unlike Balancer (which defers
@@ -48,22 +60,24 @@ func DomainForward(hostname, addr string, clients ...*fasthttp.Client) fiber.Han
 	// the Punycode form (RFC 5891), so folding once here, rather than on
 	// every request, is what makes the two sides comparable at all.
 	hostname = foldHostnameLabel(hostname)
+	name, port := hostnamepkg.SplitPort(hostname)
+	name, port = canonicalHost(name), utils.TrimLeft(port, '0')
 	return func(c fiber.Ctx) error {
 		// Host names are case-insensitive (RFC 9110 §4.2.3), so compare with EqualFold.
 		// Match the host with or without its port; another host is passed on to the next handler.
 		host := utils.UnsafeString(c.Request().Host())
-		if !utils.EqualFold(host, hostname) {
-			// SplitPort returns a prefix of host, so only a longer host can still match.
-			if len(host) <= len(hostname) {
-				return c.Next()
-			}
-			if bare, _ := hostnamepkg.SplitPort(host); !utils.EqualFold(bare, hostname) {
-				return c.Next()
-			}
+		bare, hostPort := hostnamepkg.SplitPort(host)
+		spelled := utils.EqualFold(host, hostname) || utils.EqualFold(bare, hostname)
+		if !spelled && (!utils.EqualFold(canonicalHost(bare), name) || port != "" && utils.TrimLeft(hostPort, '0') != port) {
+			return c.Next()
 		}
 		// See Balancer: a refused request is not forwarded.
 		if errorreplay.Active(c.RequestCtx()) {
 			return c.Next()
+		}
+		// The handlers behind must not answer for this host, and a check in front that goes by the spelling did not see it.
+		if !spelled {
+			return fiber.ErrMisdirectedRequest
 		}
 		return forwardRouted(c, base, clients...)
 	}

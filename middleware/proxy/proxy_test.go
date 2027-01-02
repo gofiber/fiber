@@ -2528,7 +2528,7 @@ func Test_Proxy_ConnectionHeader(t *testing.T) {
 }
 
 // Test_Proxy_DomainForward_HostMatch pins which Host headers a DomainForward
-// proxies and which it leaves to the handlers behind it. The upstream answers
+// proxies, which it refuses and which it leaves to the handlers behind it. The upstream answers
 // "proxied"; the route behind, when a row has one, answers its fallback.
 func Test_Proxy_DomainForward_HostMatch(t *testing.T) {
 	t.Parallel()
@@ -2586,6 +2586,47 @@ func Test_Proxy_DomainForward_HostMatch(t *testing.T) {
 			name:     "a port-less IPv6 domain matches a Host with a port",
 			domain:   "[::1]",
 			requests: []request{{host: "[::1]:8080", status: fiber.StatusOK, body: "proxied"}},
+		},
+		{
+			name:     "another spelling of a name is refused",
+			domain:   "münchen.example.com",
+			fallback: "local",
+			requests: []request{
+				{host: "xn--mnchen-3ya.example.com.", status: fiber.StatusMisdirectedRequest},
+				{host: "XN--mnchen-3ya.Example.com.:8080", status: fiber.StatusMisdirectedRequest},
+
+				{host: "www.example.com.", status: fiber.StatusOK, body: "local"},
+			},
+		},
+		{
+			name:     "another spelling of a name with a port is refused on that port",
+			domain:   "api.example.com:8080",
+			fallback: "local",
+			requests: []request{
+				{host: "api.example.com:08080", status: fiber.StatusMisdirectedRequest},
+				{host: "api.example.com.:8080", status: fiber.StatusMisdirectedRequest},
+				{host: "api.example.com.:9090", status: fiber.StatusOK, body: "local"},
+				{host: "api.example.com.", status: fiber.StatusOK, body: "local"},
+			},
+		},
+		{
+			name:     "another spelling of an IPv6 literal is refused",
+			domain:   "[2001:DB8::1:0:0:10]",
+			fallback: "local",
+			requests: []request{
+				{host: "[2001:db8::1:0:0:10]:8080", status: fiber.StatusOK, body: "proxied"},
+				{host: "[2001:db8:0:0:1::10]:8080", status: fiber.StatusMisdirectedRequest},
+				{host: "[2001:db8::1:0:0:11]", status: fiber.StatusOK, body: "local"},
+			},
+		},
+		{
+			name:     "an IPv4-mapped spelling of an IPv4 host is refused",
+			domain:   "10.0.0.5",
+			fallback: "local",
+			requests: []request{
+				{host: "[::ffff:10.0.0.5]", status: fiber.StatusMisdirectedRequest},
+				{host: "[::ffff:10.0.0.6]", status: fiber.StatusOK, body: "local"},
+			},
 		},
 		{
 			name:     "a Host that does not match continues to the next handler",
