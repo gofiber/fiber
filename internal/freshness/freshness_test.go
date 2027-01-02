@@ -70,6 +70,8 @@ func Test_Withhold(t *testing.T) {
 		{name: "freshness for one CDN", fields: []string{"Cloudflare-CDN-Cache-Control", "max-age=600"}},
 		{name: "no-store for CDNs", fields: []string{"CDN-Cache-Control", "no-store"}, kept: []string{"Cdn-Cache-Control", "no-store"}},
 		{name: "freshness for surrogates", fields: []string{"Surrogate-Control", "max-age=3600"}},
+		{name: "no-store set to false", fields: []string{"CDN-Cache-Control", "no-store=?0, max-age=60"}},
+		{name: "no-store set to true", fields: []string{"CDN-Cache-Control", "no-store=?1, max-age=60"}, kept: []string{"Cdn-Cache-Control", "no-store=?1, max-age=60"}},
 		{name: "no-store for surrogates", fields: []string{"Surrogate-Control", "no-store"}, kept: []string{"Surrogate-Control", "no-store"}},
 		{name: "a time for nginx", fields: []string{"X-Accel-Expires", "3600"}},
 		{name: "no time for nginx", fields: []string{"X-Accel-Expires", "0"}, kept: []string{"X-Accel-Expires", "0"}},

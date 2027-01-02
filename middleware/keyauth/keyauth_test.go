@@ -286,17 +286,19 @@ func Test_CustomSuccessAndFailureHandlers(t *testing.T) {
 // An extractor of the application may return no key and no error, which is a missing key for every other extractor.
 func Test_EmptyKeyIsMissing(t *testing.T) {
 	t.Parallel()
+	var got error
 	app := fiber.New()
 	app.Use(New(Config{
 		Extractor: extractors.FromCustom("empty", func(fiber.Ctx) (string, error) { return "", nil }),
 		Validator: func(fiber.Ctx, string) (bool, error) { return true, nil },
 		ErrorHandler: func(c fiber.Ctx, err error) error {
-			require.ErrorIs(t, err, ErrMissingOrMalformedAPIKey)
+			got = err
 			return c.SendStatus(fiber.StatusUnauthorized)
 		},
 	}))
 	app.Get("/", func(c fiber.Ctx) error { return c.SendString("page") })
 	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/"), fiber.StatusUnauthorized)
+	require.ErrorIs(t, got, ErrMissingOrMalformedAPIKey)
 }
 
 func Test_CustomNextFunc(t *testing.T) {

@@ -157,8 +157,8 @@ func IsDirectives(name string) bool {
 }
 
 // keepsFromCaches reports whether directives, the lines of such a field joined, keep a cache from storing or reusing
-// the response: a "no-store", or a "no-cache" or a "private" without an argument, or no freshness for a shared cache,
-// which reads s-maxage in place of max-age (RFC 9111 Section 5.2.2.10). A "no-cache" or a "private" that names fields
+// the response: a "no-store", a "no-cache" or a "private" without an argument or set to true, as "?1" (RFC 9213
+// Section 2.1), or no freshness for a shared cache, which reads s-maxage in place of max-age (RFC 9111 Section 5.2.2.10). A "no-cache" or a "private" that names fields
 // keeps only those from being reused or stored, and a shared cache may use the rest of the response (RFC 9111
 // Sections 5.2.2.4, 5.2.2.7).
 func keepsFromCaches(directives []byte) bool {
@@ -169,10 +169,8 @@ func keepsFromCaches(directives []byte) bool {
 		element, start = headerlist.NextQuoted(directives, start)
 		name, value, _ := utils.CutByte(headerlist.TrimOWS(element), '=')
 		switch d := utils.UnsafeString(headerlist.TrimOWS(name)); {
-		case utils.EqualFold(d, "no-store"):
-			return true
-		case utils.EqualFold(d, "no-cache"), utils.EqualFold(d, "private"):
-			if len(value) == 0 {
+		case utils.EqualFold(d, "no-store"), utils.EqualFold(d, "no-cache"), utils.EqualFold(d, "private"):
+			if len(value) == 0 || string(value) == "?1" {
 				return true
 			}
 		case utils.EqualFold(d, "max-age"):
