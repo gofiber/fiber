@@ -26,10 +26,10 @@ type domainParams struct {
 	values []string
 }
 
-// clone copies the values, which point into the memory of the request, for a CtxCopy.
-func (p *domainParams) clone() *domainParams {
+// CtxCopyClone copies the values, which point into the memory of the request.
+func (p *domainParams) CtxCopyClone() any {
 	if p == nil {
-		return nil
+		return (*domainParams)(nil)
 	}
 	values := make([]string, len(p.values))
 	for i, value := range p.values {

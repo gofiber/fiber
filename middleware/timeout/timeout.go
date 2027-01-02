@@ -3,6 +3,7 @@ package timeout
 import (
 	"context"
 	"errors"
+	"io"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/cookielayer"
+	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
@@ -399,7 +401,11 @@ func takeSnapshot(fctx *fasthttp.RequestCtx) *snapshot {
 	fctx.Request.URI().CopyTo(&snap.uri)
 	fctx.Request.Header.CopyTo(&snap.req)
 	fctx.VisitUserValuesAll(func(key, value any) {
-		snap.locals = append(snap.locals, local{key: key, value: value})
+		_, closes := value.(io.Closer)
+		if _, clones := value.(ctxcopy.Cloner); closes && !clones && ctxcopy.Omits(value) {
+			return // state of Fiber's for one goroutine, which the request returns to a pool
+		}
+		snap.locals = append(snap.locals, local{key: key, value: ctxcopy.Own(value)})
 	})
 	return snap
 }

@@ -2572,6 +2572,30 @@ func Test_Timeout_OnTimeoutHijackLeavesTheLocals(t *testing.T) {
 	require.Never(t, func() bool { return len(closed) > 0 }, 50*time.Millisecond, 5*time.Millisecond, "closed twice")
 }
 
+// pooledLocal is a local that the request returns to a pool.
+type pooledLocal struct{ io.Closer }
+
+func (pooledLocal) CtxCopyOmits() bool { return true }
+
+// OnTimeout finds the locals as they were when the handler started, whatever the handler does to them.
+func Test_Timeout_OnTimeoutLocalsAreItsOwn(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Domain(":tenant.example.com").Get("/", func(c fiber.Ctx) error {
+		c.Locals("host", c.Get(fiber.HeaderHost))
+		c.Locals("pooled", pooledLocal{apptest.Closer(func() {})})
+		return c.Next()
+	}, New(func(c fiber.Ctx) error {
+		copy(c.Request().Header.Peek(fiber.HeaderHost), "rewritten")
+		c.Request().URI().SetHost("rewritten.example.com")
+		<-c.Context().Done()
+		return nil
+	}, Config{Timeout: 5 * time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+		return c.SendString(fmt.Sprint(c.Locals("host"), " ", fiber.DomainParam(c, "tenant"), " ", c.Locals("pooled")))
+	}}))
+	apptest.ExpectBody(t, app, "http://alice.example.com/", fiber.StatusOK, "alice.example.com alice <nil>")
+}
+
 // OnTimeout finds the locals of a handler that returned a timeout error, so a cache in front must not give its response to others.
 func Test_Timeout_OnTimeoutIsAsPersonalAsTheHandler(t *testing.T) {
 	t.Parallel()
