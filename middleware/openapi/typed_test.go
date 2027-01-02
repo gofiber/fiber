@@ -2570,15 +2570,15 @@ func Test_OpenAPI_TypedStrictBodyRejectsFiles(t *testing.T) {
 		Title string `json:"title"`
 	}
 	type upload struct {
-		Title
 		File *multipart.FileHeader `json:"file" form:"file"`
+		Title
 	}
 	type strictRequest struct {
 		File   *multipart.FileHeader `json:"file" form:"file"`
-		Name   string                `json:"name" form:"name"`
-		Nested upload                `json:"nested" form:"nested"`
-		List   []upload              `json:"list"`
 		Node   strictFileNode        `json:"node"`
+		Nested upload                `json:"nested" form:"nested"`
+		Name   string                `json:"name" form:"name"`
+		List   []upload              `json:"list"`
 	}
 	type fileOnly struct {
 		File *multipart.FileHeader `json:"file"`
@@ -2921,6 +2921,18 @@ func Test_OpenAPI_TypedFormTakesOtherBodiesWithoutARequiredField(t *testing.T) {
 			apptest.Expect(t, app, strictPost("/typed", fiber.MIMEApplicationJSON, "{}"), fiber.StatusNoContent)
 			apptest.Expect(t, app, strictPost("/typed", "", ""), fiber.StatusNoContent)
 		})
+	}
+}
+
+// A form is read by the fields of the body also for a type that decodes its own JSON.
+func Test_OpenAPI_TypedFormWithoutTheFieldsOfParameters(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/notes", func(_ fiber.Ctx, req *formJSONWithFilter) (*userResponse, error) {
+		return &userResponse{Echo: req.Note + req.Filter.Key}, nil
+	})
+	for _, form := range []string{"note=a", "note=a&filter.key=b"} {
+		apptest.ExpectBody(t, app, strictPost("/notes", fiber.MIMEApplicationForm, form), fiber.StatusOK, `{"echo":"a"}`)
 	}
 }
 

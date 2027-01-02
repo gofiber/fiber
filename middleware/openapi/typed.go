@@ -666,6 +666,7 @@ type typedBinding struct {
 	root       reflect.Type  // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
 	array      *typedBinding // reads a CBOR array into the request type, when cbor writes it as one; nil otherwise
 	object     *typedBinding // reads any other CBOR body, when a struct in the request type is written as an array; nil otherwise
+	form       *typedBinding // reads a form, when root decodes its own JSON; nil otherwise
 	locations  []*locationView
 	formOnly   bool // a form field is required, so a body in another format is refused and an empty one read as a form
 	strict     bool // the JSON body rejects unknown fields
@@ -718,6 +719,10 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	case unmarshalsJSON(t):
 		// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
 		binding.decodeInto(t)
+		if view := newBodyView(t); view != nil {
+			binding.form = &typedBinding{body: view} // the form binder would ask for the fields of the parameters too
+			binding.form.decodeView(false)
+		}
 		if binding.body == nil {
 			binding.body = &sourceView{} // each field is behind an unfillable embedded pointer, so none is copied
 		}
@@ -739,12 +744,9 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 // readForm has the required fields of a form required of any body. Only the form binder knows them, so it is asked which
 // it misses in an empty form.
 func (b *typedBinding) readForm() {
-	view := b.body
-	if b.root != nil { // it has the fields of the parameters too
-		if view = newBodyView(b.root); view == nil {
-			return
-		}
-		view.isolateNested(isParamOnlyField, false)
+	view := cmp.Or(b.form, b).body
+	if view.typ == nil { // no field that a form can fill
+		return
 	}
 	var errs schema.MultiError
 	if !errors.As(new(binder.FormBinding).Bind(&fasthttp.Request{}, reflect.New(view.typ).Interface()), &errs) {
@@ -800,9 +802,12 @@ func (b *typedBinding) clearIn(v reflect.Value, mediaType string) {
 	}
 }
 
-// forBody is the binding that decodes the body: that of the CBOR array for any CBOR body but an object, which a view
+// forBody is the binding that decodes the body: that of a form, if JSON has its own; that of the CBOR array for any CBOR body but an object, which a view
 // reads.
 func (b *typedBinding) forBody(bind *fiber.Bind) *typedBinding {
+	if b.form != nil && !b.strict && bodyTagOf(bind.DecoderMediaType()) == tagForm {
+		return b.form
+	}
 	if (b.array == nil && b.object == nil) || b.strict || bind.DecoderMediaType() != fiber.MIMEApplicationCBOR {
 		return b
 	}
@@ -1025,7 +1030,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 		decoder = b.forBody(bind)
 		hasBody = decoder.strict || decoder.readsFields() // without a field, a strict body rejects each
 	case b.formOnly:
-		hasBody, decode = true, bind.Form
+		decoder, hasBody, decode = cmp.Or(b.form, b), true, bind.Form
 	default:
 	}
 	if hasBody && decoder.root != nil {
@@ -1479,11 +1484,11 @@ func fieldAt(v reflect.Value, path []int) (reflect.Value, bool) {
 }
 
 // isolateNested rebuilds the type of each body field that holds, at any depth, a struct with a field that drops accepts,
-// such as one bound only from a parameter, leaving that field out, so the body cannot set it inside a nested value either, as the body
-// schema leaves it out. A type that cannot be rebuilt is kept: one that decodes itself keeps its decoder, one that is
-// part of a recursive type is not rebuilt, and one with an unexported embedded struct keeps its promoted fields. It
-// returns those of them that reach such a field, whose values have the field cleared once decoded, and whether
-// it rebuilt a struct that cbor writes as an array. A rebuilt one has neither the option nor all the items of the array,
+// such as one bound only from a parameter, leaving that field out, so the body cannot set it inside a nested value
+// either, as the body schema leaves it out. A type that cannot be rebuilt is kept: one that decodes itself keeps its
+// decoder, one that is part of a recursive type is not rebuilt, and one with an unexported embedded struct keeps its
+// promoted fields. It returns those of them that reach such a field, whose values have the field cleared once decoded,
+// and whether it rebuilt a struct that cbor writes as an array. A rebuilt one has neither the option nor all the items of the array,
 // so the view for a CBOR body keeps it with keepArrays.
 func (v *sourceView) isolateNested(drops func(*reflect.StructField) bool, keepArrays bool) (clearedTypes, bool) { //nolint:revive // flag-parameter: the two views differ in this alone
 	b := newBodyTypes(drops)
@@ -1504,7 +1509,7 @@ func (v *sourceView) isolateNested(drops func(*reflect.StructField) bool, keepAr
 	return b.dropped, b.arrays
 }
 
-// bodyTypes rebuilds the types of body values without the fields that drops accepts, the parameter-only ones at least. Each type is analyzed once, and
+// bodyTypes rebuilds the types of body values without the fields that drops accepts. Each type is analyzed once, and
 // its result reused wherever it appears again, so a model that reuses a type in many fields costs its size, not the
 // number of its paths. A type that is part of a recursive type is found before rebuilding (recursiveTypes) and kept.
 type bodyTypes struct {
