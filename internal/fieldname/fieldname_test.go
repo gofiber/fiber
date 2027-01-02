@@ -1136,3 +1136,26 @@ func Test_Peek_MatchesFasthttp(t *testing.T) {
 		}
 	}
 }
+
+// A name stored with SetCanonical, or while normalizing was off, keeps its spelling in a store that normalizes.
+func Test_Del_NonCanonicalNameInNormalizingStore(t *testing.T) {
+	t.Parallel()
+	for name, del := range map[string]func(h Deleter){
+		"Del":       func(h Deleter) { Del(h, "X-Api-Key", false) },
+		"DelSet":    func(h Deleter) { DelSet(h, []string{"X-Api-Key"}) },
+		"DelOthers": func(h Deleter) { DelOthers(h, "X-Api-Key") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := &fasthttp.RequestHeader{}
+			h.SetCanonical([]byte("x-api-key"), []byte("a"))
+			h.SetCanonical([]byte("X-API-Key"), []byte("b"))
+			h.Set("X-Keep", "c")
+
+			del(h)
+			require.Empty(t, Lines(h, "X-Api-Key", false))
+			require.Equal(t, "c", string(h.Peek("X-Keep")))
+			require.False(t, h.NormalizingDisabled())
+		})
+	}
+}
