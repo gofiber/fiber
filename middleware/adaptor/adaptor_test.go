@@ -1038,6 +1038,7 @@ func Test_RefusedRequest_BodyFails(t *testing.T) {
 				app := fiber.New(fiber.Config{BodyLimit: 8})
 				app.Use(mount(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 					body, err := io.ReadAll(r.Body)
+					assert.NoError(t, r.Body.Close())
 					read <- fmt.Sprintf("%q %d %v", body, r.ContentLength, err)
 				})))
 				var dial func() net.Conn
