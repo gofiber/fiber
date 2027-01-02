@@ -259,6 +259,8 @@ Groups offer `Domain` too: `api.Domain("api.example.com")` keeps the group prefi
 
 `Domain` routes on the hostname the client sends, so it is not access control: any client can send `Host: admin.example.com`. Put authentication in front of a domain's routes as you would for any other route; in the example below it belongs in the `admin.Use` middleware, which only sets a header there.
 
+The router `Domain` returns matches the hostname once per request, and a `Group` of it matches on its own. If the app changes the host while it handles a request, for example with `c.Request().SetHost` before [`c.RestartRouting()`](./ctx.md#restartrouting), middleware registered with `Domain(...).Use` still goes by the earlier host while the routes of the group answer for the new one. Change the host in front of every `Domain` router, or register such middleware on the group as well.
+
 Routes for one path registered through different `Domain` patterns stay separate routes, each with its own name and automatic `HEAD` route, even when they are registered one after another; [`c.Endpoint()`](./ctx.md#endpoint) reports a `Domain` route only for a hostname its pattern matches.
 
 Domain routing has zero performance impact on routes that don't use it: the hostname check is applied as a handler wrapper and does not change the core router.
