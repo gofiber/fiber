@@ -2655,6 +2655,58 @@ func Test_Request_Resend_DropsPreviousClientHeaders(t *testing.T) {
 	})
 }
 
+// Test_Client_Config_FormDataAndFile checks that a Config with form fields and files sends both in one multipart body,
+// as a Request with both does, and that a Body still comes before them.
+func Test_Client_Config_FormDataAndFile(t *testing.T) {
+	t.Parallel()
+	client := clientTestAClient(t, func(app *fiber.App) {
+		app.Post("/", func(c fiber.Ctx) error {
+			contentType, _, err := mime.ParseMediaType(c.Get(fiber.HeaderContentType))
+			if err != nil || contentType != fiber.MIMEMultipartForm {
+				return c.SendString(contentType + "|" + string(c.Body()))
+			}
+			fh, err := c.FormFile("avatar")
+			if err != nil {
+				return err
+			}
+			f, err := fh.Open()
+			if err != nil {
+				return fmt.Errorf("open: %w", err)
+			}
+			defer f.Close() //nolint:errcheck // only read
+			content, err := io.ReadAll(f)
+			if err != nil {
+				return fmt.Errorf("read: %w", err)
+			}
+			return c.SendString(contentType + "|" + c.FormValue("name") + "|" + fh.Filename + "|" + string(content))
+		})
+	})
+
+	for _, tc := range []struct {
+		name string
+		want string
+		cfg  Config
+	}{
+		{name: "form and file", cfg: Config{FormData: map[string]string{"name": "john"}}, want: "multipart/form-data|john|a.txt|hello"},
+		{name: "empty form and file", cfg: Config{FormData: map[string]string{}}, want: "multipart/form-data||a.txt|hello"},
+		{
+			name: "body, form and file", cfg: Config{Body: "raw", FormData: map[string]string{"name": "john"}},
+			want: "application/octet-stream|raw",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.cfg.File = []*File{AcquireFile(
+				SetFileName("a.txt"),
+				SetFileFieldName("avatar"),
+				SetFileReader(io.NopCloser(strings.NewReader("hello"))),
+			)}
+			resp, err := client.Post("http://example.com", tc.cfg)
+			clientTestARequireOK(t, resp, err, tc.want)
+		})
+	}
+}
+
 func Test_Request_Resend_DropsPreviousBodyHeaders(t *testing.T) {
 	t.Parallel()
 	cc := clientTestAClient(t, func(app *fiber.App) {

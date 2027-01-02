@@ -240,7 +240,7 @@ func Balancer(config ...Config) fiber.Handler {
 		defer hold.end()
 		sent := sendUpload(req, func() error { return lbc.Do(req, upstream) })
 		hold.release()
-		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, streamLimit, timeout, keepHeaders...); err != nil {
+		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, hideAddresses(sent), connect, policy, streamLimit, timeout, keepHeaders...); err != nil {
 			res.StreamBody, res.StreamBodyIf = streamBody, streamBodyIf
 			return err
 		}

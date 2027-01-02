@@ -119,6 +119,10 @@ func (o opener) Open(name string) (fs.File, error) { return o(name) }
 func (d *disk) openServed(request string) (fs.File, fs.FileInfo, error) {
 	name := strings.TrimSuffix(strings.TrimPrefix(request, "/"), "/")
 	file, info, err := d.openFile(name)
+	if err == nil && len(request) > 1 && strings.HasSuffix(request, "/") {
+		// The directory that was listed has become a file.
+		return nil, nil, errors.Join(fs.ErrNotExist, file.Close())
+	}
 	if !errors.Is(err, errDirectory) {
 		return file, info, err
 	}

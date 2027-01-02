@@ -389,7 +389,7 @@ func doActionBy(
 	defer hold.end()
 	sent := sendUpload(req, func() error { return action(cli, req, upstream, u) })
 	hold.release()
-	return adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, cli.MaxResponseBodySize, bound)
+	return adoptUpstreamResponse(c.RequestCtx(), upstream, hideAddresses(sent), connect, policy, cli.MaxResponseBodySize, bound)
 }
 
 // forwardRouted forwards the routed path to base for DomainForward and BalancerForward. A path

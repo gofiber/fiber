@@ -283,22 +283,12 @@ type Ctx interface {
 	// It gives custom binding support, detailed binding options and more.
 	// Replacement of: BodyParser, ParamsParser, GetReqHeaders, GetRespHeaders, AllParams, QueryParser, ReqHeaderParser
 	Bind() *Bind
-	// Methods to use with next stack.
+	// defaultCtx returns what a custom context embeds.
+	defaultCtx() *DefaultCtx
 	getMethodInt() int
-	getIndexRoute() int
-	getTreePathHash() int
-	// pathSlashCount lazily counts the '/' bytes of the detection path and caches
-	// the result for the request; matching uses it to reject route candidates
-	// without walking their segments. app is the serving App, which can differ
-	// from c.app when an App value was copied. When it registers no route that
-	// consults the count, counting is skipped and 0 is returned — a real detection
-	// path always contains a '/', so 0 doubles as the "unknown" state that makes
-	// Route.match skip the quick-reject entirely.
-	pathSlashCount(app *App) int
 	getDetectionPath() string
 	// getPath is the path parameters are cut from, at offsets found in the detection path; a custom Path may not fit them.
 	getPath() string
-	getValues() *[maxParams]string
 	getMatched() bool
 	isErrorHandled() bool
 	// nextDone notes that Next is over for a middleware, which may go on.
@@ -325,14 +315,7 @@ type Ctx interface {
 	// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a
 	// handler of that route.
 	failedRoute() *Route
-	getSkipNonUseRoutes() bool
-	getFirstMatchIndex() int
-	setIndexHandler(handler int)
-	setIndexRoute(route int)
-	setMatched(matched bool)
 	setSkipNonUseRoutes(skip bool)
-	setFirstMatchIndex(index int)
-	setRoute(route *Route)
 	getPathOriginal() string
 	// Accepts checks if the specified extensions or content types are acceptable.
 	Accepts(offers ...string) string
@@ -660,7 +643,7 @@ type Ctx interface {
 	// IsFromUnixSocket returns true if the request arrived over a Unix domain socket.
 	IsFromUnixSocket() bool
 	// rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
-	// failed, where getBody returns its text. It answers nothing.
+	// failed, or of a multipart form that cannot be written back, where getBody returns its text. It answers nothing.
 	rawBody() ([]byte, error)
 	getBody() []byte
 	// streamedBody returns a body that came as a stream, which buffer reads first if nobody has. Goroutines of a handler may
@@ -745,6 +728,7 @@ type Ctx interface {
 	// It uses Accepts to select a proper format.
 	// The supported content types are text/html, text/plain, application/json, application/xml, application/vnd.msgpack, and application/cbor.
 	// When text/html is selected, the body is treated as plain text and HTML-escaped before being wrapped in a `<p>` element.
+	// As text, a struct, map, slice, array or pointer is its JSON encoding, unless it is an error or a fmt.Stringer.
 	// For more flexible content negotiation, use Format.
 	// If the header is not specified or there is no proper format, text/plain is used.
 	AutoFormat(body any) error
@@ -893,8 +877,8 @@ type Ctx interface {
 	Drop() error
 	// End immediately flushes the current response and closes the underlying connection.
 	//
-	// It sends a body stream to its end. In a function that runs once the handler has returned, such as the one given to
-	// SendStreamWriter or Hijack, End does nothing and returns nil.
+	// It sends a body stream to its end. Do not call it in the function given to SendStreamWriter or Hijack, which must not use the
+	// Ctx.
 	//
 	// After Drop, and once the response is being sent or was sent, End returns net.ErrClosed and does nothing. The latter is so in
 	// the handler of the sse middleware, and in a handler that goes on after its request timed out.
