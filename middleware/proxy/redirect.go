@@ -146,8 +146,12 @@ func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
 	}
 	for _, field := range append(targetedNames(h), fiber.HeaderCacheControl) {
 		value := utils.UnsafeString(headerlist.Join(fieldname.Lines(h, field, canonical)))
+		holds := restricts
+		if field == fiber.HeaderCacheControl {
+			holds = holdsDirective
+		}
 		for _, name := range restrictiveDirectives {
-			if holdsDirective(value, name) && !slices.Contains(k.directives, name) {
+			if holds(value, name) && !slices.Contains(k.directives, name) {
 				k.directives = append(k.directives, name)
 			}
 		}
@@ -221,41 +225,92 @@ func targetedNames(h *fasthttp.ResponseHeader) []string {
 	return names
 }
 
-// dropTargeted removes the fields that caches read in place of Cache-Control, and so of the directives carried there,
-// except one that keeps its caches from storing the response. A Surrogate-Control keeps its other directives.
+// dropTargeted removes the fields that caches read in place of Cache-Control, and so of the directives carried there.
+// One that restricts storing is left with that directive alone, spelled as every cache reads it, and a
+// Surrogate-Control with no-store and what it says besides, such as how to process the body.
 func dropTargeted(h *fasthttp.ResponseHeader, canonical bool) { //nolint:revive // flag-parameter: canonical is a property of the header store
 	for _, name := range targetedNames(h) {
 		value := utils.UnsafeString(headerlist.Join(fieldname.Lines(h, name, canonical)))
-		if !holdsDirective(value, "no-store") && !holdsDirective(value, "private") && !freshness.IsZeroAccelExpires(name, value) {
-			kept := ""
-			if utils.EqualFold(name, "Surrogate-Control") {
-				kept = withoutStorage(value) // it also tells how to process the body
+		if freshness.IsZeroAccelExpires(name, value) {
+			continue
+		}
+		kept := ""
+		switch {
+		case restricts(value, "no-store"):
+			kept = "no-store"
+		case restricts(value, "private"):
+			kept = "private"
+		default:
+		}
+		if utils.EqualFold(name, "Surrogate-Control") && !endsInQuotes(value) {
+			if others := withoutStorage(value); others != "" {
+				kept = others + ", no-store"
 			}
-			fieldname.Del(h, name, canonical)
-			if kept != "" {
-				h.Set(name, kept)
-			}
+		}
+		fieldname.Del(h, name, canonical)
+		if kept != "" {
+			h.Set(name, kept)
 		}
 	}
 }
 
-// withoutStorage returns list with no-store in place of its directives on how long a response is fresh or served stale,
-// or "" if it has no others.
+// withoutStorage returns a copy of list without no-store and the directives on how long a response is fresh or stale.
 func withoutStorage(list string) string {
 	var kept []string
 	for directive := range headerlist.AllQuotedPairs(list) {
-		lower := utilsstrings.ToLower(directive)
-		if !strings.HasPrefix(lower, "max-age") && !strings.HasPrefix(lower, "s-maxage") && !strings.HasPrefix(lower, "stale-") {
+		key := utilsstrings.ToLower(directiveKey(directive))
+		if key != "no-store" && key != "max-age" && key != "s-maxage" && !strings.HasPrefix(key, "stale-") {
 			kept = append(kept, directive)
 		}
 	}
-	if len(kept) == 0 {
-		return ""
-	}
-	return strings.Join(append(kept, "no-store"), ", ")
+	return strings.Join(kept, ", ")
 }
 
-// holdsDirective reports whether cacheControl holds name as a bare directive. A comma or a directive inside a
+// directiveKey returns the name of directive, which ends before its value, its parameters or a blank.
+func directiveKey(directive string) string {
+	if end := strings.IndexAny(directive, "=; \t"); end >= 0 {
+		return directive[:end]
+	}
+	return directive
+}
+
+// restricts reports whether a cache may take list, of a targeted field, to hold the directive name. Such a field is a
+// dictionary of Structured Fields (RFC 9213 Section 2.1), but not every cache reads it as one: only a plain "=?0" is no
+// directive, while a value that is no boolean, a key given twice and a name behind an open quote count.
+func restricts(list, name string) bool {
+	directives := headerlist.AllQuotedPairs(list)
+	if endsInQuotes(list) {
+		directives = headerlist.All(list)
+	}
+	for directive := range directives {
+		key := directiveKey(directive)
+		if !utils.EqualFold(key, name) {
+			continue
+		}
+		value, _, _ := strings.Cut(directive[len(key):], ";")
+		if strings.TrimRight(value, " \t") != "=?0" {
+			return true
+		}
+	}
+	return false
+}
+
+// endsInQuotes reports whether list leaves a quoted string open.
+func endsInQuotes(list string) bool {
+	open := false
+	for i := 0; i < len(list); i++ {
+		switch {
+		case list[i] == '"':
+			open = !open
+		case open && list[i] == '\\':
+			i++
+		default:
+		}
+	}
+	return open
+}
+
+// holdsDirective reports whether cacheControl, the value of Cache-Control itself, holds name as a bare directive. A comma or a directive inside a
 // quoted argument, as in ext="a, no-store", separates or names nothing.
 func holdsDirective(cacheControl, name string) bool {
 	for directive := range headerlist.AllQuotedPairs(cacheControl) {

@@ -238,7 +238,7 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 				{"Other-Cache-Control", "private"},
 			}},
 		}, cacheControl: "max-age=5, no-cache", targeted: [][2]string{
-			{"Edge-Cache-Control", "max-age=60"}, {"Edge-Cache-Control", "no-store"}, {"Other-Cache-Control", "private"},
+			{"Edge-Cache-Control", "no-store"}, {"Other-Cache-Control", "private"},
 		}},
 		{name: "a restriction in a list over two lines", status: fasthttp.StatusOK, hops: map[string]hop{
 			"/start": {location: "/final", fields: [][2]string{{"Cdn-Cache-Control", `ext="a`}, {"Cdn-Cache-Control", `b", no-store`}}},
@@ -293,6 +293,114 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 				}
 			}
 			require.Equal(t, tc.targeted, targeted)
+		})
+	}
+}
+
+// The spellings a directive can have in a field that is a dictionary of Structured Fields, for a redirect, whose
+// restriction goes to Cache-Control, and for the last response, which keeps its own. Cache-Control takes the bare one only.
+func Test_Proxy_DoRedirects_TargetedSpellings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		value string // with D for the directive
+		want  bool
+		bare  bool // also a directive in Cache-Control
+	}{
+		{value: "D", want: true, bare: true},
+		{value: "D=?1", want: true},
+		{value: "D=?0"},
+		{value: "D ", want: true, bare: true},
+		{value: "D; note=\"x\"", want: true},
+		{value: "D;note=?0", want: true},
+		{value: "D ;note", want: true},
+		{value: "D=?1;note", want: true},
+		{value: "D=?0;note"},
+		{value: "D=?0 ; note=\"a, D\""},
+		{value: "max-age=60,\tD=?1 , x", want: true},
+		{value: "D, D=?0", want: true, bare: true},
+		{value: "D=?0, D", want: true, bare: true},
+		{value: "D=?0, D=?0"},
+		{value: "D =?1", want: true},
+		{value: "D =?0", want: true},
+		{value: "D= ?0", want: true},
+		{value: "D=?01", want: true},
+		{value: "D=?2", want: true},
+		{value: "D=0", want: true},
+		{value: "D=", want: true},
+		{value: "D=token", want: true},
+		{value: "D=\"Set-Cookie, X-User\"", want: true},
+		{value: "D=(a b)", want: true},
+		{value: "D max-age=60", want: true},
+		{value: "x=\"a, D", want: true},
+		{value: "x=\"a\\\", D", want: true},
+		{value: "x=\"a, D\""},
+		{value: "x=\"a\\\", D\""},
+		{value: "x=D"},
+		{value: "x;D"},
+		{value: "D-remote"},
+		{value: "max-age=60"},
+		{value: ""},
+	} {
+		for _, directive := range []string{"no-store", "private", "no-cache", "No-Store"} {
+			value, name := strings.ReplaceAll(tc.value, "D", directive), strings.ToLower(directive)
+			t.Run(value, func(t *testing.T) {
+				t.Parallel()
+				for _, field := range []string{"CDN-Cache-Control", "Surrogate-Control"} {
+					var hop fasthttp.ResponseHeader
+					hop.Set(field, value)
+					var carried hopCaching
+					carried.collect(&hop)
+					var want []string
+					if tc.want {
+						want = []string{name}
+					}
+					require.Equal(t, want, carried.directives, field)
+				}
+
+				var hop fasthttp.ResponseHeader
+				hop.Set(fiber.HeaderCacheControl, value)
+				var carried hopCaching
+				carried.collect(&hop)
+				require.Equal(t, tc.bare, len(carried.directives) == 1, fiber.HeaderCacheControl)
+
+				if name == "no-cache" { // the last response's own is no reason to keep the field
+					return
+				}
+				var last fasthttp.ResponseHeader
+				last.Set("CDN-Cache-Control", value)
+				(&hopCaching{followed: true, directives: []string{"no-cache"}}).apply(&last)
+				want := ""
+				if tc.want {
+					want = name
+				}
+				require.Equal(t, want, string(last.Peek("CDN-Cache-Control")))
+				require.Equal(t, "no-cache", string(last.Peek(fiber.HeaderCacheControl)))
+			})
+		}
+	}
+}
+
+// What is left of a Surrogate-Control behind a redirect that limits caching.
+func Test_Proxy_DoRedirects_SurrogateControl(t *testing.T) {
+	t.Parallel()
+	for value, want := range map[string]string{
+		`max-age=60`:                           "",
+		`max-age=60;edge, stale-if-error=5`:    "",
+		`no-store`:                             "no-store",
+		`no-store, max-age=60`:                 "no-store",
+		`private, max-age=60`:                  "private, no-store",
+		`content="ESI/1.0"`:                    `content="ESI/1.0", no-store`,
+		`no-store=?0, content="a, max-age=60"`: `content="a, max-age=60", no-store`,
+		`max-age=60, no-store-remote`:          "no-store-remote, no-store",
+		`max-age=60, content="ESI/1.0`:         "",
+		`no-store, content="ESI/1.0`:           "no-store",
+	} {
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+			var last fasthttp.ResponseHeader
+			last.Set("Surrogate-Control", value)
+			(&hopCaching{followed: true, directives: []string{"no-cache"}}).apply(&last)
+			require.Equal(t, want, string(last.Peek("Surrogate-Control")))
 		})
 	}
 }
