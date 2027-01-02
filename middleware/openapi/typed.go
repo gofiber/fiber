@@ -20,6 +20,7 @@ import (
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/middleware/sse"
+	"github.com/gofiber/schema"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
@@ -251,7 +252,7 @@ func Typed[Req, Res any](router fiber.Router, method, path string, handler func(
 	doc.apply(func(op *Operation) {
 		op.negotiates, op.handlerName, op.bindsRequest = negotiates, handlerName, request.binding.binds()
 		op.strictBody, op.strictQuery = request.binding.strict, request.strictQuery != nil
-		op.formBody = len(request.binding.refused) > 0
+		op.formBody = request.binding.formOnly
 	})
 	doc.apply(addErrors)
 	return doc
@@ -581,16 +582,11 @@ func hasBodyFields(t reflect.Type) bool { return anyBodyField(t, isBodyField) }
 // anyBodyField reports whether a body can fill a field of t that matches. Only the UnmarshalJSON of t itself can fill
 // one behind an unfillable embedded pointer.
 func anyBodyField(t reflect.Type, match func(*reflect.StructField) bool) bool {
-	return anyUnseenBodyField(t, map[reflect.Type]bool{}, match)
-}
-
-// anyUnseenBodyField is anyBodyField without the structs in seen, to which it adds those it looks at.
-func anyUnseenBodyField(t reflect.Type, seen map[reflect.Type]bool, match func(*reflect.StructField) bool) bool {
 	decodesItself := unmarshalsJSON(t)
 	descend := func(field *reflect.StructField) bool {
 		return embedsBodyStruct(field) && (decodesItself || !unfillableEmbed(field))
 	}
-	return anyField(t, seen, descend, match)
+	return anyField(t, map[reflect.Type]bool{}, descend, match)
 }
 
 // isBodyField reports whether a field is bound from the body: it has a body tag other than "-", or no tag at all
@@ -671,9 +667,8 @@ type typedBinding struct {
 	array      *typedBinding // reads a CBOR array into the request type, when cbor writes it as one; nil otherwise
 	object     *typedBinding // reads any other CBOR body, when a struct in the request type is written as an array; nil otherwise
 	locations  []*locationView
-	refused    []string // the tags of the formats a form cannot be sent in, as they skip its required option
-	needsForm  bool     // a form field is required, so an empty body is read as a form too
-	strict     bool     // the JSON body rejects unknown fields
+	formOnly   bool // a form field is required, so a body in another format is refused and an empty one read as a form
+	strict     bool // the JSON body rejects unknown fields
 }
 
 type locationView struct {
@@ -741,39 +736,16 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	return binding
 }
 
-// readForm has the required fields of request type t required of any body: an empty one is read as a form, so that the
-// form binder misses them, and one in a format that such a field has no tag for is refused, as for a file any other is.
-func (b *typedBinding) readForm(t reflect.Type) {
-	if b.needsForm = requiresFormField(t, func(*reflect.StructField) bool { return true }); !b.needsForm {
-		return
+// readForm has the required fields of a form required of any body. Only the form binder knows them, so it is asked which
+// it misses in an empty form.
+func (b *typedBinding) readForm() {
+	t := b.root
+	if t == nil {
+		t = b.body.typ
 	}
-	for _, tag := range bodyTags {
-		ownDecoder := tag == tagJSON && b.root != nil // it says itself what JSON needs
-		lost := func(field *reflect.StructField) bool {
-			value := fieldTag(field, tag)
-			return isFileField(field) || (!ownDecoder && (value == "" || value == "-"))
-		}
-		if tag != tagForm && requiresFormField(t, lost) {
-			b.refused = append(b.refused, tag)
-		}
-	}
-}
-
-// requiresFormField reports whether the form binder always requires a field of t that match accepts: one of t, or of a
-// struct it holds by value. It requires those behind a named pointer only of a form that names the pointer.
-func requiresFormField(t reflect.Type, match func(*reflect.StructField) bool) bool {
-	seen := map[reflect.Type]bool{} // a struct held by value can embed a pointer back
-	var required func(field *reflect.StructField) bool
-	required = func(field *reflect.StructField) bool {
-		if fieldTag(field, tagForm) == "-" {
-			return false
-		}
-		if _, ok := binderOption(field, tagForm, "required"); ok && match(field) {
-			return true
-		}
-		return field.Type.Kind() == reflect.Struct && !decodesItself(field.Type) && anyUnseenBodyField(field.Type, seen, required)
-	}
-	return anyUnseenBodyField(t, seen, required)
+	var missing schema.MultiError
+	err := new(binder.FormBinding).Bind(&fasthttp.Request{}, reflect.New(t).Interface())
+	b.formOnly = errors.As(err, &missing)
 }
 
 // decodeInto has the body decoded into the request type t itself, whose parameter-only fields are cleared after.
@@ -1022,12 +994,12 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 	decoder, decode := b, bind.Body
 	switch {
 	case hasBody:
-		if slices.Contains(b.refused, bodyTagOf(bind.DecoderMediaType())) {
+		if tag := bodyTagOf(bind.DecoderMediaType()); b.formOnly && tag != "" && tag != tagForm {
 			return nil, fiber.ErrUnsupportedMediaType
 		}
 		decoder = b.forBody(bind)
 		hasBody = decoder.readsFields()
-	case b.needsForm:
+	case b.formOnly:
 		hasBody, decode = true, bind.Form
 	default:
 	}
@@ -2293,7 +2265,7 @@ func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedReque
 		case slices.Contains(media, fiber.MIMEApplicationForm):
 			r.bodyTag = tagForm
 			if r.binding.body != nil {
-				r.binding.readForm(derefType(reqType))
+				r.binding.readForm()
 			}
 		case slices.Contains(media, fiber.MIMEApplicationXML):
 			r.bodyTag = tagXML
@@ -2620,7 +2592,7 @@ func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, 
 	if len(cfg.statuses) > 0 || len(cfg.produces) > 0 || cfg.responseTransform != nil || cfg.strict {
 		panic("openapi: TypedSSE takes no WithStatus, WithProduces, WithResponseTransform or WithStrictBody, which shape a response or a body")
 	}
-	names, schema := sseEvents(events)
+	names, eventSchema := sseEvents(events)
 	addErrors := docAddErrors(cfg.errors) // checked now: a route the call panics for is not left registered
 	request := newTypedRequest[Req](fiber.MethodGet, path, &cfg)
 
@@ -2649,7 +2621,7 @@ func TypedSSE[Req any](router fiber.Router, path string, events map[string]any, 
 	doc := Doc(router.Add([]string{fiber.MethodGet}, path, handlers[0], handlers[1:]...))
 	documentTypedRequest(doc, fiber.MethodGet, reflect.TypeFor[Req](), nil)
 	doc.ResponseContent(fiber.StatusOK, "A stream of events", map[string]RouteMediaType{
-		fiber.MIMETextEventStream: {ItemSchema: schema},
+		fiber.MIMETextEventStream: {ItemSchema: eventSchema},
 	})
 	handlerName := funcName(handler)
 	doc.apply(func(op *Operation) {

@@ -2589,7 +2589,7 @@ func Test_OpenAPI_TypedFormAppliesTheRequiredOptionToEveryBody(t *testing.T) {
 		{"/file", fiber.MIMEApplicationJSON, "{}", fiber.StatusUnsupportedMediaType},
 		{"/file", fiber.MIMETextXML, "<r/>", fiber.StatusUnsupportedMediaType},
 		{"/key", fiber.MIMEApplicationJSON, `{"Key":"a"}`, fiber.StatusUnsupportedMediaType},
-		{"/key", fiber.MIMEApplicationXML, "<r><key>a</key></r>", fiber.StatusOK}, // tagged for XML, so sent in it on purpose
+		{"/key", fiber.MIMEApplicationXML, "<r><key>a</key></r>", fiber.StatusUnsupportedMediaType},
 		{"/optional", fiber.MIMEApplicationJSON, `{"Role":"a"}`, fiber.StatusOK},
 	} {
 		apptest.Expect(t, app, strictPost(tc.path, tc.contentType, tc.body), tc.status)
@@ -2813,6 +2813,75 @@ type FormParent struct {
 type FormChild struct {
 	*FormParent
 	Key string `form:"key,required"`
+}
+
+type formKey struct {
+	Key string `form:"key,required" json:"key" xml:"key"`
+}
+
+// formKeyJSON decodes its own JSON, which the form binder does not look at.
+type formKeyJSON struct {
+	Key string `form:"key,required"`
+}
+
+func (*formKeyJSON) UnmarshalJSON([]byte) error { return nil }
+
+type formKeyText struct {
+	Key string `form:"key,required"`
+}
+
+func (*formKeyText) UnmarshalText([]byte) error { return nil }
+
+func Test_OpenAPI_TypedFormTakesNoOtherBodyForARequiredField(t *testing.T) {
+	t.Parallel()
+	type hiddenParent struct {
+		Child formKey `form:"child" json:"-" xml:"-"`
+		Note  string  `form:"note"`
+	}
+	type ownJSONChild struct {
+		Child formKeyJSON `form:"child"`
+		Note  string      `form:"note"`
+	}
+	type ownTextChild struct {
+		Child formKeyText `form:"child"`
+		Note  string      `form:"note"`
+	}
+	type requiredPointer struct {
+		Child *formKey `form:"child,required"`
+	}
+	type requiredList struct {
+		Keys []formKey `form:"keys"`
+		Tags []string  `form:"tags,required" cbor:"tags" msgpack:"tags"`
+	}
+	for name, tc := range map[string]struct {
+		register func(*fiber.App)
+		requires bool
+	}{
+		"hidden parent":  {registerLoop[hiddenParent], true},
+		"own JSON":       {registerLoop[formKeyJSON], true},
+		"own JSON below": {registerLoop[ownJSONChild], true},
+		"own text below": {registerLoop[ownTextChild], false},
+		"pointer":        {registerLoop[requiredPointer], true},
+		"list":           {registerLoop[requiredList], true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{CBORDecoder: cbor.Unmarshal, MsgPackDecoder: msgpack.Unmarshal})
+			tc.register(app)
+			empty, other := fiber.StatusNoContent, fiber.StatusNoContent
+			if tc.requires {
+				empty, other = fiber.StatusBadRequest, fiber.StatusUnsupportedMediaType
+			}
+			apptest.Expect(t, app, strictPost("/typed", "", ""), empty)
+			apptest.Expect(t, app, strictPost("/typed", fiber.MIMEApplicationForm, "note=1"), empty)
+			for mediaType, body := range map[string]string{
+				fiber.MIMEApplicationJSON: "{}", fiber.MIMEApplicationXML: "<r/>",
+				fiber.MIMEApplicationCBOR: "\xa0", fiber.MIMEApplicationMsgPack: "\x80",
+			} {
+				apptest.Expect(t, app, strictPost("/typed", mediaType, body), other)
+			}
+		})
+	}
 }
 
 func Test_OpenAPI_TypedFormRequiresWhatItHoldsByValue(t *testing.T) {
