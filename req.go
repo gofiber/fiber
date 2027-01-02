@@ -1408,6 +1408,9 @@ func (r *DefaultReq) Path(override ...string) string {
 		}
 		// Prettify path
 		r.c.configDependentPaths()
+		if r.c.app.config.UnescapePath { // as it stands, a "?" that is part of a name would begin the query
+			r.c.fasthttp.Request.URI().SetPathBytes(utils.AppendPathSegmentsEscape(nil, r.c.path))
+		}
 		// The detection path/tree hash changed; invalidate the lookahead index.
 		r.c.firstMatchIndex = -1
 		// The new path may live in another bucket, so place this route there for

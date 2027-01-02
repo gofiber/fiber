@@ -310,6 +310,33 @@ func Test_Proxy_Balancer_ModifyRequestRefuses(t *testing.T) {
 	require.Eventually(t, func() bool { return executed.Load() == 1 }, 5*time.Second, time.Millisecond)
 }
 
+// Under UnescapePath, c.Path() is decoded, so a hook that strips a prefix with it hands the decoded path back.
+func Test_Proxy_Balancer_ModifyRequestStripsPrefix(t *testing.T) {
+	t.Parallel()
+	addr := echoTarget(t)
+	strip := func(c fiber.Ctx) error {
+		c.Path(strings.TrimPrefix(c.Path(), "/api"))
+		return nil
+	}
+	for _, unescape := range []bool{true, false} {
+		app := fiber.New(fiber.Config{UnescapePath: unescape})
+		app.Use(Balancer(Config{Servers: []string{addr}, ModifyRequest: strip}))
+		for target, want := range map[string]string{
+			"/api/admin?x=%2F":   "/admin?x=%2F",
+			"/api/admin%3F":      "/admin%3F",
+			"/api/admin%3F?x=1":  "/admin%3F?x=1",
+			"/api/admin%23a":     "/admin%23a",
+			"/api/admin%3Bx/s":   "/admin%3Bx/s",
+			"/api/100%25":        "/100%25",
+			"/api/a%20b/%C3%BCx": "/a%20b/%C3%BCx",
+
+			"/api/x%00": "/x%00",
+		} {
+			require.Equal(t, want, string(rawRequest(t, app, target, "example.com").Body()), "%s, UnescapePath %v", target, unescape)
+		}
+	}
+}
+
 func Test_Proxy_Balancer_RestoresRequestLine(t *testing.T) {
 	t.Parallel()
 	addr := echoTarget(t)
