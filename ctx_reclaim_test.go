@@ -429,3 +429,20 @@ func TestDefaultCtx_ScheduleReclaim_ClosesTimedOutRequest(t *testing.T) {
 		})
 	}
 }
+
+// Nothing else recovers a panic on the goroutine that closes what a timed-out request left open.
+func TestDefaultCtx_ScheduleReclaim_ClosePanics(t *testing.T) {
+	t.Parallel()
+	app, c := acquireReclaimTestCtx(t)
+	var closed atomic.Int32
+	boom := func() { closed.Add(1); panic("boom") }
+	require.NoError(t, c.SendStream(reclaimCloser{Reader: strings.NewReader("body"), closed: &closed, onClose: boom}))
+	c.Locals("closer", reclaimCloser{closed: &closed, onClose: boom})
+	c.RequestCtx().TimeoutErrorWithResponse(&fasthttp.Response{})
+	handlerDone := make(chan struct{})
+	close(handlerDone)
+	c.ScheduleReclaim(handlerDone, nil)
+	app.ReleaseCtx(c)
+	ctxExpectReclaimed(t, c, "ctx must be reclaimed")
+	require.Eventually(t, func() bool { return closed.Load() == 2 }, time.Second, 5*time.Millisecond)
+}

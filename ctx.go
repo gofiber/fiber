@@ -20,6 +20,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/underway"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -1285,12 +1286,12 @@ func closeTimedOut(fctx *fasthttp.RequestCtx, answer *fasthttp.Response, pool []
 	}
 	// Before pooling: the Close of the body stream may still use a ctx, as an sse stream's OnDiscard does.
 	// A Close that blocks keeps the ctx out of the pool until it returns.
-	closeTimedOutResponse(fctx)
+	httpbridge.LogPanic("the close of a response that timed out", func() { closeTimedOutResponse(fctx) })
 	for _, release := range pool {
 		release()
 	}
 	// After pooling: a value's Close may wait for a goroutine the handler left behind.
-	closeTimedOutRequest(fctx)
+	httpbridge.LogPanic("the close of a request that timed out", func() { closeTimedOutRequest(fctx) })
 }
 
 // closeTimedOutResponse closes the body stream of a response fasthttp never sends, as it answered the request with
@@ -1308,6 +1309,7 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 	if fctx.LastTimeoutErrorResponse() == nil {
 		return
 	}
+	defer fctx.Request.RemoveMultipartFormFiles() // also after a Close that panics
 	if isCopied(fctx) {
 		// A Ctx built of a copy closes none of its Locals (see CtxCopy.Ctx): they are taken off instead.
 		var keys []any
@@ -1316,7 +1318,6 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 		// Cleared too: a Close may pool its value for another request.
 		fctx.ResetUserValues()
 	}
-	fctx.Request.RemoveMultipartFormFiles()
 }
 
 // signalReleased records that the request handler is done touching an abandoned,

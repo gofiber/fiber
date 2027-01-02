@@ -2061,3 +2061,20 @@ func Test_SSE_CloseWaitsForCallbacks(t *testing.T) {
 	}
 	require.Equal(t, "first-request", (<-started).LastEventID())
 }
+
+// Test_SSE_CallbackPanics pins that a panic in a callback that runs once the handlers have returned does not end the process.
+func Test_SSE_CallbackPanics(t *testing.T) {
+	t.Parallel()
+	app, called := fiber.New(), make(chan string, 2)
+	call := func(name string) { called <- name; panic("boom") }
+	app.Get("/", New(Config{
+		Handler:   func(fiber.Ctx, *Stream) error { return nil },
+		OnClose:   func(fiber.Ctx, error) { call("OnClose") },
+		OnDiscard: func(fiber.Ctx) { call("OnDiscard") },
+	}))
+	apptest.Body(t, apptest.Expect(t, app, "/", fiber.StatusOK))
+	require.Equal(t, "OnClose", apptest.Recv(t, called, 5*time.Second))
+	apptest.Do(t, app, apptest.Req(fiber.MethodHead, "/"))
+	require.Equal(t, "OnDiscard", apptest.Recv(t, called, 5*time.Second))
+	apptest.Expect(t, app, "/missing", fiber.StatusNotFound)
+}
