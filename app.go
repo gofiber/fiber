@@ -458,7 +458,7 @@ type Config struct { // betteralign:ignore - see above
 	DisableKeepalive bool `json:"disable_keepalive"`
 
 	// When set to true, causes the default date header to be excluded from the response.
-	// A Date that a handler sets is sent then; the default one replaces it otherwise.
+	// A Date that a handler sets is sent then, and over HTTP/2 always; otherwise the default one replaces it.
 	//
 	// Default: false
 	DisableDefaultDate bool `json:"disable_default_date"`
@@ -750,6 +750,9 @@ const (
 	DefaultConcurrency     = 256 * 1024
 	DefaultReadBufferSize  = 8192
 	DefaultWriteBufferSize = 8192
+
+	// DefaultMaxConcurrentStreams is the lowest limit that RFC 9113 Section 6.5.2 recommends.
+	DefaultMaxConcurrentStreams = 100
 )
 
 const (
@@ -2161,8 +2164,9 @@ const (
 // user for the fasthttp server configuration. It maps a set of fasthttp errors to fiber
 // errors before calling the application's error handler method.
 func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
-	// fasthttp reports a failed TLS handshake as the read error of a request that never arrived.
-	if state := fctx.TLSConnectionState(); state != nil && !state.HandshakeComplete {
+	// fasthttp reports a failed TLS handshake as the read error of a request that never arrived. One that net/http's server
+	// has read did: that of HTTP/3 hands over a request before the handshake is complete.
+	if state := fctx.TLSConnectionState(); state != nil && !state.HandshakeComplete && !requesthold.Bridged(fctx) {
 		return
 	}
 	// Only user code can keep or time out the context, so where none can run fctx is answered in place.
@@ -2185,6 +2189,11 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	app.answerRefusedRequest(rctx, err)
 
 	if timeoutResp := rctx.LastTimeoutErrorResponse(); timeoutResp != nil {
+		if requesthold.Bridged(fctx) {
+			// This keeps the connection, which the handler may still use, from another request. fasthttp's server closes its own.
+			fctx.TimeoutErrorWithResponse(timeoutResp)
+			return
+		}
 		timeoutResp.CopyTo(&fctx.Response)
 		return
 	}
@@ -2306,6 +2315,9 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	if fiberErr, matched := asFiberError(err); matched && fiberErr != nil {
 		c.Status(fiberErr.Code)
 	}
+	// What the chain and the ErrorHandler leave is no response for the URL. The mark stays until the reset, which
+	// waits for a flushed net/http handler that still reads the user values.
+	errorreplay.Mark(fctx, err)
 
 	// Route handlers never run for a refused request, also not when the ErrorHandler restarts routing.
 	c.setSkipNonUseRoutes(true)
@@ -2313,10 +2325,6 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	methodRefused := app.getOnlyRefuses(fctx)
 	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names.
 	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
-		// What the chain leaves is no response for the URL. The mark stays until the reset, which waits
-		// for a flushed net/http handler that still reads the user values.
-		errorreplay.Mark(fctx)
-
 		var nextErr error
 		if d, isDefault := c.(*DefaultCtx); isDefault {
 			_, nextErr = app.next(d)
@@ -2330,7 +2338,14 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 		if fctx.LastTimeoutErrorResponse() != nil {
 			return // the handler that timed out may still write the response
 		}
-		// Route guards were skipped too: drop the chain's body, which an ErrorHandler calling SendStatus would send.
+		if protocol := c.Protocol(); fctx.Response.StatusCode() == StatusMisdirectedRequest && (protocol == "HTTP/2" || protocol == "HTTP/3") {
+			return // the client asks another server, whatever this one has against the request
+		}
+		// Route guards were skipped too: drop the chain's body, which an ErrorHandler calling SendStatus would send, and with
+		// it the type, which is that of the body.
+		if fctx.Response.IsBodyStream() || len(fctx.Response.Body()) > 0 {
+			fctx.Response.Header.SetContentType("")
+		}
 		fctx.Response.ResetBody()
 	}
 

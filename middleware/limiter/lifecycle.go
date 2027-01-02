@@ -4,6 +4,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/clientip"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
 // refusalRule says what becomes of the hit of a refused request. The Skip options and LimitReached settle it once
@@ -146,6 +147,9 @@ func (l lifecycle[H]) New() fiber.Handler {
 
 		// Continue stack for reaching c.Res().StatusCode()
 		// Store err for returning
+		if cfg.SkipSuccessfulRequests || cfg.SkipFailedRequests {
+			requesthold.GoOn(c.RequestCtx())
+		}
 		err = c.Next()
 
 		after := counted

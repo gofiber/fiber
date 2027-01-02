@@ -30,15 +30,18 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/fiber/v3/middleware/csrf"
+	"github.com/gofiber/fiber/v3/middleware/deprecation"
 	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/envvar"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
+	"github.com/gofiber/fiber/v3/middleware/hostauthorization"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
 	"github.com/gofiber/fiber/v3/middleware/proxy"
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
+	"github.com/gofiber/fiber/v3/middleware/responsetime"
 	"github.com/gofiber/fiber/v3/middleware/session"
 	"github.com/gofiber/fiber/v3/middleware/sse"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
@@ -1131,7 +1134,7 @@ func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 			Servers: []string{chunked.URL}, SecurityPolicy: &proxy.SecurityPolicy{AllowPrivateIPs: true}, Timeout: time.Minute,
 		})},
 	} {
-		for _, server := range []string{"ReduceMemoryUsage", "StreamRequestBody", "chunked StreamRequestBody", "adaptor"} {
+		for _, server := range []string{"ReduceMemoryUsage", "StreamRequestBody", "chunked StreamRequestBody", "adaptor", "HTTP/2 StreamRequestBody"} {
 			t.Run(name+"/"+server, func(t *testing.T) {
 				t.Parallel()
 				app := fiber.New(fiber.Config{ReduceMemoryUsage: true, StreamRequestBody: strings.HasSuffix(server, "StreamRequestBody")})
@@ -1159,14 +1162,29 @@ func Test_Integration_HeldBodyIsNotReused(t *testing.T) {
 					}
 					return errors.Join(err, c.SendString(string(fiber.Locals[[]byte](c, "held"))))
 				}, handlers...)
+				var client *http.Client
+				var target string
+				if strings.HasPrefix(server, "HTTP/2") {
+					target, client = apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
+				}
 				for range 20 { // under the race detector a pool drops some of the buffers it is given
-					if server != "adaptor" {
+					switch {
+					case client != nil:
+						req := request("a")
+						req.RequestURI = "" // which no client sends
+						var err error
+						req.URL, err = req.URL.Parse(target)
+						require.NoError(t, err)
+						resp, err := client.Do(req)
+						require.NoError(t, err)
+						require.Equal(t, strings.Repeat("a", 200), apptest.Body(t, resp))
+					case server == "adaptor":
+						w := httptest.NewRecorder()
+						adaptor.FiberApp(app)(w, request("a"))
+						require.Equal(t, strings.Repeat("a", 200), w.Body.String())
+					default:
 						apptest.ExpectBody(t, app, request("a"), fiber.StatusOK, strings.Repeat("a", 200))
-						continue
 					}
-					w := httptest.NewRecorder()
-					adaptor.FiberApp(app)(w, request("a"))
-					require.Equal(t, strings.Repeat("a", 200), w.Body.String())
 				}
 			})
 		}
@@ -1179,8 +1197,9 @@ func Test_Integration_ReplacedBodyBehindTimeout(t *testing.T) {
 	t.Parallel()
 	body := strings.Repeat("a", 1000)
 	for name, handlers := range map[string][]any{
-		"compress": {compress.New(), func(c fiber.Ctx) error { return c.SendString(body) }},
-		"etag":     {etag.New(), func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(body), len(body)) }},
+		"compress":       {compress.New(), func(c fiber.Ctx) error { return c.SendString(body) }},
+		"compress, file": {compress.New(), func(c fiber.Ctx) error { return c.SendFile("app_integration_test.go") }},
+		"etag":           {etag.New(), func(c fiber.Ctx) error { return c.SendStream(strings.NewReader(body), len(body)) }},
 		"proxy": {proxy.Balancer(proxy.Config{
 			Client: &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{answeringClient(body)}},
 		})},
@@ -1229,6 +1248,29 @@ func Test_Integration_ReplacedUploadIsReadToItsEnd(t *testing.T) {
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, "in front of "+upload)
 }
 
+// A handler can call another app on its request, and read the upload once that app has returned.
+func Test_Integration_UploadReadAfterInnerApp(t *testing.T) {
+	t.Parallel()
+	inner := fiber.New()
+	inner.Post("/", func(c fiber.Ctx) error {
+		_, err := io.CopyN(io.Discard, c.BodyStream(), 1)
+		return err //nolint:wrapcheck // the test needs none
+	})
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Post("/", func(c fiber.Ctx) error {
+		upload := c.BodyStream()
+		inner.Handler()(c.RequestCtx())
+		rest, err := io.ReadAll(upload)
+		if err != nil {
+			return err //nolint:wrapcheck // the test needs none
+		}
+		return c.Send(rest)
+	})
+	req := apptest.Req(fiber.MethodPost, "/")
+	req.Body, req.ContentLength = io.NopCloser(strings.NewReader("hello")), -1
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "ello")
+}
+
 // The handler of an sse stream runs once those in front have returned, those of an app that called its app on the
 // RequestCtx among them. A parameter that one of them left in a local stays as it was.
 func Test_Integration_SSEBehindAHandler_KeepsParamsInLocals(t *testing.T) {
@@ -1265,4 +1307,89 @@ func Test_Integration_SSEBehindAHandler_KeepsParamsInLocals(t *testing.T) {
 	}
 	finish()
 	require.Equal(t, "first", apptest.Recv(t, read, 5*time.Second))
+}
+
+// A client is told to ask again on another connection also for a request that this server refuses to read. What it has against
+// it says nothing about the server that the request is for.
+func Test_Integration_HostAuthorization_RequestOverLimit(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{BodyLimit: 1})
+	app.Use(hostauthorization.New(hostauthorization.Config{AllowedHosts: []string{"example.com"}}))
+	target, client := apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
+	for host, status := range map[string]int{
+		"example.com": fiber.StatusRequestEntityTooLarge, "other.example": fiber.StatusMisdirectedRequest,
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader("body"))
+		require.NoError(t, err)
+		req.Host = host
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		apptest.Body(t, resp)
+		require.Equal(t, status, resp.StatusCode, host)
+
+		rec := httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))
+		req.Host, req.ProtoMajor = host, 3
+		adaptor.FiberApp(app)(rec, req)
+		require.Equal(t, status, rec.Code, host)
+	}
+}
+
+// No hint goes out over HTTP/2 once the timeout has answered, also while a middleware in front still works on the request.
+func Test_Integration_EarlyHints_AfterTimeout(t *testing.T) {
+	t.Parallel()
+	answered, hinted := make(chan struct{}), make(chan error, 1)
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		err := c.Next()
+		close(answered)
+		assert.ErrorIs(t, apptest.Recv(t, hinted, 5*time.Second), fasthttp.ErrTimeout)
+		return err
+	}, timeout.New(func(c fiber.Ctx) error {
+		<-answered
+		hinted <- c.SendEarlyHints([]string{"</late.css>"})
+		return nil
+	}, timeout.Config{Timeout: time.Millisecond}))
+	target, client := apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
+	resp, err := client.Get(target) //nolint:noctx // the client has a timeout
+	require.NoError(t, err)
+	apptest.Body(t, resp)
+	require.Equal(t, fiber.StatusServiceUnavailable, resp.StatusCode)
+}
+
+// Test_Integration_FiberApp_FieldsInFront pins that each field a core middleware sets goes out once behind FiberApp if net/http
+// code in front has set it as well, but for those that hold a list. A browser ignores a policy that it gets twice.
+func Test_Integration_FiberApp_FieldsInFront(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(requestid.New(), responsetime.New(), limiter.New(), cache.New(), etag.New(),
+		cors.New(cors.Config{AllowOrigins: []string{"https://example.org"}, AllowCredentials: true, AllowPrivateNetwork: true, ExposeHeaders: []string{"X-A"}, MaxAge: 1}),
+		deprecation.New(deprecation.Config{Deprecation: time.Unix(1, 0), Sunset: time.Unix(2, 0)}),
+		helmet.New(helmet.Config{HSTSMaxAge: 60, ContentSecurityPolicy: "default-src 'self'", PermissionPolicy: "camera=()"}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+	lists := []string{
+		"Access-Control-Allow-Headers", "Access-Control-Allow-Methods", "Access-Control-Expose-Headers",
+		"Cache-Control", "Content-Security-Policy", "Permissions-Policy", "Referrer-Policy", "Vary",
+	}
+	for _, method := range []string{fiber.MethodGet, fiber.MethodOptions} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			serve := func(front http.Header) http.Header {
+				rec := httptest.NewRecorder()
+				for name := range front {
+					rec.Header().Set(name, "in front")
+				}
+				adaptor.FiberApp(app)(rec, apptest.Req(method, "https://example.com/", apptest.WithHeader(fiber.HeaderOrigin, "https://example.org"),
+					apptest.WithHeader(fiber.HeaderAccessControlRequestMethod, fiber.MethodGet), apptest.WithHeader("Access-Control-Request-Private-Network", "true")))
+				return rec.Header()
+			}
+			var repeated []string
+			for name, values := range serve(serve(nil)) {
+				if len(values) > 1 {
+					repeated = append(repeated, name)
+				}
+			}
+			require.Subset(t, lists, repeated)
+		})
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -329,6 +330,9 @@ func doActionBy(
 	if restoreRange := dropDatedRange(c, req, normalized); restoreRange != nil {
 		defer restoreRange()
 	}
+	if restoreEarly := markEarly(c, req, normalized); restoreEarly != nil {
+		defer restoreEarly()
+	}
 	if !policy.KeepHopByHopHeaders && !stripHopByHopRequestHeaders(req, normalized) {
 		return fiber.ErrRequestHeaderFieldsTooLarge
 	}
@@ -383,7 +387,9 @@ func doActionBy(
 	}
 	hold := holdUpload(c.RequestCtx(), bound)
 	defer hold.end()
+	ahead := bodystream.ReadAhead(req)
 	sent := action(cli, req, upstream, u)
+	putBack(req, ahead) // for later middleware
 	hold.release()
 	return adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, cli.MaxResponseBodySize, bound)
 }

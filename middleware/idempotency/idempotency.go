@@ -395,7 +395,8 @@ func New(config ...Config) fiber.Handler {
 
 		before := answer.Before(c.RequestCtx())
 		// Execute the request handler
-		requesthold.Everything.Ask(c.RequestCtx()) // a response is stored whatever its size
+		requesthold.Everything.Ask(c.RequestCtx()) // whatever its size
+		requesthold.Finish(c.RequestCtx())
 		if err := c.Next(); err != nil {
 			// If the request handler returned an error, return it and skip idempotency
 			return err

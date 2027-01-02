@@ -4,7 +4,9 @@ id: earlydata
 
 # EarlyData
 
-The Early Data middleware adds TLS 1.3 "0-RTT" support to [Fiber](https://github.com/gofiber/fiber). When the client and server share a PSK, TLS 1.3 lets the client send data with the first flight and skip the initial round trip.
+The Early Data middleware decides which requests [Fiber](https://github.com/gofiber/fiber) takes that came in TLS 1.3 early data ("0-RTT"). When the client and server share a PSK, TLS 1.3 lets the client send data with the first flight and skip the initial round trip.
+
+Fiber's own server accepts no early data, over HTTP/1.1 or [HTTP/2](../api/fiber.md#http2). A reverse proxy in front may, and says so in the `Early-Data` header. An HTTP/3 server in front of [`adaptor.FiberApp`](./adaptor.md) may, too: the middleware knows such a request by its TLS state, without the header and whatever `TrustProxy` is set to.
 
 Enable Fiber's `TrustProxy` option before using this middleware to avoid spoofed client headers.
 When `TrustProxy` is disabled (the default) or the remote address is not trusted by your proxy configuration, requests carrying the `Early-Data` header are rejected with the configured `Error` (`425 Too Early` by default) to prevent 0-RTT spoofing from direct clients.

@@ -79,6 +79,26 @@ func wholeOf(ctx *fasthttp.RequestCtx) Whole {
 	return *w
 }
 
+// goOnKey is the user value that tells whether a shutdown is not to stop a net/http handler either, see GoOn and Finish.
+type goOnKey struct{}
+
+// GoOn has a net/http handler of ctx go on after its client has left over HTTP/2, as over HTTP/1.1, for a middleware that
+// stores the response or counts the request by it. One that was stopped answers with an error, or with half a response.
+func GoOn(ctx *fasthttp.RequestCtx) {
+	if ClientLeft(ctx) != nil && ctx.UserValue(goOnKey{}) == nil {
+		wiretarget.SetBeforeAnswer(ctx, goOnKey{}, false)
+	}
+}
+
+// Finish has a net/http handler of ctx go on as GoOn does, and when the server shuts down, which waits for it as for a Fiber
+// handler. It is for a middleware that has only this response to give to the retries of the request.
+func Finish(ctx *fasthttp.RequestCtx) {
+	wiretarget.SetBeforeAnswer(ctx, goOnKey{}, true)
+}
+
+// GoesOn reports whether GoOn or Finish was called for ctx, so that the response is needed once the client has left, too.
+func GoesOn(ctx *fasthttp.RequestCtx) bool { return ctx.UserValue(goOnKey{}) != nil }
+
 type holdKey struct{}
 
 // CombineKeeps makes middleware/combine leave the hold as it is, set or not, when it undoes the changes of a handler
@@ -210,12 +230,15 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		hc.writer.ResponseWriter = w
 		hc.writer.hold = hd
 		hc.writer.whole, hc.writer.unsized = int64(wholeOf(ctx)), maxHeld
+		_, hc.writer.isHTTP2 = ctx.Conn().(streamConn)
 		if ctx.IsHead() {
 			// The stream ends where it starts, and a middleware that reads the body would send the length of that part.
 			hc.writer.whole = math.MaxInt64
 		}
 		switch string(ctx.Request.Header.Protocol()) {
-		case "HTTP/1.1", "HTTP/2", "HTTP/3": // the latter two as httpbridge names them
+		case "HTTP/1.1":
+		case "HTTP/2", "HTTP/3": // as httpbridge names them
+			hc.writer.carried.hasBoth = !ctx.IsHead()
 		default:
 			hc.writer.unsized = math.MaxInt64 // the client reads no chunks
 		}
@@ -260,7 +283,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				_ = ctx.Response.CloseBodyStream() //nolint:errcheck // the connection is the handler's
 				return
 			}
-			if offered && ctx.Response.IsBodyStream() && sendsNoBody(ctx) {
+			if offered && ctx.Response.IsBodyStream() && SendsNoBody(ctx) {
 				hc.writer.bodiless.Store(true)
 				hc.end()
 			}
@@ -279,16 +302,23 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 			defer func() { hc.contain(recover()) }()
 		}
 		adapted(ctx)
-		if offered && ctx.Response.IsBodyStream() && hc.writer.carried.length > 0 {
-			// fasthttpadaptor leaves the length of a flushed response out, where net/http sends the one declared.
-			ctx.Response.Header.SetContentLength(hc.writer.carried.length)
+		if !offered || ctx.Hijacked() { // a handler that has hijacked may go on to write
+			return
+		}
+		carried, isStream := &hc.writer.carried, ctx.Response.IsBodyStream()
+		if carried.hasBoth && !isStream {
+			carried.addTrailers()
+		}
+		if carried.length > 0 && (isStream || carried.hasBoth) {
+			// fasthttpadaptor leaves the length of a flushed response out, where net/http sends the one declared, or was not told.
+			ctx.Response.Header.SetContentLength(carried.length)
 		}
 	}
 }
 
-// sendsNoBody reports whether the server sends the response on ctx without its body, as fasthttpadaptor asks when a
+// SendsNoBody reports whether the server sends the response on ctx without its body, as fasthttpadaptor asks when a
 // handler flushes it.
-func sendsNoBody(ctx *fasthttp.RequestCtx) bool {
+func SendsNoBody(ctx *fasthttp.RequestCtx) bool {
 	status := ctx.Response.StatusCode()
 	return ctx.IsHead() || ctx.Response.SkipBody || status < fasthttp.StatusOK ||
 		status == fasthttp.StatusNoContent || status == fasthttp.StatusNotModified
@@ -308,6 +338,7 @@ type watchedWriter struct {
 	hijacked atomic.Bool    // the handler took the connection over
 	ended    atomic.Bool    // the handler returned or panicked: the response is no longer its to flush
 	bodiless atomic.Bool    // the response was flushed and has no body: nothing the handler still writes is sent
+	isHTTP2  bool           // the request came over HTTP/2, where no handler can have the connection
 }
 
 // tookOver reports whether the handler took the connection over, which is when fasthttpadaptor reads the RequestCtx
@@ -343,11 +374,7 @@ func (w *watchedWriter) Write(p []byte) (int, error) {
 		return 0, http.ErrBodyNotAllowed
 	}
 	w.carried.started(w.ResponseWriter.Header())
-	held := w.unsized
-	if w.carried.length > 0 {
-		held = maxHeldDeclared
-	}
-	held = max(held, w.whole)
+	held := w.limit()
 	size := int64(len(p))
 	before := w.written.Add(size) - size
 	if before > held || size <= held-before {
@@ -359,8 +386,23 @@ func (w *watchedWriter) Write(p []byte) (int, error) {
 		return n, err //nolint:wrapcheck // the adaptor's own
 	}
 	w.Flush()
-	rest, err := w.Write(p[room:])
-	return n + rest, err
+	if w.bodiless.Load() {
+		return n, http.ErrBodyNotAllowed
+	}
+	rest, err := w.ResponseWriter.Write(p[room:])
+	return n + rest, err //nolint:wrapcheck // the adaptor's own
+}
+
+// limit returns how much of the body is held in memory.
+func (w *watchedWriter) limit() int64 {
+	switch length := int64(w.carried.length); {
+	case length == 0:
+		return max(w.unsized, w.whole)
+	case length > w.whole:
+		return maxHeldDeclared // the middleware that asked for w.whole has no use for a longer one
+	default:
+		return w.whole
+	}
 }
 
 // errorFlusher is how fasthttpadaptor's writer is flushed.
@@ -402,7 +444,7 @@ func (w *watchedWriter) FlushError() error {
 // a goroutine of the handler that flushes must be done with the response before it, or not touch it at all.
 func (w *watchedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	hijacker, ok := w.ResponseWriter.(http.Hijacker)
-	if !ok {
+	if !ok || w.isHTTP2 {
 		return nil, nil, http.ErrNotSupported
 	}
 	var conn net.Conn

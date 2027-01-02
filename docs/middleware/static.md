@@ -10,6 +10,8 @@ The Static middleware serves assets such as images, CSS, and JavaScript. It answ
 By default, it serves `index.html` when a directory is requested. Customize this behavior in the [Config](#config) options.
 :::
 
+Each download holds an open file until the client has read it. Over [HTTP/2](../api/fiber.md#http2), one connection can have [100 of them](../api/fiber.md#maxconcurrentstreams) and read nothing: bound them with the app's [`WriteTimeout`](../api/fiber.md#writetimeout).
+
 ## Signatures
 
 ```go
@@ -209,7 +211,7 @@ A route whose first parameter is a wildcard strips the text before it, as `/stat
 :::
 
 :::info
-The file server resolves the path the router matched. A handler that changes the path before `static` on the same route, such as a rewrite registered in the same `Use`, does not move it off that route: a path that no longer starts with the route's prefix, or no longer matches the pattern before the wildcard of a route such as `/:lang/*`, is answered with `404 Not Found`. Fiber normalizes request paths before routing (see [Path normalization](../guide/routing.md#path-normalization)), so middleware mounted on `/static/private` also guards `/static/%70rivate/secret.txt` and `/static/x/../private/secret.txt`. With `Browse`, the title and links of a directory listing follow that path as well. On a route whose prefix holds a parameter, such as `/:lang/*`, each listing links below its own prefix, so `Browse` turns the file cache off for that route, files included, as a negative `CacheDuration` would. A routed prefix there that holds `%`, `\`, `?`, `#` or a control character is answered with `404 Not Found`, since fasthttp decodes the prefix when it writes the links and a browser drops a tab or line break from them.
+The file server resolves the path the router matched. A handler that changes the path before `static` on the same route, such as a rewrite registered in the same `Use`, does not move it off that route: a path that no longer starts with the route's prefix, or no longer matches the pattern before the wildcard of a route such as `/:lang/*`, is answered with `404 Not Found`. After `c.OverrideParam` has changed the wildcard of a route such as `/:lang/*`, a directory root serves the new value only if the path ends in it, and answers with `404 Not Found` otherwise. Fiber normalizes request paths before routing (see [Path normalization](../guide/routing.md#path-normalization)), so middleware mounted on `/static/private` also guards `/static/%70rivate/secret.txt` and `/static/x/../private/secret.txt`. With `Browse`, the title and links of a directory listing follow that path as well. On a route whose prefix holds a parameter, such as `/:lang/*`, each listing links below its own prefix, so `Browse` turns the file cache off for that route, files included, as a negative `CacheDuration` would. A routed prefix there that holds `%`, `\`, `?`, `#` or a control character is answered with `404 Not Found`, since fasthttp decodes the prefix when it writes the links and a browser drops a tab or line break from them.
 
 Escapes the router leaves encoded, such as `%20`, `%40` or `%25`, also remain encoded for file lookup. This keeps routing, including path-scoped authorization middleware, and static-file resolution on the same resource name. Consequently, `/static/hello%20world.txt` does not serve `hello world.txt`; enable [`UnescapePath`](../api/fiber.md#config) when encoded spellings should resolve to decoded file names.
 

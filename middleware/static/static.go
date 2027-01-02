@@ -110,7 +110,8 @@ func (s *fileServer) prefixEnd(c fiber.Ctx, p string) int {
 	if !s.strictRouting && len(matched) > 1 {
 		matched = utils.TrimRight(matched, '/')
 	}
-	end := len(matched) - len(c.Params(s.wildcard))
+	value := c.Params(s.wildcard)
+	end := len(matched) - len(value)
 	if end > 0 && p[end-1] == '/' {
 		end--
 	}
@@ -119,10 +120,53 @@ func (s *fileServer) prefixEnd(c fiber.Ctx, p string) int {
 	req := c.Request()
 	sent, current := req.Header.RequestURI(), req.URI().PathOriginal()
 	moved := !bytes.HasPrefix(sent, current) || (len(sent) > len(current) && sent[len(current)] != '?')
+	if !strings.HasSuffix(matched, value) {
+		// the value is stale, or OverrideParam set it and its length does not say where the name begins
+		if !moved {
+			return -1
+		}
+		if at := s.overriddenEnd(req, value); at < 0 {
+			// a file root needs no name, only a path that is still on the route
+			if s.rootIsFile && fiber.RoutePatternMatch(p, c.Route().Path, *s.config) {
+				return -1
+			}
+			return at
+		}
+	}
 	if moved && (end < 0 || !fiber.RoutePatternMatch(p[:end], s.prefixPattern, *s.config)) {
 		return movedPrefix
 	}
 	return end
+}
+
+// overriddenEnd returns the prefixEnd of a request whose wildcard value, which does not end the routed
+// path, was overridden, or 0 if value ends the path as sent: then it is stale, as the path moved since.
+func (s *fileServer) overriddenEnd(req *fasthttp.Request, value string) int {
+	uri := fasthttp.AcquireURI()
+	defer fasthttp.ReleaseURI(uri)
+	err := uri.Parse(req.Header.Host(), req.Header.RequestURI())
+	// an absolute-form target holds the path behind its host, so this one did not move
+	if bytes.Equal(uri.PathOriginal(), req.URI().PathOriginal()) {
+		return -1
+	}
+	// fasthttp decodes and cleans a path more than the router does, so compare both as it reads them
+	sent := string(uri.Path())
+	if !s.strictRouting {
+		sent = utils.TrimRight(sent, '/')
+	}
+	if !s.decodeEscapes {
+		value = strings.ReplaceAll(value, "%", "%25")
+	}
+	uri.SetPath("/" + value)
+	if name := utils.UnsafeString(uri.Path())[1:]; name != "" {
+		value = name
+	} else if strings.Trim(value, "/") == "" {
+		value = "/" // the slashes that end the path are one slash in sent
+	}
+	if err != nil || !strings.HasSuffix(sent, value) {
+		return movedPrefix
+	}
+	return 0
 }
 
 // isPrefix reports whether head is the route prefix, as the router compares it.
@@ -191,13 +235,9 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 	return dst, true
 }
 
-// serve runs the file server; a caller's fs.FS runs its code while the response is written.
+// serve runs the file server handler.
 func (s *fileServer) serve(fctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler) {
-	if s.fsys == nil {
-		filestream.Serve(fctx, handler)
-		return
-	}
-	handler(fctx)
+	filestream.Serve(fctx, handler, s.fsys == nil)
 }
 
 // listsDirectory reports whether the lister answers name, the path to open: a directory that holds none of the

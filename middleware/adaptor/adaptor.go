@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -595,19 +596,17 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 		// As under net/http, what the middleware tied to its context, a transaction say, lasts for what runs behind next.
 		offer.Share()
 		defer offer.Release()
-		requesthold.NewFastHTTPHandler(mw(nextHandler))(c.RequestCtx())
-		requesthold.Withdraw(c.RequestCtx())
+		err := offer.Run(c.RequestCtx(), requesthold.NewFastHTTPHandler(mw(nextHandler)))
 
 		mu.Lock()
 		returned = true
 		ranNext, closeConnection := next, connectionClose
 		mu.Unlock()
 
-		if err := offer.Failure(); err != nil { // the middleware panicked: the handlers behind it do not run
+		if err != nil { // the middleware panicked: the handlers behind it do not run
 			return err
 		}
 
-		var err error
 		if ranNext {
 			err = c.Next()
 		}
@@ -775,6 +774,34 @@ func fromHex(c byte) byte {
 	}
 }
 
+// readBody reads the body of r into the request of x, and returns its length, or the error with which Fiber's own server
+// refuses a request whose body is over the limit or cannot be read.
+func readBody(x *httpbridge.Exchange, r *http.Request, maxBodySize int64) (int64, error) {
+	if r.ContentLength > maxBodySize {
+		return r.ContentLength, fasthttp.ErrBodyTooLarge
+	}
+	// http.NoBody never yields any bytes, so skip the copy machinery
+	// entirely for the (very common) bodyless request.
+	if r.Body == http.NoBody {
+		return 0, nil
+	}
+	limit := maxBodySize
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	n, err := x.ReadBody(r, limit)
+	if err == nil && n <= maxBodySize {
+		return n, nil
+	}
+	x.Ctx.Request.ResetBody()
+	if err == nil || errors.As(err, new(*http.MaxBytesError)) {
+		err = fasthttp.ErrBodyTooLarge
+	} else if errors.Is(err, os.ErrDeadlineExceeded) {
+		err = fasthttp.ErrTimeout // over HTTP/2 it does not say that it is one of the connection
+	}
+	return r.ContentLength, err
+}
+
 func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 	// App.Config returns the config by value, so read the body limit once at
 	// construction instead of copying the whole 624-byte struct on every
@@ -785,66 +812,47 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		x := httpbridge.Acquire()
-		defer x.Release()
+		defer x.Release(nil)
 		fctx := &x.Ctx
 
-		// Refused as fasthttp's server refuses them: a target without a path, and a host its URI parser rejects,
-		// which the next SetRequestURI (the proxy middleware, c.SendFile) would read as the path "/". So is a path whose
-		// dot segments a handler in front may have read as another path.
+		x.Begin(w, r, app.Server())
 		target := routedRequestURI(r)
-		if hasOpaqueTarget(r) || hasAmbiguousDots(target, r.Method == http.MethodConnect) ||
-			(r.Host != "" && !x.ParsesHost(r.Host)) {
-			http.Error(w, utils.StatusMessage(fiber.StatusBadRequest), fiber.StatusBadRequest)
-			return
+		var refusal error // why the app does not get the request, as Fiber's own server says it
+		switch {
+		// A target without a path is refused as fasthttp's server refuses it. So is a path whose dot segments a handler in front
+		// may have read as another path, and over HTTP/2 a space or a method that is no token, which net/http lets through, and
+		// a proxy would write into its request line.
+		case hasOpaqueTarget(r), hasAmbiguousDots(target, r.Method == http.MethodConnect),
+			r.ProtoMajor >= 2 && (strings.Contains(target, " ") || !fieldname.IsToken(utils.UnsafeBytes(r.Method))):
+			target, refusal = "/", fiber.ErrBadRequest // "GET /" is what the middleware sees of a request line it cannot read
+			fctx.Request.Header.SetMethod(fiber.MethodGet)
+		// The next SetRequestURI (the proxy middleware, c.SendFile) would read a host that fasthttp's URI parser rejects as the
+		// path "/". Of two types, code in front has read the first, and fasthttp keeps the last.
+		case r.Host != "" && !x.ParsesHost(r.Host), httpbridge.HasTwoTypes(r):
+			refusal = fiber.ErrBadRequest
+		case app.Server().GetOnly && !fctx.IsGet() && !fctx.IsHead(): // which net/http's server does not know
+			refusal = fasthttp.ErrGetOnly
+		default:
 		}
 
-		x.Begin(r)
-		req := &fctx.Request
-		// net/http's server knows no GETOnly; as Fiber's own server does, refuse the method and leave the body unread.
-		methodRefused := app.Server().GetOnly && !req.Header.IsGet() && !req.Header.IsHead()
-
-		// Convert net/http -> fasthttp request with size limit
-		bodyLength := int64(-1) // of the body once it was read
-		if r.Body != nil && !methodRefused {
-			if r.ContentLength > maxBodySize {
-				http.Error(w, utils.StatusMessage(fiber.StatusRequestEntityTooLarge), fiber.StatusRequestEntityTooLarge)
-				return
-			}
-
-			var n int64
-			// http.NoBody never yields any bytes, so skip the copy machinery
-			// entirely for the (very common) bodyless request.
-			if r.Body != http.NoBody {
-				limit := maxBodySize
-				if limit < math.MaxInt64 {
-					limit++
-				}
-				var err error
-				n, err = x.ReadBody(r, limit)
-				if err != nil {
-					http.Error(w, utils.StatusMessage(fiber.StatusInternalServerError), fiber.StatusInternalServerError)
-					return
-				}
-
-				if n > maxBodySize {
-					http.Error(w, utils.StatusMessage(fiber.StatusRequestEntityTooLarge), fiber.StatusRequestEntityTooLarge)
-					return
-				}
-			}
-
-			bodyLength = n
+		bodyLength := int64(-1)                                                                      // of the body once it was read
+		if r.Body != nil && refusal == nil && (r.Method != http.MethodConnect || r.ProtoMajor < 2) { // for which it is the tunnel
+			bodyLength, refusal = readBody(x, r, maxBodySize)
 		}
-		if !x.SetHeader(r, target, bodyLength) {
-			http.Error(w, utils.StatusMessage(fiber.StatusRequestHeaderFieldsTooLarge), fiber.StatusRequestHeaderFieldsTooLarge)
-			return
+		if !x.SetHeader(r, target, bodyLength) && refusal == nil {
+			refusal = fasthttp.ErrSmallReadBuffer
 		}
 		x.SetContext(r)
 
 		switch {
-		case methodRefused:
+		case refusal != nil:
 			// Handler prepares the app first: the error handler of a mounted app is looked up among those it collects.
 			app.Handler()
-			app.Server().ErrorHandler(fctx, fasthttp.ErrGetOnly)
+			if handle := app.Server().ErrorHandler; handle != nil {
+				handle(fctx, refusal)
+			} else { // taken off by the application
+				fctx.Error(refusal.Error(), fiber.StatusBadRequest)
+			}
 		case len(h) > 0:
 			// New fiber Ctx
 			ctx := app.AcquireCtx(fctx)
@@ -867,6 +875,6 @@ func handlerFunc(app *fiber.App, h ...fiber.Handler) http.HandlerFunc {
 			app.Handler()(fctx)
 		}
 
-		x.Answer(w, r)
+		x.Answer()
 	}
 }

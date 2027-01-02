@@ -173,13 +173,14 @@ func Test_Route_OptionalParamDoesNotSwallowSlash(t *testing.T) {
 	apptest.Expect(t, app, "/api/1-/-", StatusNotFound)
 }
 
-// A constraint kept from an earlier parse rules out ParamTail as one the pattern names does; no mount reaches this
-// today, since every name a writer resolved resolves again, so the parser is checked directly.
+// A constraint kept from an earlier parse rules out ParamTail on a route with a guessing wildcard as one the pattern
+// names does; no mount reaches this today, since every name a writer resolved resolves again, so the parser is checked
+// directly.
 func Test_RouteParser_KeepConstraintsMarksParamTails(t *testing.T) {
 	t.Parallel()
-	parser := parseRoute("/files/:name.json/*", nil)
+	parser := parseRoute("/files/:name.json/*/raw", nil)
 	require.True(t, parser.segs[1].ParamTail)
-	constrained := parseRoute("/files/:name<int>.json/*", nil)
+	constrained := parseRoute("/files/:name<int>.json/*/raw", nil)
 	require.False(t, constrained.segs[1].ParamTail)
 	parser.keepConstraints(constrained.paramConstraints(), nil)
 	require.Equal(t, constrained.paramConstraints(), parser.paramConstraints())
