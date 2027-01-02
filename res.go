@@ -38,7 +38,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/precondition"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
-	"github.com/gofiber/fiber/v3/internal/xmlcycle"
 	"github.com/gofiber/utils/v2"
 	"github.com/gofiber/utils/v2/simd"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -1238,10 +1237,6 @@ func isJSReservedWord(tok string) bool {
 // XML converts any interface or string to XML.
 // This method also sets the content header to application/xml; charset=utf-8.
 func (r *DefaultRes) XML(data any) error {
-	// A client can have AutoFormat pick XML for any type, and a stack overflow ends the server.
-	if err := xmlcycle.CheckMarshal(data); err != nil {
-		return err
-	}
 	raw, err := r.c.app.config.XMLEncoder(data)
 	if err != nil {
 		return err

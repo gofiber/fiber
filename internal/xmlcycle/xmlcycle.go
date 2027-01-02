@@ -5,55 +5,42 @@ import (
 	"encoding"
 	"encoding/xml"
 	"reflect"
-	"slices"
 	"sync"
 )
 
-// codec is one direction of encoding/xml.
-type codec struct {
-	types sync.Map       // map[reflect.Type]error, what check has found
-	whole []reflect.Type // the interfaces through which a type takes care of itself
-}
+// types caches what Check has found: map[reflect.Type]error.
+var types sync.Map
 
-var (
-	decoder = codec{whole: []reflect.Type{reflect.TypeFor[xml.Unmarshaler](), reflect.TypeFor[encoding.TextUnmarshaler]()}}
-	encoder = codec{whole: []reflect.Type{reflect.TypeFor[xml.Marshaler](), reflect.TypeFor[encoding.TextMarshaler]()}}
-)
-
-// CheckUnmarshal returns an *xml.UnsupportedTypeError if decoding into v can reach a type that xml.Unmarshal never gets
-// through: a struct that embeds itself, or a slice of itself.
-func CheckUnmarshal(v any) error { return decoder.check(reflect.TypeOf(v)) }
-
-// CheckMarshal is CheckUnmarshal for the encoding of v.
-func CheckMarshal(v any) error { return encoder.check(reflect.TypeOf(v)) }
-
-func (c *codec) check(t reflect.Type) error {
+// Check returns an *xml.UnsupportedTypeError if decoding into v can reach a type that xml.Unmarshal never gets through:
+// a struct that embeds itself, or a slice of itself.
+func Check(v any) error {
+	t := reflect.TypeOf(v)
 	if t == nil {
 		return nil
 	}
-	if found, ok := c.types.Load(t); ok {
+	if found, ok := types.Load(t); ok {
 		err, _ := found.(error) //nolint:errcheck // nil for most types
 		return err
 	}
-	w := walk{codec: c, seen: make(map[reflect.Type]bool), onPath: make(map[reflect.Type]bool)}
+	w := walk{seen: make(map[reflect.Type]bool), onPath: make(map[reflect.Type]bool)}
 	var err error
-	if cyclic := w.find(t); cyclic != nil {
+	if cyclic := w.find(t, false); cyclic != nil {
 		err = &xml.UnsupportedTypeError{Type: cyclic}
 	}
-	c.types.Store(t, err)
+	types.Store(t, err)
 	return err
 }
 
 // walk visits the types encoding/xml can reach from a root.
 type walk struct {
-	*codec
 	seen   map[reflect.Type]bool
 	onPath map[reflect.Type]bool // the types loops has visited: true while on the path
 }
 
-// find returns a type below t that loops, or nil.
-func (w *walk) find(t reflect.Type) reflect.Type {
-	if w.seen[t] || w.isWhole(t) {
+// find returns a type below t that loops, or nil. The own methods of an embedded struct do not count: its fields are
+// those of the struct around it.
+func (w *walk) find(t reflect.Type, embedded bool) reflect.Type {
+	if w.seen[t] || (!embedded && isWhole(t)) {
 		return nil
 	}
 	w.seen[t] = true
@@ -62,11 +49,11 @@ func (w *walk) find(t reflect.Type) reflect.Type {
 	}
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array:
-		return w.find(t.Elem())
+		return w.find(t.Elem(), embedded)
 	case reflect.Struct:
 		for i := range t.NumField() {
 			if f := t.Field(i); isRead(&f) {
-				if cyclic := w.find(f.Type); cyclic != nil {
+				if cyclic := w.find(f.Type, f.Anonymous); cyclic != nil {
 					return cyclic
 				}
 			}
@@ -85,7 +72,7 @@ func (w *walk) loops(t reflect.Type) bool {
 	w.onPath[t] = true
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Slice:
-		if !w.isWhole(t.Elem()) && w.loops(t.Elem()) {
+		if !isWhole(t.Elem()) && w.loops(t.Elem()) {
 			return true
 		}
 	case reflect.Struct:
@@ -95,7 +82,6 @@ func (w *walk) loops(t reflect.Type) bool {
 			if embedded.Kind() == reflect.Pointer {
 				embedded = embedded.Elem()
 			}
-			// Its own methods do not count: the fields of an embedded struct are those of t.
 			if f.Anonymous && isRead(&f) && embedded.Kind() == reflect.Struct && w.loops(embedded) {
 				return true
 			}
@@ -106,8 +92,11 @@ func (w *walk) loops(t reflect.Type) bool {
 	return false
 }
 
-func (c *codec) isWhole(t reflect.Type) bool {
-	return slices.ContainsFunc(c.whole, func(i reflect.Type) bool { return t.Implements(i) || reflect.PointerTo(t).Implements(i) })
+// isWhole reports whether a value of type t decodes itself. Every value xml.Unmarshal fills is addressable, so the
+// methods of the pointer count.
+func isWhole(t reflect.Type) bool {
+	ptr := reflect.PointerTo(t)
+	return ptr.Implements(reflect.TypeFor[xml.Unmarshaler]()) || ptr.Implements(reflect.TypeFor[encoding.TextUnmarshaler]())
 }
 
 // isRead reports whether encoding/xml looks at the field f.

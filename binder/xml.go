@@ -20,7 +20,7 @@ func (*XMLBinding) Name() string {
 // Bind parses the request body as XML and returns the result.
 func (b *XMLBinding) Bind(body []byte, out any) error {
 	// The client picks XML for any type a route binds, and a stack overflow ends the server.
-	err := xmlcycle.CheckUnmarshal(out)
+	err := xmlcycle.Check(out)
 	if err == nil {
 		err = decodeBody(b.XMLDecoder, body, out)
 	}
