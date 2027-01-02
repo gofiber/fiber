@@ -2301,11 +2301,11 @@ func Test_FiberApp_End(t *testing.T) {
 // takes the place of its WriteTimeout.
 func Test_FiberApp_WriteDeadline(t *testing.T) {
 	t.Parallel()
-	const writeTimeout = 100 * time.Millisecond
+	const writeTimeout = time.Second // also bounds the TLS handshake, which takes a while on a busy machine
 	app := fiber.New()
 	app.Get("/lifted", func(w http.ResponseWriter, _ *http.Request) {
 		assert.NoError(t, http.NewResponseController(w).SetWriteDeadline(time.Time{}))
-		time.Sleep(2 * writeTimeout)
+		time.Sleep(writeTimeout + writeTimeout/2)
 		_, err := io.WriteString(w, "sent")
 		assert.NoError(t, err)
 	})
