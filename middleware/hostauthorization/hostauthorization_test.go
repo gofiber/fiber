@@ -11,6 +11,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/loggertest"
+	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -456,6 +457,41 @@ func Test_HostAuthorization_AllowedHostsFunc_EmptyHostRejectedBeforeCallback(t *
 
 	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHost(":443")), fiber.StatusForbidden)
 	require.False(t, called)
+}
+
+// Test_HostAuthorization_Misdirected pins that a client which uses one connection for all hosts of a certificate, as HTTP/2
+// and HTTP/3 let it, is told to ask again on another one (RFC 9110 Section 15.5.20). HTTP/1.1 does not. A request
+// that the CORS policy of this app has let through is refused: the server it is for would get it without being asked for its
+// own policy.
+func Test_HostAuthorization_Misdirected(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(cors.New(), New(Config{AllowedHosts: []string{"example.com"}}))
+	handler := app.Handler()
+	for _, tc := range []struct {
+		protocol string
+		origin   string
+		status   int
+	}{
+		{protocol: "HTTP/1.0", status: fiber.StatusForbidden},
+		{protocol: "HTTP/1.1", status: fiber.StatusForbidden},
+		{protocol: "HTTP/2", status: fiber.StatusMisdirectedRequest},
+		{protocol: "HTTP/2", origin: "https://a.example", status: fiber.StatusForbidden},
+		{protocol: "HTTP/3", status: fiber.StatusMisdirectedRequest},
+	} {
+		t.Run(tc.protocol+" "+tc.origin, func(t *testing.T) {
+			t.Parallel()
+			var fctx fasthttp.RequestCtx
+			fctx.Request.SetRequestURI("/")
+			fctx.Request.Header.SetHost("evil.com")
+			fctx.Request.Header.SetProtocol(tc.protocol)
+			if tc.origin != "" {
+				fctx.Request.Header.Set(fiber.HeaderOrigin, tc.origin)
+			}
+			handler(&fctx)
+			require.Equal(t, tc.status, fctx.Response.StatusCode())
+		})
+	}
 }
 
 func Test_HostAuthorization_CustomErrorHandler(t *testing.T) {

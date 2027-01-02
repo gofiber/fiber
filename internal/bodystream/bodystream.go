@@ -58,6 +58,12 @@ func Buffer(req *fasthttp.Request, limit int) error {
 	return nil
 }
 
+// Failed reports whether Buffer or MultipartForm has failed to read the body of req.
+func Failed(req *fasthttp.Request) bool {
+	_, failed := req.BodyStream().(failedReader)
+	return failed
+}
+
 // ReadStream returns the first stream that Buffer has read to its end for req, or nil.
 func ReadStream(req *fasthttp.Request) io.Reader {
 	stream, ok := req.UserValue(readKey{}).(io.Reader)

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -72,6 +74,39 @@ func Test_appendReceived(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			require.Equal(t, "Host: x\r\n"+tc.want, string(appendReceived([]byte("Host: x\r\n"), "X-A", tc.vals)))
+		})
+	}
+}
+
+// Test_SetHeader_Length pins that a GET without content has no length unless it declares one, in any spelling: a header map
+// that was built by hand can have it in lower case.
+func Test_SetHeader_Length(t *testing.T) {
+	t.Parallel()
+	for name, want := range map[string]int{"X-Other": -2, "Content-Length": 0, "content-length": 0} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			x, r := new(Exchange), httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+			r.Header = http.Header{name: {"0"}}
+			x.Begin(httptest.NewRecorder(), r, new(fasthttp.Server))
+			require.True(t, x.SetHeader(r, "/", 0))
+			require.Equal(t, want, x.Ctx.Request.Header.ContentLength())
+		})
+	}
+}
+
+// Test_SetHeader_Names pins that the names of a request over HTTP/2 are as the client has sent them, in lower case, if the
+// server does not normalize them. fasthttp has its own spelling of the cookies, as over HTTP/1.1.
+func Test_SetHeader_Names(t *testing.T) {
+	t.Parallel()
+	for name, server := range map[string]*fasthttp.Server{"X-In": {}, "x-in": {DisableHeaderNamesNormalizing: true}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			x, r := new(Exchange), httptest.NewRequest(http.MethodGet, "/", http.NoBody)
+			r.Header = http.Header{"X-In": {"1", "2"}, "Cookie": {`a="1"`}}
+			x.BeginStream(httptest.NewRecorder(), r, new(answerConn), server, nil)
+			require.True(t, x.SetHeader(r, "/", 0))
+			require.Equal(t, [][]byte{[]byte("1"), []byte("2")}, x.Ctx.Request.Header.PeekAll(name))
+			require.Equal(t, `a="1"`, string(x.Ctx.Request.Header.Peek("Cookie")))
 		})
 	}
 }

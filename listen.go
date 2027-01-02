@@ -176,6 +176,13 @@ type ListenConfig struct {
 	// Default: max(1, runtime.GOMAXPROCS(0) / 2)
 	PreforkRecoverThreshold int `json:"prefork_recover_threshold"`
 
+	// MaxConcurrentStreams is how many requests a client can run at once on one HTTP/2
+	// connection. Each of them takes a handler and up to BodyLimit of memory, and Concurrency
+	// counts connections only. A client that wants to run more waits or opens another connection.
+	//
+	// Default: DefaultMaxConcurrentStreams
+	MaxConcurrentStreams int `json:"max_concurrent_streams"`
+
 	// FileMode to set for Unix Domain Socket (ListenerNetwork must be "unix").
 	// It has no effect on a Linux abstract socket, an address that starts with "@", which has no file.
 	//
@@ -222,10 +229,11 @@ type ListenConfig struct {
 func listenConfigDefault(config ...ListenConfig) ListenConfig {
 	if len(config) < 1 {
 		return ListenConfig{
-			TLSMinVersion:      tls.VersionTLS12,
-			ListenerNetwork:    NetworkTCP4,
-			UnixSocketFileMode: 0o770,
-			ShutdownTimeout:    10 * time.Second,
+			TLSMinVersion:        tls.VersionTLS12,
+			ListenerNetwork:      NetworkTCP4,
+			UnixSocketFileMode:   0o770,
+			ShutdownTimeout:      10 * time.Second,
+			MaxConcurrentStreams: DefaultMaxConcurrentStreams,
 		}
 	}
 
@@ -244,6 +252,10 @@ func listenConfigDefault(config ...ListenConfig) ListenConfig {
 
 	if cfg.ShutdownTimeout == 0 {
 		cfg.ShutdownTimeout = 10 * time.Second
+	}
+
+	if cfg.MaxConcurrentStreams <= 0 {
+		cfg.MaxConcurrentStreams = DefaultMaxConcurrentStreams
 	}
 
 	return cfg
@@ -521,6 +533,12 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 	// prepare the server for the start
 	app.startupProcess()
 
+	// Prefork is not supported for custom listeners
+	if cfg.EnablePrefork {
+		log.Warn("Prefork isn't supported for custom listeners.")
+		cfg.EnablePrefork = false
+	}
+
 	listenData := app.prepareListenData(ln.Addr().String(), getTLSConfig(ln) != nil, &cfg, nil)
 
 	// run hooks
@@ -536,10 +554,6 @@ func (app *App) Listener(ln net.Listener, config ...ListenConfig) error {
 		}
 	}
 
-	// Prefork is not supported for custom listeners
-	if cfg.EnablePrefork {
-		log.Warn("Prefork isn't supported for custom listeners.")
-	}
 	app.hookServer()
 
 	return app.serve(run, ln)
@@ -794,7 +808,7 @@ func (app *App) startupMessage(listenData *ListenData, cfg *ListenConfig) {
 
 func printStartupEntries(out io.Writer, colors *Colors, entries []startupMessageEntry) {
 	// Sort entries by priority (higher priority first)
-	sort.Slice(entries, func(i, j int) bool {
+	sort.SliceStable(entries, func(i, j int) bool {
 		return entries[i].priority > entries[j].priority
 	})
 
@@ -849,7 +863,7 @@ func (app *App) printRoutesMessage() {
 
 	w := tabwriter.NewWriter(out, 1, 1, 1, ' ', 0)
 	// Sort routes by path
-	sort.Slice(routes, func(i, j int) bool {
+	sort.SliceStable(routes, func(i, j int) bool {
 		return routes[i].path < routes[j].path
 	})
 
@@ -867,8 +881,9 @@ func (app *App) printRoutesMessage() {
 // goes through here: without run.wrap, a shutdown that ran before Serve registered ln would
 // leave Serve running for ever.
 func (app *App) serve(run *gracefulRun, ln net.Listener) error {
-	if run.servesHTTP2 {
-		server := app.newHTTP2Server()
+	if run.http2Streams > 0 {
+		server := app.newHTTP2Server(run.http2Streams)
+		server.addr = ln.Addr().String()
 		go func() { _ = server.server.Serve(server) }() //nolint:errcheck // it ends with the shutdown below
 		// Serve returns once ln is closed, whatever shuts the server down, and does not wait for the connections.
 		defer server.shutdown()
@@ -909,8 +924,8 @@ type gracefulRun struct {
 	// keptShutdown tells whether the run took, in startRun, a shutdown kept for it. Unlike draining,
 	// no later shutdown sets it, so the prefork master can tell that it was stopped before it started.
 	keptShutdown bool
-	// servesHTTP2 is the HTTP2 of its ListenConfig.
-	servesHTTP2 bool
+	// http2Streams is the MaxConcurrentStreams of its ListenConfig, or 0 without HTTP2.
+	http2Streams int
 	// delay is the ShutdownDelay of its ListenConfig.
 	delay time.Duration
 }
@@ -947,7 +962,10 @@ func (app *App) startRun(cfg *ListenConfig) *gracefulRun {
 
 func (g *gracefulRun) start(cfg *ListenConfig) {
 	app := g.app
-	g.delay, g.servesHTTP2 = cfg.ShutdownDelay, cfg.HTTP2
+	g.delay = cfg.ShutdownDelay
+	if cfg.HTTP2 {
+		g.http2Streams = cfg.MaxConcurrentStreams
+	}
 
 	app.mutex.Lock()
 	if app.runs == nil {

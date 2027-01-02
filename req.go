@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -26,13 +25,11 @@ import (
 	"github.com/gofiber/fiber/v3/internal/hostname"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
 // Pre-allocated for the charset parameter comparison to avoid allocations
 var charsetBytes = []byte("charset")
-
-// maxContentCodings is the longest Content-Encoding list Body undoes, the one the form binders agree with.
-const maxContentCodings = mediatype.MaxContentCodings
 
 // acceptedContentCodings names the content codings Body undoes, which decodeContentCoding decides, as the
 // Accept-Encoding of a response that refuses a request for its coding (RFC 9110 Section 12.5.3).
@@ -151,44 +148,10 @@ func (r *DefaultReq) BodyRaw() []byte {
 	return r.getBody()
 }
 
-// tryDecodeBodyInOrder undoes the codings last-applied first and never replaces the request body.
-func (r *DefaultReq) tryDecodeBodyInOrder(encodings []string) ([]byte, error) {
-	// Each member may inflate to DecompressedBodyLimit on its own, so the list length bounds the work.
-	if len(encodings) > maxContentCodings {
-		return nil, ErrUnsupportedMediaType
-	}
-
-	request := &r.c.fasthttp.Request
-	// The decoders bound what they write, not the stream they read.
-	if err := bodystream.Buffer(request, r.c.app.config.BodyLimit); err != nil {
-		return nil, err
-	}
-	keepBody(r.c)
-	last := len(encodings) - 1
-	body, err := r.decodeContentCoding(request, encodings[last])
-	if err != nil {
-		return nil, err
-	}
-	if last == 0 {
-		return body, nil
-	}
-
-	// On a request of its own, so that the handler's keeps the body it came with.
-	scratch := fasthttp.AcquireRequest()
-	defer fasthttp.ReleaseRequest(scratch)
-	for _, encoding := range slices.Backward(encodings[:last]) {
-		scratch.SetBodyRaw(body)
-		if body, err = r.decodeContentCoding(scratch, encoding); err != nil {
-			return nil, err
-		}
-	}
-	return body, nil
-}
-
 // decodeContentCoding undoes one content coding of src's body within DecompressedBodyLimit.
 func (r *DefaultReq) decodeContentCoding(src *fasthttp.Request, encoding string) ([]byte, error) {
 	maxBodySize := r.c.app.config.DecompressedBodyLimit
-	if maxBodySize < 0 && encoding != StrIdentity {
+	if maxBodySize < 0 {
 		return nil, ErrUnsupportedMediaType
 	}
 	switch encoding {
@@ -200,8 +163,6 @@ func (r *DefaultReq) decodeContentCoding(src *fasthttp.Request, encoding string)
 		return src.BodyInflateWithLimit(maxBodySize)
 	case StrZstd:
 		return src.BodyUnzstdWithLimit(maxBodySize)
-	case StrIdentity:
-		return src.Body(), nil
 	case StrCompress, "x-compress":
 		return nil, ErrNotImplemented
 	default:
@@ -249,10 +210,9 @@ func (r *DefaultReq) Body() []byte {
 	return body
 }
 
-// decodeBody returns the body with the codings its Content-Encoding names undone, as Body returns it, or the error
+// decodeBody returns the body with the coding its Content-Encoding names undone, as Body returns it, or the error
 // that kept it from being read or decoded. It answers nothing.
 func (r *DefaultReq) decodeBody() ([]byte, error) {
-	encodingOrder := []string{"", "", ""}
 	request := &r.c.fasthttp.Request
 	// A copy keeps the Content-Encoding of its request but not the body, so there is nothing to decode.
 	if isCopied(r.c.fasthttp) && !request.IsBodyStream() && len(request.Body()) == 0 {
@@ -265,16 +225,29 @@ func (r *DefaultReq) decodeBody() ([]byte, error) {
 	encodedBytes := peekJoinedRequestHeader(&request.Header, HeaderContentEncoding)
 	headerEncoding := utilsstrings.ToLower(utils.UnsafeString(encodedBytes))
 
-	// Split and get the encodings list, in order to attend the
-	// rule defined at: https://www.rfc-editor.org/rfc/rfc9110#section-8.4-5
 	// The splitter drops empty list elements (RFC 9110 Section 5.6.1.2), and
 	// headerEncoding was already lowercased wholesale above.
-	encodingOrder = headerlist.Append(encodingOrder, headerEncoding)
-	if len(encodingOrder) == 0 {
+	coding := ""
+	for member := range headerlist.All(headerEncoding) {
+		if member == StrIdentity {
+			continue
+		}
+		// A decoder's work grows with what it reads, and only the first one reads no more than was received.
+		if coding != "" {
+			return nil, ErrUnsupportedMediaType
+		}
+		coding = member
+	}
+	if coding == "" {
 		return r.rawBody()
 	}
 
-	body, err := r.tryDecodeBodyInOrder(encodingOrder)
+	// The decoders bound what they write, not the stream they read.
+	if err := bodystream.Buffer(request, r.c.app.config.BodyLimit); err != nil {
+		return nil, err
+	}
+	keepBody(r.c)
+	body, err := r.decodeContentCoding(request, coding)
 	if err != nil {
 		return nil, err
 	}
@@ -1217,6 +1190,9 @@ func (r *DefaultReq) Locals(key any, value ...any) any {
 		return nil
 	}
 	if len(value) == 0 {
+		if wiretarget.UsesTimeouts() {
+			return r.c.fasthttp.Value(key)
+		}
 		return r.c.fasthttp.UserValue(key)
 	}
 	r.c.fasthttp.SetUserValue(key, value[0])
@@ -1305,10 +1281,9 @@ func (r *DefaultReq) Method(override ...string) string {
 	}
 	// The old index is a position in another tree, so place this route in the
 	// new one or Next would skip routes registered after it.
-	r.c.indexRoute = app.routeIndexInTree(methodInt, int(r.c.treePathHash), r.c.route, r.c.indexRoute)
 	r.c.methodInt = methodInt
-	// Method changed; invalidate the lookahead index
-	r.c.firstMatchIndex = -1
+	r.c.tree = nil
+	r.c.indexRoute = app.routeIndexInTree(r.c)
 
 	// On the request too: a net/http handler or an upstream runs the method the routes and csrf decided on.
 	header := &r.c.fasthttp.Request.Header
@@ -1432,11 +1407,9 @@ func (r *DefaultReq) Path(override ...string) string {
 		}
 		// Prettify path
 		r.c.configDependentPaths()
-		// The detection path/tree hash changed; invalidate the lookahead index.
-		r.c.firstMatchIndex = -1
 		// The new path may live in another bucket, so place this route there for
 		// Next to resume after it.
-		r.c.indexRoute = r.c.app.routeIndexInTree(r.c.methodInt, int(r.c.treePathHash), r.c.route, r.c.indexRoute)
+		r.c.indexRoute = r.c.app.routeIndexInTree(r.c)
 	}
 	return r.c.app.toString(r.c.path)
 }

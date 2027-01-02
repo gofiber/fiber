@@ -15,6 +15,7 @@ import (
 	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/clocktest"
+	"github.com/gofiber/fiber/v3/internal/sessionvalue"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/google/uuid"
@@ -1287,8 +1288,7 @@ func Test_Session_ResolveContext(t *testing.T) {
 
 	t.Run("resolve context returns fiber context when ctx is not nil", func(t *testing.T) {
 		t.Parallel()
-		fctx := apptest.Ctx(t, fiber.New())
-		sess := &Session{ctx: fctx}
+		sess, fctx := sessionTestFresh(t, NewStore())
 		require.Equal(t, fctx, sess.resolveContext())
 	})
 }
@@ -1436,7 +1436,7 @@ func loadSession(t *testing.T, app *fiber.App, store *Store, id string) *Session
 	require.NoError(t, err)
 	if !sess.Fresh() {
 		// The request names the ID of a session that exists: only an ID the store issued is cached.
-		require.Nil(t, requestIDs(ctx))
+		require.Nil(t, requestIDs(ctx.RequestCtx()))
 	}
 	t.Cleanup(sess.Release)
 	return sess
@@ -1468,6 +1468,20 @@ func sessionTestSibling(id string, next func() string) string {
 			return sibling
 		}
 	}
+}
+
+// A session that is saved again and again on many streams of a connection holds up the saves of others that share its lock:
+// hardly any do.
+func Test_Session_SharesItsLockWithFewOthers(t *testing.T) {
+	t.Parallel()
+	const others = 100_000
+	busy, sharing := lockFor(sessionKey("busy")), 0
+	for id := range others {
+		if lockFor(sessionKey(strconv.Itoa(id))) == busy {
+			sharing++
+		}
+	}
+	require.Less(t, sharing, others/1000)
 }
 
 // sessionTestCanceled returns a context that is already canceled.
@@ -1855,9 +1869,9 @@ func Test_Session_WriteBackAfterUnrelatedChange(t *testing.T) {
 	storage := storagetest.New()
 	store := NewStore(Config{Storage: storage})
 	id := seedSession(t, app, store, func(sess *Session) { sess.Set("user", "alice") })
-	sibling := sessionTestSibling(id, func() string {
-		return seedSession(t, app, store, func(sess *Session) { sess.Set("user", "bob") })
-	})
+	sibling := sessionTestSibling(id, store.KeyGenerator)
+	seedSession(t, app, NewStore(Config{Storage: storage, KeyGenerator: func() string { return sibling }}),
+		func(sess *Session) { sess.Set("user", "bob") })
 
 	sess := loadSession(t, app, store, id)
 	other := loadSession(t, app, store, sibling)
@@ -2097,6 +2111,204 @@ func Test_Session_UnchangedRequestKeepsConcurrentChange(t *testing.T) {
 			if tc.regenerate {
 				sessionTestRequireGone(t, store, id)
 			}
+		})
+	}
+}
+
+// keptKey is a key that a middleware keeps a value of its own under.
+type keptKey int
+
+func (keptKey) KeptInSession() {}
+
+// Test_Session_UpdateFindsWhatAnotherInstanceStored: another instance does not take the locks of this one, so a value that a
+// middleware keeps is looked for in the storage before it is changed. What is found there is not lost to the save either.
+func Test_Session_UpdateFindsWhatAnotherInstanceStored(t *testing.T) {
+	t.Parallel()
+	const key keptKey = 0
+	for name, tc := range map[string]struct {
+		stored map[any]any // nil if the other instance has deleted the session
+		want   string
+	}{
+		"a value":                   {stored: map[any]any{"cart": "full", key: "theirs"}, want: "theirs"},
+		"a change, but not a value": {stored: map[any]any{"cart": "full"}, want: "ours"},
+		"the end of the session":    {want: "ours"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			storage := memory.New()
+			store := NewStore(Config{Storage: storage})
+			store.RegisterType(key)
+			store.RegisterType([]string{})
+			id := seedSession(t, app, store, func(sess *Session) { sess.Set("tags", []string{"x"}) })
+			sess := loadSession(t, app, store, id)
+			_ = sess.Get("tags") // which it could change in place, and does not
+			if tc.stored == nil {
+				require.NoError(t, storage.Delete(sessionKey(id)))
+			} else {
+				raw, err := gobStream.encode(tc.stored)
+				require.NoError(t, err)
+				require.NoError(t, storage.Set(sessionKey(id), raw, 0))
+			}
+
+			require.NoError(t, sessionvalue.Update(t.Context(), sess, key, func(value any) (any, bool) { return "ours", value == nil }))
+			require.Equal(t, tc.want, sess.Get(key))
+			require.NoError(t, sess.Save())
+			if tc.stored == nil {
+				sessionTestRequireGone(t, store, id)
+				return
+			}
+			stored := sessionTestStored(t, store, id)
+			require.Equal(t, tc.want, stored.Get(key))
+			require.Equal(t, "full", stored.Get("cart"))
+		})
+	}
+}
+
+// Test_Session_Update pins that the value of a middleware is changed in the storage at once and alone, while what else the request
+// has changed is for its save, and that the change counts as loaded then.
+func Test_Session_Update(t *testing.T) {
+	t.Parallel()
+	const key keptKey = 0
+	for name, tc := range map[string]struct {
+		change func(value any) (any, bool)
+		want   any
+		calls  int // reads and writes of the storage
+	}{
+		"another value": {change: func(any) (any, bool) { return "new", true }, want: "new", calls: 1},
+		"no value":      {change: func(any) (any, bool) { return nil, true }, calls: 1},
+		"as it is":      {change: func(any) (any, bool) { return "new", false }, want: "old"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, storage := fiber.New(), storagetest.New()
+			store := NewStore(Config{Storage: storage})
+			store.RegisterType(key)
+			id := seedSession(t, app, store, func(sess *Session) { sess.Set(key, "old") })
+			sess := loadSession(t, app, store, id)
+			sess.Set("role", "admin")
+
+			storage.ClearCalls()
+			require.NoError(t, sessionvalue.Update(t.Context(), sess, key, tc.change))
+			require.Len(t, storage.Calls(storagetest.OpGet), tc.calls)
+			require.Len(t, storage.Calls(storagetest.OpSet), tc.calls)
+			require.Equal(t, tc.want, sess.Get(key))
+			require.Equal(t, storedBytes(t, storage, id), sess.rawData)
+			stored := sessionTestStored(t, store, id)
+			require.Equal(t, tc.want, stored.Get(key))
+			require.Nil(t, stored.Get("role"))
+
+			require.NoError(t, sess.Save())
+			stored = sessionTestStored(t, store, id)
+			require.Equal(t, tc.want, stored.Get(key))
+			require.Equal(t, "admin", stored.Get("role"))
+		})
+	}
+}
+
+// Test_Session_UpdateFresh pins that a session that is not stored yet gets the values of middleware with its save.
+func Test_Session_UpdateFresh(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	store := NewStore(Config{Storage: storage})
+	store.RegisterType(keptKey(0))
+	sess, _ := sessionTestFresh(t, store)
+	for key, value := range []any{"kept", "removed", nil} {
+		require.NoError(t, sessionvalue.Update(t.Context(), sess, keptKey(key%2), func(any) (any, bool) { return value, true }))
+	}
+	require.Empty(t, storage.Calls(storagetest.OpGet))
+	require.Empty(t, storage.Keys())
+	require.NoError(t, sess.Save())
+	require.Equal(t, []any{keptKey(1)}, sessionTestStored(t, store, sess.ID()).Keys())
+}
+
+// Test_Session_UpdateFails pins that the request does not go on with a value that could not be stored.
+func Test_Session_UpdateFails(t *testing.T) {
+	t.Parallel()
+	const key keptKey = 0
+	set, errDown := func(any) (any, bool) { return "new", true }, errors.New("storage down")
+	for name, breakIt := range map[string]func(storage *storagetest.Memory, key string){
+		"read":   func(storage *storagetest.Memory, key string) { storage.SetErr(storagetest.OpGet, key, errDown) },
+		"decode": func(storage *storagetest.Memory, key string) { storage.Data[key] = []byte("not a session") },
+		"write":  func(storage *storagetest.Memory, key string) { storage.SetErr(storagetest.OpSet, key, errDown) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, storage := fiber.New(), storagetest.New()
+			store := NewStore(Config{Storage: storage})
+			store.RegisterType(key)
+			id := seedSession(t, app, store, func(sess *Session) { sess.Set("role", "admin") })
+			sess := loadSession(t, app, store, id)
+			breakIt(storage, sessionKey(id))
+			require.Error(t, sessionvalue.Update(t.Context(), sess, key, set))
+			require.Nil(t, sess.Get(key))
+		})
+	}
+	require.ErrorIs(t, sessionvalue.Update(t.Context(), "no session", key, set), ErrTypeAssertionFailed)
+}
+
+// readOnce is a value that gob cannot write again once it has read it.
+type readOnce struct{ isRead bool }
+
+var errReadOnce = errors.New("read before")
+
+func (v readOnce) GobEncode() ([]byte, error) {
+	if v.isRead {
+		return nil, errReadOnce
+	}
+	return []byte{1}, nil
+}
+
+func (v *readOnce) GobDecode([]byte) error { v.isRead = true; return nil }
+
+// Test_Session_SaveKeepsWhatMiddlewareStored pins that a save leaves a value that a middleware of another request has changed since
+// the load, or removed, as that has stored it. A session that this request cannot read has no such value, nor does one of a Codec.
+func Test_Session_SaveKeepsWhatMiddlewareStored(t *testing.T) {
+	t.Parallel()
+	const key keptKey = 0
+	asGob := func(values map[any]any) func(*testing.T) []byte {
+		return func(t *testing.T) []byte {
+			t.Helper()
+			raw, err := gobStream.encode(values)
+			require.NoError(t, err)
+			return raw
+		}
+	}
+	for name, tc := range map[string]struct {
+		err    error
+		want   any
+		codec  Codec
+		stored func(t *testing.T) []byte // by the other request
+	}{
+		"changed":              {stored: asGob(map[any]any{key: "new"}), want: "new"},
+		"removed":              {stored: asGob(map[any]any{"cart": "full"})},
+		"not to be read":       {stored: func(*testing.T) []byte { return []byte("not a session") }, want: "old"},
+		"not to be written":    {stored: asGob(map[any]any{key: readOnce{}}), err: errReadOnce},
+		"in place of a record": {stored: asGob(map[any]any{key: "new"}), codec: JSONCodec{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, storage := fiber.New(), storagetest.New()
+			store := NewStore(Config{Storage: storage, Codec: tc.codec})
+			store.RegisterType(key)
+			store.RegisterType(readOnce{})
+			id := seedSession(t, app, store, func(sess *Session) {
+				if tc.codec == nil {
+					sess.Set(key, "old")
+				}
+			})
+			sess := loadSession(t, app, store, id)
+			sess.Set("role", "admin")
+			storage.Data[sessionKey(id)] = tc.stored(t)
+			store.storageKey(id).lock().gen.Add(1) // as the save of the other request does
+
+			require.ErrorIs(t, sess.Save(), tc.err)
+			if tc.err != nil {
+				return
+			}
+			stored := sessionTestStored(t, store, id)
+			require.Equal(t, tc.want, stored.Get(key))
+			require.Equal(t, "admin", stored.Get("role"))
 		})
 	}
 }
@@ -2848,8 +3060,8 @@ func Test_Session_Save_ReadsTheStorageOnlyIfTheShardChangedSinceTheLoad(t *testi
 }
 
 // A session that goes back to the pool forgets the record it replaced, which the next request that
-// gets it must not delete when it ends its own session, and that a request was over for it, or the
-// next request would get no cookie.
+// gets it must not delete when it ends its own session, and that it was told to leave a fiber.Ctx, or
+// it would not use the one of the next request.
 // conventions:ignore parallel: it looks at a session after it went back to the shared pool
 func Test_Session_ReleaseForgetsItsRequest(t *testing.T) {
 	sess := acquireSession()
@@ -2863,8 +3075,8 @@ func Test_Session_ReleaseForgetsItsRequest(t *testing.T) {
 	sess = acquireSession()
 	sess.leaveCtx(nil)
 	releaseSession(sess)
-	_, over := sess.reach()
-	require.False(t, over)
+	_, left := sess.reach()
+	require.False(t, left)
 }
 
 // A request that rotated its loaded session still runs when the new ID, or every session, is deleted: its save

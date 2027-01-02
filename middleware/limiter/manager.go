@@ -30,6 +30,7 @@ type manager struct {
 	pool             sync.Pool
 	memory           *memory.Storage
 	storage          fiber.Storage
+	shards           [lockShards]lockShard
 	shouldRedactKeys bool
 }
 
@@ -87,6 +88,9 @@ func newManager(storage fiber.Storage, shouldRedactKeys bool) *manager {
 	if storage != nil {
 		// Use provided storage if provided
 		manager.storage = storage
+		for i := range manager.shards {
+			manager.shards[i].keys = make(map[string]*keyLock)
+		}
 	} else {
 		// Fallback too memory storage
 		manager.memory = memory.New()
@@ -109,6 +113,24 @@ func (m *manager) entryKey(key string) string {
 		return storagePrefix + boundKey(key)
 	}
 	return boundKey(key)
+}
+
+// shard returns the shard that locks the entry of key, for a get and the set that goes with it: fiber.Storage has no
+// atomic increment.
+func (m *manager) shard(key string) *lockShard {
+	return &m.shards[shardIndex(key)]
+}
+
+// giveBackTimeout is how long a Storage may take to give a hit back, while the client's other requests wait for the lock.
+const giveBackTimeout = 5 * time.Second
+
+// giveBackContext returns the context for giving a hit back, where ctx is that of its request. It has the values of ctx
+// but not its end: the hit of a request that timed out goes back too.
+func (m *manager) giveBackContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if m.storage == nil || ctx.Done() == nil {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), giveBackTimeout)
 }
 
 // acquire returns an *item from the sync.Pool

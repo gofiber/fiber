@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -124,6 +123,9 @@ func Balancer(config ...Config) fiber.Handler {
 		if restoreRange := dropDatedRange(c, req, normalized); restoreRange != nil {
 			defer restoreRange()
 		}
+		if restoreEarly := markEarly(c, req, normalized); restoreEarly != nil {
+			defer restoreEarly()
+		}
 		if !policy.KeepHopByHopHeaders && !stripHopByHopRequestHeaders(req, normalized, keepHeaders...) {
 			return fiber.ErrRequestHeaderFieldsTooLarge
 		}
@@ -188,6 +190,7 @@ func Balancer(config ...Config) fiber.Handler {
 				return err
 			}
 		}
+		escapeTarget(req.URI())
 		// Last: a Del in ModifyRequest can move a forwarding line as the strip's can.
 		if !keepForwardingOrder(req) {
 			return fiber.ErrRequestHeaderFieldsTooLarge
@@ -233,9 +236,7 @@ func Balancer(config ...Config) fiber.Handler {
 		}
 		hold := holdUpload(c.RequestCtx(), timeout)
 		defer hold.end()
-		ahead := bodystream.ReadAhead(req)
-		sent := lbc.Do(req, upstream)
-		putBack(req, ahead) // for later middleware
+		sent := sendUpload(req, func() error { return lbc.Do(req, upstream) })
 		hold.release()
 		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, streamLimit, timeout, keepHeaders...); err != nil {
 			return err

@@ -53,7 +53,8 @@ type Config struct {
 	// fail: once the server has been writing for this long, the connection is
 	// closed and the stream ends with ErrWriteTimeout. While the stream is sent,
 	// it takes the place of the server's WriteTimeout, which bounds the whole
-	// response. Values less than or equal to zero disable it.
+	// response. Over HTTP/2, that still ends a connection which takes nothing
+	// for so long. Values less than or equal to zero disable it.
 	//
 	// Optional. Default: 0
 	WriteTimeout time.Duration

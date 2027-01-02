@@ -3605,7 +3605,8 @@ func Test_Bind_Body_UnreadableBody(t *testing.T) {
 	}{
 		{name: "unsupported coding", encoding: "snappy", body: []byte(`{"name":"john"}`), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
 		{name: "unsupported coding behind a supported one", encoding: "snappy, gzip", body: gzipLayers(t, []byte("x"), 1), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
-		{name: "more codings than Body undoes", encoding: strings.Repeat("gzip,", 6), body: []byte("x"), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
+		{name: "more codings than Body undoes", encoding: "gzip, gzip", body: gzipLayers(t, []byte(`{"name":"john"}`), 2), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
+		{name: "coding that is not implemented in front of another one", encoding: "compress, gzip", body: []byte("not gzip"), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
 		{name: "coding that is not implemented", encoding: StrCompress, body: []byte(`{"name":"john"}`), want: ErrNotImplemented, accepted: acceptedContentCodings},
 		{name: "body that inflates past BodyLimit", encoding: StrGzip, body: large, want: ErrRequestEntityTooLarge},
 	}

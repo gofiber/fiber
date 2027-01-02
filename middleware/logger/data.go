@@ -3,6 +3,7 @@ package logger
 import (
 	"time"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer"
 )
 
@@ -14,6 +15,7 @@ type Data struct {
 	Start         time.Time
 	Stop          time.Time
 	ChainErr      error
+	refusal       *fiber.Error  // why the server refused the request, or nil
 	answer        answer.Answer // what the client gets
 	req           requestLine   // the request line as it reached the logger, logged for a timed-out request
 	Timestamp     string

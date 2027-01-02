@@ -86,23 +86,29 @@ func (s *failOnReadStream) Read(_ []byte) (int, error) {
 // A stream of unknown length may never end, so hashing it would hold it; a sized one is still hashed.
 func Test_ETag_StreamOfUnknownLength(t *testing.T) {
 	t.Parallel()
-	for name, contentType := range map[string]string{
-		"unknown length": "",
+	for name, tc := range map[string]struct {
+		contentType string
+		size        int64
+	}{
+		"unknown length": {size: -1},
 		// A real SSE stream must pass through untouched too: hashing the body would materialize the stream and break
 		// real-time delivery. The charset exercises the media-type strip in IsEventStream.
-		"event stream": fiber.MIMETextEventStream + "; charset=utf-8",
+		"event stream": {size: -1, contentType: fiber.MIMETextEventStream + "; charset=utf-8"},
+		// Read for nothing, it would fill the memory.
+		"longer than a tag can tell": {size: math.MaxUint32 + 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			stream := &failOnReadStream{}
 			fctx := etagTestServe(etagTestApp(func(c fiber.Ctx) error {
-				if contentType != "" {
-					c.Set(fiber.HeaderContentType, contentType)
+				if tc.contentType != "" {
+					c.Set(fiber.HeaderContentType, tc.contentType)
 				}
-				c.Response().SetBodyStream(stream, -1)
+				c.Response().SetBodyStream(stream, int(tc.size))
 				return nil
 			}))
 
+			require.Equal(t, fiber.StatusOK, fctx.Response.StatusCode())
 			require.True(t, fctx.Response.IsBodyStream())
 			require.Zero(t, stream.readCalls)
 			require.Empty(t, string(fctx.Response.Header.Peek(fiber.HeaderETag)))
@@ -560,8 +566,12 @@ func Test_ETag_IfMatchOnAFile(t *testing.T) {
 				} else {
 					require.Empty(t, resp.Header.Get(fiber.HeaderETag))
 				}
-				if tc.status == fiber.StatusOK {
+				switch tc.status {
+				case fiber.StatusOK:
 					require.Equal(t, int64(len(content)), resp.ContentLength)
+				case fiber.StatusPreconditionFailed:
+					// A HEAD may name no other length than the GET (RFC 9110 Section 8.6), which is that of no content.
+					require.Contains(t, []string{"", "0"}, resp.Header.Get(fiber.HeaderContentLength))
 				}
 			})
 		}
@@ -687,7 +697,7 @@ func Test_ETag_IfMatchOnAnEmptyFile(t *testing.T) {
 	app.Use(New())
 	app.Get("/", func(c fiber.Ctx) error { return c.SendFile(path) })
 
-	im, ims := fiber.HeaderIfMatch, fiber.HeaderIfModifiedSince
+	im, inm, ims := fiber.HeaderIfMatch, fiber.HeaderIfNoneMatch, fiber.HeaderIfModifiedSince
 	for _, tc := range []struct {
 		name   string
 		fields []string
@@ -698,6 +708,7 @@ func Test_ETag_IfMatchOnAnEmptyFile(t *testing.T) {
 		{name: "the wildcard", fields: []string{im, "*"}, status: 200},
 		{name: "the wildcard, then the date", fields: []string{im, "*", ims, date}, status: 304},
 		{name: "the date alone", fields: []string{ims, date}, status: 304},
+		{name: "any tag held", fields: []string{inm, "*"}, status: 304},
 	} {
 		for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
 			t.Run(method+" "+tc.name, func(t *testing.T) {

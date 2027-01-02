@@ -1,16 +1,19 @@
 package earlydata
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -148,6 +151,34 @@ func Test_EarlyData(t *testing.T) {
 			t.Parallel()
 			app := appWithConfig(t, tc.config)
 			executeExpectations(t, app, tc.remoteAddr, expectations(tc.trusted))
+		})
+	}
+}
+
+// Test_EarlyData_HTTP3 pins that a request which an HTTP/3 server in front of FiberApp has got as early data counts as such
+// without the field, and needs no trusted proxy to say so. A TLS state that code in front has made up tells nothing.
+func Test_EarlyData_HTTP3(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		method string
+		want   string
+		major  int
+		isDone bool
+	}{
+		{method: fiber.MethodGet, major: 3, want: "200 true"},
+		{method: fiber.MethodPost, major: 3, want: "425 Too Early"},
+		{method: fiber.MethodPost, major: 3, isDone: true, want: "200 false"},
+		{method: fiber.MethodPost, major: 1, want: "200 false"},
+	} {
+		t.Run(fmt.Sprintf("%s over HTTP/%d, handshake complete: %t", tc.method, tc.major, tc.isDone), func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New())
+			app.All("/", func(c fiber.Ctx) error { return c.SendString(strconv.FormatBool(IsEarly(c))) })
+			rec, r := httptest.NewRecorder(), apptest.Req(tc.method, "https://example.com/")
+			r.ProtoMajor, r.TLS = tc.major, &tls.ConnectionState{HandshakeComplete: tc.isDone}
+			adaptor.FiberApp(app)(rec, r)
+			require.Equal(t, tc.want, fmt.Sprint(rec.Code, " ", rec.Body.String()))
 		})
 	}
 }
