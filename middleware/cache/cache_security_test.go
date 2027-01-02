@@ -661,9 +661,7 @@ func Test_Cache_Security_SharedCacheKeepsSchemesApart(t *testing.T) {
 				app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.Scheme()) })
 				schemeOf := func(header [2]string) (string, http.Header) {
 					resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(header[0], header[1])))
-					body, err := io.ReadAll(resp.Body)
-					require.NoError(t, err)
-					return string(body), resp.Header
+					return apptest.Body(t, resp), resp.Header
 				}
 				first, second := requests[order[0]], requests[order[1]]
 				schemeOf(first)
