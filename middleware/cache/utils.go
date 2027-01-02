@@ -239,12 +239,12 @@ func droppedReceivedCookie(req *fasthttp.Request) bool {
 const maxReadCookies = 3000
 
 // cookiesReadAlike reports whether any parser finds the same cookies in the request as fasthttp, which KeyCookies goes
-// by: a cookie without "=" has the empty name here and its text as the name elsewhere, and some parsers end a value at a space.
+// by: a cookie without "=" has the empty name here and its text as the name elsewhere, and some parsers end a cookie at a space.
 func cookiesReadAlike(h *fasthttp.RequestHeader) bool {
 	count := 0
 	for name, value := range h.Cookies() {
 		count++
-		if count > maxReadCookies || (len(name) == 0 && len(value) > 0) || bytes.ContainsAny(value, " \t") {
+		if count > maxReadCookies || (len(name) == 0 && len(value) > 0) || bytes.ContainsAny(name, " \t") || bytes.ContainsAny(value, " \t") {
 			return false
 		}
 	}

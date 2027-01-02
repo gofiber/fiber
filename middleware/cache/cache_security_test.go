@@ -29,6 +29,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
 	"github.com/gofiber/fiber/v3/middleware/session"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
@@ -521,25 +522,39 @@ func Test_Cache_Security_HitKeepsRestrictionOfMiddlewareInFront(t *testing.T) {
 	}
 }
 
-// The hit of a request that middleware in front does not restrict goes by what it wrote when the page was stored.
-func Test_Cache_Security_RestrictionOfMiddlewareInFrontIsStored(t *testing.T) {
+// What middleware in front sets for one request is not the page's, so it is not stored for the others.
+func Test_Cache_Security_RestrictionOfMiddlewareInFrontIsNotStored(t *testing.T) {
 	t.Parallel()
 	for _, store := range []bool{false, true} {
-		t.Run("StoreResponseHeaders="+strconv.FormatBool(store), func(t *testing.T) {
-			t.Parallel()
-			app := fiber.New()
-			app.Use(func(c fiber.Ctx) error {
-				if c.Get("X-Front") != "" {
-					c.Set("CDN-Cache-Control", "no-store")
-				}
-				return c.Next()
-			}, New(Config{StoreResponseHeaders: store}))
-			app.Get("/", func(c fiber.Ctx) error { return c.SendString("page") })
-			for _, front := range []string{"1", "", "1"} {
-				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf("X-Front", front)))
-				require.Equal(t, []string{"no-store"}, resp.Header.Values("CDN-Cache-Control"))
-			}
-		})
+		for name, tc := range map[string]struct{ handler, want string }{
+			"of the front alone":      {},
+			"replaced by the handler": {handler: "no-cache", want: "no-cache"},
+		} {
+			t.Run(name+"/StoreResponseHeaders="+strconv.FormatBool(store), func(t *testing.T) {
+				t.Parallel()
+				const field = "CDN-Cache-Control"
+				app := fiber.New()
+				app.Use(func(c fiber.Ctx) error {
+					if c.Get("X-Front") != "" {
+						c.Set(field, "no-store")
+					}
+					return c.Next()
+				}, New(Config{StoreResponseHeaders: store}))
+				app.Get("/", func(c fiber.Ctx) error {
+					if tc.handler != "" {
+						c.Set(field, tc.handler)
+					}
+					return c.SendString("page")
+				})
+				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Front", "1")))
+				require.Equal(t, cacheMiss, resp.Header.Get("X-Cache"))
+				resp = apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/"))
+				require.Equal(t, cacheHit, resp.Header.Get("X-Cache"))
+				require.Equal(t, tc.want, resp.Header.Get(field))
+				resp = apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Front", "1")))
+				require.Contains(t, resp.Header.Values(field), "no-store")
+			})
+		}
 	}
 }
 
@@ -581,15 +596,20 @@ func Test_Cache_HitBehindASessionIsPrivate(t *testing.T) {
 // Behind a trusted proxy the key takes the host and the scheme from its headers, which a hit has to name as well.
 func Test_Cache_Security_HitNamesTheForwardedHeaders(t *testing.T) {
 	t.Parallel()
-	const forwarded = "X-Forwarded-Host, X-Forwarded-Proto, X-Forwarded-Protocol, X-Forwarded-Ssl, X-Url-Scheme"
+	const forwarded = "X-Forwarded-Host, X-Forwarded-Proto"
 	for name, tc := range map[string]struct {
 		handlerCC string
 		want      string
 		cfg       Config
 		untrusted bool
+		rarer     bool // the request carries the other scheme headers
 	}{
-		"trusted peer":                 {cfg: Config{KeyHeaders: []string{fiber.HeaderAccept}}, want: "Accept, " + forwarded},
-		"trusted peer, no KeyHeaders":  {cfg: Config{KeyHeaders: []string{}}, want: forwarded},
+		"trusted peer":                {cfg: Config{KeyHeaders: []string{fiber.HeaderAccept}}, want: "Accept, " + forwarded},
+		"trusted peer, no KeyHeaders": {cfg: Config{KeyHeaders: []string{}}, want: forwarded},
+		"the other scheme headers": {
+			cfg: Config{KeyHeaders: []string{}}, rarer: true,
+			want: forwarded + ", X-Forwarded-Protocol, X-Forwarded-Ssl, X-Url-Scheme",
+		},
 		"other peer":                   {cfg: Config{KeyHeaders: []string{}}, untrusted: true},
 		"a KeyGenerator of its own":    {cfg: Config{KeyGenerator: pathKey}},
 		"Cache-Control of the handler": {handlerCC: "max-age=60"},
@@ -608,13 +628,35 @@ func Test_Cache_Security_HitNamesTheForwardedHeaders(t *testing.T) {
 			})
 
 			for _, want := range []string{cacheMiss, cacheHit} {
-				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderXForwardedHost, "a.example.com")))
+				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderXForwardedHost, "a.example.com"))
+				if tc.rarer {
+					req.Header.Set(fiber.HeaderXForwardedProtocol, "https")
+					req.Header.Set(fiber.HeaderXForwardedSsl, "on")
+					req.Header.Set(fiber.HeaderXUrlScheme, "https")
+				}
+				resp := apptest.Do(t, app, req)
 				require.Equal(t, want, resp.Header.Get("X-Cache"))
 				if want == cacheHit {
 					require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderVary))
 				}
 			}
 		})
+	}
+}
+
+// nginx stores no response whose Vary is longer.
+func Test_Cache_Security_DefaultVaryBehindProxyFitsNginx(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}})
+	app.Use(cors.New(cors.Config{AllowOrigins: []string{"https://a.example.com", "https://b.example.com"}}), New(Config{KeyCookies: []string{"lang"}}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("page") })
+	for _, want := range []string{cacheMiss, cacheHit} {
+		resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/",
+			apptest.WithHeader(fiber.HeaderXForwardedProto, "https"), apptest.WithHeader(fiber.HeaderOrigin, "https://a.example.com")))
+		require.Equal(t, want, resp.Header.Get("X-Cache"))
+		vary := resp.Header.Values(fiber.HeaderVary)
+		require.Contains(t, vary[0], fiber.HeaderOrigin)
+		require.LessOrEqual(t, len(strings.Join(vary, ", ")), 128, vary)
 	}
 }
 
@@ -3363,6 +3405,8 @@ func Test_Cache_KeyCookiesLeavesOutCookiesReadInMoreWays(t *testing.T) {
 		{name: "a name alone", cookie: "lang; lang=de", unstored: true},
 		{name: "another name alone", cookie: "junk; lang=de", unstored: true},
 		{name: "a space in a value", cookie: "lang=de; a=1 lang=fr", unstored: true},
+		{name: "a space in a name", cookie: "lang=de; a lang=fr", unstored: true},
+		{name: "a tab in a name", cookie: "lang=de; a\tlang=fr", unstored: true},
 		{name: "a tab in a quoted value", cookie: "lang=de; a=\"1\tlang=fr\"", unstored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

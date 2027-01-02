@@ -147,10 +147,17 @@ func varyHeadersChanged(names []string, lookup, live *fasthttp.RequestHeader, no
 	return !bytes.Equal(appendVaryKey(atLookup[:0], names, lookup, normalized), appendVaryKey(now[:0], names, live, normalized))
 }
 
-// forwardedVary are the headers c.Host and c.Scheme read behind a trusted proxy.
-var forwardedVary = []string{
-	fiber.HeaderXForwardedHost, fiber.HeaderXForwardedProto, fiber.HeaderXForwardedProtocol,
-	fiber.HeaderXForwardedSsl, fiber.HeaderXUrlScheme,
+// forwardedVary returns the headers c.Host and c.Scheme read behind a trusted proxy. The rarer ones are named only for a
+// request that carries them: nginx stores no response whose Vary is longer than 128 bytes.
+func forwardedVary(h *fasthttp.RequestHeader, normalized bool) []string { //nolint:revive // flag-parameter: normalized is a property of the header store
+	names := make([]string, 0, 5)
+	names = append(names, fiber.HeaderXForwardedHost, fiber.HeaderXForwardedProto)
+	for _, name := range [...]string{fiber.HeaderXForwardedProtocol, fiber.HeaderXForwardedSsl, fiber.HeaderXUrlScheme} {
+		if len(fieldname.Lines(h, name, normalized)) > 0 {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // keyVaryFields returns the request headers the key splits by, leaving out Authorization, whose entries

@@ -1121,7 +1121,8 @@ func New(config ...Config) fiber.Handler {
 						}
 						// Behind a trusted proxy the host and the scheme in the key come from its headers.
 						if cfg.usesDefaultKeyGenerator && c.IsProxyTrusted() {
-							extendVary(&c.Response().Header, joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical), forwardedVary, canonical)
+							extendVary(&c.Response().Header, joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical),
+								forwardedVary(&c.Request().Header, canonical), canonical)
 						}
 					}
 
@@ -1370,7 +1371,7 @@ func New(config ...Config) fiber.Handler {
 		// Middleware before the cache runs again on a hit: its lines, copied before handlers can reuse the
 		// buffers, are not stored unless something behind the cache changed them.
 		var upstream map[string][]string
-		if cfg.StoreResponseHeaders {
+		if cfg.StoreResponseHeaders || freshness.RestrictsAny(&c.Response().Header) {
 			upstream = storableFieldLines(&c.Response().Header)
 		}
 
@@ -1695,9 +1696,8 @@ func New(config ...Config) fiber.Handler {
 			if personal.Has(key) || (connection != "" && headerlist.ContainsFold(connection, utils.UnsafeString(key))) {
 				continue
 			}
-			// Whole fields: a hit clears a stored name before appending its lines. One that restricts the body is
-			// kept whoever wrote it, as a hit sends it with the body it was stored with.
-			if len(upstream) > 0 && !isKeptHeader(key) && !freshness.Restricts(&c.Response().Header, key) {
+			// Whole fields: a hit clears a stored name before appending its lines.
+			if len(upstream) > 0 && !isKeptHeader(key) {
 				name := utilsstrings.ToLower(string(key))
 				if lines, ok := upstream[name]; ok && slices.Equal(lines, downstream[name]) {
 					continue
