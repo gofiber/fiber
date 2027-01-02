@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -106,6 +107,74 @@ func Test_Proxy_UpstreamBodyReadFailure(t *testing.T) {
 			// As a client of the caller's own can stream it.
 			_, err = (&upstreamBody{Reader: iotest.ErrReader(io.ErrClosedPipe), limit: limit}).Read(make([]byte, 8))
 			require.ErrorIs(t, err, io.ErrClosedPipe, "the time of the exchange did not close it")
+		})
+	}
+}
+
+// Test_Proxy_UpstreamBody_ReleasedOnce checks that a streamed body gives the upstream's response back to the pool on the
+// first Close only, and is not read after it: an HTTP client that is handed the body closes it, and so does fasthttp.
+func Test_Proxy_UpstreamBody_ReleasedOnce(t *testing.T) {
+	t.Parallel()
+	upstream := fasthttp.AcquireResponse()
+	upstream.SetBodyString("pooled")
+	body := &upstreamBody{Reader: bytes.NewReader(upstream.Body()), upstream: upstream, closed: make(chan struct{})}
+	require.NoError(t, body.Close())
+
+	again := false
+	body.upstream = new(fasthttp.Response) // another test may hold the pooled one by now
+	body.upstream.SetCompletionCallback(func() { again = true })
+	require.NoError(t, body.Close())
+	require.False(t, again)
+
+	_, err := body.Read(make([]byte, 8))
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+}
+
+// busyStream is read once, by a Read that lingers for a moment after end was closed.
+type busyStream struct {
+	started, end chan struct{}
+	reading      atomic.Bool
+}
+
+func (s *busyStream) Read([]byte) (int, error) {
+	s.reading.Store(true)
+	defer s.reading.Store(false)
+	close(s.started)
+	<-s.end
+	time.Sleep(20 * time.Millisecond)
+	return 0, io.EOF
+}
+
+// closableStream is a busyStream that Close ends.
+type closableStream struct{ *busyStream }
+
+func (s closableStream) Close() error { close(s.end); return nil }
+
+// Test_Proxy_UpstreamBody_CloseDuringRead checks that the response is released only once a running Read has returned, which
+// Close cuts short for a stream that can be closed.
+func Test_Proxy_UpstreamBody_CloseDuringRead(t *testing.T) {
+	t.Parallel()
+	for name, closable := range map[string]bool{"closable stream": true, "stream without a Close": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			busy := &busyStream{started: make(chan struct{}), end: make(chan struct{})}
+			var stream io.Reader = busy
+			if closable {
+				stream = closableStream{busy}
+			}
+			released := make(chan bool, 1)
+			upstream := new(fasthttp.Response)
+			upstream.SetBodyStream(stream, -1)
+			upstream.SetCompletionCallback(func() { released <- busy.reading.Load() })
+			body := &upstreamBody{Reader: stream, upstream: upstream}
+
+			go func() { _, err := body.Read(nil); assert.ErrorIs(t, err, io.EOF) }()
+			apptest.Recv(t, busy.started, 5*time.Second)
+			if !closable {
+				time.AfterFunc(20*time.Millisecond, func() { close(busy.end) })
+			}
+			require.NoError(t, body.Close())
+			require.False(t, apptest.Recv(t, released, 5*time.Second), "released during the read")
 		})
 	}
 }
@@ -770,17 +839,189 @@ func Test_Proxy_Balancer_FailedStreamLeavesNoHeaders(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	app := fiber.New()
-	app.Get("/", Balancer(Config{
-		Servers: []string{upstream.URL}, SecurityPolicy: &policy, MaxResponseBodySize: bound,
-		ModifyRequest:  func(c fiber.Ctx) error { c.Response().StreamBody = true; return nil },
-		ModifyResponse: func(c fiber.Ctx) error { c.Response().Body(); return nil },
-	}))
+	for name, tc := range map[string]struct {
+		answer func(c fiber.Ctx) error
+		body   string
+		status int
+	}{
+		"no error returned": {
+			answer: func(fiber.Ctx) error { return nil },
+			status: fiber.StatusInternalServerError, body: fasthttp.ErrBodyTooLarge.Error(),
+		},
+		"error returned": {
+			answer: func(c fiber.Ctx) error {
+				return fiber.NewError(fiber.StatusBadGateway, c.GetRespHeader(fiber.HeaderCacheControl))
+			},
+			status: fiber.StatusBadGateway, body: "public, max-age=60",
+		},
+		"answered after a reset": {
+			answer: func(c fiber.Ctx) error {
+				c.Response().Reset()
+				return c.Status(fiber.StatusBadGateway).SendString("fallback")
+			},
+			status: fiber.StatusBadGateway, body: "fallback",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				c.Set("X-First", "the first line written")
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Get("/", Balancer(Config{
+				Servers: []string{upstream.URL}, SecurityPolicy: &policy, MaxResponseBodySize: bound,
+				ModifyRequest:  func(c fiber.Ctx) error { c.Response().StreamBody = true; return nil },
+				ModifyResponse: func(c fiber.Ctx) error { c.Response().Body(); return tc.answer(c) },
+			}))
 
-	resp := apptest.ExpectBody(t, app, "/", fiber.StatusInternalServerError, fasthttp.ErrBodyTooLarge.Error())
-	for _, field := range []string{fiber.HeaderSetCookie, fiber.HeaderCacheControl} {
-		require.Empty(t, resp.Header.Values(field), field)
+			resp := apptest.ExpectBody(t, app, "/", tc.status, tc.body)
+			for _, field := range []string{fiber.HeaderSetCookie, fiber.HeaderCacheControl} {
+				require.Empty(t, resp.Header.Values(field), field)
+			}
+		})
 	}
+}
+
+// An upstream response whose header or trailer section cannot be read fails with an error that does not quote its fields.
+func Test_Proxy_UnreadableFieldsAreNotQuoted(t *testing.T) {
+	t.Parallel()
+	const hidden = "X-Hidden: hidden-value\r\n"
+	long := "X-Long: " + strings.Repeat("a", 8192) + "\r\n"
+	policy := normalizePolicy(proxyTestAllowPrivatePolicy())
+	send := func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
+		return cli.Do(req, res)
+	}
+	for name, response := range map[string]string{
+		"header past the buffer":  "HTTP/1.1 200 OK\r\n" + hidden + long + "\r\n",
+		"header cut short":        "HTTP/1.1 200 OK\r\n" + hidden,
+		"invalid header value":    "HTTP/1.1 200 OK\r\n" + hidden + "X-Invalid: \x01\r\n\r\n",
+		"trailer past the buffer": "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + hidden + long + "\r\n",
+		"invalid trailer":         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + hidden + "X-Invalid: \x01\r\n\r\n",
+	} {
+		for mode, streamed := range map[string]bool{"buffered": false, "streamed": true} {
+			t.Run(name+", "+mode, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Post("/", func(c fiber.Ctx) error {
+					c.Response().StreamBody = streamed
+					err := doActionWithPolicy(c, "http://203.0.113.5/", policy, nil, send, &fasthttp.Client{
+						Dial: func(string) (net.Conn, error) { return apptest.NewSlowConn(response), nil },
+					})
+					if stream := c.Response().BodyStream(); err == nil && stream != nil {
+						_, err = io.ReadAll(stream)
+					}
+					var unreadable unreadableFieldsError
+					if assert.ErrorAs(t, err, &unreadable) {
+						assert.ErrorContains(t, unreadable.cause, unreadableFieldsMarker)
+					}
+					return err //nolint:wrapcheck // its text is what the client gets
+				})
+				want := "proxy: cannot read the header fields of the upstream response"
+				if strings.HasSuffix(name, "past the buffer") {
+					want += ": small read buffer, increase ReadBufferSize"
+				}
+				apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/"), fiber.StatusInternalServerError, want)
+			})
+		}
+	}
+}
+
+// Test_Proxy_FailedExchangeKeepsStreamChoice checks that a response set to stream stays so for the exchange a handler tries
+// after one failed, and is then held to the same bound, and that a choice ModifyRequest made ends with its exchange.
+func Test_Proxy_FailedExchangeKeepsStreamChoice(t *testing.T) {
+	t.Parallel()
+	const bound = 1024
+	addr := proxyTestSizedUpstream(t)
+	policy := proxyTestAllowPrivatePolicy()
+	balancer := func(modify, answer fiber.Handler) fiber.Handler {
+		return Balancer(Config{
+			Client:         &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: addr}}},
+			SecurityPolicy: &policy, MaxResponseBodySize: bound, ModifyRequest: modify, ModifyResponse: answer,
+		})
+	}
+	stream := func(c fiber.Ctx) error { c.Response().StreamBody = true; return nil }
+	for name, tc := range map[string]struct {
+		handler fiber.Handler
+		chunked string
+		chosen  bool // by the handler in front
+	}{
+		"Balancer":                      {handler: balancer(nil, nil), chosen: true},
+		"Balancer, hook reads past":     {handler: balancer(nil, func(c fiber.Ctx) error { c.Response().Body(); return nil }), chunked: "1", chosen: true},
+		"Balancer, chosen by the hook":  {handler: balancer(stream, nil)},
+		"Balancer, hook chooses, reads": {handler: balancer(stream, func(c fiber.Ctx) error { c.Response().Body(); return nil }), chunked: "1"},
+		"Do":                            {handler: proxyTestStreamedHandlers(addr, bound)["Do, response streamed"], chosen: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/", func(c fiber.Ctx) error {
+				if tc.chosen {
+					c.Response().StreamBody = true
+					c.Response().StreamBodyIf = func(*fasthttp.ResponseHeader) bool { return true }
+				}
+				var err error
+				for range 2 {
+					err = tc.handler(c)
+					assert.ErrorIs(t, err, fasthttp.ErrBodyTooLarge) //nolint:testifylint // in a handler
+					assert.Equal(t, tc.chosen, c.Response().StreamBody)
+					assert.Equal(t, tc.chosen, c.Response().StreamBodyIf != nil)
+				}
+				return err
+			})
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Size", strconv.Itoa(4*bound)), apptest.WithHeaderIf("X-Chunked", tc.chunked))
+			apptest.Expect(t, app, req, fiber.StatusInternalServerError)
+		})
+	}
+}
+
+// Test_Proxy_ResponseHeaderReadBefore checks that a response header a handler read before the exchange keeps its value.
+func Test_Proxy_ResponseHeaderReadBefore(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// No more lines than the handler set, which then fit the slots of those.
+		w.Header()[fiber.HeaderDate] = nil
+		w.Header()["X-Upstream"] = []string{"other", "others"}
+		w.Header().Set(fiber.HeaderSetCookie, "k=o")
+	}))
+	t.Cleanup(upstream.Close)
+	for name, handler := range proxyTestStreamedHandlers(strings.TrimPrefix(upstream.URL, "http://"), 0) {
+		for mode, streamIf := range map[string]func(*fasthttp.ResponseHeader) bool{
+			"streamed": nil,
+			"buffered": func(*fasthttp.ResponseHeader) bool { return false },
+		} {
+			t.Run(name+", "+mode, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Get("/", func(c fiber.Ctx) error {
+					c.Set("X-First", "first")
+					c.Set("X-Second", "second")
+					c.Response().Header.Set(fiber.HeaderSetCookie, "a=b")
+					c.Response().StreamBodyIf = streamIf
+					first, second, cookie := c.GetRespHeader("X-First"), c.GetRespHeader("X-Second"), c.GetRespHeader(fiber.HeaderSetCookie)
+					err := handler(c)
+					assert.Equal(t, []string{"first", "second", "a=b"}, []string{first, second, cookie})
+					return err
+				})
+				apptest.Expect(t, app, "/", fiber.StatusOK)
+			})
+		}
+	}
+	t.Run("default client, field deleted since", func(t *testing.T) {
+		t.Parallel()
+		app := fiber.New()
+		app.Get("/", func(c fiber.Ctx) error {
+			c.Set("X-First", "first")
+			first := c.GetRespHeader("X-First")
+			c.Response().Header.Del("X-First")
+			err := doActionWithPolicy(c, upstream.URL, normalizePolicy(proxyTestAllowPrivatePolicy()), nil,
+				func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
+					return cli.Do(req, res)
+				})
+			assert.Equal(t, "first", first)
+			return err
+		})
+		apptest.Expect(t, app, "/", fiber.StatusOK)
+	})
 }
 
 // A failed exchange leaves the response empty whichever response the client filled, as fasthttp does for its own.
