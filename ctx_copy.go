@@ -14,6 +14,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/contextvalue"
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
 // CtxCopy is what a request held when CopyCtx copied its Ctx: the
@@ -128,7 +129,7 @@ func (k *CtxCopy) Ctx() (c Ctx, done func()) { //nolint:nonamedreturns // the na
 	k.header.CopyTo(&fctx.Request.Header)
 	k.uri.CopyTo(fctx.Request.URI())
 	for i := range k.locals {
-		fctx.SetUserValue(k.locals[i].key, k.locals[i].value)
+		requesthold.Lend(fctx, k.locals[i].key, k.locals[i].value)
 	}
 	acquired := app.AcquireCtx(fctx)
 	if k.ctx != nil {
@@ -172,6 +173,10 @@ var copiedCtxPool sync.Pool
 // release gives back c, the Ctx built on cc, and cc.
 func (cc *copiedCtx) release(app *App, c CustomCtx) {
 	fctx := &cc.fctx
+	if !c.IsAbandoned() && goesOn(fctx) {
+		cc.leave(app, c)
+		return
+	}
 	switch {
 	case !c.IsAbandoned():
 		// The response first, while the Ctx is still the handler's: closing its body stream may read the Ctx and its
@@ -204,10 +209,35 @@ func (cc *copiedCtx) release(app *App, c CustomCtx) {
 	fctx.Request.Reset()
 	cc.conn = copyConn{}
 	cc.tls = tlsCopyConn{}
-	if fctx.Hijacked() || fctx.LastTimeoutErrorResponse() != nil {
-		return // a hijack and a timeout response stay on a RequestCtx through its reset, so it is not built on again
+	if fctx.Hijacked() {
+		return // a hijack stays on a RequestCtx through its reset, so it is not built on again
 	}
 	copiedCtxPool.Put(cc)
+}
+
+// goesOn reports whether a handler may still use fctx, though it has answered: one whose response is a stream, as that of a net/http
+// handler which flushed, one of net/http that took the connection over, and one that a timeout response answered for.
+func goesOn(fctx *fasthttp.RequestCtx) bool {
+	return fctx.LastTimeoutErrorResponse() != nil || fctx.Response.IsBodyStream() || fctx.Hijacked() && requesthold.Held(fctx)
+}
+
+// leave gives c back with a handler still on cc: both are left to the garbage collector. Only what that would not give back is closed,
+// once a net/http handler is done with it. After a timeout response the reclaim does that, if the handler scheduled one.
+func (cc *copiedCtx) leave(app *App, c CustomCtx) {
+	fctx := &cc.fctx
+	if fctx.LastTimeoutErrorResponse() == nil {
+		_ = fctx.Response.CloseBodyStream() //nolint:errcheck // the response is never sent
+		if requesthold.Pending(fctx) {
+			go func() {
+				requesthold.Wait(fctx)
+				fctx.Request.RemoveMultipartFormFiles()
+			}()
+		} else {
+			fctx.Request.RemoveMultipartFormFiles()
+		}
+	}
+	c.Abandon()
+	app.ReleaseCtx(c)
 }
 
 // dropLocals takes the user values off fctx, what a Ctx of a copy was built on, without closing them, as its reset

@@ -9,6 +9,7 @@ import (
 	"math"
 	"mime/multipart"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gofiber/utils/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
@@ -254,6 +256,79 @@ func Test_CopyCtx_Hijack(t *testing.T) {
 	}
 }
 
+// Test_CopyCtx_RunningHandler leaves what a context was built on to a handler that goes on once those in front of it have returned.
+func Test_CopyCtx_RunningHandler(t *testing.T) {
+	t.Parallel()
+	// Each answers on fctx and lets read go on with the body of the request.
+	for name, answer := range map[string]func(fctx *fasthttp.RequestCtx, read func(body io.Reader)) any{
+		"flushed": func(_ *fasthttp.RequestCtx, read func(io.Reader)) any {
+			return func(w http.ResponseWriter, r *http.Request) {
+				_ = http.NewResponseController(w).Flush() //nolint:errcheck // fails once done has closed the stream
+				read(r.Body)
+			}
+		},
+		"hijacked": func(fctx *fasthttp.RequestCtx, read func(io.Reader)) any {
+			return func(w http.ResponseWriter, _ *http.Request) {
+				body := bytes.NewReader(fctx.Request.Body())
+				_, _, err := http.NewResponseController(w).Hijack()
+				assert.NoError(t, err)
+				read(body)
+			}
+		},
+		"timed out": func(fctx *fasthttp.RequestCtx, read func(io.Reader)) any {
+			return fasthttp.RequestHandler(func(*fasthttp.RequestCtx) {
+				go read(bytes.NewReader(fctx.Request.Body()))
+				fctx.TimeoutError("late")
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			k := copyOf(t, New(), nil)
+			c, done := k.Ctx()
+			fctx := c.RequestCtx()
+			fctx.Request.SetBodyString("of the copy")
+			remote := fctx.RemoteAddr().String()
+
+			givenBack, seen := make(chan struct{}), make(chan []any, 1)
+			inner := New()
+			inner.All("/items/:id", answer(fctx, func(body io.Reader) {
+				<-givenBack
+				read, err := io.ReadAll(body)
+				seen <- []any{string(fctx.Request.Header.Peek("X-Custom")), fctx.UserValue("user"), string(read), fctx.RemoteAddr().String(), err}
+			}))
+			inner.Handler()(fctx)
+			done()
+			for range 20 {
+				later, giveBack := k.Ctx()
+				require.NotSame(t, fctx, later.RequestCtx())
+				later.Request().SetBodyString("of a later")
+				giveBack()
+			}
+			close(givenBack)
+			require.Equal(t, []any{"value", "alice", "of the copy", remote, nil}, apptest.Recv(t, seen, 5*time.Second))
+		})
+	}
+}
+
+// Test_CopyCtx_HTTPHijack closes no Local either when a net/http handler takes the connection over.
+func Test_CopyCtx_HTTPHijack(t *testing.T) {
+	t.Parallel()
+	lent := new(copyCloser)
+	k := copyOf(t, New(), func(c Ctx) { c.Locals("lent", lent) })
+	app, returned := New(), make(chan struct{})
+	app.Use(func(w http.ResponseWriter, _ *http.Request) {
+		defer close(returned)
+		_, _, err := http.NewResponseController(w).Hijack()
+		assert.NoError(t, err)
+	})
+	c, done := k.Ctx()
+	app.Handler()(c.RequestCtx())
+	done()
+	apptest.Recv(t, returned, 5*time.Second)
+	require.Never(t, func() bool { return lent.closed.Load() != 1 }, 50*time.Millisecond, 5*time.Millisecond, "closed by the copy")
+}
+
 func Benchmark_CopyCtx(b *testing.B) {
 	app := New()
 	fctx := new(fasthttp.RequestCtx)
@@ -419,6 +494,18 @@ func Test_CopyCtx_Upload(t *testing.T) {
 	t.Parallel()
 	for name, finish := range map[string]func(t *testing.T, c Ctx, done func()){
 		"given back": func(_ *testing.T, _ Ctx, done func()) { done() },
+		"a handler that goes on": func(t *testing.T, c Ctx, done func()) {
+			t.Helper()
+			read := make(chan struct{})
+			app := New()
+			app.Use(func(w http.ResponseWriter, _ *http.Request) {
+				_ = http.NewResponseController(w).Flush() //nolint:errcheck // fails once done has closed the stream
+				<-read
+			})
+			app.Handler()(c.RequestCtx())
+			done()
+			close(read)
+		},
 		"a Local that cannot be taken off": func(_ *testing.T, c Ctx, done func()) {
 			c.RequestCtx().SetUserValue([]int{1}, "odd")
 			done()

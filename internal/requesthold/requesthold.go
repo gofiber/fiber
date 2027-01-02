@@ -543,6 +543,13 @@ func (w *watchedWriter) SetWriteDeadline(deadline time.Time) error {
 	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(deadline) //nolint:wrapcheck // as the adaptor's
 }
 
+// Wait returns once no net/http handler of the request on ctx runs any more.
+func Wait(ctx *fasthttp.RequestCtx) {
+	if hd, ok := ctx.UserValue(holdKey{}).(*hold); ok {
+		_ = hd.Close() //nolint:errcheck // always nil
+	}
+}
+
 // Rebind points the hold on ctx, if any, at resp, the response that took over its body stream, so that the stream
 // is closed by resp alone.
 func Rebind(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) {
