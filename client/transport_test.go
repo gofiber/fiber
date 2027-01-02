@@ -1661,3 +1661,102 @@ func Test_Transport_DoRedirects_RefusesUnparsableTarget(t *testing.T) {
 		})
 	}
 }
+
+// A HostClient or LBClient delivers each hop to its own address, so a Location's origin must not choose the cookies.
+func Test_Transport_FixedAddr_RedirectKeepsOtherOriginsCookies(t *testing.T) {
+	t.Parallel()
+	const addr = "partner.example:80"
+	balance := func(c fasthttp.BalancingClient) *Client {
+		return NewWithLBClient(&fasthttp.LBClient{Timeout: 5 * time.Second, Clients: []fasthttp.BalancingClient{c}})
+	}
+	for _, tr := range []struct {
+		build func(dial fasthttp.DialFunc) *Client
+		name  string
+	}{
+		{name: "host client", build: func(dial fasthttp.DialFunc) *Client {
+			return NewWithHostClient(&fasthttp.HostClient{Addr: addr, Dial: dial})
+		}},
+		{name: "balancer", build: func(dial fasthttp.DialFunc) *Client {
+			return balance(&fasthttp.HostClient{Addr: addr, Dial: dial})
+		}},
+		{name: "balancer of pipeline clients", build: func(dial fasthttp.DialFunc) *Client {
+			return balance(&fasthttp.PipelineClient{Addr: addr, Dial: dial})
+		}},
+	} {
+		for _, tc := range []struct {
+			wantErr      error
+			name, origin string // origin is where the redirect points
+			held         string // the Set-Cookie already in the jar for origin
+			noJar        bool
+		}{
+			{name: "another host", origin: "http://billing.example", held: "sid=secret", wantErr: ErrRedirectFixedAddr},
+			{name: "subdomain", origin: "http://a.partner.example", held: "sid=secret", wantErr: ErrRedirectFixedAddr},
+			{
+				name: "https", origin: "https://partner.example", held: "sid=secret; Secure",
+				wantErr: fasthttp.ErrHostClientRedirectToDifferentScheme,
+			},
+			{name: "same host on another port", origin: "http://PARTNER.example:8080"},
+			{name: "another host without a jar", origin: "http://billing.example", noJar: true},
+		} {
+			t.Run(tr.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				var hops atomic.Int32
+				dial := clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
+					if hops.Add(1) == 1 {
+						ctx.Response.Header.Set(fiber.HeaderSetCookie, "sid=partner; Path=/")
+						ctx.Response.Header.Set(fiber.HeaderLocation, tc.origin+"/app/next")
+						ctx.SetStatusCode(fasthttp.StatusFound)
+						return
+					}
+					ctx.Response.Header.Set(fiber.HeaderSetCookie, "sid=planted; Path=/app")
+				})
+
+				jar := clientTestCJar(t)
+				c := tr.build(dial)
+				if !tc.noJar {
+					c.SetCookieJar(jar)
+				}
+				if tc.held != "" {
+					clientTestCReceiveURL(t, jar, tc.origin+"/app/login", tc.held)
+				}
+
+				resp, err := c.Get("http://partner.example/feed", Config{MaxRedirects: 3})
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+					require.Equal(t, int32(1), hops.Load(), "the hop must not be sent")
+					require.Equal(t, "sid=secret", cookieHeaderFor(jar, tc.origin+"/app/x"))
+					return
+				}
+				require.NoError(t, err)
+				defer resp.Close()
+				require.Equal(t, int32(2), hops.Load())
+			})
+		}
+	}
+}
+
+// A streamed request is retried from wherever its chain left it, and that must never be the hop that was refused.
+func Test_Transport_FixedAddr_RetryStaysOnInitialHost(t *testing.T) {
+	t.Parallel()
+	var strayed atomic.Bool
+	dial := clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
+		switch {
+		case string(ctx.Host()) != "partner.example":
+			strayed.Store(true)
+		case string(ctx.Path()) == "/feed":
+			ctx.Redirect("/step", fasthttp.StatusSeeOther)
+		default:
+			ctx.Redirect("http://billing.example/next", fasthttp.StatusFound)
+		}
+	})
+
+	c := NewWithHostClient(&fasthttp.HostClient{Addr: "partner.example:80", Dial: dial}).
+		SetCookieJar(clientTestCJar(t)).
+		SetRetryConfig(&RetryConfig{InitialInterval: time.Millisecond, MaxBackoffTime: 2 * time.Millisecond, MaxRetryCount: 3})
+	req := clientTestBRequest(t).SetClient(c).SetMaxRedirects(3)
+	req.RawRequest.SetBodyStream(strings.NewReader("q"), 1)
+
+	_, err := req.Query("http://partner.example/feed")
+	require.ErrorIs(t, err, ErrRedirectFixedAddr)
+	require.False(t, strayed.Load(), "no attempt may name the other host")
+}
