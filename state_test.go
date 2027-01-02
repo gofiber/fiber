@@ -386,6 +386,21 @@ func TestState_MustGetService(t *testing.T) {
 	})
 }
 
+func TestState_RestoreStartedServicesDoesNotMutateInputBackingArray(t *testing.T) {
+	t.Parallel()
+	st := newState()
+	backing := make([]Service, 1, 4)
+	backing[0] = &mockService{name: "svc-a"}
+	failed := backing[:1:4]
+	started := &mockService{name: "svc-b"}
+	st.services = []Service{started}
+
+	st.restoreStartedServices(failed)
+
+	require.Nil(t, backing[:2][1])
+	require.Equal(t, []Service{backing[0], started}, st.services)
+}
+
 func TestState_Services(t *testing.T) {
 	t.Parallel()
 	t.Run("returns registered services and skips non-service entries", func(t *testing.T) {
