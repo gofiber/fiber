@@ -244,6 +244,12 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 			"/start": {location: "/final", fields: [][2]string{{"Cdn-Cache-Control", `ext="a`}, {"Cdn-Cache-Control", `b", no-store`}}},
 			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}, {"Cdn-Cache-Control", "max-age=60"}}},
 		}, cacheControl: "max-age=5, no-store"},
+		{name: "Surrogate-Control with other directives", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "no-cache"}}},
+			"/final": {fields: [][2]string{
+				{"Cache-Control", "max-age=5"}, {"Surrogate-Control", `Max-Age=60+30, content="ESI/1.0, x"`}, {"Surrogate-Control", "no-store-remote"},
+			}},
+		}, cacheControl: "max-age=5, no-cache", targeted: [][2]string{{"Surrogate-Control", `content="ESI/1.0, x", no-store-remote, no-store`}}},
 		{name: "X-Accel-Expires that forbids storing", status: fasthttp.StatusOK, hops: map[string]hop{
 			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "no-store"}}},
 			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}, {"X-Accel-Expires", "0"}}},

@@ -15,6 +15,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/redirectbody"
 	"github.com/gofiber/fiber/v3/internal/schemehost"
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
 )
 
@@ -221,14 +222,37 @@ func targetedNames(h *fasthttp.ResponseHeader) []string {
 }
 
 // dropTargeted removes the fields that caches read in place of Cache-Control, and so of the directives carried there,
-// except one that keeps its caches from storing the response.
+// except one that keeps its caches from storing the response. A Surrogate-Control keeps its other directives.
 func dropTargeted(h *fasthttp.ResponseHeader, canonical bool) { //nolint:revive // flag-parameter: canonical is a property of the header store
 	for _, name := range targetedNames(h) {
 		value := utils.UnsafeString(headerlist.Join(fieldname.Lines(h, name, canonical)))
 		if !holdsDirective(value, "no-store") && !holdsDirective(value, "private") && !freshness.IsZeroAccelExpires(name, value) {
+			kept := ""
+			if utils.EqualFold(name, "Surrogate-Control") {
+				kept = withoutStorage(value) // it also tells how to process the body
+			}
 			fieldname.Del(h, name, canonical)
+			if kept != "" {
+				h.Set(name, kept)
+			}
 		}
 	}
+}
+
+// withoutStorage returns list with no-store in place of its directives on how long a response is fresh or served stale,
+// or "" if it has no others.
+func withoutStorage(list string) string {
+	var kept []string
+	for directive := range headerlist.AllQuotedPairs(list) {
+		lower := utilsstrings.ToLower(directive)
+		if !strings.HasPrefix(lower, "max-age") && !strings.HasPrefix(lower, "s-maxage") && !strings.HasPrefix(lower, "stale-") {
+			kept = append(kept, directive)
+		}
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	return strings.Join(append(kept, "no-store"), ", ")
 }
 
 // holdsDirective reports whether cacheControl holds name as a bare directive. A comma or a directive inside a
