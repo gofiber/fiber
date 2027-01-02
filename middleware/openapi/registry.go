@@ -676,11 +676,39 @@ func customSchemaValue(t reflect.Type, reg *schemaRegistry) (any, bool) {
 			return configured, true
 		}
 	}
-	provider, ok := reflect.TypeAssert[SchemaProvider](reflect.New(t))
+	model := reflect.New(t)
+	provider, ok := reflect.TypeAssert[SchemaProvider](model)
 	if !ok {
 		return nil, false
 	}
-	return provider.OpenAPISchema(), true
+	var schema map[string]any
+	call := func() { schema = provider.OpenAPISchema() }
+	if callPromoted(model.Elem(), schemaProviderType, call) == nil {
+		return schema, true
+	}
+	allocateEmbeds(model.Elem(), map[reflect.Type]bool{})
+	return schema, callPromoted(model.Elem(), schemaProviderType, call) == nil
+}
+
+// allocateEmbeds points the embedded pointers of v, at any depth, to zero values, each type once. Those to unexported
+// types cannot be set and stay nil.
+func allocateEmbeds(v reflect.Value, seen map[reflect.Type]bool) {
+	if v.Kind() != reflect.Struct || seen[v.Type()] {
+		return
+	}
+	seen[v.Type()] = true
+	for i := range v.NumField() {
+		field := v.Type().Field(i)
+		if !embedsStruct(&field) || unfillableEmbed(&field) {
+			continue
+		}
+		embed := v.Field(i)
+		if embed.Kind() == reflect.Pointer {
+			embed.Set(reflect.New(field.Type.Elem()))
+			embed = embed.Elem()
+		}
+		allocateEmbeds(embed, seen)
+	}
 }
 
 // errCyclicSchema reports a schema a type describes itself with that contains itself.

@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/fxamacker/cbor/v2"
@@ -27,6 +28,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/sse"
 
 	"github.com/shamaton/msgpack/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -2488,7 +2490,9 @@ type uploadRequest struct {
 // selfDecodingUpload decodes its own JSON into itself.
 type selfDecodingUpload uploadRequest
 
-func (u *selfDecodingUpload) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, (*uploadRequest)(u)) }
+func (u *selfDecodingUpload) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, (*uploadRequest)(u))
+}
 
 func Test_OpenAPI_TypedFillsFilesFromAFormOnly(t *testing.T) {
 	t.Parallel()
@@ -2602,7 +2606,9 @@ func Test_OpenAPI_TypedPathFillsTheFirstOfTwoEmbeddedFields(t *testing.T) {
 		AuthorRef
 		PostRef
 	}
-	pin := func(_ fiber.Ctx, req *pinRequest) (*userResponse, error) { return echo(req.AuthorRef.ID, req.PostRef.ID), nil }
+	pin := func(_ fiber.Ctx, req *pinRequest) (*userResponse, error) {
+		return echo(req.AuthorRef.ID, req.PostRef.ID), nil
+	}
 	Typed(app, fiber.MethodPost, "/pins/:id", pin)
 	Typed(app, fiber.MethodGet, "/pins/:id", pin)
 	type pointerRequest struct {
@@ -2618,4 +2624,85 @@ func Test_OpenAPI_TypedPathFillsTheFirstOfTwoEmbeddedFields(t *testing.T) {
 	apptest.ExpectBody(t, app, rfJSONPost("/pointers/1", body), fiber.StatusOK, `{"echo":"1 9"}`)
 	apptest.ExpectBody(t, app, "/pins/1?author=2&post=9", fiber.StatusOK, `{"echo":"1 9"}`)
 	apptest.Expect(t, app, rfJSONPost("/pins/abc", body), fiber.StatusBadRequest)
+}
+
+// ContactRef checks itself in both transforms, with value receivers that a nil pointer does not reach.
+type ContactRef struct {
+	Email string `json:"email" query:"email"`
+}
+
+func (c ContactRef) TransformRequest(fiber.Ctx) error {
+	if !strings.Contains(c.Email, "@") {
+		return fiber.NewError(fiber.StatusUnprocessableEntity, "no email")
+	}
+	return nil
+}
+
+func (ContactRef) TransformResponse(fiber.Ctx) error { return nil }
+
+func (ContactRef) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "object", "title": "contact"}
+}
+
+// ownTransform declares the transforms it would otherwise get from its embedded pointer.
+type ownTransform struct {
+	*ContactRef
+	Name string `json:"name"`
+}
+
+func (o ownTransform) TransformRequest(fiber.Ctx) error {
+	if o.ContactRef != nil {
+		return errors.New("the request sent no contact")
+	}
+	return nil
+}
+
+func (ownTransform) TransformResponse(fiber.Ctx) error { return nil }
+
+func (o ownTransform) OpenAPISchema() map[string]any {
+	return map[string]any{"type": "object", "title": fmt.Sprintf("own %t", o.ContactRef == nil)}
+}
+
+func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T) {
+	t.Parallel()
+	type signupRequest struct {
+		*ContactRef
+		Name string `json:"name"`
+	}
+	type promotedResponse struct{ *ContactRef }
+	type interfaceResponse struct{ SchemaProvider }
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/signup", func(_ fiber.Ctx, _ *signupRequest) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/own", func(_ fiber.Ctx, req *ownTransform) (*ownTransform, error) { return req, nil })
+	shared := &promotedResponse{}
+	Typed(app, fiber.MethodGet, "/shared", func(_ fiber.Ctx, _ *Empty) (*promotedResponse, error) { return shared, nil })
+	Typed(app, fiber.MethodGet, "/interface", func(_ fiber.Ctx, _ *Empty) (*interfaceResponse, error) { return nil, nil })
+	for body, status := range map[string]int{
+		`{"email":"ann@example.com"}`: fiber.StatusNoContent,
+		`{"email":"ann"}`:             fiber.StatusUnprocessableEntity,
+		`{"email":""}`:                fiber.StatusInternalServerError,
+		`{}`:                          fiber.StatusInternalServerError,
+		"":                            fiber.StatusInternalServerError,
+	} {
+		apptest.Expect(t, app, rfJSONPost("/signup", body), status)
+	}
+	apptest.ExpectBody(t, app, rfJSONPost("/own", `{"name":"a"}`), fiber.StatusOK, `{"name":"a"}`)
+
+	// The handler's value is not written to, which the race detector checks.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/shared", http.NoBody))
+			if assert.NoError(t, err) {
+				assert.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
+			}
+		})
+	}
+	wg.Wait()
+	require.Nil(t, shared.ContactRef)
+
+	app.Use(New())
+	document := string(fetchSpecBody(t, app))
+	require.Contains(t, document, `"title":"contact"`)
+	require.Contains(t, document, `"title":"own true"`)
 }

@@ -921,6 +921,11 @@ func (u *User) TransformResponse(c fiber.Ctx) error {
 }
 ```
 
+A type can also get its transform from an embedded pointer. If that pointer is
+`nil`, as when a request leaves out all of its fields, the transform has no value
+to run on and the route answers `500`. Declare the transform on the outer type
+and check the pointer there when the fields are optional.
+
 `WithRequestTransform` and `WithResponseTransform` add a transform for one route,
 which runs after the type's own:
 

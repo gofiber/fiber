@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -291,6 +292,16 @@ func typedTransform[T any](option any, iface reflect.Type, name string, own func
 		}
 	}
 	implements := reflect.PointerTo(reflect.TypeFor[T]()).Implements(iface)
+	if reflect.TypeFor[T]().Implements(iface) { // else the pointer declares it, which no embedded pointer promotes
+		direct := own
+		own = func(c fiber.Ctx, v any) error {
+			var err error
+			if nilErr := callPromoted(reflect.ValueOf(v).Elem(), iface, func() { err = direct(c, v) }); nilErr != nil {
+				return nilErr
+			}
+			return err
+		}
+	}
 	switch {
 	case implements && fn != nil:
 		return func(c fiber.Ctx, v *T) error {
@@ -306,6 +317,50 @@ func typedTransform[T any](option any, iface reflect.Type, name string, own func
 	default:
 		return func(fiber.Ctx, *T) error { return nil }
 	}
+}
+
+// callPromoted runs call, which calls the method of iface on v. If v has an embedded pointer or interface that is nil and
+// has the method too, the method may be the promoted one, and its nil dereference becomes an error instead of a panic.
+func callPromoted(v reflect.Value, iface reflect.Type, call func()) (err error) { //nolint:nonamedreturns // set by the deferred function
+	if promotesThroughNil(v, iface) {
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				return
+			}
+			cause, ok := recovered.(runtime.Error)
+			if !ok {
+				panic(recovered)
+			}
+			err = fmt.Errorf("openapi: call the %s method of %s with a nil embedded field: %w", iface.Name(), v.Type(), cause)
+		}()
+	}
+	call()
+	return nil
+}
+
+// promotesThroughNil reports whether v embeds, at any depth, a nil pointer or interface that has the method of iface.
+func promotesThroughNil(v reflect.Value, iface reflect.Type) bool {
+	if v.Kind() != reflect.Struct {
+		return false
+	}
+	for i := range v.NumField() {
+		field := v.Type().Field(i)
+		if !field.Anonymous || !field.Type.Implements(iface) {
+			continue
+		}
+		embed := v.Field(i)
+		if embed.Kind() == reflect.Pointer || embed.Kind() == reflect.Interface {
+			if embed.IsNil() {
+				return true
+			}
+			embed = embed.Elem()
+		}
+		if promotesThroughNil(embed, iface) {
+			return true
+		}
+	}
+	return false
 }
 
 // validateTyped validates a bound request with the app's StructValidator, answering 400 when it fails: a
