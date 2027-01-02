@@ -10,6 +10,8 @@ The Static middleware serves assets such as images, CSS, and JavaScript. It answ
 By default, it serves `index.html` when a directory is requested. Customize this behavior in the [Config](#config) options.
 :::
 
+Each download holds an open file until the client has read it. Over [HTTP/2](../api/fiber.md#http2), one connection can have [100 of them](../api/fiber.md#maxconcurrentstreams) and read nothing: bound them with the app's [`WriteTimeout`](../api/fiber.md#writetimeout).
+
 ## Signatures
 
 ```go

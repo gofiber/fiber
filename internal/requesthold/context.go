@@ -43,7 +43,7 @@ type local struct {
 // Context is the context of the request a handler adapted by NewFastHTTPHandler is given, in place of the one
 // fasthttpadaptor makes it. It answers with the user values of the request (c.Locals) as they were when the handler
 // started, then with the values of c.Context(), and ends when the handler returns, or before that when the server
-// shuts down or the handler flushed a response without a body (see NewFastHTTPHandler).
+// shuts down, the client leaves over HTTP/2 or the handler flushed a response without a body (see NewFastHTTPHandler).
 //
 // fasthttpadaptor's knows no c.Context(), and answers with the user values of the RequestCtx as they are when asked,
 // those that are an io.Closer also once the handler flushed. That lets the goroutine that ran the adaptor go on, which
@@ -54,6 +54,7 @@ type Context struct {
 	user        context.Context          //nolint:containedctx // c.Context() as Offer found it, without its cancellation; nil when nothing was offered
 	local       net.Addr                 // the address the request arrived at, for http.LocalAddrContextKey
 	shutdown    <-chan struct{}          // closed when the server shuts down, nil when none is to be told of (see ShutdownOf)
+	left        <-chan struct{}          // closed when the client leaves, nil when nothing tells or the response is stored
 	own         atomic.Pointer[canceler] // what Done and Err answer with, nil until something asks for it (see cancelable)
 	panicked    *panicError              // the handler's panic, recorded on its goroutine before fasthttpadaptor panics again
 	inlineV     [2]string                // backs values
@@ -91,13 +92,14 @@ var canceled = func() *canceler {
 	return c
 }()
 
-// cancelOn cancels c once shutdown is closed, or returns when c was canceled before.
-func (c *canceler) cancelOn(shutdown <-chan struct{}) {
+// cancelOn cancels c once shutdown or left is closed, or returns when c was canceled before.
+func (c *canceler) cancelOn(shutdown, left <-chan struct{}) {
 	select {
 	case <-shutdown:
-		c.cancel()
+	case <-left:
 	case <-c.Done():
 	}
+	c.cancel()
 }
 
 // Deadline answers that there is none. The deadline and the cancellation of c.Context() are not handed on: a handler
@@ -109,14 +111,15 @@ func (*Context) Deadline() (deadline time.Time, ok bool) { //nolint:nonamedretur
 }
 
 // Done returns a channel that is closed when the handler returns, as net/http's server ends the context of a request
-// then, or before that when the server shuts down or the handler flushed a response without a body.
+// then, or before that when the server shuts down, the client leaves over HTTP/2 or the handler flushed a response
+// without a body.
 func (c *Context) Done() <-chan struct{} {
 	return c.cancelable().Done()
 }
 
 // Err returns context.Canceled once Done is closed, and goes on to.
 func (c *Context) Err() error {
-	if c.own.Load() == nil && !isClosed(c.shutdown) {
+	if c.own.Load() == nil && !c.endsEarly() {
 		return nil // the handler runs, and nothing has asked for Done yet
 	}
 	return c.cancelable().Err() //nolint:wrapcheck // compared with context.Canceled as it is
@@ -131,7 +134,7 @@ func (c *Context) cancelable() context.Context {
 	if own := c.own.Load(); own != nil {
 		return own
 	}
-	if isClosed(c.shutdown) {
+	if c.endsEarly() {
 		c.own.CompareAndSwap(nil, canceled)
 		return c.own.Load()
 	}
@@ -139,10 +142,15 @@ func (c *Context) cancelable() context.Context {
 	if !c.own.CompareAndSwap(nil, own) {
 		return c.own.Load() // another goroutine asked first, or the handler returned
 	}
-	if c.shutdown != nil {
-		go own.cancelOn(c.shutdown)
+	if c.shutdown != nil || c.left != nil {
+		go own.cancelOn(c.shutdown, c.left)
 	}
 	return own
+}
+
+// endsEarly reports whether c ends before its handler returns, as the server shuts down or the client has left.
+func (c *Context) endsEarly() bool {
+	return isClosed(c.shutdown) || isClosed(c.left)
 }
 
 // Share has c end only once Release was called twice: by the handler as it returns, and by the caller, once what runs
@@ -265,7 +273,14 @@ type noServer struct{}
 // looking the offer up through it tells, and the handler's request context then answers with none of its values.
 func Offer(c Ctx, app App, pattern string, names []string, unescape bool) *Context {
 	hc := offerValues(c, pattern, names, unescape)
-	hc.shutdown = ShutdownOf(c.RequestCtx(), app)
+	ctx := c.RequestCtx()
+	finishes, goesOn := ctx.UserValue(goOnKey{}).(bool)
+	if !finishes {
+		hc.shutdown = ShutdownOf(ctx, app)
+	}
+	if !goesOn && Served(ctx) { // behind FiberApp the context goes on, as c.Context() does
+		hc.left = ClientLeft(ctx)
+	}
 	return hc
 }
 
@@ -288,9 +303,15 @@ func ShutdownOf(ctx *fasthttp.RequestCtx, app App) <-chan struct{} {
 	return done
 }
 
-// streamConn is the connection of a request over HTTP/2 that net/http's server has read for the app (see
-// httpbridge.StreamConn).
-type streamConn interface{ ServerDone() <-chan struct{} }
+// bridgeConn is the connection of a request that net/http's server has read (see httpbridge), and streamConn that of one
+// which it has read for the app itself, over HTTP/2.
+type (
+	bridgeConn interface{ ClientLeft() <-chan struct{} }
+	streamConn interface {
+		bridgeConn
+		ServerDone() <-chan struct{}
+	}
+)
 
 // Served reports whether a server of the app serves ctx, and not a net/http server that the app is mounted into, or
 // none. fasthttp's numbers the requests of a connection from one.
@@ -302,6 +323,13 @@ func Served(ctx *fasthttp.RequestCtx) bool {
 	return ok
 }
 
+// IsEarly reports whether the client has sent the request of ctx as early data, before its TLS handshake was complete: it may be
+// replayed then (RFC 8470). Only an HTTP/3 server in front of FiberApp takes it.
+func IsEarly(ctx *fasthttp.RequestCtx) bool {
+	conn, ok := ctx.Conn().(interface{ IsEarly() bool })
+	return ok && conn.IsEarly()
+}
+
 // ServerDone returns the channel that the server of the app which serves ctx closes when it begins to shut down. For
 // fasthttp's that is ctx.Done(), which nothing closes for a request over HTTP/2.
 func ServerDone(ctx *fasthttp.RequestCtx) <-chan struct{} {
@@ -309,6 +337,28 @@ func ServerDone(ctx *fasthttp.RequestCtx) <-chan struct{} {
 		return conn.ServerDone()
 	}
 	return ctx.Done()
+}
+
+// ClientLeft returns the channel that is closed when the client of ctx gives up the request or leaves, or nil where nothing
+// tells before a write fails: fasthttp's server does not, but net/http's, which has read a request over HTTP/2 or behind
+// FiberApp. Over HTTP/2, a handler that goes on for nobody counts for the requests its client can run at once.
+func ClientLeft(ctx *fasthttp.RequestCtx) <-chan struct{} {
+	if conn, ok := ctx.Conn().(bridgeConn); ok {
+		return conn.ClientLeft()
+	}
+	return nil
+}
+
+// IsShared reports whether the request of ctx has its connection together with others, as over HTTP/2.
+func IsShared(ctx *fasthttp.RequestCtx) bool {
+	conn, ok := ctx.Conn().(interface{ IsShared() bool })
+	return ok && conn.IsShared()
+}
+
+// Bridged reports whether net/http's server has read the request of ctx, over HTTP/2 or behind FiberApp.
+func Bridged(ctx *fasthttp.RequestCtx) bool {
+	_, ok := ctx.Conn().(bridgeConn)
+	return ok
 }
 
 // offerValues is Offer for a Context that no shutdown ends.
@@ -330,6 +380,14 @@ func offerValues(c Ctx, pattern string, names []string, unescape bool) *Context 
 		hc.readsLocals = ok && found == hc
 	}
 	return hc
+}
+
+// Run has handler, one that NewFastHTTPHandler made, answer the request of ctx, which c was offered for, and returns the
+// Failure of c.
+func (c *Context) Run(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler) error {
+	handler(ctx)
+	Withdraw(ctx)
+	return c.Failure()
 }
 
 // Failure returns the error the handler's panic was answered with (see NewFastHTTPHandler), for the caller of the
@@ -485,6 +543,9 @@ func handOver(ctx *fasthttp.RequestCtx, r *http.Request) *Context {
 // multipart form parsed on the request it built once the handler returned, as net/http's server does, which it would
 // not do for a copy, and the copy would cost an allocation per request.
 func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
+	if string(ctx.Request.Header.Protocol()) == "HTTP/3" { // as httpbridge names it, which fasthttpadaptor takes for HTTP/1.1
+		r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/3.0", 3, 0
+	}
 	c.local = ctx.LocalAddr()
 	c.locals = c.inlineL[:0]
 	ctx.VisitUserValuesAll(func(key, value any) {

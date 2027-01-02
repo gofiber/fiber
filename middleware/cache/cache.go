@@ -1357,6 +1357,7 @@ func New(config ...Config) fiber.Handler {
 		before := answer.Before(c.RequestCtx())
 		// Continue stack, return err to Fiber if exist
 		storable.Ask(c.RequestCtx()) // a larger response is not stored, and need not be in memory
+		requesthold.GoOn(c.RequestCtx())
 		if err := c.Next(); err != nil {
 			// A handler that returns the refusal (fiber.ErrUnauthorized) writes no status.
 			if scope.entry && errorRefusesCredential(err) {

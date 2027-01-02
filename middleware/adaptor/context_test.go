@@ -25,10 +25,13 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/idempotency"
+	"github.com/gofiber/fiber/v3/middleware/limiter"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -585,6 +588,165 @@ func Test_HTTPHandler_RequestContextEndsOnShutdown(t *testing.T) {
 			apptest.Recv(t, waiting, 10*time.Second, "the handler did not start")
 			require.NoError(t, app.Shutdown())
 			require.ErrorIs(t, apptest.Recv(t, ended, 10*time.Second), context.Canceled)
+		})
+	}
+}
+
+// Test_HTTPHandler_GoesOnWithoutItsClient pins that a handler goes on after its client has left over HTTP/2 if a middleware
+// stores the response or counts the request by it. Others would get what a handler answers that was stopped, and a client
+// could leave to have its requests counted as failed.
+func Test_HTTPHandler_GoesOnWithoutItsClient(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		middleware fiber.Handler
+		method     string
+		want       int
+	}{
+		"cache":       {method: fiber.MethodGet, middleware: cache.New(), want: fiber.StatusOK},
+		"idempotency": {method: fiber.MethodPost, middleware: idempotency.New(), want: fiber.StatusOK},
+		"limiter, failed": {
+			method: fiber.MethodGet, middleware: limiter.New(limiter.Config{Max: 1, SkipFailedRequests: true}),
+			want: fiber.StatusTooManyRequests,
+		},
+		"limiter, successful": {
+			method: fiber.MethodGet, middleware: limiter.New(limiter.Config{Max: 1, SkipSuccessfulRequests: true}),
+			want: fiber.StatusOK,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			started, returned, clientLeft := make(chan struct{}), make(chan struct{}, 2), make(chan (<-chan struct{}), 2)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				defer func() { returned <- struct{}{} }()
+				clientLeft <- requesthold.ClientLeft(c.RequestCtx())
+				return c.Next()
+			}, tc.middleware)
+			var once sync.Once
+			app.All("/", HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				once.Do(func() { close(started); <-<-clientLeft })
+				if r.Context().Err() != nil {
+					w.WriteHeader(http.StatusNotFound) // which the cache stores, too
+				}
+			}))
+			target, client := apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
+			send := func(ctx context.Context) (*http.Response, error) {
+				req, err := http.NewRequestWithContext(ctx, tc.method, target, http.NoBody)
+				require.NoError(t, err)
+				req.Header.Set("X-Idempotency-Key", "00000000-0000-0000-0000-000000000000")
+				return client.Do(req)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			go func() { <-started; cancel() }()
+			_, err := send(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			apptest.Recv(t, returned, 5*time.Second, "the handler did not go on")
+
+			resp, err := send(t.Context())
+			require.NoError(t, err)
+			apptest.Body(t, resp)
+			require.Equal(t, tc.want, resp.StatusCode)
+		})
+	}
+}
+
+// Test_HTTPHandler_GoesOnDuringShutdown pins that the idempotency middleware lets a handler finish when the server shuts down.
+// Every retry would be given what one answers that was stopped, by the next instance as well.
+func Test_HTTPHandler_GoesOnDuringShutdown(t *testing.T) {
+	t.Parallel()
+	storage := new(storagetest.Memory)
+	started, goesOn := make(chan struct{}), make(chan struct{})
+	newApp := func() *fiber.App {
+		app := fiber.New()
+		app.Post("/", idempotency.New(idempotency.Config{Storage: storage}), HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-goesOn
+			fmt.Fprint(w, r.Context().Err())
+		}))
+		return app
+	}
+	req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader("X-Idempotency-Key", "00000000-0000-0000-0000-000000000000"))
+	old := newApp()
+	conn := apptest.Dial(t, apptest.Serve(t, old, fiber.ListenConfig{DisableStartupMessage: true}))
+	require.NoError(t, req.Write(conn))
+	apptest.Recv(t, started, 10*time.Second, "the handler did not start")
+	go func() { <-old.ShutdownSignal(); close(goesOn) }()
+	require.NoError(t, old.Shutdown())
+
+	apptest.ExpectBody(t, newApp(), req, fiber.StatusOK, "<nil>")
+}
+
+// Test_HTTPHandler_LongerThanHeld pins that a body that is longer than what is held in memory, or than the handler has declared,
+// arrives whole over HTTP/2, however the handler writes it.
+func Test_HTTPHandler_LongerThanHeld(t *testing.T) {
+	t.Parallel()
+	body := strings.Repeat("a row;", 30<<10)
+	for name, tc := range map[string]struct {
+		handler http.HandlerFunc
+		body    string
+	}{
+		"in pieces": {body: body, handler: func(w http.ResponseWriter, r *http.Request) {
+			http.ServeContent(w, r, "rows.txt", time.Time{}, strings.NewReader(body))
+		}},
+		"at once": {body: body, handler: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(fiber.HeaderContentLength, strconv.Itoa(len(body)))
+			_, err := io.WriteString(w, body)
+			assert.NoError(t, err)
+			assert.Equal(t, strconv.Itoa(len(body)), w.Header().Get(fiber.HeaderContentLength))
+		}},
+		"than declared": {body: "a row", handler: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(fiber.HeaderContentLength, "1")
+			_, err := io.WriteString(w, "a row")
+			assert.NoError(t, err)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/", tc.handler)
+			target, client := apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
+			resp, err := client.Get(target) //nolint:noctx // the test ends it
+			require.NoError(t, err)
+			require.Equal(t, int64(len(tc.body)), resp.ContentLength)
+			require.Equal(t, tc.body, apptest.Body(t, resp))
+		})
+	}
+}
+
+// Test_HTTPHandler_GoesOnBehindAnotherAnswer pins that a client is not kept waiting for a handler that has flushed and goes on
+// if a middleware in front answers in its place, as combine.Any does, or ends the request. A shutdown does wait for it.
+func Test_HTTPHandler_GoesOnBehindAnotherAnswer(t *testing.T) {
+	t.Parallel()
+	for name, inFront := range map[string]fiber.Handler{
+		"answers": func(c fiber.Ctx) error { return errors.Join(c.Next(), c.SendString("ok")) },
+		"drops":   func(c fiber.Ctx) error { return errors.Join(c.Next(), c.Drop()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, goesOn := fiber.New(), make(chan struct{})
+			app.Get("/", inFront, HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = http.NewResponseController(w).Flush() //nolint:errcheck // the test notices
+				<-goesOn
+			}))
+			app.Hooks().OnPostShutdown(func(error) error {
+				select {
+				case <-goesOn:
+				default:
+					t.Error("the shutdown did not wait for the handler")
+				}
+				return nil
+			})
+			target, client := apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
+			defer time.AfterFunc(200*time.Millisecond, func() { close(goesOn) }) // during the shutdown
+
+			resp, err := client.Get(target) //nolint:noctx // the client has a timeout
+			if name == "drops" {
+				require.Error(t, err)
+				require.NotErrorIs(t, err, context.DeadlineExceeded)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "ok", apptest.Body(t, resp))
 		})
 	}
 }

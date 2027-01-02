@@ -80,7 +80,7 @@ type Config struct {
 	// }
 	LimitReached fiber.Handler
 
-	// Max number of recent connections during `Expiration` seconds before sending a 429 response
+	// Max number of recent requests during `Expiration` seconds before sending a 429 response
 	//
 	// Default: 5
 	Max int

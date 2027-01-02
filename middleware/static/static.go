@@ -232,13 +232,9 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 	return dst, true
 }
 
-// serve runs the file server; a caller's fs.FS runs its code while the response is written.
+// serve runs the file server.
 func (s *fileServer) serve(fctx *fasthttp.RequestCtx) {
-	if s.fsys == nil {
-		filestream.Serve(fctx, s.handler)
-		return
-	}
-	s.handler(fctx)
+	filestream.Serve(fctx, s.handler, s.fsys == nil)
 }
 
 // plainPrefix reports whether prefix, the routed path before the name on a parameter

@@ -405,15 +405,16 @@ func response(c fiber.Ctx, data *Data) *fasthttp.Response {
 // the body the middleware wrote, unless that was sent already.
 func (d *Data) isRefused() bool { return d.refusal != nil && d.answer.Settled() == nil }
 
-// statusCode returns the response status for logging, or 444 for a request Drop closed without any response. A hijack
-// keeps its status: its handler usually writes the answer itself, as a WebSocket upgrade does.
+// statusCode returns the response status for logging, or 444 for a request without any response, as after Drop. A hijack
+// keeps its status, unless net/http's server has the connection: its handler usually writes the answer itself, as a
+// WebSocket upgrade does.
 func statusCode(c fiber.Ctx, data *Data) int {
 	status := response(c, data).StatusCode()
 	if data.answer.Settled() != nil {
 		return status
 	}
 	// Not asked of data.answer, which is empty in a Data that a LoggerFunc made itself.
-	if answer.Of(false, c.RequestCtx()).Dropped() {
+	if answer.Of(false, c.RequestCtx()).Nothing(status) {
 		return statusUnsent
 	}
 	if data.refusal != nil {

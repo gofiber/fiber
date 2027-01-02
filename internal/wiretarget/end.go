@@ -64,7 +64,7 @@ func (e *End) Use(write func()) bool {
 }
 
 // heldBack is the writer in which fasthttp's server holds back the responses to requests that the client has sent ahead of this one.
-var heldBack = timeoutField[*bufio.Writer]("bw")
+var heldBack = field[fasthttp.RequestCtx, *bufio.Writer]("bw")
 
 // sendHeldBack sends them, unless a fasthttp.TimeoutHandler runs: once that gives up, the server may use the writer itself.
 func sendHeldBack(ctx *fasthttp.RequestCtx) {

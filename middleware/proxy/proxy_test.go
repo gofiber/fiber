@@ -807,6 +807,28 @@ func Test_Proxy_ConnectionCannotRemoveForwardingHeaders(t *testing.T) {
 	}
 }
 
+// Test_Proxy_MarksEarlyData pins that the upstream is told of a request which an HTTP/3 server in front of FiberApp has got as
+// early data, so that it can refuse one that may be replayed (RFC 8470 Section 5.1), and that the request stays as it came.
+func Test_Proxy_MarksEarlyData(t *testing.T) {
+	t.Parallel()
+	for _, tc := range trailerHandlers() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			addr, seen := proxyTestFieldLinesUpstream(t, "OK", fiber.HeaderEarlyData)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				require.Empty(t, c.Get(fiber.HeaderEarlyData))
+				return err
+			}, tc.build(addr))
+			r := apptest.Req(fiber.MethodGet, "https://example.com/")
+			r.ProtoMajor, r.TLS = 3, new(tls.ConnectionState)
+			adaptor.FiberApp(app)(httptest.NewRecorder(), r)
+			require.Equal(t, []string{"Early-Data=1"}, apptest.Recv(t, seen, 5*time.Second, "nothing was forwarded"))
+		})
+	}
+}
+
 // Test_Proxy_ConnectionCannotRemoveEarlyData checks that Early-Data reaches the upstream although the client lists it in
 // Connection: an intermediary MUST NOT remove it, and it MUST NOT be listed there (RFC 8470 Section 5.1).
 func Test_Proxy_ConnectionCannotRemoveEarlyData(t *testing.T) {
@@ -3524,11 +3546,13 @@ func Test_Proxy_UnparsedFormGoesAsReceived(t *testing.T) {
 		cfg     fiber.Config
 		chunked bool
 		gzip    bool // under a name in lower case
+		behind  bool // net/http's server, which parses none
 	}{
 		"a coded body":                 {gzip: true, cfg: fiber.Config{DisableHeaderNormalizing: true}},
 		"DisablePreParseMultipartForm": {cfg: fiber.Config{DisablePreParseMultipartForm: true}},
 		"StreamRequestBody":            {cfg: fiber.Config{StreamRequestBody: true}},
 		"a body of no declared length": {chunked: true},
+		"FiberApp":                     {behind: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -3546,6 +3570,12 @@ func Test_Proxy_UnparsedFormGoesAsReceived(t *testing.T) {
 				}
 				if tc.chunked {
 					req.ContentLength, req.TransferEncoding = -1, []string{"chunked"}
+				}
+				if tc.behind {
+					rec := httptest.NewRecorder()
+					adaptor.FiberApp(app)(rec, req)
+					require.Equal(t, "v", rec.Body.String(), handler)
+					continue
 				}
 				require.Equal(t, "v", apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)), handler)
 			}

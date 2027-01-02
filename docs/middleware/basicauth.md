@@ -102,6 +102,11 @@ time reveals neither. A setup with a single tier pays for one check. A mixed
 one, for example while migrating from SHA-256 to bcrypt or to a higher bcrypt
 cost, pays for one check per tier on every attempt.
 
+A bcrypt check takes tens of milliseconds of CPU time or more, and over
+[HTTP/2](../api/fiber.md#http2) one connection can have 100 of them run at once.
+Put the [limiter](./limiter.md) in front, or lower
+[`MaxConcurrentStreams`](../api/fiber.md#maxconcurrentstreams).
+
 #### Generating SHA-256 and SHA-512 passwords
 
 Create a digest, encode it in base64, and prefix it with `{SHA256}` or

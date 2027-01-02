@@ -87,6 +87,15 @@ func (a Answer) record() *Ended {
 // answer itself.
 func (a Answer) Dropped() bool { return a.timeout == nil && dropped(a.ctx) }
 
+// Nothing reports whether the client gets nothing at all, where status is the one of the answer: also of a hijack if net/http's
+// server has the connection, and over HTTP/2 of an interim status, for which that ends the request.
+func (a Answer) Nothing(status int) bool {
+	if a.Dropped() || a.timeout != nil || a.ctx.UserValue(hijackKey{}) == nil {
+		return a.Dropped()
+	}
+	return a.ctx.Hijacked() || (status < fasthttp.StatusOK && !a.ctx.Request.Header.IsHTTP11())
+}
+
 // NoFinal reports whether the client gets no final response, where status is the one of the answer: the connection was
 // dropped, or hijacked with HijackSetNoResponse(true) or after MarkHijack, after a 1xx such as an upgrade, or after a
 // 2xx to CONNECT.

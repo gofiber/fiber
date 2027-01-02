@@ -408,6 +408,7 @@ func New(config ...Config) fiber.Handler {
 		before := answer.Before(c.RequestCtx())
 		// Execute the request handler
 		requesthold.Everything.Ask(c.RequestCtx()) // a response is stored whatever its size
+		requesthold.Finish(c.RequestCtx())
 		chainErr := c.Next()
 		after := before.After(c.IsAbandoned())
 		ended := after.Ended()

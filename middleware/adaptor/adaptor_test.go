@@ -651,6 +651,30 @@ func Test_FiberHandler_ProtocolPropagation(t *testing.T) {
 	}
 }
 
+// Test_FiberApp_ProtocolOfAdaptedHandler pins that an adapted handler has the version of its request, and so has the request that
+// ConvertRequest returns.
+func Test_FiberApp_ProtocolOfAdaptedHandler(t *testing.T) {
+	t.Parallel()
+	version := func(r *http.Request) string { return fmt.Sprintf("%s %d.%d", r.Proto, r.ProtoMajor, r.ProtoMinor) }
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		r, err := ConvertRequest(c, true)
+		if err != nil {
+			return err
+		}
+		c.Set("X-Converted", version(r))
+		return c.Next()
+	}, func(w http.ResponseWriter, r *http.Request) { w.Header().Set("X-Adapted", version(r)) })
+	for major, want := range map[int]string{1: "HTTP/1.1 1.1", 2: "HTTP/2.0 2.0", 3: "HTTP/3.0 3.0"} {
+		r := apptest.Req(fiber.MethodGet, "/")
+		if major > 1 {
+			r.Proto, r.ProtoMajor, r.ProtoMinor = fmt.Sprintf("HTTP/%d.0", major), major, 0
+		}
+		header := adaptorTestServe(FiberApp(app), r).Header()
+		require.Equal(t, []string{want, want}, []string{header.Get("X-Converted"), header.Get("X-Adapted")})
+	}
+}
+
 // Test_FiberHandler_SendEarlyHints verifies that SendEarlyHints through the
 // adaptor does not panic: there is no client connection for interim
 // responses, so the 103 is silently discarded while the Link headers still
@@ -1130,7 +1154,7 @@ func Test_FiberHandlerFunc_Responses(t *testing.T) {
 		// The body is read through a reader that fails.
 		{
 			name: "body reader that fails", handler: sendString("should not reach here"), method: http.MethodPost,
-			body: &failingReader{}, contentLength: 100, wantStatus: http.StatusInternalServerError,
+			body: &failingReader{}, contentLength: 100, wantStatus: http.StatusBadRequest,
 		},
 		{
 			name: "error in the handler", method: http.MethodGet, wantStatus: fiber.StatusTeapot,
@@ -1393,6 +1417,7 @@ func Benchmark_FiberHandlerFunc(b *testing.B) {
 			r := http.Request{Method: http.MethodPost, Body: io.NopCloser(bytes.NewBuffer(bm.bodyContent))}
 			defer r.Body.Close() //nolint:errcheck // not needed
 
+			handlerFunc.ServeHTTP(w, &r) // reads the body, for which the pool has a buffer or not; it is empty from then on
 			b.ReportAllocs()
 
 			for b.Loop() {
@@ -2072,6 +2097,22 @@ func Test_FiberApp_Trailers(t *testing.T) {
 	app.Get("/bare", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set(http.TrailerPrefix+"X-Checksum", "bare")
 	}))
+	app.Get("/announced/:length", HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) { // as httputil.ReverseProxy
+		w.Header().Set(fiber.HeaderTrailer, "X-Checksum")
+		w.Header().Set(fiber.HeaderContentLength, r.PathValue("length"))
+		io.WriteString(w, "data") //nolint:errcheck // not needed
+		w.Header().Set("X-Checksum", "announced")
+	}))
+	app.Get("/held", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "data") //nolint:errcheck // not needed
+		w.Header().Set(http.TrailerPrefix+"X-Checksum", "held")
+	}))
+	app.Get("/flushed/:length", HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(fiber.HeaderContentLength, r.PathValue("length"))
+		io.WriteString(w, "data")             //nolint:errcheck // not needed
+		http.NewResponseController(w).Flush() //nolint:errcheck // not needed
+		w.Header().Set(http.TrailerPrefix+"X-Checksum", "flushed")
+	}))
 	app.Get("/sized", func(c fiber.Ctx) error {
 		announce(c, "X-Checksum").Set("X-Checksum", "sized")
 		c.Set(fiber.HeaderContentLength, size)
@@ -2139,6 +2180,13 @@ func Test_FiberApp_Trailers(t *testing.T) {
 		"an adapted handler, announced":   {path: "/announced", body: "data", want: checksum("announced")},
 		"an adapted handler, unannounced": {path: "/prefixed", body: "data", want: checksum("prefixed")},
 		"an adapted handler without body": {path: "/bare", want: checksum("bare")},
+		// Of these, net/http sends the trailer fields over HTTP/2 only as well.
+		"an adapted handler with a length":          {path: "/announced/4", body: "data", length: "4", want: checksum("announced"), trailers: []string{http2}},
+		"an adapted handler with a length, flushed": {path: "/flushed/4", body: "data", length: "4", want: checksum("flushed"), trailers: []string{http2}},
+		// It stays a body with a length, which a middleware in front can store.
+		"an adapted handler with a short body": {
+			path: "/held", body: "data", length: "4", want: checksum("held"), trailers: []string{http2}, chunked: []string{recorder},
+		},
 		"several, one of them never given": {
 			path: "/several", body: "data", want: fields{"X-One": {"1a", "1b"}, "X-Two": {"2"}, "X-Unset": nil},
 		},
@@ -2198,6 +2246,90 @@ func Test_FiberApp_NoBody(t *testing.T) {
 	require.Equal(t, "0", w.Body.String())
 }
 
+// Test_FiberApp_End pins that c.End sends the response at once behind net/http, too, with its body stream: neither the handler
+// nor a timeout changes it any more. A stream that fails before anything was sent leaves the answer to the ErrorHandler.
+func Test_FiberApp_End(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		if !c.IsAbandoned() {
+			c.Set("X-Late", "1")
+		}
+		return err
+	})
+	app.Get("/stream", func(c fiber.Ctx) error {
+		return errors.Join(c.SendStream(strings.NewReader("sent")), c.End(), fiber.ErrTeapot)
+	})
+	app.Get("/string", func(c fiber.Ctx) error {
+		return errors.Join(c.SendString("sent"), c.End(), c.Status(fiber.StatusTeapot).SendString("late"))
+	})
+	app.Get("/timeout", timeout.New(func(c fiber.Ctx) error {
+		err := errors.Join(c.SendString("sent"), c.End())
+		<-c.Context().Done()
+		return err
+	}, timeout.Config{Timeout: 50 * time.Millisecond}))
+	app.Get("/failed", func(c fiber.Ctx) error {
+		return errors.Join(c.SendStream(iotest.ErrReader(io.ErrUnexpectedEOF)), c.End())
+	})
+	for _, http2 := range []bool{false, true} {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Front", "1")
+			FiberApp(app)(w, r)
+		}))
+		srv.EnableHTTP2 = http2
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		for path, want := range map[string]string{
+			"/stream":  "200 -1 sent [1] []",
+			"/string":  "200 4 sent [1] []",
+			"/timeout": "200 4 sent [1] []",
+			"/failed":  "500 14 unexpected EOF [1] [1]",
+		} {
+			t.Run(fmt.Sprintf("%s, HTTP/2: %t", path, http2), func(t *testing.T) {
+				t.Parallel()
+				resp, err := srv.Client().Get(srv.URL + path) //nolint:noctx // the server is local
+				require.NoError(t, err)
+				body := apptest.Body(t, resp)
+				require.Equal(t, want, fmt.Sprint(resp.StatusCode, " ", resp.ContentLength, " ", body, " ", resp.Header["X-Front"], " ", resp.Header["X-Late"]))
+			})
+		}
+	}
+}
+
+// Test_FiberApp_WriteDeadline pins that the write deadline which an adapted handler sets holds behind a net/http server, and
+// takes the place of its WriteTimeout.
+func Test_FiberApp_WriteDeadline(t *testing.T) {
+	t.Parallel()
+	const writeTimeout = 100 * time.Millisecond
+	app := fiber.New()
+	app.Get("/lifted", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, http.NewResponseController(w).SetWriteDeadline(time.Time{}))
+		time.Sleep(2 * writeTimeout)
+		_, err := io.WriteString(w, "sent")
+		assert.NoError(t, err)
+	})
+	app.Get("/passed", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, http.NewResponseController(w).SetWriteDeadline(time.Now().Add(-time.Second)))
+		_, err := io.WriteString(w, "not sent")
+		assert.NoError(t, err) // it is held until the handler returns
+	})
+	for _, http2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("HTTP/2: %t", http2), func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewUnstartedServer(FiberApp(app))
+			srv.EnableHTTP2, srv.Config.WriteTimeout = http2, writeTimeout
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+			resp, err := srv.Client().Get(srv.URL + "/lifted") //nolint:noctx // the server is local
+			require.NoError(t, err)
+			require.Equal(t, "sent", apptest.Body(t, resp))
+			_, err = srv.Client().Get(srv.URL + "/passed") //nolint:noctx // the server is local
+			require.Error(t, err)
+		})
+	}
+}
+
 // Test_FiberApp_Drop pins that a request the handler dropped gets no response behind net/http either, whatever the
 // handler wrote or hinted before and also from the timeout middleware's OnTimeout, while c.End still answers.
 func Test_FiberApp_Drop(t *testing.T) {
@@ -2254,18 +2386,62 @@ func Test_FiberApp_Drop(t *testing.T) {
 		t.Parallel()
 		srv := httptest.NewServer(handler)
 		t.Cleanup(srv.Close)
-		for _, target := range []string{"/drop", "/body", "/hints", "/timeout"} {
-			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
-			require.NoError(t, err)
-			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-			_, err = conn.Write([]byte("GET " + target + " HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+		for _, line := range []string{
+			"/drop HTTP/1.1", "/body HTTP/1.1", "/hints HTTP/1.1", "/timeout HTTP/1.1", "/end/switch HTTP/1.0", // which has no 1xx
+		} {
+			conn := apptest.Dial(t, srv.Listener)
+			_, err := io.WriteString(conn, "GET "+line+"\r\nHost: example.com\r\n\r\n")
 			require.NoError(t, err)
 			received, err := io.ReadAll(conn)
-			require.NoError(t, err, target)
-			require.Empty(t, string(received), target)
-			require.NoError(t, conn.Close())
+			require.NoError(t, err, line)
+			require.Empty(t, string(received), line)
 		}
 	})
+}
+
+// Test_FiberApp_KeptConnection pins that a handler which closes the connection of its request once that has ended drops no request of
+// another client: not one that comes later, nor, if it was given up on after a timeout, one that is served meanwhile. The connection
+// still tells the address of its own client then.
+func Test_FiberApp_KeptConnection(t *testing.T) {
+	t.Parallel()
+	goOn, wentOn := make(chan struct{}), make(chan error)
+	var kept net.Conn
+	app := fiber.New(fiber.Config{BodyLimit: 10})
+	app.Use("/late", timeout.New(func(c fiber.Ctx) error {
+		<-goOn
+		wentOn <- c.Drop()
+		return nil
+	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+	app.Get("/meanwhile", func(c fiber.Ctx) error {
+		goOn <- struct{}{}
+		return errors.Join(<-wentOn, c.SendString("ok"))
+	})
+	app.Get("/", func(c fiber.Ctx) error {
+		if kept != nil {
+			require.NoError(t, kept.Close())
+			require.ErrorIs(t, kept.SetWriteDeadline(time.Unix(1, 0)), net.ErrClosed)
+		}
+		kept = c.RequestCtx().Conn()
+		return c.SendString("ok")
+	})
+	serve := func(req *http.Request) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		FiberApp(app)(w, req)
+		return w
+	}
+	for i := range 20 { // the pool may give a request another ctx
+		refused := httptest.NewRequest(fiber.MethodPost, "/late", strings.NewReader("over the limit"))
+		require.Equal(t, fiber.StatusServiceUnavailable, serve(refused).Code)
+		require.Equal(t, "ok", serve(apptest.Req(fiber.MethodGet, "/meanwhile")).Body.String())
+		for port := range 3 {
+			last, req := kept, apptest.Req(fiber.MethodGet, "/")
+			req.RemoteAddr = fmt.Sprintf("192.0.2.1:%d", port+1)
+			require.Equal(t, "ok", serve(req).Body.String(), "request %d", i)
+			if port > 0 {
+				require.Equal(t, fmt.Sprintf("192.0.2.1:%d", port), last.RemoteAddr().String())
+			}
+		}
+	}
 }
 
 // Test_FiberApp_Hijack pins that a hijacked request, which only Fiber's own server can hand over, gets no response
@@ -3208,6 +3384,7 @@ func Test_FiberApp_RequestHeaders_AliasKeys(t *testing.T) {
 		{name: "Content-Type", header: http.Header{"content-type": {"a"}, "CONTENT-TYPE": {"b"}}, want: "a"},
 		{name: "User-Agent", header: http.Header{"user-agent": {"a"}, "User-Agent": {"b"}}, want: "a"},
 		{name: "Connection", header: http.Header{"connection": {"upgrade"}, "Connection": {"close"}}, want: "upgrade"},
+		{name: "Cookie", header: http.Header{"cookie": {`a="1"; b={"c":2}`}}, want: `a="1"; b={"c":2}`}, // as it is
 	} {
 		t.Run(fmt.Sprint(tc.header), func(t *testing.T) {
 			t.Parallel()
@@ -3312,10 +3489,62 @@ func Test_FiberApp_UnparsableHost(t *testing.T) {
 					require.Equal(t, target, rec.Body.String())
 					return
 				}
-				require.Equal(t, "Bad Request\n", rec.Body.String(), "the handler ran for a refused request")
+				require.Equal(t, "Bad Request", rec.Body.String(), "the handler ran for a refused request")
 			})
 		}
 	}
+}
+
+// Test_FiberApp_Refused pins that a request which the app does not get is refused as on Fiber's own server: its middleware
+// runs, and its ErrorHandler answers, with a status that tells whose fault it is.
+func Test_FiberApp_Refused(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{BodyLimit: 4, ErrorHandler: func(c fiber.Ctx, err error) error { return c.SendString("refused: " + err.Error()) }})
+	app.Use(func(c fiber.Ctx) error {
+		c.Set("X-Use", c.Path())
+		return c.Next()
+	})
+	app.All("/app", func(c fiber.Ctx) error { return c.SendString("handled") })
+	app.Connect("*", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+	body := func(err error) func(*http.Request) {
+		return func(r *http.Request) { r.Body = io.NopCloser(iotest.ErrReader(err)) }
+	}
+	for name, tc := range map[string]struct {
+		change func(*http.Request)
+		want   string
+	}{
+		"not refused":     {want: "200 /app handled", change: func(*http.Request) {}},
+		"declared length": {want: "413 /app refused: Request Entity Too Large", change: func(r *http.Request) { r.ContentLength = 5 }},
+		"length":          {want: "413 /app refused: Request Entity Too Large", change: func(r *http.Request) { r.Body = io.NopCloser(strings.NewReader("12345")) }},
+		"limit in front":  {want: "413 /app refused: Request Entity Too Large", change: body(&http.MaxBytesError{})},
+		"stalled":         {want: "408 /app refused: Request Timeout", change: body(os.ErrDeadlineExceeded)},
+		"broken off":      {want: "400 /app refused: Bad Request", change: body(io.ErrUnexpectedEOF)},
+		"trailers":        {want: "431 /app refused: Request Header Fields Too Large", change: func(r *http.Request) { r.Header.Set("Trailer", strings.Repeat("a,", 20)) }},
+		"host":            {want: "400 /app refused: Bad Request", change: func(r *http.Request) { r.Host = "a:b:c" }},
+		"target":          {want: "400 / refused: Bad Request", change: func(r *http.Request) { r.RequestURI, r.URL.Path = "/x/%2e%2e/app", "/x/../app" }},
+		"two types":       {want: "400 /app refused: Bad Request", change: func(r *http.Request) { r.Header["Content-Type"] = []string{"a/b", "a/c"} }},
+		"method":          {want: "400 / refused: Bad Request", change: func(r *http.Request) { r.Method = "GET /admin HTTP/1.1" }}, // as net/http does over HTTP/1.1
+		"tunnel": {want: "200 /example.com:443", change: func(r *http.Request) { // which a client keeps open
+			pipe, _ := io.Pipe()
+			r.Host = "example.com:443"
+			r.Method, r.URL, r.RequestURI, r.Body = http.MethodConnect, &url.URL{Host: r.Host}, r.Host, pipe
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := apptest.Req(fiber.MethodPost, "/app")
+			r.ProtoMajor, r.ContentLength, r.Body = 2, -1, io.NopCloser(strings.NewReader("1234"))
+			tc.change(r)
+			rec := adaptorTestServe(FiberApp(app), r)
+			require.Equal(t, tc.want, strings.Join(strings.Fields(fmt.Sprint(rec.Code, " ", rec.Header().Get("X-Use"), " ", rec.Body.String())), " "))
+		})
+	}
+
+	// An application can take the ErrorHandler off its server, which answers itself then.
+	bare := fiber.New(fiber.Config{BodyLimit: 1})
+	bare.Server().ErrorHandler = nil
+	rec := adaptorTestServe(FiberApp(bare), httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("12")))
+	require.Equal(t, fiber.StatusBadRequest, rec.Code)
 }
 
 // Test_FiberApp_GETOnly pins that GETOnly holds behind net/http as on Fiber's own server: the error handler answers
@@ -3348,7 +3577,9 @@ func Test_FiberApp_GETOnly(t *testing.T) {
 				fiber.MethodPost, fiber.MethodPut, fiber.MethodPatch, fiber.MethodDelete, fiber.MethodOptions, "PROPFIND",
 			} {
 				body := strings.NewReader("body")
-				rec := adaptorTestServe(handler, httptest.NewRequest(method, "/", body))
+				r := httptest.NewRequest(method, "/", body)
+				r.TLS = new(tls.ConnectionState) // as code in front that knows of a proxy with TLS sets it
+				rec := adaptorTestServe(handler, r)
 				require.Equal(t, fiber.StatusMethodNotAllowed, rec.Code, method)
 				require.Equal(t, "GET, HEAD", rec.Header().Get(fiber.HeaderAllow), method)
 				require.Equal(t, wantBody, rec.Body.String(), method)

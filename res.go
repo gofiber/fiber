@@ -1611,11 +1611,15 @@ func (r *DefaultRes) SendEarlyHints(hints []string) error {
 	if len(hints) == 0 {
 		return nil
 	}
+	header := &r.c.fasthttp.Response.Header
 	for _, h := range hints {
-		r.c.fasthttp.Response.Header.Add("Link", h)
+		header.Add("Link", h)
 	}
 	if stream, ok := r.c.fasthttp.Conn().(*httpbridge.StreamConn); ok {
-		return stream.EarlyHints(r.c.fasthttp.Response.Header.PeekAll(HeaderLink))
+		if r.c.fasthttp.LastTimeoutErrorResponse() != nil {
+			return fasthttp.ErrTimeout
+		}
+		return stream.EarlyHints(fieldname.Lines(header, HeaderLink, fieldname.Canonical(header)))
 	}
 	// A server MUST NOT send a 1xx response to an HTTP/1.0 (or earlier)
 	// client (RFC 9110 Section 15.2), and fasthttp can only write interim
@@ -1732,12 +1736,8 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		response.Header.CopyTo(&ahead.Header)
 	}
 
-	// Serve file; a caller's fs.FS runs its code while the response is written
-	if cfg.FS == nil {
-		filestream.Serve(r.c.fasthttp, sf.handler)
-	} else {
-		sf.handler(r.c.fasthttp)
-	}
+	// Serve file
+	filestream.Serve(r.c.fasthttp, sf.handler, cfg.FS == nil)
 
 	// Get the status code which is set by fasthttp
 	fsStatus := response.StatusCode()
@@ -2192,8 +2192,10 @@ func sendOn(conn net.Conn, c *DefaultCtx, end *wiretarget.End) (bool, error) {
 	if finish.Needed(ctx.Response.StatusCode(), c.sentConnect) {
 		finish.Response(ctx, c.sentConnect)
 	}
-	if stream, ok := conn.(*httpbridge.StreamConn); ok {
-		return stream.End(&ctx.Response)
+	if bridge, ok := conn.(interface {
+		End(resp *fasthttp.Response, isInTime func() bool) (bool, error)
+	}); ok { // net/http's server has the connection
+		return bridge.End(&ctx.Response, func() bool { return end.Use(func() {}) })
 	}
 	ctx.Response.SetConnectionClose()
 
@@ -2206,10 +2208,7 @@ func sendOn(conn net.Conn, c *DefaultCtx, end *wiretarget.End) (bool, error) {
 		}
 	}
 
-	sent := &usedConn{Conn: conn}
-	if !httpbridge.Discards(conn) {
-		sent.end = end
-	}
+	sent := &usedConn{Conn: conn, end: end}
 	bw := bufio.NewWriter(sent)
 	err := ctx.Response.Write(bw)
 	if err == nil {
@@ -2220,7 +2219,7 @@ func sendOn(conn net.Conn, c *DefaultCtx, end *wiretarget.End) (bool, error) {
 		// Closed after a failure as well, as without End: the client would take an error page for the rest of this response.
 		err = errors.Join(err, conn.Close())
 	}
-	return sent.isUsed && !httpbridge.Discards(conn), err
+	return sent.isUsed, err
 }
 
 // dropStream closes the body stream that fasthttp leaves on resp if its Read panics. The next one to read it would not expect that.
@@ -2232,14 +2231,13 @@ func dropStream(resp *fasthttp.Response) {
 // usedConn knows whether anything was written to its connection.
 type usedConn struct {
 	net.Conn
-	end    *wiretarget.End // is asked before that, unless it is nil
+	end    *wiretarget.End // is asked before that
 	isUsed bool
 }
 
 func (c *usedConn) Write(p []byte) (n int, err error) { //nolint:nonamedreturns // write sets them
 	write := func() { n, err = c.Conn.Write(p) }
-	if c.isUsed || c.end == nil {
-		c.isUsed = true
+	if c.isUsed {
 		write()
 	} else if c.isUsed = c.end.Use(write); !c.isUsed {
 		return 0, net.ErrClosed
