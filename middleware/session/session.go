@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -45,6 +46,7 @@ type Session struct {
 	isFresh     bool                    // if new session
 	loaded      bool                    // the data was read from storage under the current id
 	dropped     bool                    // another request ended or rotated it: never stored or sent again
+	read        atomic.Bool             // the handler was given a value or the keys
 	destroyed   bool                    // Destroy deleted it: a save starts it over under a new ID
 	left        bool                    // leaveCtx was called: it neither hands out ctx nor caches its ID on the request any more; under reqMu
 }
@@ -124,6 +126,7 @@ func releaseSession(s *Session) {
 	s.loaded = false
 	s.dropped = false
 	s.destroyed = false
+	s.read.Store(false)
 	if s.data != nil {
 		s.data.reset(gobStream)
 	}
@@ -298,9 +301,10 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 
 	// Delete old id from storage
 	var (
-		stored []byte
-		ended  bool
-		err    error
+		stored    []byte
+		overtaken []byte // stored, when whether the session yields to it is left to the save
+		ended     bool
+		err       error
 	)
 	loaded := s.loaded
 	if loaded {
@@ -323,23 +327,48 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 	// Another request changed it since the load and this one changed nothing, in place
 	// included: the rotated session carries that change, not the snapshot this request loaded.
 	if stored != nil {
-		if s.overtakenBy(stored) {
+		switch {
+		case !s.overtakenBy(stored):
+			s.takeKept(stored)
+		case s.read.Load():
+			// What the handler sets from now on may rest on the values it has read, so they stay.
+			overtaken = stored
+		default:
 			// Rotated even when the decode fails: the old key is already gone, so the save
 			// stores this request's snapshot, which a failed decode leaves as it was, under
 			// the new ID rather than nothing.
 			err = s.decodeSessionData(stored)
-		} else {
-			s.takeKept(stored)
 		}
 	}
 
 	// Generate a new session, and set session.isFresh to true
 	s.refresh()
 
-	if loaded && !s.dropped {
+	switch {
+	case s.dropped:
+	case overtaken != nil:
+		if err = s.storeOvertaken(ctx, overtaken); err != nil {
+			s.dropped = true // a save would undo the change of the other request
+		}
+	case loaded:
 		_ = s.storeRotated(ctx) //nolint:errcheck // the rotation stands; the save stores the session again
 	}
 	return err
+}
+
+// storeOvertaken stores raw, which another request changed, under the new ID and keeps the snapshot of this one: the save
+// finds raw there, and yields to it unless the session was changed by then. The caller holds s.mu.
+func (s *Session) storeOvertaken(ctx context.Context, raw []byte) error {
+	if s.idleTimeout <= 0 {
+		s.idleTimeout = s.config.IdleTimeout
+	}
+	snapshot := s.rawData
+	if err := s.store(ctx, s.storageKey(), raw, s.lifetime()); err != nil {
+		return err
+	}
+	s.rawData = snapshot
+	s.loadGen-- // so that the save looks
+	return nil
 }
 
 // storeRotated stores the session Regenerate rotated under its new ID and marks it loaded there, so its save
@@ -705,6 +734,7 @@ func (s *Session) Keys() []any {
 	if s.data == nil {
 		return []any{}
 	}
+	s.read.Store(true)
 	return s.data.Keys()
 }
 
@@ -1046,6 +1076,7 @@ func (s *Session) Get(key any) any {
 	if s.data == nil {
 		return nil
 	}
+	s.read.Store(true)
 	return s.data.Get(key)
 }
 
@@ -1055,6 +1086,7 @@ func (s *Session) fetch(key any) (any, bool) {
 	if s.data == nil {
 		return nil, false
 	}
+	s.read.Store(true)
 	return s.data.fetch(key)
 }
 
