@@ -1811,7 +1811,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Host
 
-Returns the host derived from the [Host](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host) HTTP header. When the request comes from a trusted proxy (see [`TrustProxy`](fiber.md#trustproxy)), the first non-empty value of the `X-Forwarded-Host` header is used instead, reading repeated lines in the order received; when it has none, the `Host` header is used.
+Returns the host derived from the [Host](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Host) HTTP header. When the request comes from a trusted proxy (see [`TrustProxy`](fiber.md#trustproxy)), the first non-empty value of the `X-Forwarded-Host` header is used instead, reading repeated lines in the order received; when it has none, the `Host` header is used. A request that has such a value and a comma in its own host is answered with `400 Bad Request` before a handler runs, since the comma would separate values in the forwarded header.
 
 For a `CONNECT` request, the authority of the request target (`example.com:443` in `CONNECT example.com:443 HTTP/1.1`) stands in for the `Host` header ([RFC 9112 §3.3](https://www.rfc-editor.org/rfc/rfc9112#section-3.3)). When the target is a path, the `Host` header is used.
 
