@@ -79,10 +79,10 @@ type deferredConstraint struct {
 	matcher     regexMatcher
 	recovered   any                // what the handler panicked with, re-raised by every later use
 	analyzer    ConstraintAnalyzer // a custom constraint's own Analyze; nil for a regex() matcher
-	analyzeErr  error              // what analyzer returned: the constraint then gets no typed data, as at registration
+	analyzeErr  error              // what analyzer returned: the constraint then gets no arguments, as at registration
 	pattern     string
 	args        []string      // the arguments analyzer reads
-	constraints []*Constraint // the constraints built on it, given the result once it is resolved
+	constraints []*Constraint // the constraints built on matcher, given it once it is resolved
 	once        sync.Once
 }
 
@@ -130,17 +130,7 @@ func (app *App) resolveDeferredConstraints(pending []*deferredConstraint) {
 	defer app.mutex.Unlock()
 	for _, stub := range pending {
 		if stub.analyzer != nil {
-			for _, c := range stub.constraints {
-				// The stub held the constraint's place in its typed data until Analyze ran; a failed Analyze leaves no
-				// typed data, as the same failure at registration does.
-				if len(c.typedData) == 2 && c.typedData[1] == any(stub) {
-					c.typedData = c.typedData[:1:1]
-					if stub.analyzeErr != nil {
-						c.typedData = nil
-					}
-				}
-			}
-			continue
+			continue // Execute asks the stub, since an app that serves already reads the typed data
 		}
 		re, isRegexp := stub.matcher.(*regexp.Regexp)
 		for _, c := range stub.constraints {
@@ -191,6 +181,8 @@ type ConstraintHandler interface {
 type ConstraintAnalyzer interface {
 	// Analyze preprocesses constraint data at route registration time.
 	// Returns pre-typed values that will be stored in Constraint.Data.
+	// It may run for several routes at the same time, so it has to guard what these share. It must not wait for a request
+	// to a route whose constraint is still being analyzed: that request waits for it.
 	Analyze(args []string) ([]any, error)
 }
 
@@ -216,7 +208,7 @@ func (w *customConstraintWrapper) Analyze(args []string) ([]any, error) {
 	if analyzer, ok := w.CustomConstraint.(ConstraintAnalyzer); ok && w.deferred != nil {
 		stub := &deferredConstraint{analyzer: analyzer, args: parsedArgs}
 		*w.deferred = append(*w.deferred, stub)
-		return []any{parsedArgs, stub}, nil // Execute reads only the arguments; the stub marks the constraint to settle
+		return []any{parsedArgs, stub}, nil
 	}
 	if analyzer, ok := w.CustomConstraint.(ConstraintAnalyzer); ok {
 		if _, err := analyzer.Analyze(parsedArgs); err != nil {
@@ -229,6 +221,15 @@ func (w *customConstraintWrapper) Analyze(args []string) ([]any, error) {
 func (w *customConstraintWrapper) Execute(param string, data []any) bool {
 	if len(data) > 0 {
 		if args, ok := data[0].([]string); ok {
+			if len(data) == 2 {
+				// The app that started first runs Analyze, and another that has the route as well may serve already.
+				if stub, deferred := data[1].(*deferredConstraint); deferred {
+					stub.resolve()
+					if stub.analyzeErr != nil {
+						return w.CustomConstraint.Execute(param) // as after the same failure at registration
+					}
+				}
+			}
 			return w.CustomConstraint.Execute(param, args...)
 		}
 	}
@@ -356,11 +357,6 @@ func newConstraint(handler ConstraintHandler, rawName string, args []string) *Co
 		case *deferredConstraint:
 			matcher.constraints = append(matcher.constraints, c) // set when it compiles
 		default:
-		}
-	}
-	if len(c.typedData) == 2 {
-		if stub, deferred := c.typedData[1].(*deferredConstraint); deferred {
-			stub.constraints = append(stub.constraints, c) // a custom constraint whose Analyze runs later
 		}
 	}
 	return c
