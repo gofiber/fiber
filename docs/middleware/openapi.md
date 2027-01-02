@@ -727,6 +727,9 @@ body when only `form` or `xml` tags bind it (a field tagged
   the headers and the cookies that gives a value other than zero fills the field.
   When two fields name one parameter, the path fills the first, as `c.Bind` does,
   and the other one is a field of the body.
+- Files: a `*multipart.FileHeader` field, or a slice of them, is filled from the
+  file parts of a form only. A JSON, XML, CBOR or MessagePack body leaves it
+  empty.
 - Shared Go names: two embedded structs can each declare a field of the same Go
   name under different tags, such as `query:"page_by"` and `query:"sort_by"`.
   Both are filled.

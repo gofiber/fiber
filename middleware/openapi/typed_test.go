@@ -2475,3 +2475,66 @@ func Test_OpenAPI_TypedClearsTheValuesOfNaNKeys(t *testing.T) {
 	require.NoError(t, err)
 	apptest.ExpectBody(t, app, strictPost("/", fiber.MIMEApplicationCBOR, string(body)), fiber.StatusOK, want)
 }
+
+type uploadRequest struct {
+	*multipart.FileHeader
+	Nested struct {
+		Cover *multipart.FileHeader `form:"cover"`
+	} `form:"nested"`
+	Files []*multipart.FileHeader `form:"files"`
+	Title string                  `form:"title"`
+}
+
+// selfDecodingUpload decodes its own JSON into itself.
+type selfDecodingUpload uploadRequest
+
+func (u *selfDecodingUpload) UnmarshalJSON(data []byte) error { return json.Unmarshal(data, (*uploadRequest)(u)) }
+
+func Test_OpenAPI_TypedFillsFilesFromAFormOnly(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBORDecoder: cbor.Unmarshal, MsgPackDecoder: msgpack.Unmarshal})
+	echo := func(req *uploadRequest) *userResponse {
+		names := make([]string, 0, len(req.Files))
+		for _, file := range req.Files {
+			names = append(names, file.Filename)
+		}
+		return &userResponse{Echo: fmt.Sprintf("%s %v %t %t", req.Title, names, req.Nested.Cover == nil, req.FileHeader == nil)}
+	}
+	Typed(app, fiber.MethodPost, "/view", func(_ fiber.Ctx, req *uploadRequest) (*userResponse, error) { return echo(req), nil })
+	Typed(app, fiber.MethodPost, "/self", func(_ fiber.Ctx, req *selfDecodingUpload) (*userResponse, error) {
+		return echo((*uploadRequest)(req)), nil
+	})
+
+	file := map[string]any{"Filename": "../x", "Size": 7}
+	value := map[string]any{"Title": "t", "Filename": "../x", "Files": []any{file, nil}, "Nested": map[string]any{"Cover": file}}
+	asJSON, err := json.Marshal(value)
+	require.NoError(t, err)
+	asCBOR, err := cbor.Marshal(value)
+	require.NoError(t, err)
+	asMsgPack, err := msgpack.Marshal(value)
+	require.NoError(t, err)
+	for _, path := range []string{"/view", "/self"} {
+		for mediaType, body := range map[string]string{
+			fiber.MIMEApplicationJSON:    string(asJSON),
+			fiber.MIMEApplicationCBOR:    string(asCBOR),
+			fiber.MIMEApplicationMsgPack: string(asMsgPack),
+			fiber.MIMEApplicationXML:     "<r><Title>t</Title><Files><Filename>../x</Filename></Files><Nested><Cover><Size>7</Size></Cover></Nested></r>",
+			fiber.MIMEApplicationForm:    "title=t&filename=../x",
+		} {
+			apptest.ExpectBody(t, app, strictPost(path, mediaType, body), fiber.StatusOK, `{"echo":"t [] true true"}`)
+		}
+	}
+
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	require.NoError(t, writer.WriteField("title", "t"))
+	for _, name := range []string{"files", "files", "nested.cover"} {
+		part, err := writer.CreateFormFile(name, name+".txt")
+		require.NoError(t, err)
+		_, err = part.Write([]byte("x"))
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+	apptest.ExpectBody(t, app, strictPost("/view", writer.FormDataContentType(), form.String()), fiber.StatusOK,
+		`{"echo":"t [files.txt files.txt] false true"}`)
+}

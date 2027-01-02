@@ -564,7 +564,7 @@ func embedsParamStruct(field *reflect.StructField, tag string) bool {
 // promotes as no tag does.
 func embedsBodyStruct(field *reflect.StructField) bool {
 	name, _, _ := strings.Cut(field.Tag.Get(tagJSON), ",")
-	return embedsStruct(field) && name == "" && !isParamEmbed(field)
+	return embedsStruct(field) && name == "" && !isParamEmbed(field) && !isFileField(field)
 }
 
 // isParamEmbed reports whether a field embeds a struct that is itself a parameter, which the body must not fill.
@@ -600,8 +600,9 @@ type typedBinding struct {
 	body *sourceView
 	// paramOnly lists the types whose values the body decodes with their parameter-only fields still settable: a
 	// type that decodes itself, or one a cycle kept from being rebuilt. Those fields are cleared after decoding.
-	paramOnly  paramOnlyTypes
+	paramOnly  clearedTypes
 	hiddenJSON hiddenJSONTypes
+	files      clearedTypes  // the file fields, which only a form has content for
 	root       reflect.Type  // the request type, when it decodes its own JSON (json.Unmarshaler); nil otherwise
 	array      *typedBinding // reads a CBOR array into the request type, when cbor writes it as one; nil otherwise
 	object     *typedBinding // reads any other CBOR body, when a struct in the request type is written as an array; nil otherwise
@@ -660,13 +661,9 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 			binding.body = &sourceView{} // each field is behind an unfillable embedded pointer, so none is copied
 		}
 	case binding.body != nil:
-		var arrays bool
-		binding.paramOnly, arrays = binding.body.isolateNested(false)
-		binding.hiddenJSON = newHiddenJSONTypes(binding.body.typ)
-		if arrays {
+		if arrays := binding.decodeView(false); arrays {
 			binding.object = &typedBinding{body: newBodyView(t)}
-			binding.object.paramOnly, _ = binding.object.body.isolateNested(true)
-			binding.object.hiddenJSON = newHiddenJSONTypes(binding.object.body.typ)
+			binding.object.decodeView(true)
 		}
 		if writtenAsArray(t) {
 			// The items of the array are told apart by their place, which a view without some of the fields changes.
@@ -681,10 +678,28 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 // decodeInto has the body decoded into the request type t itself, whose parameter-only fields are cleared after.
 func (b *typedBinding) decodeInto(t reflect.Type) {
 	b.root = t
-	b.paramOnly = newParamOnlyTypes()
-	b.paramOnly.mark(t)
-	b.paramOnly.prepare(t)
+	b.paramOnly = newClearedTypes(isParamOnlyField, t)
 	b.hiddenJSON = newHiddenJSONTypes(t)
+	b.files = newClearedTypes(isFileField, t)
+}
+
+// decodeView has the body decoded into the view, and reports whether that rebuilt a struct that cbor writes as an array
+// (isolateNested).
+func (b *typedBinding) decodeView(keepArrays bool) bool { //nolint:revive // flag-parameter: see isolateNested
+	var arrays bool
+	b.paramOnly, arrays = b.body.isolateNested(keepArrays)
+	b.hiddenJSON = newHiddenJSONTypes(b.body.typ)
+	b.files = newClearedTypes(isFileField, b.body.typ)
+	return arrays
+}
+
+// clearIn clears what the decoder of mediaType set in v that the body must not fill.
+func (b *typedBinding) clearIn(v reflect.Value, mediaType string) {
+	b.paramOnly.clearIn(v)
+	b.hiddenJSON.clearIn(v, mediaType)
+	if tag := bodyTagOf(mediaType); tag != "" && tag != tagForm {
+		b.files.clearIn(v)
+	}
 }
 
 // forBody is the binding that decodes the body: that of the CBOR array for any CBOR body but an object, which a view
@@ -920,8 +935,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 			}
 			mediaType = bind.DecoderMediaType()
 		}
-		decoder.paramOnly.clearIn(decoded.Elem())
-		decoder.hiddenJSON.clearIn(decoded.Elem(), mediaType)
+		decoder.clearIn(decoded.Elem(), mediaType)
 		// Only the body's fields: a parameter field its UnmarshalJSON set is left to the parameter's source.
 		decoder.body.copyFieldsInto(dst, decoded.Elem(), sources)
 	} else if hasBody {
@@ -937,8 +951,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 			}
 			mediaType = bind.DecoderMediaType()
 		}
-		decoder.paramOnly.clearIn(view.Elem())
-		decoder.hiddenJSON.clearIn(view.Elem(), mediaType)
+		decoder.clearIn(view.Elem(), mediaType)
 		decoder.body.copyInto(dst, view.Elem(), sources, locationBody)
 	}
 	for _, source := range b.locations {
@@ -1362,7 +1375,7 @@ func fieldAt(v reflect.Value, path []int) (reflect.Value, bool) {
 // returns those of them that reach a parameter-only field, whose values have the field cleared once decoded, and whether
 // it rebuilt a struct that cbor writes as an array. A rebuilt one has neither the option nor all the items of the array,
 // so the view for a CBOR body keeps it with keepArrays.
-func (v *sourceView) isolateNested(keepArrays bool) (paramOnlyTypes, bool) { //nolint:revive // flag-parameter: the two views differ in this alone
+func (v *sourceView) isolateNested(keepArrays bool) (clearedTypes, bool) { //nolint:revive // flag-parameter: the two views differ in this alone
 	b := newBodyTypes()
 	b.keepArrays = keepArrays
 	fields := make([]reflect.StructField, v.typ.NumField())
@@ -1388,7 +1401,7 @@ type bodyTypes struct {
 	done      map[reflect.Type]rebuiltType
 	recursive map[reflect.Type]bool
 	analyzed  map[reflect.Type]bool // the types recursiveTypes has looked at
-	paramOnly paramOnlyTypes
+	paramOnly clearedTypes
 
 	keepArrays bool // keep a struct that cbor writes as an array
 	arrays     bool // such a struct was rebuilt
@@ -1404,7 +1417,7 @@ func newBodyTypes() *bodyTypes {
 		done:      map[reflect.Type]rebuiltType{},
 		recursive: map[reflect.Type]bool{},
 		analyzed:  map[reflect.Type]bool{},
-		paramOnly: newParamOnlyTypes(),
+		paramOnly: newClearedTypes(isParamOnlyField),
 	}
 }
 
@@ -1789,26 +1802,37 @@ func zeroExportedFields(v reflect.Value) {
 	}
 }
 
-// paramOnlyTypes are the types whose decoded values have their parameter-only fields cleared, and, for each type
+// isFileField reports whether a struct field holds uploaded files: a multipart.FileHeader behind any pointers, slices and
+// maps. Its exported fields are only what a client says about a file, so a decoder other than the form's makes one up.
+func isFileField(field *reflect.StructField) bool { return derefElem(field.Type) == fileHeaderType }
+
+// clearedTypes are the types whose decoded values have the fields that clears accepts cleared, and, for each type
 // met while clearing, whether its values can reach such a field at all.
-type paramOnlyTypes struct {
+type clearedTypes struct {
+	clears  func(*reflect.StructField) bool
 	marked  map[reflect.Type]bool
 	reaches map[reflect.Type]bool
 }
 
-func newParamOnlyTypes() paramOnlyTypes {
-	return paramOnlyTypes{marked: map[reflect.Type]bool{}, reaches: map[reflect.Type]bool{}}
+// newClearedTypes returns the cleared types for clears, with roots marked and prepared.
+func newClearedTypes(clears func(*reflect.StructField) bool, roots ...reflect.Type) clearedTypes {
+	c := clearedTypes{clears: clears, marked: map[reflect.Type]bool{}, reaches: map[reflect.Type]bool{}}
+	for _, root := range roots {
+		c.mark(root)
+		c.prepare(root)
+	}
+	return c
 }
 
-// mark records t when it reaches a parameter-only field.
-func (p paramOnlyTypes) mark(t reflect.Type) {
+// mark records t when it reaches a cleared field.
+func (p clearedTypes) mark(t reflect.Type) {
 	if p.reach(t) {
 		p.marked[t] = true
 	}
 }
 
-// reach reports whether values of t can hold a parameter-only field, at any depth.
-func (p paramOnlyTypes) reach(t reflect.Type) bool {
+// reach reports whether values of t can hold a cleared field, at any depth.
+func (p clearedTypes) reach(t reflect.Type) bool {
 	if known, ok := p.reaches[t]; ok {
 		return known
 	}
@@ -1832,7 +1856,7 @@ func (p paramOnlyTypes) reach(t reflect.Type) bool {
 					}
 					continue
 				}
-				if isParamOnlyField(&field) {
+				if p.clears(&field) {
 					found = true
 					return
 				}
@@ -1846,9 +1870,9 @@ func (p paramOnlyTypes) reach(t reflect.Type) bool {
 	return found
 }
 
-// prepare works out, for every type a value of t can hold, whether it reaches a parameter-only field, so clearing
+// prepare works out, for every type a value of t can hold, whether it reaches a cleared field, so clearing
 // only reads the cache: it runs on requests, concurrently.
-func (p paramOnlyTypes) prepare(t reflect.Type) {
+func (p clearedTypes) prepare(t reflect.Type) {
 	seen := map[reflect.Type]bool{}
 	var walk func(t reflect.Type)
 	walk = func(t reflect.Type) {
@@ -1864,9 +1888,9 @@ func (p paramOnlyTypes) prepare(t reflect.Type) {
 	walk(t)
 }
 
-// clearIn clears the parameter-only fields of the values of the marked types that v holds, at any depth, v itself
-// included. A body view is never marked itself: its type is built from the body's fields alone.
-func (p paramOnlyTypes) clearIn(v reflect.Value) {
+// clearIn clears the fields of the values of the marked types that v holds, at any depth, v itself included. A body view
+// is never marked for its parameter-only fields: its type is built from the body's fields alone.
+func (p clearedTypes) clearIn(v reflect.Value) {
 	if len(p.marked) == 0 {
 		return
 	}
@@ -1874,8 +1898,8 @@ func (p paramOnlyTypes) clearIn(v reflect.Value) {
 }
 
 // clearValue walks v, counting in entered the marked types it has entered on the way down; inside one, it clears
-// the parameter-only fields it meets.
-func (p paramOnlyTypes) clearValue(v reflect.Value, entered int, visited map[uintptr]bool) {
+// the fields it meets that clears accepts.
+func (p clearedTypes) clearValue(v reflect.Value, entered int, visited map[uintptr]bool) {
 	t := v.Type()
 	if p.marked[t] {
 		entered++
@@ -1906,7 +1930,7 @@ func (p paramOnlyTypes) clearValue(v reflect.Value, entered int, visited map[uin
 				}
 				continue
 			}
-			if entered > 0 && isParamOnlyField(&field) {
+			if entered > 0 && p.clears(&field) {
 				if fv := v.Field(i); fv.CanSet() {
 					fv.SetZero()
 				}
@@ -2228,7 +2252,12 @@ func bracketKey(key string) (string, bool) {
 // requestBodyTag is the tag the binder read the body of c by. The media type (Bind.DecoderMediaType) selects it: form
 // for a form, xml for XML, and so on. An unknown one gives fallback, the tag the route documents.
 func requestBodyTag(c fiber.Ctx, fallback string) string {
-	switch c.Bind().DecoderMediaType() {
+	return cmp.Or(bodyTagOf(c.Bind().DecoderMediaType()), fallback)
+}
+
+// bodyTagOf is the tag the decoder of a media type names fields by, "" for one without a decoder here.
+func bodyTagOf(mediaType string) string {
+	switch mediaType {
 	case fiber.MIMEApplicationForm, fiber.MIMEMultipartForm:
 		return tagForm
 	case fiber.MIMEApplicationXML, fiber.MIMETextXML:
@@ -2240,7 +2269,7 @@ func requestBodyTag(c fiber.Ctx, fallback string) string {
 	case fiber.MIMEApplicationMsgPack:
 		return tagMsgPack
 	default:
-		return fallback
+		return ""
 	}
 }
 
