@@ -22,6 +22,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/finish"
+	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
@@ -998,7 +999,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 
 	// A Host no URI can name is malformed (RFC 9112 Section 3.2), as are those fasthttp refuses before this, and a
 	// CONNECT has to name a port.
-	if !validHost(&rctx.Request.Header) || (ctx.sentConnect && wiretarget.ConnectPortMissing(utils.UnsafeString(rctx.Request.Header.RequestURI()))) {
+	if !validHost(&rctx.Request.Header) || ctx.cutsHost() || (ctx.sentConnect && wiretarget.ConnectPortMissing(utils.UnsafeString(rctx.Request.Header.RequestURI()))) {
 		_ = ctx.SendStatus(StatusBadRequest) //nolint:errcheck // Always return nil
 		return
 	}
@@ -1077,7 +1078,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 
 	// A Host no URI can name is malformed (RFC 9112 Section 3.2), as are those fasthttp refuses before this, and a
 	// CONNECT has to name a port.
-	if !validHost(&rctx.Request.Header) || (tunnel && wiretarget.ConnectPortMissing(utils.UnsafeString(rctx.Request.Header.RequestURI()))) {
+	if !validHost(&rctx.Request.Header) || ctx.defaultCtx().cutsHost() || (tunnel && wiretarget.ConnectPortMissing(utils.UnsafeString(rctx.Request.Header.RequestURI()))) {
 		_ = ctx.SendStatus(StatusBadRequest) //nolint:errcheck // Always return nil
 		return
 	}
@@ -1205,6 +1206,13 @@ func validHost(header *fasthttp.RequestHeader) bool {
 		return true
 	}
 	return isAbsoluteForm(header.RequestURI())
+}
+
+// cutsHost reports whether the request names a host with a comma while Host reads X-Forwarded-Host, where a comma separates
+// values: a proxy that copies the name gives c.Host() a part of what readers of the Host field and an upstream see.
+func (c *DefaultCtx) cutsHost() bool {
+	return c.app.config.TrustProxy && bytes.IndexByte(c.fasthttp.URI().Host(), ',') >= 0 && c.IsProxyTrusted() &&
+		headerlist.First(proxyHeaderValue(&c.DefaultReq, HeaderXForwardedHost)) != ""
 }
 
 func isAbsoluteForm(target []byte) bool {

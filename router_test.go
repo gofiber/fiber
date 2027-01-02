@@ -6560,3 +6560,42 @@ func Test_App_HandOn_KeepsChangedPath(t *testing.T) {
 		})
 	}
 }
+
+// matchConstraint is a custom constraint that takes what its pattern matches.
+type matchConstraint struct{}
+
+func (matchConstraint) Name() string { return "match" }
+func (matchConstraint) Execute(param string, args ...string) bool {
+	return regexp.MustCompile(args[0]).MatchString(param)
+}
+
+// Test_App_Mount_AutoHeadUnresolvedConstraint pins that a guard of a mounted app keeps its HEAD route beside an explicit
+// one that differs in a constraint which only an app around it knows.
+func Test_App_Mount_AutoHeadUnresolvedConstraint(t *testing.T) {
+	t.Parallel()
+	for name, mount := range map[string]func(app, sub *App){
+		"plain":  func(app, sub *App) { app.Use("/files", sub) },
+		"nested": func(app, sub *App) { mid := New(); mid.Use("/files", sub); app.Use("/", mid) },
+		"domain": func(app, sub *App) { app.Domain("example.com").Use("/files", sub) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			files := New()
+			files.Get("/:id<match(^[A-Z]+$)>", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+			files.Head("/:id<match(^[a-z]+$)>", func(c Ctx) error { return c.SendStatus(StatusNoContent) })
+			files.Get("/:id<match(^[a-z]+$)>", func(c Ctx) error { return c.SendStatus(StatusAccepted) })
+			files.Get("/:id", func(c Ctx) error { return c.SendString("file") })
+			app := New()
+			app.RegisterCustomConstraint(matchConstraint{})
+			mount(app, files)
+
+			// One startup: a second one would fill the gap in the expanded stack.
+			handler := app.Handler()
+			for path, want := range map[string]int{"/files/BOARD": StatusUnauthorized, "/files/board": StatusNoContent, "/files/12": StatusOK} {
+				fctx := routerTestRequestCtx(MethodHead, "http://example.com"+path)
+				handler(fctx)
+				require.Equal(t, want, fctx.Response.StatusCode(), path)
+			}
+		})
+	}
+}

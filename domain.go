@@ -597,7 +597,9 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 		mount := &pending[i]
 		recorded := d.app.newDomainMount(mount.app, mount.path, append(slices.Clone(mount.matchers), d.matcher), mount.ancestors, mount.declared, deferring)
 
+		mountLists.Lock()
 		d.app.mountFields.domainAppList = addDomainMount(d.app.mountFields.domainAppList, &recorded)
+		mountLists.Unlock()
 	}
 	d.app.mutex.Unlock()
 	d.app.resolveDeferredConstraints(regexes)

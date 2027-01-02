@@ -231,6 +231,11 @@ func (m *domainMountedApp) depth() int {
 	return mountDepth(m.path)
 }
 
+// mountLists guards the appList and domainAppList of every app against the other apps that read them when they take in
+// its mounts. An app writes its own under its mutex as well, and no app is locked while mountLists is held: two apps
+// mounted in each other would wait for each other instead of panicking.
+var mountLists sync.Mutex
+
 // Create empty mountFields instance
 func newMountFields() *mountFields {
 	return &mountFields{
@@ -298,6 +303,8 @@ func (grp *Group) mount(prefix string, subApp *App) Router {
 func (app *App) listMounts(prefix string, subApp *App) {
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
+	mountLists.Lock()
+	defer mountLists.Unlock()
 
 	app.mountFields.ownApps = append(app.mountFields.ownApps, subApp)
 	outer := &mountedApp{app: subApp, path: prefix}
@@ -967,12 +974,18 @@ func (app *App) collectSubApps() {
 		return
 	}
 
-	app.appendSubAppLists(app.mountFields.appList, "", []*App{app})
+	app.collectSubAppLists()
 	// The keys are generated here from now on, not by the first Render, which only
 	// generates them for an app nothing was mounted on.
 	app.mountFields.appListKeysOnce.Do(func() {})
 	app.generateAppListKeys()
 	app.mountFields.collected = registered
+}
+
+func (app *App) collectSubAppLists() {
+	mountLists.Lock()
+	defer mountLists.Unlock()
+	app.appendSubAppLists(app.mountFields.appList, "", []*App{app})
 }
 
 // generateAppListKeys generates app list keys for Render, should work after appendSubAppLists
