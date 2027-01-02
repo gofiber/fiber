@@ -305,6 +305,9 @@ type sentCookies struct {
 func Send(ctx *fasthttp.RequestCtx) error {
 	s := Of(ctx)
 	if s == nil || len(s.open) == 0 {
+		if ctx.UserValue(sentKey{}) != nil { // of a response that an earlier call failed to send
+			wiretarget.SetBeforeAnswer(ctx, sentKey{}, nil)
+		}
 		return nil
 	}
 	header := &ctx.Response.Header

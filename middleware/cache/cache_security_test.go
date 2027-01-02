@@ -3457,3 +3457,31 @@ func Test_Cache_HandlerStoppedByShutdown(t *testing.T) {
 	})
 	apptest.ExpectBody(t, next, "/", fiber.StatusOK, "half of it, and the rest")
 }
+
+// Test_Cache_EndAgainAfterFailedEncryption pins that the cache sees the cookie of the response that was sent, also if an
+// earlier c.End failed to encrypt its own.
+func Test_Cache_EndAgainAfterFailedEncryption(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(), func(c fiber.Ctx) error {
+		if c.Next() == nil {
+			return errors.New("the cookie was encrypted")
+		}
+		c.Response().Reset()
+		c.Cookie(&fiber.Cookie{Name: "user", Value: c.Query("user")})
+		return errors.Join(c.SendString("page of "+c.Query("user")), c.End())
+	}, encryptcookie.New(encryptcookie.Config{
+		Key:       encryptcookie.GenerateKey(32),
+		Encryptor: func(string, string, string) (string, error) { return "", errors.New("no key") },
+	}))
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Cookie(&fiber.Cookie{Name: "draft", Value: "1"})
+		return c.End()
+	})
+
+	for range 2 {
+		resp := apptest.Expect(t, app, "/?user=a", fiber.StatusOK)
+		require.NotEqual(t, cacheHit, resp.Header.Get("X-Cache"))
+		require.Len(t, resp.Header.Values(fiber.HeaderSetCookie), 1)
+	}
+}
