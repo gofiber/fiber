@@ -59,12 +59,22 @@ type routeSegment struct {
 	EndsAtSlash bool // the parameter takes the rest of its path segment; see findParamLen for the others
 	CanYield    bool // optional parameter directly before another parameter; only there can an empty retry help
 	// common information
-	IsLast           bool // shows if the segment is the last one for the route
-	HasOptionalSlash bool // segment has the possibility of an optional slash
-	GreedyTail       bool // a prefix's only greedy parameter, right before its last constant; see findGreedyTailLen
-	ParamTail        bool // a named parameter that ends where the constant after it ends the segment; see markTail, markParamTails
-	BeforeWildcard   bool // a required parameter directly before a wildcard, as in "/:id<int>*"; it never leaves its path segment
+	IsLast           bool    // shows if the segment is the last one for the route
+	HasOptionalSlash bool    // segment has the possibility of an optional slash
+	GreedyTail       bool    // a prefix's only greedy parameter, right before its last constant; see findGreedyTailLen
+	PartEnd          partEnd // what has to follow Const behind a greedy parameter; see markPartAtSlash
+	ParamTail        bool    // a named parameter that ends where the constant after it ends the segment; see markTail, markParamTails
+	BeforeWildcard   bool    // a required parameter directly before a wildcard, as in "/:id<int>*"; it never leaves its path segment
 }
+
+// partEnd tells what has to follow the text that ends a greedy parameter.
+type partEnd uint8
+
+const (
+	partEndsAnywhere        partEnd = iota
+	partEndsAtSlash                 // a '/', as the constant has one there
+	partEndsAtSlashOrAtLast         // a '/' or the end of the path, as all that is behind it is optional
+)
 
 // different special routing signs
 const (
@@ -418,6 +428,7 @@ func (parser *routeParser) applyStrictRouting() {
 	if n := len(parser.segs); n > 0 {
 		if last := &parser.segs[n-1]; !last.IsParam && last.HasOptionalSlash {
 			last.HasOptionalSlash = false
+			markPartAtSlash(parser.segs) // its PartEnd depends on that slash
 		}
 	}
 	parser.computeSlashBounds()
@@ -1015,6 +1026,43 @@ func addParameterMetaInfo(segs []routeSegment) {
 			}
 		}
 	}
+
+	markPartAtSlash(segs)
+}
+
+// markPartAtSlash marks the greedy parameter of a route like "/*/edit/:id", whose Const "/edit" lost the '/' that
+// the constant has behind it: a "/edit" without it, as in "/editor", is not the constant. A route that holds the part
+// more than once, or a second greedy parameter before its last segment, keeps the guess of findGreedyParamLen.
+func markPartAtSlash(segs []routeSegment) {
+	var greedy *routeSegment
+	var behind []routeSegment
+	atSlash := false
+	for i := range segs {
+		seg := &segs[i]
+		switch {
+		case seg.IsGreedy && !seg.IsLast:
+			if greedy != nil || seg.PartCount != 1 {
+				return
+			}
+			greedy = seg
+		case !seg.IsParam && greedy != nil && greedy.Const != "" && strings.Contains(seg.Const, greedy.Const+"/"):
+			atSlash = true
+			behind = segs[i+1:]
+		default:
+			// nothing to compare
+		}
+	}
+	if atSlash {
+		greedy.PartEnd = partEndsAtSlash
+		if len(behind) > 0 && !slices.ContainsFunc(behind, needsText) {
+			greedy.PartEnd = partEndsAtSlashOrAtLast
+		}
+	}
+}
+
+// needsText reports whether the segment matches no empty rest of a path.
+func needsText(seg routeSegment) bool {
+	return !seg.IsOptional && (!seg.HasOptionalSlash || len(seg.Const) > 1)
 }
 
 // findNextParamPosition search for the next possible parameter start position
@@ -1481,6 +1529,9 @@ func findParamLen(s string, segment *routeSegment) int {
 		// special logic for greedy params
 		searchCount := strings.Count(s, segment.Const)
 		if searchCount > 1 {
+			if segment.PartEnd != partEndsAnywhere {
+				return findGreedyParamLenAtSlash(s, segment)
+			}
 			return findGreedyParamLen(s, searchCount, segment)
 		}
 	}
@@ -1567,6 +1618,23 @@ func findGreedyParamLen(s string, searchCount int, segment *routeSegment) int {
 	}
 
 	return len(s)
+}
+
+// findGreedyParamLenAtSlash is findGreedyParamLen for a parameter with a PartEnd: it ends before the last compare part that
+// a '/' follows, or that ends the path with partEndsAtSlashOrAtLast, and passes over others such as the one that starts "/editor".
+func findGreedyParamLenAtSlash(s string, segment *routeSegment) int {
+	part := segment.Const
+	for end := len(s); ; {
+		i := strings.LastIndex(s[:end], part)
+		if i == -1 {
+			return len(s)
+		}
+		after := i + len(part)
+		if (after == len(s) && segment.PartEnd == partEndsAtSlashOrAtLast) || (after < len(s) && s[after] == slashDelimiter) {
+			return i
+		}
+		end = after - 1
+	}
 }
 
 // findGreedyTailLen ends a prefix's greedy parameter before the last tail that ends s or a

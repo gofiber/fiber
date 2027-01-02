@@ -914,6 +914,39 @@ func Test_Route_Match_Middleware_ParamBeforeConst(t *testing.T) {
 	})
 }
 
+// Test_Route_Match_Guard_ParamStartsWithConst pins that a guard covers a route whose parameter starts with the text
+// between it and a wildcard, and that no such route answers a path its guard misses.
+func Test_Route_Match_Guard_ParamStartsWithConst(t *testing.T) {
+	t.Parallel()
+	deny := func(c Ctx) error { return c.SendStatus(StatusUnauthorized) }
+	ok := func(c Ctx) error { return c.SendStatus(StatusOK) }
+
+	for _, strict := range []bool{false, true} {
+		app := New(Config{StrictRouting: strict})
+		app.Use("/docs/*/edit/:id", deny)
+		app.Get("/docs/*/edit/:id", ok)
+		app.Get("/docs/*/edit/:id/raw", ok)
+		// the text occurs twice, so the guard and the route below it keep the same guess
+		app.Use("/repos/*/tags/:tag/tags", deny)
+		app.Get("/repos/*/tags/:tag/tags/:id", ok)
+		// the text after the parameter ends its segment in the guard as in the routes below it
+		app.Use("/files/*/edit/:name.json", deny)
+		app.Get("/files/*/edit/:name.json/:part", ok)
+		app.Get("/files/*/edit/:name.json/raw", ok)
+		// the guard needs ':a' behind the text, so it does not end the wildcard at a text that ends the path
+		app.Use("/range/*/edit/:a-:b?", deny)
+		app.Get("/range/*/edit/:a-:b?/:id", ok)
+		// with StrictRouting, the '/' at the end of the guard is not optional
+		app.Use("/slash/*/edit/:a?/", deny)
+		app.Get("/slash/*/edit/:a?/:id", ok)
+
+		routerTestExpectStatus(t, app, MethodGet, StatusUnauthorized,
+			"/docs/a/edit/42", "/docs/a/edit/editor", "/docs/a/edit/editor/raw", "/docs/edit/edit/edits", "/repos/a/tags/1/tags/2",
+			"/files/a/edit/editor.json.json/raw", "/files/a/edit/editor.json.json/x", "/range/a/edit/1-2/edit", "/slash/a/edit/1/edit")
+		routerTestExpectStatus(t, app, MethodGet, StatusNotFound, "/docs/a/editor/42", "/repos/a/tags/tags-1/tags/tags")
+	}
+}
+
 // Test_Route_Match_Guard_ParamBeforeConstAndParam pins that a guard whose parameter and literal
 // text are followed by a '/' and a further parameter covers what a literal route below answers.
 func Test_Route_Match_Guard_ParamBeforeConstAndParam(t *testing.T) {
