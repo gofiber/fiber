@@ -784,14 +784,15 @@ func (b *specBuilder) buildOperation(r *fiber.Route, facts *routeFacts, variant 
 		}
 	}
 	// A typed route rejects a request it cannot bind, and a strict one what it does not declare, with or without a
-	// validator; a strict body also a body that is not JSON. A handler that binds with auto handling answers its
-	// own 400 too. A 400 that Config.Defaults documents replaces that of a failed bind, but not a strict route's.
+	// validator; a strict body also a body that is not JSON, and a form with a required field one that is no form. A
+	// handler that binds with auto handling answers its own 400 too. A 400 or 415 that Config.Defaults documents
+	// replaces that of a failed bind or of a form, but not a strict route's.
 	typedErrors := map[string]string{}
 	_, defaultBadRequest := facts.defaultResponses["400"]
 	if doc.strictBody || doc.strictQuery || ((doc.bindsRequest || facts.boundBadRequest) && !defaultBadRequest) {
 		typedErrors["400"] = "Bad Request"
 	}
-	if doc.strictBody {
+	if _, documented := facts.defaultResponses["415"]; doc.strictBody || (doc.formBody && !documented) {
 		typedErrors["415"] = "Unsupported Media Type"
 	}
 	for status, description := range typedErrors {

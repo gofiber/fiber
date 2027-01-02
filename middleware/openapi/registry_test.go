@@ -1131,6 +1131,8 @@ func Test_OpenAPI_TypedBadRequestKeepsFiberErrors(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, fiber.ErrUnprocessableEntity, typedBadRequest(fiber.ErrUnprocessableEntity))
 	var fiberErr *fiber.Error
+	wrapped := fmt.Errorf("decode: %w", fiber.ErrUnprocessableEntity)
+	require.Equal(t, wrapped, typedBadRequest(wrapped))
 	require.ErrorAs(t, typedBadRequest(errors.New("bad")), &fiberErr)
 	require.Equal(t, fiber.StatusBadRequest, fiberErr.Code)
 }
