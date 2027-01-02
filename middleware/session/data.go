@@ -39,10 +39,10 @@ type data struct {
 	// later Set or Delete of the key forgets its error. Allocated by the first failure.
 	errs map[any]error
 
+	// readSet holds the keys of reads as well, once they are more than maxListedReads.
+	readSet map[any]struct{}
 	// reads are the keys the handler has read, under readMu as a Get holds the read lock only.
 	reads []any
-	// readSet holds them as well once they are more than maxListedReads.
-	readSet map[any]struct{}
 
 	sync.RWMutex `msg:"-"`
 

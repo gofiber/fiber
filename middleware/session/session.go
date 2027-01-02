@@ -369,11 +369,9 @@ func (s *Session) yieldTo(raw []byte) (bool, error) {
 	// Or the save takes the dropped keys for an edit of this request.
 	s.data.RLock()
 	defer s.data.RUnlock()
-	encoded, err := s.data.encode()
-	if err != nil {
-		return false, fmt.Errorf("failed to encode data: %w", err)
+	if encoded, err := s.data.encode(); err == nil { // the save reports the error
+		s.rawData = encoded
 	}
-	s.rawData = encoded
 	return false, nil
 }
 
