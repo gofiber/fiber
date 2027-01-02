@@ -1457,12 +1457,14 @@ func Test_SetValWithStruct_UnsupportedFieldTypesIgnored(t *testing.T) {
 	defer ReleaseRequest(req)
 
 	type nested struct{ X int }
+	type recursive []recursive
 	type payload struct {
 		User   string            `param:"user" cookie:"user" path:"user" form:"user"`
 		Meta   map[string]string `param:"meta" cookie:"meta" path:"meta" form:"meta"`
 		Nested nested            `param:"nested" cookie:"nested" path:"nested" form:"nested"`
 		Ptr    *string           `param:"ptr" cookie:"ptr" path:"ptr" form:"ptr"`
 		Items  []nested          `param:"items" cookie:"items" path:"items" form:"items"`
+		Cycle  recursive         `param:"cycle" cookie:"cycle" path:"cycle" form:"cycle"`
 		Tags   []string          `param:"tags"`
 	}
 	s := "val"
@@ -1475,10 +1477,10 @@ func Test_SetValWithStruct_UnsupportedFieldTypesIgnored(t *testing.T) {
 		Tags:   []string{},
 	}
 
-	req.SetParam("meta", "keep-meta").SetParam("nested", "keep-nested").SetParam("ptr", "keep-ptr").SetParam("items", "keep-items").SetParam("tags", "old-tag")
-	req.SetCookie("meta", "keep-meta").SetCookie("nested", "keep-nested").SetCookie("ptr", "keep-ptr").SetCookie("items", "keep-items")
-	req.SetPathParam("meta", "keep-meta").SetPathParam("nested", "keep-nested").SetPathParam("ptr", "keep-ptr").SetPathParam("items", "keep-items")
-	req.SetFormData("meta", "keep-meta").SetFormData("nested", "keep-nested").SetFormData("ptr", "keep-ptr").SetFormData("items", "keep-items")
+	req.SetParam("meta", "keep-meta").SetParam("nested", "keep-nested").SetParam("ptr", "keep-ptr").SetParam("items", "keep-items").SetParam("cycle", "keep-cycle").SetParam("tags", "old-tag")
+	req.SetCookie("meta", "keep-meta").SetCookie("nested", "keep-nested").SetCookie("ptr", "keep-ptr").SetCookie("items", "keep-items").SetCookie("cycle", "keep-cycle")
+	req.SetPathParam("meta", "keep-meta").SetPathParam("nested", "keep-nested").SetPathParam("ptr", "keep-ptr").SetPathParam("items", "keep-items").SetPathParam("cycle", "keep-cycle")
+	req.SetFormData("meta", "keep-meta").SetFormData("nested", "keep-nested").SetFormData("ptr", "keep-ptr").SetFormData("items", "keep-items").SetFormData("cycle", "keep-cycle")
 
 	req.SetParamsWithStruct(v).SetCookiesWithStruct(v).SetPathParamsWithStruct(v).SetFormDataWithStruct(v)
 
@@ -1487,6 +1489,7 @@ func Test_SetValWithStruct_UnsupportedFieldTypesIgnored(t *testing.T) {
 	require.Equal(t, []string{"keep-nested"}, req.Param("nested"))
 	require.Equal(t, []string{"keep-ptr"}, req.Param("ptr"))
 	require.Equal(t, []string{"keep-items"}, req.Param("items"))
+	require.Equal(t, []string{"keep-cycle"}, req.Param("cycle"))
 	require.Empty(t, req.Param("tags"))
 
 	require.Equal(t, "alice", req.Cookie("user"))
@@ -1494,18 +1497,21 @@ func Test_SetValWithStruct_UnsupportedFieldTypesIgnored(t *testing.T) {
 	require.Equal(t, "keep-nested", req.Cookie("nested"))
 	require.Equal(t, "keep-ptr", req.Cookie("ptr"))
 	require.Equal(t, "keep-items", req.Cookie("items"))
+	require.Equal(t, "keep-cycle", req.Cookie("cycle"))
 
 	require.Equal(t, "alice", req.PathParam("user"))
 	require.Equal(t, "keep-meta", req.PathParam("meta"))
 	require.Equal(t, "keep-nested", req.PathParam("nested"))
 	require.Equal(t, "keep-ptr", req.PathParam("ptr"))
 	require.Equal(t, "keep-items", req.PathParam("items"))
+	require.Equal(t, "keep-cycle", req.PathParam("cycle"))
 
 	require.Equal(t, []string{"alice"}, req.FormData("user"))
 	require.Equal(t, []string{"keep-meta"}, req.FormData("meta"))
 	require.Equal(t, []string{"keep-nested"}, req.FormData("nested"))
 	require.Equal(t, []string{"keep-ptr"}, req.FormData("ptr"))
 	require.Equal(t, []string{"keep-items"}, req.FormData("items"))
+	require.Equal(t, []string{"keep-cycle"}, req.FormData("cycle"))
 }
 
 func Benchmark_SetValWithStruct(b *testing.B) {

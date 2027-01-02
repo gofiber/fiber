@@ -1287,8 +1287,15 @@ func SetValWithStruct(p WithStruct, tagName string, v any) {
 }
 
 func isSupportedStructFieldType(t reflect.Type) bool {
-	for t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+	slow := t
+	for step := 0; t.Kind() == reflect.Slice || t.Kind() == reflect.Array; step++ {
 		t = t.Elem()
+		if t == slow {
+			return false
+		}
+		if step%2 == 1 {
+			slow = slow.Elem()
+		}
 	}
 	switch t.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
