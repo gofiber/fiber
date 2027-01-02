@@ -595,8 +595,164 @@ func Test_Response_DecodeHelpers_ClientNilSafety(t *testing.T) {
 	})
 }
 
+// closableStream fails a read once it is closed, as a body streamed by fasthttp does.
+type closableStream struct {
+	onRead func()
+	closed bool
+}
+
+func (s *closableStream) Read(p []byte) (int, error) {
+	s.onRead()
+	if s.closed {
+		return 0, io.ErrClosedPipe
+	}
+	return copy(p, "first"), nil
+}
+
+func (s *closableStream) CloseWithError(error) error {
+	s.closed = true
+	return nil
+}
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// Close ends a download that is being copied, and the pool may have given its Response to another request by then.
+func Test_Response_ReusedDuringCopy(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		save              func(resp *Response, reuse func()) error
+		reusedWhenReading bool
+	}{
+		"Save, in a write that fails": {save: func(resp *Response, reuse func()) error {
+			return resp.Save(writerFunc(func([]byte) (int, error) {
+				reuse()
+				return 0, io.ErrShortWrite
+			}))
+		}},
+		"Save, in a write that succeeds": {save: func(resp *Response, reuse func()) error {
+			return resp.Save(writerFunc(func(p []byte) (int, error) {
+				reuse()
+				return len(p), nil
+			}))
+		}},
+		"Save, in a read": {reusedWhenReading: true, save: func(resp *Response, _ func()) error {
+			return resp.Save(io.Discard)
+		}},
+		"Body, in a read": {reusedWhenReading: true, save: func(resp *Response, _ func()) error {
+			_, err := resp.readBody()
+			return err
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			resp := &Response{RawResponse: fasthttp.AcquireResponse()} // not from the pool, which other tests use
+			reuse := func() {
+				resp.Reset()
+				resp.RawResponse.SetBodyStream(strings.NewReader("next"), 4)
+			}
+			stream := &closableStream{onRead: func() {
+				if tc.reusedWhenReading {
+					reuse()
+				}
+			}}
+			resp.RawResponse.SetBodyStream(stream, 100)
+			require.Error(t, tc.save(resp, reuse))
+
+			var got bytes.Buffer
+			require.NoError(t, resp.Save(&got))
+			require.Equal(t, "next", got.String())
+		})
+	}
+}
+
+func Test_Response_FailedCopyClosesStream(t *testing.T) {
+	t.Parallel()
+	resp := clientTestBResponse(t)
+	stream := &closableStream{onRead: func() {}}
+	resp.RawResponse.SetBodyStream(stream, 100)
+	require.ErrorIs(t, resp.Save(&errorWriter{err: io.ErrShortWrite}), io.ErrShortWrite)
+	require.True(t, stream.closed)
+	_, err := io.ReadAll(resp.BodyStream())
+	require.ErrorIs(t, err, io.ErrShortWrite, "the error of the copy, not that of the closed stream")
+}
+
+func Test_Response_BodyReplacedAfterFailedCopy(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		stream  io.Reader
+		replace func(raw *fasthttp.Response)
+		fails   bool
+	}{
+		"bytes":  {stream: strings.NewReader("first"), replace: func(raw *fasthttp.Response) { raw.SetBodyString("other") }},
+		"stream": {stream: strings.NewReader("first"), replace: func(raw *fasthttp.Response) { raw.SetBodyStream(strings.NewReader("other"), 5) }},
+		"not at all, a stream that cannot be compared": {
+			stream: struct {
+				io.Reader
+				_ []byte
+			}{Reader: strings.NewReader("first")},
+			replace: func(*fasthttp.Response) {}, fails: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			resp := clientTestBResponse(t)
+			resp.RawResponse.SetBodyStream(tc.stream, 5)
+			require.ErrorIs(t, resp.Save(&errorWriter{err: io.ErrShortWrite}), io.ErrShortWrite)
+			tc.replace(resp.RawResponse)
+			var got bytes.Buffer
+			err := resp.Save(&got)
+			if tc.fails {
+				require.ErrorIs(t, err, io.ErrShortWrite)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "other", got.String())
+			require.NoError(t, resp.Save(io.Discard), "a stream that was copied to its end has not failed")
+		})
+	}
+}
+
 func Test_Response_Save(t *testing.T) {
 	t.Parallel()
+	t.Run("failed write after response reuse leaves the next stream intact", func(t *testing.T) {
+		t.Parallel()
+		resp := clientTestBResponse(t)
+		resp.RawResponse.SetBodyStream(strings.NewReader("first"), 5)
+		dst := &errorWriter{err: io.ErrClosedPipe, beforeError: func() {
+			// Model Close and immediate reuse without depending on sync.Pool ordering.
+			resp.Reset()
+			resp.RawResponse.SetBodyStream(strings.NewReader("second"), 6)
+		}}
+		require.ErrorIs(t, resp.Save(dst), io.ErrClosedPipe)
+		var out bytes.Buffer
+		require.NoError(t, resp.Save(&out))
+		require.Equal(t, "second", out.String())
+	})
+	t.Run("stream spanning multiple copy buffers", func(t *testing.T) {
+		t.Parallel()
+		resp := clientTestBResponse(t)
+		body := strings.Repeat("data", 20000) + "end"
+		resp.RawResponse.SetBodyStream(struct{ io.Reader }{strings.NewReader(body)}, len(body))
+		var dst bytes.Buffer
+		require.NoError(t, resp.Save(struct{ io.Writer }{&dst}))
+		require.Equal(t, body, dst.String())
+	})
+	t.Run("failed stream copy cannot be retried as a complete download", func(t *testing.T) {
+		t.Parallel()
+		resp := clientTestBResponse(t)
+		// Hide WriterTo to exercise the pooled copy path.
+		stream := struct{ io.Reader }{io.MultiReader(strings.NewReader("first"), strings.NewReader("last"))}
+		resp.RawResponse.SetBodyStream(stream, 9)
+		require.ErrorIs(t, resp.Save(&errorWriter{err: io.ErrClosedPipe}), io.ErrClosedPipe)
+		target := filepath.Join(t.TempDir(), "retry.txt")
+		require.ErrorIs(t, resp.Save(target), io.ErrClosedPipe)
+		require.NoFileExists(t, target)
+		_, readErr := resp.BodyStream().Read(make([]byte, 1))
+		require.ErrorIs(t, readErr, io.ErrClosedPipe)
+		require.Empty(t, resp.Body())
+	})
 	routes := func(app *fiber.App) {
 		app.Get("/json", func(c fiber.Ctx) error { return c.SendString("{\"status\":\"success\"}") })
 	}
@@ -637,9 +793,12 @@ func Test_Response_Save(t *testing.T) {
 		t.Parallel()
 		resp := clientTestBResponse(t)
 
-		resp.RawResponse.SetBodyStream(bytes.NewBufferString("data"), len("data"))
+		resp.RawResponse.SetBodyString("data")
 
 		require.ErrorContains(t, resp.Save(&errorWriter{err: errors.New("sink closed")}), "failed to write response body to writer: sink closed")
+		var retry bytes.Buffer
+		require.NoError(t, resp.Save(&retry))
+		require.Equal(t, "data", retry.String())
 	})
 
 	t.Run("error type", func(t *testing.T) {
@@ -795,10 +954,14 @@ func (m *errorReader) Read(_ []byte) (int, error) {
 }
 
 type errorWriter struct {
-	err error
+	beforeError func()
+	err         error
 }
 
 func (m *errorWriter) Write(_ []byte) (int, error) {
+	if m.beforeError != nil {
+		m.beforeError()
+	}
 	return 0, m.err
 }
 

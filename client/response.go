@@ -9,16 +9,22 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
 )
 
 // Response represents the result of a request. It provides access to the response data.
 type Response struct {
+	// saveErr holds the error that ended the last copy of the body stream, and saveSrc that stream.
+	saveErr *atomic.Pointer[error]
+	saveSrc io.Reader
 	client  *Client
 	request *Request
 
@@ -209,15 +215,12 @@ func (r *Response) readBody() ([]byte, error) {
 	if !r.IsStreaming() {
 		return r.RawResponse.Body(), nil
 	}
-	// Setting the stream again would be a write, a race for goroutines that share the response.
-	if failed, ok := r.RawResponse.BodyStream().(failedBody); ok {
+	if failed, ok := r.streamOrFailure().(failedBody); ok {
 		return nil, fmt.Errorf("failed to read response body: %w", failed.err)
 	}
 
 	var buf bytes.Buffer
-	if err := r.RawResponse.BodyWriteTo(&buf); err != nil {
-		// Part of the body is gone, so a later read must not take the rest for all of it.
-		r.RawResponse.SetBodyStream(failedBody{err: err}, r.RawResponse.Header.ContentLength())
+	if err := r.copyBody(&buf); err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 	r.RawResponse.SetBodyRaw(buf.Bytes())
@@ -237,11 +240,27 @@ func (f failedBody) Read([]byte) (int, error) {
 // Note: When using BodyStream(), the response body is not copied to memory,
 // so calling Body() afterwards may return an empty slice.
 func (r *Response) BodyStream() io.Reader {
-	if stream := r.RawResponse.BodyStream(); stream != nil {
+	if stream := r.streamOrFailure(); stream != nil {
 		return stream
 	}
 	// If streaming is not enabled, return a bytes.Reader from the regular body
 	return bytes.NewReader(r.RawResponse.Body())
+}
+
+// streamOrFailure returns the body stream, or its failedBody if a copy of it has failed. A body set since is read.
+func (r *Response) streamOrFailure() io.Reader {
+	stream := r.RawResponse.BodyStream()
+	if stream != nil && r.saveErr != nil {
+		if err := r.saveErr.Load(); err != nil && sameReader(r.saveSrc, stream) {
+			return failedBody{err: *err}
+		}
+	}
+	return stream
+}
+
+// sameReader takes readers that cannot be compared, which would panic, for the same.
+func sameReader(a, b io.Reader) bool {
+	return !reflect.ValueOf(a).Comparable() || a == b
 }
 
 // IsStreaming returns true if the response body is being streamed.
@@ -298,6 +317,10 @@ func (r *Response) XML(v any) error {
 // If an io.Writer is provided, it writes directly to it.
 // When streaming is enabled, the body is read directly from the stream.
 func (r *Response) Save(v any) error {
+	// Check before os.Create so a retry cannot truncate the destination.
+	if failed, ok := r.streamOrFailure().(failedBody); ok {
+		return fmt.Errorf("failed to read response body: %w", failed.err)
+	}
 	switch p := v.(type) {
 	case string:
 		file := filepath.Clean(p)
@@ -321,16 +344,14 @@ func (r *Response) Save(v any) error {
 		}
 		defer func() { _ = outFile.Close() }() //nolint:errcheck // not needed
 
-		// Use BodyStream() which handles both streaming and non-streaming cases
-		if _, err = io.Copy(outFile, r.BodyStream()); err != nil {
+		if err = r.copyBody(outFile); err != nil {
 			return fmt.Errorf("failed to write response body to file: %w", err)
 		}
 
 		return nil
 
 	case io.Writer:
-		// Use BodyStream() which handles both streaming and non-streaming cases
-		if _, err := io.Copy(p, r.BodyStream()); err != nil {
+		if err := r.copyBody(p); err != nil {
 			return fmt.Errorf("failed to write response body to writer: %w", err)
 		}
 		// Close the writer if it implements io.WriteCloser
@@ -345,6 +366,39 @@ func (r *Response) Save(v any) error {
 	default:
 		return ErrNotSupportSaveMethod
 	}
+}
+
+// copyBody remembers a failed stream copy because even a writer error can
+// leave the stream positioned partway through the body.
+func (r *Response) copyBody(dst io.Writer) error {
+	src := r.BodyStream()
+	// A writer can close the response and return it to the pool during the
+	// copy. Keep the error with this stream, never touching r after copying.
+	var saveErr *atomic.Pointer[error]
+	if r.IsStreaming() {
+		saveErr = new(atomic.Pointer[error])
+		r.saveErr, r.saveSrc = saveErr, src
+	}
+	// CopyBuffer ignores the buffer when either side can copy directly.
+	_, writesTo := src.(io.WriterTo)
+	_, readsFrom := dst.(io.ReaderFrom)
+	var buf []byte
+	if !writesTo && !readsFrom {
+		const size = 32 * 1024 // Match the default buffer size of io.Copy.
+		b := bytebufferpool.Get()
+		defer bytebufferpool.Put(b)
+		b.B = slices.Grow(b.B, size)[:size]
+		buf = b.B
+	}
+	_, err := io.CopyBuffer(dst, src, buf)
+	if err != nil && saveErr != nil {
+		copyErr := err
+		saveErr.Store(&copyErr)
+		if closer, ok := src.(fasthttp.ReadCloserWithError); ok {
+			closer.CloseWithError(err) //nolint:errcheck // Preserve the original copy failure.
+		}
+	}
+	return err //nolint:wrapcheck // Save wraps the error with the destination type.
 }
 
 // Reset clears the Response object, making it ready for reuse.
@@ -366,6 +420,8 @@ func (r *Response) Reset() {
 
 	r.RawResponse.ReleaseBody(maxPooledBody)
 	r.RawResponse.Reset()
+	// After the stream is closed, which ends a copy in progress.
+	r.saveErr, r.saveSrc = nil, nil
 }
 
 // Close releases the Response back to its pool, along with the Request when a
