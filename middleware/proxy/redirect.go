@@ -10,6 +10,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/crosshost"
 	"github.com/gofiber/fiber/v3/internal/escapedpath"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/redirectbody"
 	"github.com/gofiber/fiber/v3/internal/schemehost"
@@ -133,14 +134,17 @@ const maxCarriedVary = 64
 var restrictiveDirectives = [...]string{"no-store", "private", "no-cache"}
 
 func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
-	canonical := fieldname.Canonical(h)
-	for _, line := range fieldname.Lines(h, fiber.HeaderCacheControl, canonical) {
+	for field, line := range h.All() {
+		if f := utils.UnsafeString(field); !utils.EqualFold(f, fiber.HeaderCacheControl) && !freshness.IsTargeted(f) {
+			continue
+		}
 		for _, name := range restrictiveDirectives {
 			if holdsDirective(utils.UnsafeString(line), name) && !slices.Contains(k.directives, name) {
 				k.directives = append(k.directives, name)
 			}
 		}
 	}
+	canonical := fieldname.Canonical(h)
 	if slices.Contains(k.vary, "*") {
 		return
 	}
@@ -172,6 +176,9 @@ func (k *hopCaching) apply(h *fasthttp.ResponseHeader) {
 			updated += ", " + name
 		}
 	}
+	if len(k.directives) > 0 {
+		dropTargeted(h, canonical)
+	}
 	if updated != cacheControl {
 		fieldname.Del(h, fiber.HeaderCacheControl, canonical)
 		h.Set(fiber.HeaderCacheControl, updated)
@@ -182,6 +189,23 @@ func (k *hopCaching) apply(h *fasthttp.ResponseHeader) {
 		}
 		fieldname.Del(h, fiber.HeaderVary, canonical)
 		h.Set(fiber.HeaderVary, vary)
+	}
+}
+
+// dropTargeted removes the fields that caches read in place of Cache-Control, and so of the directives carried there,
+// except one that keeps its caches from storing the response.
+func dropTargeted(h *fasthttp.ResponseHeader, canonical bool) { //nolint:revive // flag-parameter: canonical is a property of the header store
+	var names []string
+	for field := range h.All() {
+		if name := utils.UnsafeString(field); freshness.IsTargeted(name) && !fieldname.ContainsFold(names, name) {
+			names = append(names, strings.Clone(name))
+		}
+	}
+	for _, name := range names {
+		value := utils.UnsafeString(headerlist.Join(fieldname.Lines(h, name, canonical)))
+		if !holdsDirective(value, "no-store") && !holdsDirective(value, "private") {
+			fieldname.Del(h, name, canonical)
+		}
 	}
 }
 

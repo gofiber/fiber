@@ -12,6 +12,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -184,6 +185,7 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 		name         string
 		cacheControl string
 		vary         string
+		targeted     [][2]string // the fields read in place of Cache-Control that are left
 		status       int
 	}{
 		{name: "bare directives and Vary", status: fasthttp.StatusOK, hops: map[string]hop{
@@ -222,8 +224,26 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 		}, cacheControl: "max-age=5"},
 		{name: "nothing restrictive", status: fasthttp.StatusOK, hops: map[string]hop{
 			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "public, max-age=60"}}},
-			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}}},
-		}, cacheControl: "max-age=5"},
+			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}, {"Cdn-Cache-Control", "max-age=60"}}},
+		}, cacheControl: "max-age=5", targeted: [][2]string{{"Cdn-Cache-Control", "max-age=60"}}},
+		{name: "fields read in place of Cache-Control", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "no-cache"}}},
+			"/final": {fields: [][2]string{
+				{"Cache-Control", "max-age=5"},
+				{"Cdn-Cache-Control", "max-age=0, stale-while-revalidate=60"},
+				{"Surrogate-Control", "max-age=60"},
+				{"X-Accel-Expires", "60"},
+				{"Edge-Cache-Control", "max-age=60"},
+				{"Edge-Cache-Control", "no-store"},
+				{"Other-Cache-Control", "private"},
+			}},
+		}, cacheControl: "max-age=5, no-cache", targeted: [][2]string{
+			{"Edge-Cache-Control", "max-age=60"}, {"Edge-Cache-Control", "no-store"}, {"Other-Cache-Control", "private"},
+		}},
+		{name: "a restriction for one class of caches", status: fasthttp.StatusOK, hops: map[string]hop{
+			"/start": {location: "/final", fields: [][2]string{{"Cache-Control", "max-age=5"}, {"Cdn-Cache-Control", "no-store"}}},
+			"/final": {fields: [][2]string{{"Cache-Control", "max-age=5"}, {"Cdn-Cache-Control", "max-age=60"}}},
+		}, cacheControl: "max-age=5, no-store"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,6 +272,13 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 			require.Equal(t, tc.cacheControl, string(resp.Header.Peek(fiber.HeaderCacheControl)))
 			require.Equal(t, tc.vary, string(resp.Header.Peek(fiber.HeaderVary)))
 			require.Len(t, resp.Header.PeekAll(fiber.HeaderCacheControl), min(1, len(tc.cacheControl)))
+			var targeted [][2]string
+			for k, v := range resp.Header.All() {
+				if freshness.IsTargeted(string(k)) {
+					targeted = append(targeted, [2]string{string(k), string(v)})
+				}
+			}
+			require.Equal(t, tc.targeted, targeted)
 		})
 	}
 }
