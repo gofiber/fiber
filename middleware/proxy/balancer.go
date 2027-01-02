@@ -194,13 +194,13 @@ func Balancer(config ...Config) fiber.Handler {
 		// stays one for the answer even if the hook sends the upstream another method.
 		connect := req.Header.IsConnect()
 		if cfg.ModifyRequest != nil {
-			before := answer.Of(c.IsAbandoned(), c.RequestCtx())
+			before := answer.Of(false, c.RequestCtx()) // what the hook did counts, even if a timeout has answered since
 			dropped, ended := before.Dropped(), before.Ended()
 			if err := cfg.ModifyRequest(c); err != nil {
 				return err
 			}
 			// A hook that dropped the request, or ended it with an answer of its own, has refused it.
-			if after := answer.Of(c.IsAbandoned(), c.RequestCtx()); after.Dropped() != dropped || after.Ended() != ended {
+			if after := answer.Of(false, c.RequestCtx()); after.Dropped() != dropped || after.Ended() != ended {
 				return nil
 			}
 			// fasthttp sends the host of a parsed URI, which is still the client's if the hook read the URI before it set the field.

@@ -10,6 +10,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -308,10 +309,30 @@ func Test_Proxy_Balancer_ModifyRequestRefuses(t *testing.T) {
 	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/end"), fiber.StatusForbidden)
 	require.Zero(t, executed.Load())
 
+	late := make(chan error, 1)
+	proxied := forward(func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		for c.RequestCtx().LastTimeoutErrorResponse() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		_ = c.Drop() //nolint:errcheck // the connection may be closed already
+		return nil
+	})
+	app.Use("/late", timeout.New(func(c fiber.Ctx) error {
+		refused := proxied(c)
+		late <- refused
+		return refused
+	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+	if _, err = app.Test(apptest.Req(fiber.MethodGet, "/late")); err != nil { // the drop can come before the 503 is read
+		require.ErrorIs(t, err, fiber.ErrTestGotEmptyResponse)
+	}
+	require.NoError(t, apptest.Recv(t, late, 5*time.Second))
+	require.Zero(t, executed.Load(), "dropped after the deadline")
+
 	// A drop or an answer before the proxy ran is not the hook's: the request is forwarded as without a hook.
 	dropFirst := func(c fiber.Ctx) error {
-		if err := c.Drop(); err != nil {
-			return err
+		if dropErr := c.Drop(); dropErr != nil {
+			return dropErr
 		}
 		return c.Next()
 	}
