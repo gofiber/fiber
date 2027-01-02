@@ -80,7 +80,13 @@ func Normalize(raw string, policy SchemePolicy) (string, bool) {
 		return "", false
 	}
 
-	return FromURL(parsed), true
+	// Judged again without the port and after IDNA, which maps some names to nothing.
+	normalized := FromURL(parsed)
+	_, authority, _ := strings.Cut(normalized, schemeSep)
+	if host, _ := hostname.SplitPort(authority); host == "" {
+		return "", false
+	}
+	return normalized, true
 }
 
 // FromURL serializes the origin of an already parsed URL as lowercase
@@ -157,6 +163,10 @@ func ParsePattern(pattern string, policy SchemePolicy) (Pattern, bool) {
 
 	scheme, host, split := strings.Cut(normalized, schemeSep)
 	if !split {
+		return Pattern{Wildcard: true}, false
+	}
+	// A name of dots alone would match every host written with as many at its end.
+	if name, _ := hostname.SplitPort(host); strings.Trim(name, ".") == "" {
 		return Pattern{Wildcard: true}, false
 	}
 	return Pattern{Subdomain: Subdomain{Prefix: scheme + schemeSep, Suffix: host}, Wildcard: true}, true

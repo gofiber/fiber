@@ -291,6 +291,7 @@ func Test_CORS_Invalid_Origins_Panic(t *testing.T) {
 		"http://foo.[a-z]*.example.com",
 		"http://*",
 		"https://*",
+		"https://*.:8443",
 		"http://*.com*",
 		"invalid url",
 		"*",

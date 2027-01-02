@@ -1041,7 +1041,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		err = ctx.leaveTimedOut(err)
 	}
 	if err != nil {
-		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
+		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil && rctx.LastTimeoutErrorResponse() == nil {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 		}
 	}
@@ -1118,7 +1118,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	_, err := app.next(ctx.defaultCtx())
 	err = ctx.leaveTimedOut(err)
 	if err != nil {
-		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
+		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil && rctx.LastTimeoutErrorResponse() == nil {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 		}
 	}
@@ -2013,6 +2013,7 @@ func (app *App) routeIndexInTree(c *DefaultCtx) int {
 // that restarted, again and again.
 type chainPosition struct {
 	route        *Route
+	overridden   overriddenParams
 	params       []string
 	indexHandler int
 }
@@ -2023,6 +2024,7 @@ func (p *chainPosition) restore(c *DefaultCtx) {
 	c.isNextDone, c.isNextOK = false, false // the handlers of p.route run again, so an error is one of its app
 	c.route, c.indexHandler = p.route, p.indexHandler
 	copy(c.values[:], p.params)
+	c.overridden = p.overridden
 	if !p.route.use {
 		c.isMatched = true // as next does
 	}
@@ -2036,6 +2038,7 @@ func (c *DefaultCtx) handlerPosition() *chainPosition {
 	}
 	return &chainPosition{
 		route:        c.route,
+		overridden:   c.overridden,
 		params:       append([]string(nil), c.values[:len(c.route.Params)]...),
 		indexHandler: c.indexHandler,
 	}

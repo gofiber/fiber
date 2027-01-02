@@ -67,7 +67,7 @@ const noPeerIP = "0.0.0.0"
 // peerless reports whether the peer of c is such a peer, for a key that is noPeerIP. A peer on TCP or UDP whose
 // address is 0.0.0.0 has that address. Only a request with that key asks, so any other costs one comparison.
 func peerless(c fiber.Ctx) bool {
-	_, transport := clientip.PeerIP(c.RequestCtx().RemoteAddr())
+	_, transport := clientip.PeerIP(clientip.RemoteAddr(c.RequestCtx()))
 	return transport != clientip.OnIP
 }
 

@@ -294,9 +294,9 @@ func (r *DefaultRes) Append(field string, values ...string) {
 	// Consider all existing field lines combined (RFC 9110 Section 5.2) so
 	// the dedup check sees members added on later lines via Header.Add.
 	existing, multiLine := peekJoinedResponseHeader(&r.c.fasthttp.Response.Header, field)
-	updated := headerlist.AppendUnique(utils.UnsafeString(existing), values)
+	updated := appendUnique(field, utils.UnsafeString(existing), values)
 	if utils.IndexControlExceptTab(updated) >= 0 {
-		updated = headerlist.AppendUnique(utils.UnsafeString(existing), listMembers(values))
+		updated = appendUnique(field, utils.UnsafeString(existing), listMembers(values))
 	}
 	if updated == "" {
 		return
@@ -305,6 +305,14 @@ func (r *DefaultRes) Append(field string, values ...string) {
 		r.Del(field)
 	}
 	r.Set(field, updated)
+}
+
+// appendUnique calls the appender of field by name: called through a variable, it would move values to the heap.
+func appendUnique(field, list string, values []string) string {
+	if freshness.IsDirectives(field) {
+		return headerlist.AppendDirectives(list, values)
+	}
+	return headerlist.AppendUnique(list, values)
 }
 
 // appendSetCookie adds a Set-Cookie line to header for each value that is not empty and that no line holds yet.
@@ -1779,6 +1787,15 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 	// The error carries no name: it is a filesystem path the error handler would send.
 	if status != StatusNotFound && fsStatus == StatusNotFound {
 		return ErrNotFound
+	}
+
+	// The file server has written no body, so the one there is from before the call.
+	if fsStatus == StatusNotFound {
+		response.ResetBody()
+		response.Header.SetContentType("")
+		filestream.DropBodyFields(&response.Header)
+		fieldname.DelSet(&response.Header, droppedFields)
+		freshness.Withhold(&response.Header)
 	}
 
 	// A file that goes out compressed to the clients that take it is selected by Accept-Encoding whatever this one

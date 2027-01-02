@@ -12,6 +12,7 @@ import (
 	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
@@ -66,6 +67,9 @@ func New(config ...Config) fiber.Handler {
 
 		// Extract and verify key
 		key, extractErr := cfg.Extractor.Extract(c)
+		if extractErr == nil && key == "" {
+			extractErr = extractors.ErrNotFound // a custom Extract may report nothing found this way
+		}
 		err := extractErr
 		if errors.Is(err, extractors.ErrNotFound) {
 			// Replace shared extractor not found error with a keyauth specific error
@@ -81,6 +85,7 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
+		freshness.Mark(c.RequestCtx()) // whatever status the ErrorHandler answers with, and before it may send the response
 		// Execute the error handler first
 		before := answer.Before(c.RequestCtx())
 		handlerErr := cfg.ErrorHandler(c, err)

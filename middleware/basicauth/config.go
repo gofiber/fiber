@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/quotedstring"
 	"github.com/gofiber/utils/v2"
 	"golang.org/x/crypto/bcrypt"
@@ -173,6 +174,7 @@ func configDefault(config ...Config) Config {
 	}
 	unauthorized := cfg.Unauthorized
 	cfg.Unauthorized = func(c fiber.Ctx) error {
+		freshness.Mark(c.RequestCtx())
 		c.Set(fiber.HeaderWWWAuthenticate, challenge)
 		c.Set(fiber.HeaderCacheControl, "no-store")
 		// Added to the Vary an earlier middleware may have set, not replacing it.
@@ -186,6 +188,7 @@ func configDefault(config ...Config) Config {
 
 	badRequest := cfg.BadRequest
 	cfg.BadRequest = func(c fiber.Ctx) error {
+		freshness.Mark(c.RequestCtx())
 		if badRequest == nil {
 			return c.SendStatus(fiber.StatusBadRequest)
 		}

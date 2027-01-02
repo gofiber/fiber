@@ -8,6 +8,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
 	"github.com/gofiber/utils/v2"
 )
@@ -158,6 +159,7 @@ func (cfg *Config) skipsRefusal(c fiber.Ctx, err error) bool {
 func (cfg *Config) reject(c fiber.Ctx, retryAfter uint64) error {
 	// A LimitReached that only writes a body, as c.SendFile does, would otherwise answer 200.
 	c.Status(fiber.StatusTooManyRequests)
+	freshness.Mark(c.RequestCtx())
 	if !cfg.DisableHeaders {
 		setRetryAfter(c, retryAfter)
 	}
