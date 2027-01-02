@@ -22,6 +22,7 @@ type storingKey struct {
 	began    uint64
 	answered uint64 // when its handler returned
 	refresh  bool   // it asked for a fresh response, or the app ended the entry for it
+	dropped  bool   // the app ended the entry while it was written
 }
 
 func newStoringKeys(now func() time.Time) *storingKeys {
@@ -98,6 +99,31 @@ func (s *storingKeys) busy(key string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.writing[key] != nil
+}
+
+// dropped reports whether the entry being written for key was ended meanwhile.
+func (s *storingKeys) dropped(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.writing[key]
+	return current != nil && current.dropped
+}
+
+// invalidate ends what was answered for key up to now: the entry being written, and what waits or has yet to be written.
+func (s *storingKeys) invalidate(key string, now uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ended.mark(s.ended.slot("", key), now)
+	s.began.mark(s.began.slot("", key), now)
+	current := s.writing[key]
+	if current == nil {
+		return
+	}
+	current.dropped = true
+	if current.next != nil {
+		current.next.turn <- false
+		current.next = nil
+	}
 }
 
 func (s *storingKeys) end(key string, now uint64) {

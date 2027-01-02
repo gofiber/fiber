@@ -17,7 +17,9 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // cacheTestIGet sends GET target with the header pairs and reports its status and X-Cache.
@@ -254,54 +256,200 @@ func Test_Cache_EntryRemainsWhenRequestedWhileStored(t *testing.T) {
 	}
 }
 
-// What the app invalidates while it is written is out of date as well, whether or not there was an entry before.
-func Test_Cache_EntryInvalidatedWhileStoredIsReplaced(t *testing.T) {
+// What the app or a write ends while it is written is not served again, whatever becomes of that write and of the request
+// that ended it, and the key is free for the next one.
+func Test_Cache_EntryEndedWhileStoredIsNotServed(t *testing.T) {
 	t.Parallel()
-	for _, seeded := range []bool{false, true} {
-		t.Run("seeded="+strconv.FormatBool(seeded), func(t *testing.T) {
-			t.Parallel()
-			gate := newCacheTestGate(true)
-			var armed atomic.Bool
-			storage := &hookedStorage{Memory: storagetest.New(), onSet: func(string, time.Duration) error {
-				if armed.CompareAndSwap(true, false) {
-					gate.park()
-				}
-				return nil
-			}}
-			app := fiber.New()
-			app.Use(New(Config{Storage: storage, CacheInvalidator: func(c fiber.Ctx) bool {
-				if c.Get("X-Invalidate") == "panic" {
-					panic("invalidator")
-				}
-				return c.Get("X-Invalidate") != ""
-			}}))
-			ran := make(chan struct{}, 3)
-			app.Get("/", func(c fiber.Ctx) error {
-				ran <- struct{}{}
-				return c.SendString(c.Get("X-Version"))
-			})
-			handler := app.Handler()
-			if seeded {
-				cacheTestCRequireReply(t, cacheTestCGet(t, app, "/", "X-Version", "0"), cacheMiss, "0")
-				<-ran
-			}
+	key := cacheKeyVersion + "|GET|/entry"
+	for _, before := range []string{"no entry", "an entry", "an ended entry"} {
+		for _, write := range []string{"completes", "fails", "panics", "completes as its context ends"} {
+			for _, newer := range []string{"stores", "fails", "is not storable", "is abandoned", "gives up waiting", "is a DELETE"} {
+				for _, parkedAt := range []string{bodyKey(key), key} {
+					t.Run(before+"/the write of "+parkedAt+" "+write+"/the newer one "+newer, func(t *testing.T) {
+						t.Parallel()
+						gate := newCacheTestGate(true)
+						var armed atomic.Bool
+						storage := &hookedStorage{Memory: storagetest.New(), onSet: func(k string, _ time.Duration) error {
+							if k != parkedAt || !armed.CompareAndSwap(true, false) {
+								return nil
+							}
+							gate.park()
+							switch write {
+							case "fails":
+								return errors.New("storage write failed")
+							case "panics":
+								panic("storage")
+							default:
+								return nil
+							}
+						}}
+						storage.HonorContext = true
+						var released atomic.Bool
+						cancelOlder := func() {}
+						storage.onDelete = func(string) error {
+							if before == "an ended entry" && armed.Load() {
+								return errors.New("storage delete failed") // still there when the newer request looks it up
+							}
+							if write == "completes as its context ends" && released.Load() {
+								cancelOlder()
+							}
+							return nil
+						}
+						probe := &accountingProbe{}
+						clock := cacheTestCClock() // moved past each DELETE, which ends what began at the same instant
+						app := fiber.New()
+						app.Use(func(c fiber.Ctx) error {
+							ctx, cancel := context.WithCancel(c.Context())
+							defer cancel()
+							c.SetContext(ctx)
+							c.Locals("cancel", cancel)
+							if c.Get("X-Version") == "1" {
+								cancelOlder = cancel
+							}
+							return c.Next()
+						})
+						app.Use(New(Config{
+							KeyGenerator: pathKey, MaxBytes: 2000, Storage: storage, accounting: probe.record, clock: clock.Now,
+							CacheInvalidator: func(c fiber.Ctx) bool {
+								if c.Get("X-Newer") == "panics" {
+									panic("invalidator")
+								}
+								return c.Get("X-Newer") != ""
+							},
+						}))
+						ran, abandoned := make(chan struct{}, 8), make(chan struct{})
+						defer close(abandoned)
+						app.Get("/entry", timeout.New(func(c fiber.Ctx) error {
+							ran <- struct{}{}
+							switch c.Get("X-Newer") {
+							case "fails":
+								return fiber.ErrInternalServerError
+							case "is not storable":
+								c.Set(fiber.HeaderCacheControl, noStore)
+							case "is abandoned":
+								<-abandoned
+							case "gives up waiting":
+								cancel, ok := c.Locals("cancel").(context.CancelFunc)
+								require.True(t, ok)
+								cancel()
+							default:
+							}
+							return c.SendString(c.Get("X-Version"))
+						}, timeout.Config{
+							Timeout: 10 * time.Millisecond,
+							Next:    func(c fiber.Ctx) bool { return c.Get("X-Newer") != "is abandoned" },
+						}))
+						app.Delete("/entry", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) })
+						handler := app.Handler()
+						remove := func() {
+							cacheTestServe(func(fctx *fasthttp.RequestCtx) {
+								fctx.Request.Header.SetMethod(fiber.MethodDelete)
+								handler(fctx)
+							}, "/entry")
+							clock.Add(time.Second)
+						}
+						if before != "no entry" {
+							cacheTestCRequireReply(t, cacheTestCGet(t, app, "/entry", "X-Version", "0"), cacheMiss, "0")
+							<-ran
+						}
+						if before == "an ended entry" {
+							remove()
+						}
 
-			armed.Store(true)
-			older, newer := make(chan string, 1), make(chan string, 1)
-			go func() {
-				older <- cacheTestXCache(cacheTestServe(handler, "/", "X-Version", "1", fiber.HeaderCacheControl, "no-cache"))
-			}()
-			apptest.Recv(t, gate.entered, 5*time.Second, "the older response was not written")
-			<-ran
-			require.PanicsWithValue(t, "invalidator", func() { cacheTestServe(handler, "/", "X-Invalidate", "panic") })
-			go func() { newer <- cacheTestXCache(cacheTestServe(handler, "/", "X-Version", "2", "X-Invalidate", "1")) }()
-			apptest.Recv(t, ran, 5*time.Second, "the handler did not run for the newer one")
-			close(gate.release)
-			require.Equal(t, cacheMiss, apptest.Recv(t, older, 5*time.Second, "the older request did not finish"))
-			require.Equal(t, cacheMiss, apptest.Recv(t, newer, 5*time.Second, "the newer request did not finish"))
-			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheHit, "2")
-		})
+						armed.Store(true)
+						older, done := make(chan any, 1), make(chan struct{})
+						go func() {
+							defer func() {
+								if recovered := recover(); recovered != nil {
+									older <- recovered
+								}
+							}()
+							older <- cacheTestXCache(cacheTestServe(handler, "/entry", "X-Version", "1", fiber.HeaderCacheControl, "no-cache"))
+						}()
+						apptest.Recv(t, gate.entered, 5*time.Second, "the older response was not written")
+						<-ran
+						require.PanicsWithValue(t, "invalidator", func() { cacheTestServe(handler, "/entry", "X-Newer", "panics") })
+						go func() {
+							defer close(done)
+							if newer == "is a DELETE" {
+								remove()
+								return
+							}
+							cacheTestServe(handler, "/entry", "X-Version", "2", "X-Newer", newer)
+						}()
+						if newer == "stores" {
+							apptest.Recv(t, ran, 5*time.Second, "the handler did not run for the newer one")
+						} else {
+							apptest.Recv(t, done, 5*time.Second, "the newer request did not finish")
+						}
+						released.Store(true)
+						close(gate.release)
+						apptest.Recv(t, older, 5*time.Second, "the older request did not finish")
+						apptest.Recv(t, done, 5*time.Second, "the newer request did not finish")
+
+						if newer != "stores" {
+							cacheTestCRequireReply(t, cacheTestCGet(t, app, "/entry", "X-Version", "2"), cacheMiss, "2")
+						}
+						cacheTestCRequireReply(t, cacheTestCGet(t, app, "/entry"), cacheHit, "2")
+						cacheTestBRequireAccounting(t, probe, charged(key, 1, textPlain), 1)
+					})
+				}
+			}
+		}
 	}
+}
+
+// An entry the app ended while it was written is complete for a moment before its writer takes it out.
+func Test_Cache_EntryEndedWhileStoredIsNotServedBeforeItIsGone(t *testing.T) {
+	t.Parallel()
+	key := cacheKeyVersion + "|GET|/entry"
+	write, drop := newCacheTestGate(true), newCacheTestGate(true)
+	var writing, dropping atomic.Bool
+	writing.Store(true)
+	storage := &hookedStorage{
+		Memory: storagetest.New(),
+		onSet: func(k string, _ time.Duration) error {
+			if k == key && writing.CompareAndSwap(true, false) {
+				write.park()
+			}
+			return nil
+		},
+		onDelete: func(k string) error {
+			if k == key && dropping.CompareAndSwap(true, false) {
+				drop.park()
+			}
+			return nil
+		},
+	}
+	app := fiber.New()
+	app.Use(New(Config{KeyGenerator: pathKey, Storage: storage, CacheInvalidator: func(c fiber.Ctx) bool {
+		return c.Get("X-Version") == "2"
+	}}))
+	ran := make(chan string, 4)
+	app.Get("/entry", func(c fiber.Ctx) error {
+		version := strings.Clone(c.Get("X-Version"))
+		ran <- version
+		if version == "2" {
+			return fiber.ErrInternalServerError
+		}
+		return c.SendString(version)
+	})
+	handler := app.Handler()
+	older, later := make(chan string, 1), make(chan string, 1)
+	go func() { older <- cacheTestXCache(cacheTestServe(handler, "/entry", "X-Version", "1")) }()
+	apptest.Recv(t, write.entered, 5*time.Second, "the older response was not written")
+	cacheTestServe(handler, "/entry", "X-Version", "2")
+	dropping.Store(true)
+	close(write.release)
+	apptest.Recv(t, drop.entered, 5*time.Second, "the entry was not taken out")
+	go func() { later <- string(cacheTestServe(handler, "/entry", "X-Version", "3").Response.Body()) }()
+	require.Equal(t, "1", <-ran)
+	require.Equal(t, "2", <-ran)
+	require.Equal(t, "3", apptest.Recv(t, ran, 5*time.Second, "the entry was served"))
+	close(drop.release)
+	require.Equal(t, cacheUnreachable, apptest.Recv(t, older, 5*time.Second, "the older request did not finish"))
+	require.Equal(t, "3", apptest.Recv(t, later, 5*time.Second, "the later request did not finish"))
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/entry"), cacheHit, "3")
 }
 
 // A response that is held up before it is written, here by the expiration, is older than one stored meanwhile.
@@ -361,6 +509,23 @@ func Test_storingKeys(t *testing.T) {
 		require.True(t, refresh(1, 31))
 		storing.end("a", 50)
 		require.True(t, plain("a", 50, 51))
+
+		// Ended by the app at 60: the one that writes, the one that waits, and what was answered by then.
+		waiting := wait(51, 55)
+		storing.invalidate("a", 60)
+		require.False(t, <-waiting)
+		require.True(t, storing.busy("a"))
+		require.True(t, storing.dropped("a"))
+		require.False(t, refresh(52, 59))
+		require.False(t, plain("a", 59, 61))
+		newer := wait(60, 60)
+		storing.end("a", 62)
+		require.True(t, <-newer)
+		require.False(t, storing.dropped("a"))
+		storing.end("a", 63)
+		storing.invalidate("a", 70)
+		require.NotContains(t, storing.writing, "a")
+		require.False(t, plain("a", 69, 71), "began before the app ended the entry")
 	})
 }
 
@@ -376,6 +541,11 @@ func Test_storingKeys_ContextDone(t *testing.T) {
 		require.Empty(t, told)
 		cancel()
 		require.False(t, <-told)
+
+		// The next one waits in its place, also when the write failed or panicked: end runs either way.
+		next := &storingKey{began: 6, answered: 11, refresh: true}
+		require.True(t, storing.claim("a", next))
+		require.True(t, storing.withdraw("a", next))
 
 		// Its turn came just before its context ended: it writes, and frees the key.
 		promoted := &storingKey{began: 7, answered: 11, refresh: true}

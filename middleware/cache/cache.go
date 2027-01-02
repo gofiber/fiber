@@ -692,6 +692,12 @@ func New(config ...Config) fiber.Handler {
 		}
 		releaseKeyBuffer(keyBufPtr, keyBuf)
 
+		// Read before the entry: a write that completes in between is found, or known to have been running.
+		writing, dropped := false, false
+		if cfg.CacheInvalidator != nil && cfg.Storage != nil {
+			writing, dropped = storing.busy(key), storing.dropped(key)
+		}
+
 		// Get entry from pool
 		e, err := manager.get(reqCtx, key)
 		switch {
@@ -744,6 +750,28 @@ func New(config ...Config) fiber.Handler {
 			return deleteKey(ctx, key)
 		}
 
+		// dropStored removes what is stored under the key by now, whichever request stored it, and its heap node.
+		dropStored := func() {
+			current, err := manager.get(reqCtx, key)
+			if err != nil {
+				if !errors.Is(err, errCacheMiss) {
+					log.Warnf("cache: failed to verify cached response for key %q: %v", maskKey(key), err)
+				}
+				return
+			}
+			heapIdx, heapGen := current.heapidx, current.heapgen
+			manager.release(current)
+			if cfg.Storage == nil {
+				manager.delIf(key, current)
+			} else if err := deleteKey(reqCtx, key); err != nil {
+				log.Warnf("cache: failed to delete cached response for key %q: %v", maskKey(key), err)
+				return
+			}
+			mux.Lock()
+			removeDeleted(key, heapIdx, heapGen)
+			mux.Unlock()
+		}
+
 		handleMinFresh := func(now uint64) {
 			if e == nil || !reqDirectives.minFreshSet {
 				return
@@ -793,16 +821,27 @@ func New(config ...Config) fiber.Handler {
 
 		// App code runs before the lock is taken and the clock read, so a slow call stalls no request, a
 		// panic leaves the lock free, and freshness is judged as of one instant; the entry is immutable, so
-		// a concurrent replacement is harmless. The app is not asked about an entry already ruled out.
-		invalidated := e != nil && purges.supersedes(c.Host(), c.Path(), e)
+		// a concurrent replacement is harmless. The app is not asked about an entry already ruled out,
+		// unless another request is writing the next one.
+		invalidated := e != nil && (dropped || purges.supersedes(c.Host(), c.Path(), e))
+		ask := writing
 		if !invalidated && cfg.CacheInvalidator != nil {
 			early := safeUnixSeconds(cfg.now())
 			settle(early)
 			expired := e != nil && e.ttl == 0 && e.exp != 0 && early >= e.exp
-			// The entry another request is writing has to be ended as well: what this one stores replaces it.
-			if (e != nil && !expired) || (cfg.Storage != nil && storing.busy(key)) {
-				invalidated = invalidates(cfg.CacheInvalidator, c, manager, e)
+			ask = ask || (e != nil && !expired)
+		}
+		if ask && invalidates(cfg.CacheInvalidator, c, manager, e) {
+			invalidated = true
+			if e != nil {
+				manager.release(e)
+				e = nil
 			}
+			// A write that runs is told first: it then drops its entry, unless that is complete and dropped here.
+			if cfg.Storage != nil {
+				storing.invalidate(key, purges.stamp())
+			}
+			dropStored()
 		}
 
 		// Lock entry before reading the current timestamp so freshness decisions
@@ -1329,33 +1368,11 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
-		// dropReplacement removes what a concurrent request stored under the key meanwhile, and its heap node.
-		dropReplacement := func() {
-			current, err := manager.get(reqCtx, key)
-			if err != nil {
-				if !errors.Is(err, errCacheMiss) {
-					log.Warnf("cache: failed to verify cached response for key %q: %v", maskKey(key), err)
-				}
-				return
-			}
-			heapIdx, heapGen := current.heapidx, current.heapgen
-			manager.release(current)
-			if cfg.Storage == nil {
-				manager.delIf(key, current)
-			} else if err := deleteKey(reqCtx, key); err != nil {
-				log.Warnf("cache: failed to delete cached response for key %q: %v", maskKey(key), err)
-				return
-			}
-			mux.Lock()
-			removeDeleted(key, heapIdx, heapGen)
-			mux.Unlock()
-		}
-
 		// dropRefused ends the refused entry and any replacement stored meanwhile, which may predate the
 		// refusal. The Vary manifest goes too when the key holds the credential; otherwise it is the others'.
 		dropRefused := func() {
 			if dropUnlessReplaced() {
-				dropReplacement()
+				dropStored()
 			}
 			if hasVaryManifest && scope.keyed {
 				dropManifest()
@@ -2125,33 +2142,37 @@ func New(config ...Config) fiber.Handler {
 
 			// The write runs outside the lock, so an eviction may have popped the node and run
 			// its delete before the entry existed. Take the entry back out then, or nothing counts it.
+			tracked := true
 			if cfg.MaxBytes > 0 {
 				mux.Lock()
 				// Its own node: a failed eviction may have put back the one of the entry overwritten.
-				idx, tracked := heap.findKey(key)
-				tracked = tracked && heap.generation(idx) == heapGen
+				idx, found := heap.findKey(key)
+				tracked = found && heap.generation(idx) == heapGen
 				mux.Unlock()
-				if !tracked {
-					delErr := deleteKey(reqCtx, key)
+			}
+			if !tracked || storing.dropped(key) {
+				// The entry is there whether or not the request's context has ended since.
+				delErr := deleteKey(context.WithoutCancel(reqCtx), key)
+				mux.Lock()
+				if idx, ok := heap.findKey(key); ok && heap.generation(idx) != heapGen {
+					removeHeapEntry(key, idx, heap.generation(idx))
+				}
+				mux.Unlock()
+				if delErr == nil {
+					// Gone now, so an eviction that popped the node and then fails must not put it back.
 					mux.Lock()
-					if idx, ok := heap.findKey(key); ok && heap.generation(idx) != heapGen {
-						removeHeapEntry(key, idx, heap.generation(idx))
-					}
+					removeDeleted(key, heapIdx, heapGen)
 					mux.Unlock()
-					if delErr == nil {
-						// Gone now, so an eviction that popped the node and then fails must not put it back.
-						mux.Lock()
-						removeDeleted(key, heapIdx, heapGen)
-						mux.Unlock()
-						// Neither served from the cache nor stored; the replaced body was overwritten, so nothing is restored.
-						c.Set(cfg.CacheHeader, cacheUnreachable)
-						return nil
-					}
-					// Still stored, so track it again for a later eviction to retry.
-					untracked := evictionCandidate{
-						key: key, manifest: entryManifest, size: entrySize, exp: evictAt, expires: entryExpires, oldGen: heapGen, tag: tag,
-					}
-					log.Warnf("cache: failed to delete key %q evicted while it was stored: %v", maskKey(key), delErr)
+					// Neither served from the cache nor stored; the replaced body was overwritten, so nothing is restored.
+					c.Set(cfg.CacheHeader, cacheUnreachable)
+					return nil
+				}
+				// Still stored, so track it again for a later eviction to retry.
+				untracked := evictionCandidate{
+					key: key, manifest: entryManifest, size: entrySize, exp: evictAt, expires: entryExpires, oldGen: heapGen, tag: tag,
+				}
+				log.Warnf("cache: failed to delete key %q evicted or invalidated while it was stored: %v", maskKey(key), delErr)
+				if cfg.MaxBytes > 0 {
 					if err := restoreHeapEntry(reqCtx, untracked); err != nil {
 						log.Warnf("%v", err)
 					}
