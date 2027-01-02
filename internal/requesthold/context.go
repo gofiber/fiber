@@ -3,6 +3,7 @@ package requesthold
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -550,6 +552,9 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 	if string(ctx.Request.Header.Protocol()) == "HTTP/3" { // as httpbridge names it, which fasthttpadaptor takes for HTTP/1.1
 		r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/3.0", 3, 0
 	}
+	if errorreplay.Active(ctx) {
+		failDroppedBody(ctx, r)
+	}
 	c.local = ctx.LocalAddr()
 	c.locals = c.inlineL[:0]
 	ctx.VisitUserValuesAll(func(key, value any) {
@@ -580,6 +585,24 @@ func (c *Context) handTo(ctx *fasthttp.RequestCtx, r *http.Request) {
 	}
 	r.Pattern = c.pattern
 }
+
+// failDroppedBody has the reads of r.Body fail if the server refused the request over its body and dropped that, as
+// net/http's server has them for an upload that breaks off. Otherwise r would read as complete, with an empty body.
+// The declared length is left out: it may be any number.
+func failDroppedBody(ctx *fasthttp.RequestCtx, r *http.Request) {
+	declared := ctx.Request.Header.ContentLength()
+	if r.ContentLength != 0 || declared == 0 || declared == -2 || r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return
+	}
+	r.Body, r.ContentLength, r.TransferEncoding = droppedBody{}, -1, []string{"chunked"}
+	r.Header.Del(fasthttp.HeaderContentLength)
+}
+
+type droppedBody struct{}
+
+func (droppedBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func (droppedBody) Close() error { return nil }
 
 // handedKey is the user value that marks a request whose user values the context of a net/http request holds.
 type handedKey struct{}

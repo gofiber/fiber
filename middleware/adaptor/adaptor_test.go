@@ -974,6 +974,79 @@ func Test_StreamedBodyLimit(t *testing.T) {
 	}
 }
 
+// The Use middleware runs for a refused request as well, and must not take the body the server dropped for an empty one.
+func Test_RefusedRequest_BodyFails(t *testing.T) {
+	t.Parallel()
+	const put = "PUT /doc HTTP/1.1\r\nHost: example.com\r\n"
+	requests := []struct {
+		raw, want string
+		status    int
+	}{
+		{raw: put + "Content-Length: 3\r\n\r\nnew", status: fiber.StatusOK, want: `"new" 3 <nil>`},
+		{raw: put + "Content-Length: 99999\r\n\r\n", status: fiber.StatusRequestEntityTooLarge, want: `"" -1 unexpected EOF`},
+		{raw: put + "Transfer-Encoding: chunked\r\n\r\n3\r\nnew\r\nzz\r\n", status: fiber.StatusBadRequest, want: `"" -1 unexpected EOF`},
+		{raw: put + "Transfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n0\r\n\r\n", status: fiber.StatusRequestEntityTooLarge, want: `"" -1 unexpected EOF`},
+		{raw: "DELETE /doc HTTP/1.1\r\nHost: a@b\r\n\r\n", status: fiber.StatusBadRequest, want: `"" 0 <nil>`},
+	}
+	for name, mount := range map[string]func(h http.Handler) fiber.Handler{
+		"HTTPHandler": HTTPHandler,
+		"HTTPMiddleware": func(h http.Handler) fiber.Handler {
+			return HTTPMiddleware(func(http.Handler) http.Handler { return h })
+		},
+		"ConvertRequest": func(h http.Handler) fiber.Handler {
+			return func(c fiber.Ctx) error {
+				r, err := ConvertRequest(c, true)
+				if err == nil {
+					h.ServeHTTP(httptest.NewRecorder(), r)
+				}
+				return err
+			}
+		},
+	} {
+		for _, isFiberApp := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s FiberApp=%t", name, isFiberApp), func(t *testing.T) {
+				t.Parallel()
+				read := make(chan string, 1)
+				app := fiber.New(fiber.Config{BodyLimit: 8})
+				app.Use(mount(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					read <- fmt.Sprintf("%q %d %v", body, r.ContentLength, err)
+				})))
+				var dial func() net.Conn
+				if isFiberApp {
+					server := httptest.NewServer(FiberApp(app))
+					t.Cleanup(server.Close)
+					dial = func() net.Conn {
+						conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
+						require.NoError(t, err)
+						return conn
+					}
+				} else {
+					ln := apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true})
+					dial = func() net.Conn { return apptest.Dial(t, ln) }
+				}
+				for _, tc := range requests {
+					if isFiberApp && strings.Contains(tc.raw, "a@b") {
+						continue // net/http's server refuses it
+					}
+					conn := dial()
+					_, err := io.WriteString(conn, tc.raw)
+					require.NoError(t, err)
+					if tcp, ok := conn.(*net.TCPConn); ok {
+						require.NoError(t, tcp.CloseWrite()) // net/http's server answers once it has read the rest of the body
+						t.Cleanup(func() { assert.NoError(t, tcp.Close()) })
+					}
+					resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+					require.NoError(t, err)
+					require.NoError(t, resp.Body.Close())
+					require.Equal(t, tc.status, resp.StatusCode, tc.raw)
+					require.Equal(t, tc.want, apptest.Recv(t, read, 5*time.Second, tc.raw), tc.raw)
+				}
+			})
+		}
+	}
+}
+
 func Test_StreamedTrailerCap(t *testing.T) {
 	t.Parallel()
 	echo := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
