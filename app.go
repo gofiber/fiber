@@ -30,9 +30,13 @@ import (
 
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/finish"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/iprange"
+	"github.com/gofiber/fiber/v3/internal/logtemplate"
 	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
@@ -2069,6 +2073,9 @@ func (app *App) init() *App {
 // An error handler that restarts the routing can end up here again, by a
 // middleware that calls ErrorHandler. After ten such runs, err is returned
 // instead of running it once more.
+//
+// An error handler that returns an error has failed: the response loses its
+// body, and the caller answers with a 500.
 func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	// Once fasthttp holds a timeout response, writes are ignored and the
 	// timed-out handler may still be writing: leave the context alone.
@@ -2087,7 +2094,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 
 	// Fast path: no mounted sub-apps, so no prefix lookup is needed
 	if len(app.mountFields.appListKeys) == 0 && len(app.mountFields.domainAppList) == 0 {
-		return app.config.ErrorHandler(ctx, err)
+		return runErrorHandler(app.config.ErrorHandler, ctx, err)
 	}
 
 	var (
@@ -2134,10 +2141,34 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 
 	defer ctx.nextDone() // for a middleware that called this, and goes on
 	if mountedErrHandler != nil {
-		return mountedErrHandler(ctx, err)
+		return runErrorHandler(mountedErrHandler, ctx, err)
 	}
 
-	return app.config.ErrorHandler(ctx, err)
+	return runErrorHandler(app.config.ErrorHandler, ctx, err)
+}
+
+// droppedFields describe a body that runErrorHandler or SendFile drops, next to those of filestream.DropBodyFields.
+var droppedFields = []string{HeaderETag, HeaderContentDisposition}
+
+// runErrorHandler runs handler for err. If it fails, the caller answers with a bare 500: the body that is dropped for it
+// may be one that err has refused the client.
+func runErrorHandler(handler ErrorHandler, ctx Ctx, err error) error {
+	failure := handler(ctx, err)
+	resp := &ctx.RequestCtx().Response
+	switch {
+	case ctx.RequestCtx().LastTimeoutErrorResponse() != nil:
+		if !ctx.IsAbandoned() { // as timeout.New has done already
+			ctx.Abandon()
+		}
+	case failure != nil:
+		resp.ResetBody()
+		resp.Header.SetContentType("")
+		filestream.DropBodyFields(&resp.Header)
+		fieldname.DelSet(&resp.Header, droppedFields)
+		freshness.Withhold(&resp.Header)
+	default:
+	}
+	return failure
 }
 
 const (
@@ -2311,7 +2342,7 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	}
 	// What the chain and the ErrorHandler leave is no response for the URL. The mark stays until the reset, which
 	// waits for a flushed net/http handler that still reads the user values.
-	errorreplay.Mark(fctx, err)
+	refusal := errorreplay.Mark(fctx, err)
 
 	// Route handlers never run for a refused request, also not when the ErrorHandler restarts routing.
 	c.setSkipNonUseRoutes(true)
@@ -2320,9 +2351,11 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names. A host
 	// they refuse is not replayed either: the chain would check one name and a Use handler read another.
 	if !methodRefused && c.getMethodInt() != -1 && !c.defaultCtx().cutsHost() && dropTrailers(&fctx.Request) {
+		refusal.SetInChain(true)
 		_, nextErr := app.next(c.defaultCtx())
+		refusal.SetInChain(false)
 		if nextErr != nil && !errors.Is(nextErr, ErrNotFound) && !errors.Is(nextErr, ErrMethodNotAllowed) {
-			log.Errorf("serverErrorHandler: middleware traversal failed: %v", nextErr)
+			log.Errorf("serverErrorHandler: middleware traversal failed: %s", scrubbed(nextErr))
 		}
 		if fctx.LastTimeoutErrorResponse() != nil {
 			return // the handler that timed out may still write the response
@@ -2340,8 +2373,8 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 
 	// The error is the server's, not one of the route the chain ended at.
 	c.nextOK()
-	if catch := app.ErrorHandler(c, err); catch != nil {
-		log.Errorf("serverErrorHandler: failed to call ErrorHandler: %v", catch)
+	if catch := app.ErrorHandler(c, err); catch != nil && fctx.LastTimeoutErrorResponse() == nil {
+		log.Errorf("serverErrorHandler: failed to call ErrorHandler: %s", scrubbed(catch))
 		_ = c.SendStatus(StatusInternalServerError) //nolint:errcheck // It is fine to ignore the error here
 		return
 	}
@@ -2349,6 +2382,11 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	if !c.IsAbandoned() && finish.Needed(fctx.Response.StatusCode(), connect) {
 		finish.Response(fctx, connect)
 	}
+}
+
+// scrubbed returns err as %v prints it, for a line of the log: it may quote what the client sent.
+func scrubbed(err error) []byte {
+	return logtemplate.ScrubControls(fmt.Append(nil, err), 0)
 }
 
 // hasMessagePrefix reports whether an error in err's chain starts with prefix.

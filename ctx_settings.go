@@ -47,6 +47,16 @@ func (settingsAccessor) defaultOf(ctx any) *DefaultCtx {
 	return nil
 }
 
+// IsParamOverridden implements ctxsettings.Accessor.
+func (a settingsAccessor) IsParamOverridden(ctx any, name string) bool {
+	c := a.defaultOf(ctx)
+	if c == nil || c.overridden.bits == 0 || c.overridden.route != c.route {
+		return false
+	}
+	i := paramIndex(c, name)
+	return i >= 0 && c.overridden.bits&(1<<i) != 0
+}
+
 // Save implements ctxsettings.Accessor.
 func (a settingsAccessor) Save(ctx any) any {
 	c := a.defaultOf(ctx)

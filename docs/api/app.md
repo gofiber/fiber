@@ -813,6 +813,8 @@ When the request path falls under a mounted sub-app that sets its own `ErrorHand
 
 `ErrorHandler` also runs for a request that the HTTP server refuses while reading it, with a `*fiber.Error` carrying the status Fiber chose, such as `413` for a body over `BodyLimit` or `431` for headers over `ReadBufferSize`. See [Errors Before a Handler Runs](../guide/error-handling.md#errors-before-a-handler-runs) for the full list. When the request method is a known one, middleware registered with `Use` still runs for such a request and sees that status.
 
+If the configured handler returns an error, it has failed: the body of the response is dropped, also one the error handler has written itself, and so are `ETag`, `Content-Disposition` and the cache lifetime that came with it. The client gets a `500 Internal Server Error`. A handler that has answered returns `nil`.
+
 A request whose response fasthttp already holds as a timeout response, as after the [timeout middleware](../middleware/timeout.md) has answered it, is left alone: `ErrorHandler` returns `nil` without running the configured handler, since anything written now would be ignored and the handler that timed out may still be using the context. The error still reaches the outer middleware.
 
 ## NewWithCustomCtx

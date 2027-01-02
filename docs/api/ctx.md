@@ -666,6 +666,8 @@ Overwrites the value of an existing route parameter.
 
 :::note
 If the parameter does not exist, this method does nothing.
+
+The value is taken as it is. [`extractors.FromParam`](../guide/extractors.md) and `r.PathValue` of a `net/http` handler, which decode a parameter that comes from the path, do not decode it.
 :::
 
 ```go title="Signature"
@@ -822,7 +824,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### RestartRouting
 
-Instead of executing the next method when calling [Next](ctx.md#next), **RestartRouting** restarts execution from the first method that matches the current route. This may be helpful after overriding the path, i.e., an internal redirect. Note that handlers might be executed again, which could result in an infinite loop.
+Instead of executing the next method when calling [Next](ctx.md#next), **RestartRouting** restarts execution from the first method that matches the current route. This may be helpful after overriding the path, i.e., an internal redirect. Note that handlers might be executed again, which could result in an infinite loop. For a [refused request](../guide/error-handling.md), whose route handlers are skipped, it returns `fiber.ErrNotFound` after ten restarts.
 
 ```go title="Signature"
 func (c fiber.Ctx) RestartRouting() error
