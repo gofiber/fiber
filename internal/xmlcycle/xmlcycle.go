@@ -5,6 +5,8 @@ import (
 	"encoding"
 	"encoding/xml"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 )
 
@@ -24,7 +26,7 @@ func Check(v any) error {
 	}
 	w := walk{seen: make(map[reflect.Type]bool), onPath: make(map[reflect.Type]bool)}
 	var err error
-	if cyclic := w.find(t, false); cyclic != nil {
+	if cyclic := w.find(t); cyclic != nil {
 		err = &xml.UnsupportedTypeError{Type: cyclic}
 	}
 	types.Store(t, err)
@@ -37,10 +39,18 @@ type walk struct {
 	onPath map[reflect.Type]bool // the types loops has visited: true while on the path
 }
 
-// find returns a type below t that loops, or nil. The own methods of an embedded struct do not count: its fields are
-// those of the struct around it.
-func (w *walk) find(t reflect.Type, embedded bool) reflect.Type {
-	if w.seen[t] || (!embedded && isWhole(t)) {
+// find returns a type below t that loops, or nil.
+func (w *walk) find(t reflect.Type) reflect.Type {
+	if isWhole(t) {
+		return nil
+	}
+	return w.findInside(t)
+}
+
+// findInside is find for a type whose own methods do not count, as those of an embedded struct: its fields are those of
+// the struct around it.
+func (w *walk) findInside(t reflect.Type) reflect.Type {
+	if w.seen[t] {
 		return nil
 	}
 	w.seen[t] = true
@@ -49,13 +59,21 @@ func (w *walk) find(t reflect.Type, embedded bool) reflect.Type {
 	}
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array:
-		return w.find(t.Elem(), embedded)
+		return w.find(t.Elem())
 	case reflect.Struct:
 		for i := range t.NumField() {
-			if f := t.Field(i); isRead(&f) {
-				if cyclic := w.find(f.Type, f.Anonymous); cyclic != nil {
-					return cyclic
-				}
+			f := t.Field(i)
+			if !isRead(&f) {
+				continue
+			}
+			find := w.find
+			if embedded := embeddedStruct(&f); embedded != nil {
+				find, f.Type = w.findInside, embedded
+			} else if isAttr(&f) {
+				find = findInAttr
+			}
+			if cyclic := find(f.Type); cyclic != nil {
+				return cyclic
 			}
 		}
 	default:
@@ -78,11 +96,7 @@ func (w *walk) loops(t reflect.Type) bool {
 	case reflect.Struct:
 		for i := range t.NumField() {
 			f := t.Field(i)
-			embedded := f.Type
-			if embedded.Kind() == reflect.Pointer {
-				embedded = embedded.Elem()
-			}
-			if f.Anonymous && isRead(&f) && embedded.Kind() == reflect.Struct && w.loops(embedded) {
+			if embedded := embeddedStruct(&f); embedded != nil && isRead(&f) && w.loops(embedded) {
 				return true
 			}
 		}
@@ -97,6 +111,38 @@ func (w *walk) loops(t reflect.Type) bool {
 func isWhole(t reflect.Type) bool {
 	ptr := reflect.PointerTo(t)
 	return ptr.Implements(reflect.TypeFor[xml.Unmarshaler]()) || ptr.Implements(reflect.TypeFor[encoding.TextUnmarshaler]())
+}
+
+// findInAttr is find for the type of an attribute, for which encoding/xml looks through slices but into no struct.
+func findInAttr(t reflect.Type) reflect.Type {
+	seen := make(map[reflect.Type]bool)
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
+		if isWhole(t) || reflect.PointerTo(t).Implements(reflect.TypeFor[xml.UnmarshalerAttr]()) {
+			return nil
+		}
+		if seen[t] {
+			return t
+		}
+		seen[t] = true
+		t = t.Elem()
+	}
+	return nil
+}
+
+func isAttr(f *reflect.StructField) bool {
+	return slices.Contains(strings.Split(f.Tag.Get("xml"), ",")[1:], "attr")
+}
+
+// embeddedStruct returns the struct that f embeds, itself or by a pointer, or nil.
+func embeddedStruct(f *reflect.StructField) reflect.Type {
+	t := f.Type
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if !f.Anonymous || t.Kind() != reflect.Struct {
+		return nil
+	}
+	return t
 }
 
 // isRead reports whether encoding/xml looks at the field f.
