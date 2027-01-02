@@ -115,6 +115,7 @@ func (c *core) execFunc() (*Response, error) {
 		respv.Header.SetNoDefaultContentType(true)
 		defer func() {
 			if respv != nil {
+				respv.ReleaseBody(maxPooledBody)
 				fasthttp.ReleaseResponse(respv)
 			}
 		}()

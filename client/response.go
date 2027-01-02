@@ -65,6 +65,10 @@ func (r *Response) setRespondedURI(uri *fasthttp.URI) {
 // it ever saw.
 const maxOriginBuf = 4 * 1024
 
+// maxPooledBody bounds the body buffer a released response leaves to fasthttp's pool. The remote server chooses its size
+// with the length it declares, and a server in the process keeps what it draws from that pool for a whole connection.
+const maxPooledBody = 4 * 1024 * 1024
+
 // resetOriginBuf empties b for reuse, dropping it outright when it grew past
 // what is worth carrying between requests.
 func resetOriginBuf(b []byte) []byte {
@@ -357,6 +361,7 @@ func (r *Response) Reset() {
 		fasthttp.ReleaseCookie(c)
 	}
 
+	r.RawResponse.ReleaseBody(maxPooledBody)
 	r.RawResponse.Reset()
 }
 
