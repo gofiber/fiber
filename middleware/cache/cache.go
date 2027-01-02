@@ -268,11 +268,11 @@ func (g *cacheLockGuard) Relock() {
 	}
 }
 
-// invalidates asks CacheInvalidator about the entry found, releasing it should the app panic.
+// invalidates asks CacheInvalidator about the entry found, if any, releasing it should the app panic.
 func invalidates(invalidator func(fiber.Ctx) bool, c fiber.Ctx, m *manager, e *item) bool {
 	returned := false
 	defer func() {
-		if !returned {
+		if !returned && e != nil {
 			m.release(e)
 		}
 	}()
@@ -795,11 +795,12 @@ func New(config ...Config) fiber.Handler {
 		// panic leaves the lock free, and freshness is judged as of one instant; the entry is immutable, so
 		// a concurrent replacement is harmless. The app is not asked about an entry already ruled out.
 		invalidated := e != nil && purges.supersedes(c.Host(), c.Path(), e)
-		if e != nil && !invalidated && cfg.CacheInvalidator != nil {
+		if !invalidated && cfg.CacheInvalidator != nil {
 			early := safeUnixSeconds(cfg.now())
 			settle(early)
 			expired := e != nil && e.ttl == 0 && e.exp != 0 && early >= e.exp
-			if e != nil && !expired {
+			// The entry another request is writing has to be ended as well: what this one stores replaces it.
+			if (e != nil && !expired) || (cfg.Storage != nil && storing.busy(key)) {
 				invalidated = invalidates(cfg.CacheInvalidator, c, manager, e)
 			}
 		}
@@ -1823,7 +1824,7 @@ func New(config ...Config) fiber.Handler {
 		// Two overlapping writes of a key could leave the metadata of one with the body of the other, or the entry of one
 		// counted at the size of the other. Freed after the cleanup below, which may put the replaced node back.
 		if cfg.Storage != nil {
-			refresh := reqDirectives.noCache || (reqDirectives.maxAgeSet && reqDirectives.maxAge == 0)
+			refresh := invalidated || reqDirectives.noCache || (reqDirectives.maxAgeSet && reqDirectives.maxAge == 0)
 			if !storing.begin(key, &storingKey{began: began, answered: answered, refresh: refresh}) {
 				markUnreachable()
 				return nil

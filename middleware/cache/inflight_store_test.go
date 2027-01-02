@@ -254,6 +254,56 @@ func Test_Cache_EntryRemainsWhenRequestedWhileStored(t *testing.T) {
 	}
 }
 
+// What the app invalidates while it is written is out of date as well, whether or not there was an entry before.
+func Test_Cache_EntryInvalidatedWhileStoredIsReplaced(t *testing.T) {
+	t.Parallel()
+	for _, seeded := range []bool{false, true} {
+		t.Run("seeded="+strconv.FormatBool(seeded), func(t *testing.T) {
+			t.Parallel()
+			gate := newCacheTestGate(true)
+			var armed atomic.Bool
+			storage := &hookedStorage{Memory: storagetest.New(), onSet: func(string, time.Duration) error {
+				if armed.CompareAndSwap(true, false) {
+					gate.park()
+				}
+				return nil
+			}}
+			app := fiber.New()
+			app.Use(New(Config{Storage: storage, CacheInvalidator: func(c fiber.Ctx) bool {
+				if c.Get("X-Invalidate") == "panic" {
+					panic("invalidator")
+				}
+				return c.Get("X-Invalidate") != ""
+			}}))
+			ran := make(chan struct{}, 3)
+			app.Get("/", func(c fiber.Ctx) error {
+				ran <- struct{}{}
+				return c.SendString(c.Get("X-Version"))
+			})
+			handler := app.Handler()
+			if seeded {
+				cacheTestCRequireReply(t, cacheTestCGet(t, app, "/", "X-Version", "0"), cacheMiss, "0")
+				<-ran
+			}
+
+			armed.Store(true)
+			older, newer := make(chan string, 1), make(chan string, 1)
+			go func() {
+				older <- cacheTestXCache(cacheTestServe(handler, "/", "X-Version", "1", fiber.HeaderCacheControl, "no-cache"))
+			}()
+			apptest.Recv(t, gate.entered, 5*time.Second, "the older response was not written")
+			<-ran
+			require.PanicsWithValue(t, "invalidator", func() { cacheTestServe(handler, "/", "X-Invalidate", "panic") })
+			go func() { newer <- cacheTestXCache(cacheTestServe(handler, "/", "X-Version", "2", "X-Invalidate", "1")) }()
+			apptest.Recv(t, ran, 5*time.Second, "the handler did not run for the newer one")
+			close(gate.release)
+			require.Equal(t, cacheMiss, apptest.Recv(t, older, 5*time.Second, "the older request did not finish"))
+			require.Equal(t, cacheMiss, apptest.Recv(t, newer, 5*time.Second, "the newer request did not finish"))
+			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheHit, "2")
+		})
+	}
+}
+
 // A response that is held up before it is written, here by the expiration, is older than one stored meanwhile.
 func Test_Cache_OlderResponseDoesNotReplaceANewerEntry(t *testing.T) {
 	t.Parallel()

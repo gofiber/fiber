@@ -20,7 +20,7 @@ type storingKey struct {
 	turn     chan bool   // tells a request that waits whether it may write
 	began    uint64
 	answered uint64 // when its handler returned
-	refresh  bool   // it asked for a fresh response
+	refresh  bool   // it asked for a fresh response, or the app ended the entry for it
 }
 
 func newStoringKeys(now func() time.Time) *storingKeys {
@@ -67,6 +67,13 @@ func (s *storingKeys) superseded(key string, request *storingKey) bool {
 		return s.began.ends(s.began.slot("", key), request.answered+1)
 	}
 	return s.ended.ends(s.ended.slot("", key), request.began+1)
+}
+
+// busy reports whether a request is writing key.
+func (s *storingKeys) busy(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writing[key] != nil
 }
 
 func (s *storingKeys) end(key string, now uint64) {
