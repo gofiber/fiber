@@ -297,7 +297,9 @@ The jar follows RFC 6265 for storage and retrieval:
   comes from the URL has a bound as well, whether a response or one of the
   setters stores it: a cookie without a usable `Path` is not stored when the
   directory it would be scoped to is longer than 1024 bytes, and no cookie is
-  stored when the host is.
+  stored when the host is. Comparing a plain-HTTP response with the `Secure`
+  cookies is bounded too: once it took more comparisons than four full jars
+  hold cookies, its remaining `Set-Cookie` lines are ignored.
 - Cookies are attached once per request, before any redirect is followed, so a
   redirect chain carries the cookies selected for the original URL. A hop to an
   unrelated host drops them, but a hop to a subdomain keeps them. This matches

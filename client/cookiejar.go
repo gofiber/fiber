@@ -50,6 +50,10 @@ const (
 	// length RFC 6265bis Section 5.6 grants the Domain and Path attributes.
 	maxCookieScopeLen = 1024
 
+	// maxSecureChecks bounds the stored cookies one plain-HTTP response is compared with, which takes place
+	// under the lock: a full jar four times over. A response that needs more sets no further cookies.
+	maxSecureChecks = 4 * maxCookieJarHosts * maxCookiesPerHost
+
 	// defaultCookiePathStr is the path assumed for a cookie that carries no
 	// usable Path attribute and for a request with no path
 	// (RFC 6265 Section 5.1.4).
@@ -869,24 +873,31 @@ type secureGuard struct {
 	domain string           // the domain keys were collected for
 	keys   []string         // related storage keys that hold a Secure cookie
 	names  cookieNameFilter // names of the Secure cookies under keys
+	checks int              // stored cookies looked at for the response so far
 	loaded bool
 }
 
 // covers reports whether g was collected for domain or a parent of it, whose related keys include domain's.
+// An exhausted guard covers every domain, as it refuses every cookie.
 func (g *secureGuard) covers(domain string) bool {
-	return g.loaded && domainMatch(domain, g.domain)
+	return g.loaded && (g.exhausted() || domainMatch(domain, g.domain))
 }
 
-// secureGuardLocked collects the guard for domain, appending its keys to keys.
+func (g *secureGuard) exhausted() bool {
+	return g.checks > maxSecureChecks
+}
+
+// secureGuardLocked collects the guard for domain, appending its keys to keys and counting on from checks.
 // Domains are compared by name alone, as in the draft: no public suffix lookup.
 // The keys are taken by namesRelated, wider than domainsRelated, so that the
 // guard holds every key a domain below this one is checked against.
-func (cj *CookieJar) secureGuardLocked(keys []string, domain string) secureGuard {
-	g := secureGuard{domain: domain, keys: keys, loaded: true}
+func (cj *CookieJar) secureGuardLocked(keys []string, domain string, checks int) secureGuard {
+	g := secureGuard{domain: domain, keys: keys, checks: checks, loaded: true}
 	for key, cookies := range cj.hostCookies {
 		if !namesRelated(domain, key) {
 			continue
 		}
+		g.checks += len(cookies)
 		held := false
 		for _, sc := range cookies {
 			if sc.cookie.Secure() {
@@ -903,8 +914,11 @@ func (cj *CookieJar) secureGuardLocked(keys []string, domain string) secureGuard
 
 // overlaysSecureLocked reports whether c, a cookie without Secure for domain,
 // would overlay a Secure cookie the jar holds (RFC 6265bis Section 5.7): one of
-// the same name, a related domain and a path that covers c's.
+// the same name, a related domain and a path that covers c's. An exhausted g reports that it would.
 func (cj *CookieJar) overlaysSecureLocked(c *fasthttp.Cookie, domain string, g *secureGuard, now time.Time) bool {
+	if g.exhausted() {
+		return true
+	}
 	if !g.names.mayHold(c.Key()) {
 		return false
 	}
@@ -912,7 +926,12 @@ func (cj *CookieJar) overlaysSecureLocked(c *fasthttp.Cookie, domain string, g *
 		if !domainsRelated(domain, key) {
 			continue
 		}
-		for _, sc := range cj.hostCookies[key] {
+		cookies := cj.hostCookies[key]
+		g.checks += len(cookies)
+		if g.exhausted() {
+			return true
+		}
+		for _, sc := range cookies {
 			held := sc.cookie
 			if !held.Secure() || !bytes.Equal(held.Key(), c.Key()) || !pathMatch(c.Path(), held.Path()) {
 				continue
@@ -1021,7 +1040,7 @@ func (cj *CookieJar) storeCookiesFromResp(host, path []byte, secure bool, resp *
 		// cookie either. key is the cookie's domain.
 		if !secure && cj.hadSecure {
 			if !guard.covers(key) {
-				guard = cj.secureGuardLocked(guardBuf[:0], key)
+				guard = cj.secureGuardLocked(guardBuf[:0], key, guard.checks)
 			}
 			if cj.overlaysSecureLocked(tmp, key, &guard, now) {
 				fasthttp.ReleaseCookie(tmp)
