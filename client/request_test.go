@@ -1762,3 +1762,70 @@ func Test_Request_SetParamsWithStruct_NilAndTypedNil(t *testing.T) {
 		t.Fatalf("expected no params, got %q", k)
 	}
 }
+
+func Test_Request_BoundaryInContent(t *testing.T) {
+	t.Parallel()
+	const part = "--fixed\r\nContent-Disposition: form-data; name=\"owner\"\r\n\r\nother"
+	for _, tc := range []struct {
+		name, field, file string
+		refused           bool
+	}{
+		{name: "in a file", field: "a", file: "text\r\n" + part, refused: true},
+		{name: "at the start of a file", field: "a", file: part, refused: true},
+		{name: "after a lone LF", field: "a", file: "text\n" + part, refused: true},
+		{name: "after a lone CR", field: "a", file: "text\r" + part, refused: true},
+		{name: "in a field", field: "a\r\n" + part, file: "text", refused: true},
+		{name: "inside a line", field: "a--fixed", file: "text --fixed"},
+		{name: "another boundary", field: "a\r\n--other", file: "\r\n--other--\r\n"},
+		{name: "empty contents"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := clientTestAClient(t, func(app *fiber.App) {
+				app.Post("/", func(c fiber.Ctx) error {
+					form, err := c.MultipartForm()
+					if err != nil {
+						return err
+					}
+					return c.SendString(strings.Join(form.Value["owner"], ","))
+				})
+			})
+			resp, err := clientTestBRequest(t).SetClient(client).SetBoundary("fixed").
+				AddFormData("owner", tc.field).AddFormData("owner", "second").
+				AddFileWithReader("a.txt", io.NopCloser(strings.NewReader(tc.file))).
+				AddFileWithReader("b.txt", io.NopCloser(strings.NewReader("b"))).
+				Post("http://example.com/")
+			if tc.refused {
+				require.ErrorIs(t, err, ErrBoundaryInContent)
+				return
+			}
+			require.NoError(t, err)
+			defer resp.Close()
+			require.Equal(t, tc.field+",second", resp.String())
+		})
+	}
+}
+
+func Test_Request_Resend_GeneratesBoundaryAnew(t *testing.T) {
+	t.Parallel()
+	client := clientTestAClient(t, func(app *fiber.App) {
+		app.Post("/", func(c fiber.Ctx) error {
+			if _, err := c.FormFile("file1"); err != nil {
+				return err
+			}
+			return c.SendString(c.Get(fiber.HeaderContentType))
+		})
+	})
+	req := clientTestBRequest(t).SetClient(client).AddFileWithReader("a.txt", io.NopCloser(strings.NewReader("a")))
+
+	seen := make(map[string]struct{})
+	for range 3 {
+		resp, err := req.Post("http://example.com/")
+		require.NoError(t, err)
+		require.Equal(t, fiber.StatusOK, resp.StatusCode())
+		require.Equal(t, "multipart/form-data; boundary="+req.Boundary(), resp.String())
+		seen[resp.String()] = struct{}{}
+		resp.Close()
+	}
+	require.Len(t, seen, 3)
+}

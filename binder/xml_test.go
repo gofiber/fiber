@@ -51,6 +51,18 @@ func Test_XMLBinding_Bind(t *testing.T) {
 	require.Nil(t, b.XMLDecoder)
 }
 
+// XMLSelf embeds a pointer to itself, which encoding/xml follows without end.
+type XMLSelf struct {
+	*XMLSelf
+	Text string
+}
+
+func Test_XMLBinding_Bind_EmbedsItself(t *testing.T) {
+	t.Parallel()
+	var unsupported *xml.UnsupportedTypeError
+	require.ErrorAs(t, (&XMLBinding{XMLDecoder: xml.Unmarshal}).Bind([]byte("<a/>"), new(XMLSelf)), &unsupported)
+}
+
 func Test_XMLBinding_Bind_error(t *testing.T) {
 	t.Parallel()
 	b := &XMLBinding{XMLDecoder: xml.Unmarshal}
