@@ -139,7 +139,8 @@ and `..` segments of the request before a rule sees it, but a composed location
 can spell new ones: `{From: "/@*", To: "/users/$1"}` against `/@../admin`. A
 location holding more dot segments than the target itself is not used, and the
 next rule is tried. `%2e` counts as a dot there, and a backslash, `%2f` and `%5c`
-as a slash.
+as a slash, and parameters after a `;`, which servlet containers drop, do not hide
+a segment: `..;x` counts as `..`.
 
 **With [`UnescapePath`](../api/fiber.md#config) a capture is percent-encoded
 again.** The router has decoded the path a rule reads, so what a `$N` stands for

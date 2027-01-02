@@ -824,7 +824,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### RestartRouting
 
-Instead of executing the next method when calling [Next](ctx.md#next), **RestartRouting** restarts execution from the first method that matches the current route. This may be helpful after overriding the path, i.e., an internal redirect. Note that handlers might be executed again, which could result in an infinite loop. For a [refused request](../guide/error-handling.md), whose route handlers are skipped, it returns `fiber.ErrNotFound` after ten restarts.
+Instead of executing the next method when calling [Next](ctx.md#next), **RestartRouting** restarts execution from the first method that matches the current route. This may be helpful after overriding the path, i.e., an internal redirect. Note that handlers might be executed again, which could result in an infinite loop. For a [refused request](../guide/error-handling.md), whose route handlers are skipped, it returns `fiber.ErrNotFound` after ten restarts, and at once if no middleware runs for the request because its header section cannot be used.
 
 ```go title="Signature"
 func (c fiber.Ctx) RestartRouting() error
@@ -2814,7 +2814,8 @@ Please use [`Config.TrustProxy`](fiber.md#trustproxy) to prevent header spoofing
 
 Only `http` and `https` are ever returned. When the proxy is trusted, the
 forwarding headers (`X-Forwarded-Proto`, `X-Forwarded-Protocol`,
-`X-Forwarded-Ssl`, `X-Url-Scheme`) are read, but a value naming anything else is
+`X-Forwarded-Ssl`, `X-Url-Scheme`) are read. `ws` and `wss`, which some proxies
+send for a WebSocket handshake, count as `http` and `https`; a value naming anything else is
 ignored rather than passed through: the result is spliced into
 [`BaseURL`](#baseurl) and compared for origin equality by CSRF and
 `Redirect().Back()`, so a header announcing, say, `javascript` must not become

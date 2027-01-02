@@ -1549,12 +1549,14 @@ func announcedScheme(rank int, val []byte) (string, bool) {
 // forwardedScheme canonicalizes a scheme announced by a proxy header. Only
 // "http" and "https": the value is spliced into a URL (BaseURL) and compared for
 // origin equality (CSRF, Redirect.Back). Rejecting leaves the prior scheme.
+// "ws" and "wss" are those two, as Traefik names them for a WebSocket handshake:
+// refused, a client could drop the proxy's value with an Upgrade header.
 func forwardedScheme(value string) (string, bool) {
 	value = utils.TrimSpace(value)
 	switch {
-	case utils.EqualFold(value, schemeHTTPS):
+	case utils.EqualFold(value, schemeHTTPS), utils.EqualFold(value, "wss"):
 		return schemeHTTPS, true
-	case utils.EqualFold(value, schemeHTTP):
+	case utils.EqualFold(value, schemeHTTP), utils.EqualFold(value, "ws"):
 		return schemeHTTP, true
 	default:
 		return "", false

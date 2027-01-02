@@ -1140,6 +1140,17 @@ func (app *App) SetTLSHandler(tlsHandler *TLSHandler) {
 	app.mutex.Unlock()
 }
 
+// listenTLSHandler returns the handler of the app, set up if there is none. The listeners of an app share it: the
+// records of one that another replaced would be found by no request and dropped at no close.
+func (app *App) listenTLSHandler() *TLSHandler {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+	if app.tlsHandler == nil {
+		app.tlsHandler = &TLSHandler{}
+	}
+	return app.tlsHandler
+}
+
 // Name Assign name to specific route.
 func (app *App) Name(name string) Router {
 	app.mutex.Lock()
@@ -2359,7 +2370,10 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	methodRefused := app.getOnlyRefuses(fctx)
 	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names. A host
 	// they refuse is not replayed either: the chain would check one name and a Use handler read another.
-	if !methodRefused && c.getMethodInt() != -1 && !c.defaultCtx().cutsHost() && dropTrailers(&fctx.Request) {
+	misread := lostProxyHeaders(c) || c.defaultCtx().cutsHost() || !dropTrailers(&fctx.Request)
+	// A restart of the ErrorHandler does not run the chain either, whatever it has set on the request.
+	c.defaultCtx().shouldSkipUseRoutes = misread
+	if !misread && !methodRefused && c.getMethodInt() != -1 {
 		refusal.SetInChain(true)
 		_, nextErr := app.next(c.defaultCtx())
 		refusal.SetInChain(false)
@@ -2391,6 +2405,12 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	if !c.IsAbandoned() && finish.Needed(fctx.Response.StatusCode(), connect) {
 		finish.Response(fctx, connect)
 	}
+}
+
+// lostProxyHeaders reports whether c stands for a request of a trusted proxy without its header fields, as fasthttp drops
+// them all with a header section it cannot read. Middleware would take the proxy for the client.
+func lostProxyHeaders(c Ctx) bool {
+	return len(fieldname.Received(c.Request())) == 0 && c.IsProxyTrusted()
 }
 
 // scrubbed returns err as %v prints it, for a line of the log: it may quote what the client sent.

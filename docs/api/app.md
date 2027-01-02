@@ -992,7 +992,7 @@ Use `SetTLSHandler` to set [`ClientHelloInfo`](https://datatracker.ietf.org/doc/
 func (app *App) SetTLSHandler(tlsHandler *TLSHandler)
 ```
 
-`Listen` sets a handler up itself when it serves `CertFile` and `CertKeyFile`. With `Listener`, register a `TLSHandler` and use its `GetClientInfo` method as the `GetCertificate` callback of the `tls.Config` the listener runs with. [`Ctx.ClientHelloInfo`](./ctx.md#clienthelloinfo) then returns the hello message of the connection a request arrived on. It returns `nil` where `crypto/tls` does not call `GetCertificate`: for a resumed TLS 1.3 connection, whatever the configuration, and, with `Certificates` set, as in the example below and in the config `Listen` builds, for a client that sends no server name (SNI).
+`Listen` sets a handler up itself when it serves `CertFile` and `CertKeyFile`, unless the app has one. An app uses one handler at a time, so give all its listeners the same. With `Listener`, register a `TLSHandler` and use its `GetClientInfo` method as the `GetCertificate` callback of the `tls.Config` the listener runs with. [`Ctx.ClientHelloInfo`](./ctx.md#clienthelloinfo) then returns the hello message of the connection a request arrived on. It returns `nil` where `crypto/tls` does not call `GetCertificate`: for a resumed TLS 1.3 connection, whatever the configuration, and, with `Certificates` set, as in the example below and in the config `Listen` builds, for a client that sends no server name (SNI).
 
 ```go title="Example"
 cert, err := tls.LoadX509KeyPair("server.crt", "server.key")

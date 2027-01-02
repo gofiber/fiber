@@ -224,6 +224,7 @@ func Test_Redirect_CaptureStaysBelowTheTargetPath(t *testing.T) {
 		{name: "escaped slash", pattern: "/a/*", target: target, request: "/a/..%2Fevil/x"},
 
 		// Lookalikes and the author's own dot segments still redirect.
+		{name: "segment with parameters", pattern: "/old/*", target: target, request: "/old/..;/evil/x"},
 		{name: "three dots", pattern: "/@*", target: target, request: "/@.../x", want: "https://storage.example.com/acme/.../x"},
 		{name: "dots inside a name", pattern: "/a/*", target: target, request: "/a/..x/y..", want: "https://storage.example.com/acme/..x/y.."},
 		{name: "dots in a query value", pattern: "/@*", target: "/search?q=$1", request: "/@../x", want: "/search?q=../x"},

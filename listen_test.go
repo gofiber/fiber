@@ -2807,6 +2807,55 @@ func Test_Listener_TLS_ClientHelloInfo_MaxConnsPerIP_NoLeak(t *testing.T) {
 		count(&tlsHandler.clientHelloInfos), count(&tlsHandler.serverConns))
 }
 
+// Test_Listen_TLS_ClientHelloInfo_SeveralListeners pins that each listener of an app finds the records of its
+// connections and drops them at their close.
+func Test_Listen_TLS_ClientHelloInfo_SeveralListeners(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/", func(c Ctx) error {
+		if info := c.ClientHelloInfo(); info != nil {
+			return c.SendString(info.ServerName)
+		}
+		return c.SendString("<nil>")
+	})
+
+	errs := make(chan error, 2)
+	var addrs []string
+	for range cap(errs) {
+		bound := make(chan string, 1)
+		go func() {
+			errs <- app.Listen("127.0.0.1:0", ListenConfig{
+				DisableStartupMessage: true,
+				CertFile:              "./.github/testdata/ssl.pem",
+				CertKeyFile:           "./.github/testdata/ssl.key",
+				ListenerAddrFunc:      func(addr net.Addr) { bound <- addr.String() },
+			})
+		}()
+		addrs = append(addrs, apptest.Recv(t, bound, 5*time.Second, "the listener did not start"))
+	}
+	t.Cleanup(func() {
+		require.NoError(t, app.Shutdown())
+		for range cap(errs) {
+			require.NoError(t, <-errs)
+		}
+	})
+
+	for _, addr := range addrs {
+		conn, err := tls.Dial("tcp", addr, rootMiscBTLSClientConfig("for."+addr))
+		require.NoError(t, err)
+		require.Equal(t, "for."+addr, rootMiscBTLSGet(t, conn))
+		require.NoError(t, conn.Close())
+	}
+	app.mutex.Lock()
+	handler := app.tlsHandler
+	app.mutex.Unlock()
+	require.Eventually(t, func() bool {
+		left := 0
+		handler.clientHelloInfos.Range(func(_, _ any) bool { left++; return true })
+		return left == 0
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
 // fasthttp reports a failed TLS handshake as the read error of a first request. No request arrived on such a
 // connection, so neither the Use chain nor the ErrorHandler runs for it; a request refused after the handshake
 // reaches both as on any connection.

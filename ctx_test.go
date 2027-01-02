@@ -982,12 +982,33 @@ func Benchmark_Ctx_Attachment(b *testing.B) {
 
 func Test_Ctx_BaseURL(t *testing.T) {
 	t.Parallel()
-	c := apptest.Ctx(t, New())
+	c := apptest.Ctx(t, New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Proxies: []string{"0.0.0.0"}}}))
 
 	c.Request().SetRequestURI("http://google.com/test")
 	require.Equal(t, "http://google.com", c.BaseURL())
 	// Check cache
 	require.Equal(t, "http://google.com", c.BaseURL())
+
+	// The scheme and the host of the request can change under the cached value, also to one of equal length.
+	for _, host := range []string{"google.org", "example.com", "a.google.org"} {
+		c.Request().SetHost(host)
+		require.Equal(t, "http://"+host, c.BaseURL())
+	}
+	c.Request().Header.Set(HeaderXForwardedProto, schemeHTTPS)
+	require.Equal(t, "https://a.google.org", c.BaseURL())
+}
+
+// Test_Ctx_BaseURL_MalformedHost pins that a cached URL is not taken for another one as long that begins with the same
+// scheme and ends in the same host.
+func Test_Ctx_BaseURL_MalformedHost(t *testing.T) {
+	t.Parallel()
+	app := New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Proxies: []string{"0.0.0.0"}}})
+	c := app.AcquireCtx(&fasthttp.RequestCtx{})
+	for _, tc := range [][3]string{{"https", "a", "https://a"}, {"http", "/a", "http:///a"}} {
+		c.Request().Header.Set(HeaderXForwardedProto, tc[0])
+		c.Request().Header.Set(HeaderXForwardedHost, tc[1])
+		require.Equal(t, tc[2], c.BaseURL())
+	}
 }
 
 func Benchmark_Ctx_BaseURL(b *testing.B) {
@@ -5434,6 +5455,19 @@ func Test_Ctx_Scheme_RejectsForeignSchemes(t *testing.T) {
 			c.Request().Header.Reset()
 		}
 	}
+
+	// The schemes of a WebSocket are those of its handshake.
+	for _, header := range []string{HeaderXForwardedProto, HeaderXForwardedProtocol, HeaderXUrlScheme} {
+		for value, want := range map[string]string{"wss": schemeHTTPS, "WSS": schemeHTTPS, "ws": schemeHTTP} {
+			c.Request().Header.Set(header, value)
+			require.Equal(t, want, c.Scheme(), "%s: %q", header, value)
+			c.Request().Header.Reset()
+		}
+	}
+	c.Request().Header.Set(HeaderXForwardedProto, "ws")
+	c.Request().Header.Set(HeaderXForwardedSsl, "on")
+	require.Equal(t, schemeHTTP, c.Scheme(), "the proxy's value outranks the one it passes through")
+	c.Request().Header.Reset()
 
 	// X-Url-Scheme is no list, so a comma leaves no scheme to read.
 	c.Request().Header.Set(HeaderXUrlScheme, "https, http")
