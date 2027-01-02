@@ -130,7 +130,8 @@ func Withhold(h *fasthttp.ResponseHeader) {
 func Restricts(h *fasthttp.ResponseHeader, name []byte) bool {
 	field := utils.UnsafeString(name)
 	if utils.EqualFold(field, accelExpires) {
-		return !slices.ContainsFunc(fieldname.Lines(h, field, false), func(v []byte) bool { return !isZero(headerlist.TrimOWS(v)) })
+		lines := fieldname.Lines(h, field, false)
+		return len(lines) > 0 && !slices.ContainsFunc(lines, func(v []byte) bool { return !isZero(headerlist.TrimOWS(v)) })
 	}
 	return isDirectives(field) && !utils.EqualFold(field, fasthttp.HeaderCacheControl) &&
 		keepsFromCaches(headerlist.Join(fieldname.Lines(h, field, false)))

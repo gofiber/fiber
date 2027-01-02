@@ -483,6 +483,66 @@ func Test_Cache_Security_HitKeepsCachesInFrontFromStoring(t *testing.T) {
 	}
 }
 
+// What middleware in front says about this hit and what the entry was stored with both hold.
+func Test_Cache_Security_HitKeepsRestrictionOfMiddlewareInFront(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, field, front, stored string
+		want                       []string // on a hit the middleware in front restricts
+		without                    []string // on one it does not
+	}{
+		{name: "both restrict", field: "CDN-Cache-Control", front: "no-store", stored: "no-cache", want: []string{"no-store", "no-cache"}, without: []string{"no-cache"}},
+		{name: "stored grants", field: "Surrogate-Control", front: "no-store", stored: "max-age=600", want: []string{"no-store", "max-age=600"}, without: []string{"max-age=600"}},
+		{name: "no list", field: "X-Accel-Expires", front: "0", stored: "600", want: []string{"0"}, without: []string{"600"}},
+	} {
+		for _, raw := range []bool{false, true} {
+			t.Run(tc.name+"/DisableHeaderNormalizing="+strconv.FormatBool(raw), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{DisableHeaderNormalizing: raw})
+				app.Use(func(c fiber.Ctx) error {
+					if c.Get("X-Front") != "" {
+						c.Set(strings.ToLower(tc.field), tc.front)
+					}
+					return c.Next()
+				}, New(Config{StoreResponseHeaders: true}))
+				app.Get("/", func(c fiber.Ctx) error {
+					c.Set(fiber.HeaderCacheControl, "max-age=60")
+					c.Set(tc.field, tc.stored)
+					return c.SendString("page")
+				})
+				require.Equal(t, cacheMiss, apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/")).Header.Get("X-Cache"))
+				for front, want := range map[string][]string{"1": tc.want, "": tc.without} {
+					resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf("X-Front", front)))
+					require.Equal(t, cacheHit, resp.Header.Get("X-Cache"))
+					require.Equal(t, want, resp.Header.Values(tc.field))
+				}
+			})
+		}
+	}
+}
+
+// The hit of a request that middleware in front does not restrict goes by what it wrote when the page was stored.
+func Test_Cache_Security_RestrictionOfMiddlewareInFrontIsStored(t *testing.T) {
+	t.Parallel()
+	for _, store := range []bool{false, true} {
+		t.Run("StoreResponseHeaders="+strconv.FormatBool(store), func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				if c.Get("X-Front") != "" {
+					c.Set("CDN-Cache-Control", "no-store")
+				}
+				return c.Next()
+			}, New(Config{StoreResponseHeaders: store}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendString("page") })
+			for _, front := range []string{"1", "", "1"} {
+				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf("X-Front", front)))
+				require.Equal(t, []string{"no-store"}, resp.Header.Values("CDN-Cache-Control"))
+			}
+		})
+	}
+}
+
 // The session middleware in front of the cache sends its ID once the hit is written, so the hit has to be private before.
 func Test_Cache_HitBehindASessionIsPrivate(t *testing.T) {
 	t.Parallel()

@@ -218,7 +218,9 @@ So is a field that caches in front of the app read in place of `Cache-Control`
 (`CDN-Cache-Control` and every other name ending in `-Cache-Control`,
 `Surrogate-Control` and `X-Accel-Expires`) when it keeps them from storing or
 reusing the response, as `no-store` and `private` do. One that lets them store
-it needs `StoreResponseHeaders`.
+it needs `StoreResponseHeaders`. One that a middleware in front of the cache set
+for the request and that keeps them from storing the hit stays on it, beside the
+stored one.
 
 A field that grants rather than restricts is not among them, the CORS fields
 for one: a hit without it is refused what the first response allowed. Register

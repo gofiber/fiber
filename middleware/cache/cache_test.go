@@ -4548,6 +4548,30 @@ func Benchmark_Cache_Miss(b *testing.B) {
 	require.Greater(b, len(fctx.Response.Body()), 30000)
 }
 
+// Benchmark_Cache_MissKeyCookies measures a stored miss keyed by one cookie of several.
+func Benchmark_Cache_MissKeyCookies(b *testing.B) {
+	app := fiber.New()
+	app.Use(New(Config{KeyCookies: []string{"lang"}}))
+	app.Get("/*", func(c fiber.Ctx) error { return c.SendString("body") })
+	h := app.Handler()
+	fctx := &fasthttp.RequestCtx{}
+	fctx.Request.Header.SetMethod(fiber.MethodGet)
+	fctx.Request.Header.Set(fiber.HeaderCookie, "theme=dark; lang=de; _ga=GA1.1.123456789.1700000000; consent=analytics")
+
+	b.ReportAllocs()
+
+	n := 0
+	uri := make([]byte, 0, 24)
+	for b.Loop() {
+		n++
+		uri = strconv.AppendInt(append(uri[:0], '/'), int64(n), 10)
+		fctx.Request.SetRequestURIBytes(uri)
+		h(fctx)
+	}
+
+	require.Equal(b, cacheMiss, string(fctx.Response.Header.Peek("X-Cache")))
+}
+
 // Benchmark_Cache_MissAuthorization measures a stored miss that carries a credential.
 func Benchmark_Cache_MissAuthorization(b *testing.B) {
 	app := fiber.New()

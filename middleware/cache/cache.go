@@ -1050,6 +1050,14 @@ func New(config ...Config) fiber.Handler {
 							continue
 						}
 						name := utils.UnsafeString(e.headers[i].key)
+						// A field of middleware in front that keeps caches from storing this hit stays beside the stored
+						// one: the strictest directive applies. X-Accel-Expires is no list, so the stored one goes.
+						if freshness.Restricts(&c.Response().Header, e.headers[i].key) {
+							if utils.EqualFold(name, "X-Accel-Expires") {
+								skipped[i/64] |= bit
+							}
+							continue
+						}
 						if !canonical {
 							// Set is byte-exact, so lines under other spellings are cleared first.
 							fieldname.DelOthers(&c.Response().Header, name)
@@ -1689,7 +1697,7 @@ func New(config ...Config) fiber.Handler {
 			}
 			// Whole fields: a hit clears a stored name before appending its lines. One that restricts the body is
 			// kept whoever wrote it, as a hit sends it with the body it was stored with.
-			if len(upstream) > 0 && !isKeptHeader(key) {
+			if len(upstream) > 0 && !isKeptHeader(key) && !freshness.Restricts(&c.Response().Header, key) {
 				name := utilsstrings.ToLower(string(key))
 				if lines, ok := upstream[name]; ok && slices.Equal(lines, downstream[name]) {
 					continue
