@@ -2581,3 +2581,41 @@ func Test_OpenAPI_TypedFormAppliesTheRequiredOptionToEveryBody(t *testing.T) {
 	require.Contains(t, chainResponses(t, modelOperation(t, spec, "/file", "post")), "415")
 	require.NotContains(t, chainResponses(t, modelOperation(t, spec, "/optional", "post")), "415")
 }
+
+type AuthorRef struct {
+	ID int `uri:"id" json:"author_id" query:"author"`
+}
+
+type PostRef struct {
+	ID int `uri:"id" json:"post_id" query:"post"`
+}
+
+type unfillableRef struct {
+	ID int `uri:"id" json:"ref_id"`
+}
+
+func Test_OpenAPI_TypedPathFillsTheFirstOfTwoEmbeddedFields(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(author, post int) *userResponse { return &userResponse{Echo: fmt.Sprintf("%d %d", author, post)} }
+	type pinRequest struct {
+		AuthorRef
+		PostRef
+	}
+	pin := func(_ fiber.Ctx, req *pinRequest) (*userResponse, error) { return echo(req.AuthorRef.ID, req.PostRef.ID), nil }
+	Typed(app, fiber.MethodPost, "/pins/:id", pin)
+	Typed(app, fiber.MethodGet, "/pins/:id", pin)
+	type pointerRequest struct {
+		*unfillableRef
+		*AuthorRef
+		*PostRef
+	}
+	Typed(app, fiber.MethodPost, "/pointers/:id", func(_ fiber.Ctx, req *pointerRequest) (*userResponse, error) {
+		return echo(req.AuthorRef.ID, req.PostRef.ID), nil
+	})
+	const body = `{"author_id":2,"post_id":9}`
+	apptest.ExpectBody(t, app, rfJSONPost("/pins/1", body), fiber.StatusOK, `{"echo":"1 9"}`)
+	apptest.ExpectBody(t, app, rfJSONPost("/pointers/1", body), fiber.StatusOK, `{"echo":"1 9"}`)
+	apptest.ExpectBody(t, app, "/pins/1?author=2&post=9", fiber.StatusOK, `{"echo":"1 9"}`)
+	apptest.Expect(t, app, rfJSONPost("/pins/abc", body), fiber.StatusBadRequest)
+}

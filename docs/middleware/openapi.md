@@ -726,7 +726,8 @@ body when only `form` or `xml` tags bind it (a field tagged
   `c.Params`. On a route without the parameter, the first of the body, the query,
   the headers and the cookies that gives a value other than zero fills the field.
   When two fields name one parameter, the path fills the first, as `c.Bind` does,
-  and the other one is a field of the body.
+  and the other one is a field of the body. That goes for the fields of two
+  embedded structs too, in the order of the embeds.
 - Forms: the `required` and `default:` options of a `form` tag also apply to a
   request without a body. Only the form binder reads them, so a route documented
   as a form answers `415` to a JSON, XML, CBOR or MessagePack body if a

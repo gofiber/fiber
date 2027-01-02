@@ -770,12 +770,16 @@ var typedLocations = [...]ParamLocation{ParamInPath, ParamInQuery, ParamInHeader
 // searching the embedded structs not tagged for it; nil when there are none.
 func newLocationView(t reflect.Type, location ParamLocation) *sourceView {
 	tag := modelTagByLocation[location]
-	descend := func(field *reflect.StructField) bool { return embedsParamStruct(field, tag) }
+	// The path fills the first field of a parameter whatever else names it, so no field it cannot fill takes its place.
+	inPath := location == ParamInPath
+	descend := func(field *reflect.StructField) bool {
+		return embedsParamStruct(field, tag) && (!inPath || !unfillableEmbed(field))
+	}
 	keep := func(field *reflect.StructField) bool { return taggedFor(field, tag) }
 	// The binder tells fields apart by their keys, so two of one Go name are both kept. Two of one key are as well,
 	// unless they share the Go name and the type too: the binder fills the first of a type that it decodes.
 	types := map[reflect.Type]int{} // a number for each, as two types can print the same name
-	return newSourceView(t, descend, keep, []viewDecoder{{tag: tag, name: func(field *reflect.StructField) viewName {
+	return newSourceView(t, descend, keep, []viewDecoder{{tag: tag, first: inPath, name: func(field *reflect.StructField) viewName {
 		if _, ok := types[field.Type]; !ok {
 			types[field.Type] = len(types)
 		}
@@ -802,6 +806,7 @@ type viewDecoder struct {
 	name   func(*reflect.StructField) viewName
 	tag    string
 	writes bool // it is an encoder, for which no embedded pointer is unfillable
+	first  bool // of several fields at one depth, the first takes the name
 }
 
 // viewName is the name a decoder reads a field under, and whether a tag gave it. The name is "" for a field the decoder
@@ -1209,7 +1214,7 @@ const noField = -1
 // dominantFields maps each name a decoder reads to the index of the candidate it reads under it. As in encoding/json, a
 // shallower field hides a deeper one of the same name. Of several at one depth, the only one named by a tag wins;
 // otherwise they hide each other and the name maps to noField. The form binder reads the first of those that one struct
-// declares, so the others do not count. The candidates are in the order of their depth.
+// declares, so the others do not count, and the path view the first of all. The candidates are in the order of their depth.
 func dominantFields(candidates []viewCandidate, decoder *viewDecoder) map[string]int {
 	type rank struct {
 		index  int
@@ -1229,7 +1234,7 @@ func dominantFields(candidates []viewCandidate, decoder *viewDecoder) map[string
 			leaders[name.name] = rank{index: i, tagged: name.tagged}
 			dominant[name.name] = i
 		case !sameDepth || name.tagged != leader.tagged:
-		case decoder.tag == tagForm && declaredBeside(candidates[leader.index].path, candidates[i].path):
+		case decoder.first || (decoder.tag == tagForm && declaredBeside(candidates[leader.index].path, candidates[i].path)):
 		default:
 			dominant[name.name] = noField
 		}
