@@ -1137,7 +1137,7 @@ func (c *Client) DoDeadline(req *fasthttp.Request, resp *fasthttp.Response, dead
 
 ### DoRedirects
 
-Like `Do`, but follows up to `maxRedirects` redirects, on every kind of client, with the rules described under [SetMaxRedirects](./request.md#setmaxredirects). A chain of more than `maxRedirects` redirects fails with `fasthttp.ErrTooManyRedirects`, so `0` fails on the first redirect, and a negative value allows 16. Unlike the `Request` methods, it follows redirects for any request method. It drops the headers named with [SetRedirectSensitiveHeaders](#setredirectsensitiveheaders) on the client as well; there is no request-level list, because it takes a raw `fasthttp` request.
+Like `Do`, but follows up to `maxRedirects` redirects, on every kind of client, with the rules described under [SetMaxRedirects](./request.md#setmaxredirects). A chain of more than `maxRedirects` redirects fails with `fasthttp.ErrTooManyRedirects`, so `0` fails on the first redirect, and a negative value allows 16. Unlike the `Request` methods, it follows redirects for any request method. It drops the headers named with [SetRedirectSensitiveHeaders](#setredirectsensitiveheaders) on the client as well; there is no request-level list, because it takes a raw `fasthttp` request. With [response streaming](#response-streaming), a chain that ends in an error closes the body stream of its last redirect.
 
 ```go title="Signature"
 func (c *Client) DoRedirects(req *fasthttp.Request, resp *fasthttp.Response, maxRedirects int) error

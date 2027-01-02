@@ -694,7 +694,7 @@ type redirectClient interface {
 // redirect response instead left a caller unable to tell a request that finished
 // from one that stopped at a hop, and it is what the DoRedirects this stands in
 // for does.
-func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts *redirectOptions, client redirectClient) error {
+func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts *redirectOptions, client redirectClient) (err error) { //nolint:nonamedreturns // the deferred close needs the error
 	if resp == nil {
 		// "Response is ignored if resp is nil", per fasthttp's own DoRedirects
 		// doc. Its loop reads resp.Header regardless and panics, so honor the
@@ -702,6 +702,12 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 		resp = fasthttp.AcquireResponse()
 		defer fasthttp.ReleaseResponse(resp)
 	}
+	// An open stream holds its connection, and a caller that gets an error has no response to close.
+	defer func() {
+		if err != nil {
+			_ = resp.CloseBodyStream() //nolint:errcheck // the chain reports its own error
+		}
+	}()
 
 	currentURL := req.URI().String()
 	// Read before the loop: every SetRequestURI parses the URI anew, which resets the flag.

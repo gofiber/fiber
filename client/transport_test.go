@@ -1576,6 +1576,72 @@ func Test_DoRedirects_NilResponse(t *testing.T) {
 	require.Equal(t, 2, hops, "the redirect was still followed")
 }
 
+// An open stream would keep its connection counted against the host forever.
+func Test_Client_DoRedirects_ErrorClosesBodyStream(t *testing.T) {
+	t.Parallel()
+	type connsCounter interface{ ConnsCount() int }
+	standard := func() (*Client, connsCounter) {
+		client := New()
+		fc := client.FasthttpClient()
+		return client, fc
+	}
+	host := func() (*Client, connsCounter) {
+		hc := &fasthttp.HostClient{Addr: "example.com:80"}
+		return NewWithHostClient(hc), hc
+	}
+	balancer := func() (*Client, connsCounter) {
+		hc := &fasthttp.HostClient{Addr: "example.com:80"}
+		return NewWithLBClient(&fasthttp.LBClient{Clients: []fasthttp.BalancingClient{hc}}), hc
+	}
+
+	for _, tc := range []struct {
+		build    func() (*Client, connsCounter)
+		name     string
+		location string
+		wantErr  string // empty: the call succeeds with the redirect
+		status   int    // zero: 302
+	}{
+		{name: "too many redirects", build: standard, location: "/", wantErr: "too many redirects"},
+		{name: "too many redirects, host client", build: host, location: "/", wantErr: "too many redirects"},
+		{name: "too many redirects, balancer", build: balancer, location: "/", wantErr: "too many redirects"},
+		{name: "missing location", build: standard, wantErr: "missing location"},
+		{name: "invalid location", build: standard, location: "ftp://example.com/", wantErr: "invalid uri"},
+		{name: "control byte, no authority", build: standard, location: "mailto:a\tb", wantErr: "invalid uri"},
+		{name: "stream", build: standard, status: fiber.StatusTemporaryRedirect, location: "/", wantErr: "body stream"},
+		{name: "next host refused", build: standard, location: "http://a,b/", wantErr: "invalid host"},
+		{name: "next scheme refused", build: host, location: "https://example.com/", wantErr: "protocol"},
+		{name: "redirect returned", build: standard, location: "mailto:user@example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client, conns := tc.build()
+			client.SetStreamResponseBody(true).SetDial(clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
+				if tc.location != "" {
+					ctx.Response.Header.Set(fiber.HeaderLocation, tc.location)
+				}
+				ctx.SetStatusCode(cmp.Or(tc.status, fiber.StatusFound))
+				ctx.SetBodyString("moved")
+			}))
+
+			req, resp := clientTestCReqResp(t)
+			req.SetRequestURI("http://example.com/")
+			req.Header.SetMethod(fiber.MethodPost)
+			req.SetBodyStream(strings.NewReader("body"), 4)
+
+			err := client.DoRedirects(req, resp, 1)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.True(t, resp.IsBodyStream())
+				require.Equal(t, "moved", string(resp.Body()))
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+			require.False(t, resp.IsBodyStream())
+			require.Zero(t, conns.ConnsCount())
+		})
+	}
+}
+
 // Test_Transport_DoRedirects_RefusesUnparsableInitialURI covers the URI the
 // caller supplies, as against the redirect targets covered below.
 //
