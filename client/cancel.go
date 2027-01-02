@@ -3,6 +3,7 @@ package client
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"errors"
 	"net"
 	"sync"
@@ -150,10 +151,14 @@ func roundTripCancelable(watch *cancelContext, hc *fasthttp.HostClient, req *fas
 	// The deadline is the exchange's for the write and the read alike unless the host
 	// client times either by itself, which fasthttp counts from the write's end.
 	timed := hc.WriteTimeout > 0 || hc.ReadTimeout > 0
-	writeDeadline := deadline
-	if hc.WriteTimeout > 0 {
-		if t := time.Now().Add(hc.WriteTimeout); writeDeadline.IsZero() || t.Before(writeDeadline) {
-			writeDeadline = t
+	writeDeadline := clientDeadline(deadline, hc.WriteTimeout)
+	if hc.IsTLS && (hc.ReadTimeout > 0 || !writeDeadline.IsZero()) {
+		handshakeDeadline := writeDeadline
+		if hc.WriteTimeout == 0 {
+			handshakeDeadline = clientDeadline(deadline, hc.ReadTimeout)
+		}
+		if err = completeTLSHandshake(conn, handshakeDeadline); err != nil {
+			return fail(err, true)
 		}
 	}
 	if timed {
@@ -188,12 +193,7 @@ func roundTripCancelable(watch *cancelContext, hc *fasthttp.HostClient, req *fas
 	}
 
 	if timed {
-		readDeadline := deadline
-		if hc.ReadTimeout > 0 {
-			if t := time.Now().Add(hc.ReadTimeout); readDeadline.IsZero() || t.Before(readDeadline) {
-				readDeadline = t
-			}
-		}
+		readDeadline := clientDeadline(deadline, hc.ReadTimeout)
 		if err = conn.SetReadDeadline(readDeadline); err != nil {
 			return fail(err, true)
 		}
@@ -243,4 +243,38 @@ func hasSurplus(br *bufio.Reader) bool {
 func leftHTTP(req *fasthttp.Request, resp *fasthttp.Response) bool {
 	status := resp.StatusCode()
 	return status == fasthttp.StatusSwitchingProtocols || (req.Header.IsConnect() && status >= 200 && status < 300)
+}
+
+// clientDeadline returns the earlier of requestDeadline and now+timeout when timeout is positive.
+func clientDeadline(requestDeadline time.Time, timeout time.Duration) time.Time {
+	if timeout > 0 {
+		if t := time.Now().Add(timeout); requestDeadline.IsZero() || t.Before(requestDeadline) {
+			return t
+		}
+	}
+	return requestDeadline
+}
+
+// completeTLSHandshake mirrors fasthttp's transport: when WriteTimeout is zero, fasthttp defers
+// the TLS handshake past AcquireConn, so roundTripCancelable bounds it under deadline before
+// writing the request. Pooled connections whose handshake is already complete return immediately
+// without touching their deadlines.
+func completeTLSHandshake(conn net.Conn, deadline time.Time) error {
+	hsConn, ok := conn.(interface{ Handshake() error })
+	if !ok {
+		return nil
+	}
+	if stateful, ok := conn.(interface{ ConnectionState() tls.ConnectionState }); ok && stateful.ConnectionState().HandshakeComplete {
+		return nil
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err //nolint:wrapcheck // the connection's own error, passed through
+	}
+	if err := hsConn.Handshake(); err != nil {
+		if x, ok := err.(interface{ Timeout() bool }); ok && x.Timeout() {
+			return fasthttp.ErrTimeout
+		}
+		return err
+	}
+	return nil
 }

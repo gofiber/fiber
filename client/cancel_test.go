@@ -341,3 +341,134 @@ func Test_CancelContext_EndSkipsTLSCloseNotify(t *testing.T) {
 	go func() { watch.end(); close(ended) }()
 	apptest.Recv(t, ended, time.Second, "end waited for the server to read close_notify")
 }
+
+// Test_RoundTripCancelable_TLSHandshakeReadTimeout checks that a deferred TLS handshake under a
+// cancelable context is bounded by HostClient.ReadTimeout when WriteTimeout is zero (matching
+// fasthttp's transport), still honors context cancellation, and does not interfere with pooled
+// TLS connections whose handshake is already complete.
+func Test_RoundTripCancelable_TLSHandshakeReadTimeout(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		requestTimeout time.Duration
+	}{
+		{name: "without request deadline"},
+		{name: "request deadline longer than ReadTimeout", requestTimeout: 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			closed := make(chan struct{}, 1)
+			client := New().SetDial(func(string) (net.Conn, error) {
+				conn, server := net.Pipe()
+				t.Cleanup(func() { _ = server.Close() }) //nolint:errcheck // best-effort cleanup after test
+				// Drain ClientHello so tls.Conn.Handshake blocks reading ServerHello.
+				go func() { _, _ = io.Copy(io.Discard, server) }() //nolint:errcheck // server never replies
+				return &faultConn{Conn: conn, closed: closed}, nil
+			})
+			hc := client.FasthttpClient()
+			hc.ReadTimeout = 50 * time.Millisecond
+			hc.MaxIdemponentCallAttempts = 1
+
+			var (
+				ctx    context.Context
+				cancel context.CancelFunc
+			)
+			if tc.requestTimeout > 0 {
+				ctx, cancel = context.WithTimeout(t.Context(), tc.requestTimeout)
+			} else {
+				ctx, cancel = context.WithCancel(t.Context())
+			}
+			defer cancel()
+
+			req := client.R().SetContext(ctx)
+			done := make(chan error, 1)
+			go func() {
+				resp, err := req.Get("https://127.0.0.1/")
+				if resp != nil {
+					resp.Close()
+				}
+				done <- err
+			}()
+
+			err := apptest.Recv(t, done, time.Second, "TLS handshake did not time out under ReadTimeout")
+			require.ErrorIs(t, err, fasthttp.ErrTimeout)
+			apptest.Recv(t, closed, 2*time.Second, "the connection of the timed-out TLS handshake was not closed")
+		})
+	}
+
+	t.Run("canceled context interrupts stalled handshake", func(t *testing.T) {
+		t.Parallel()
+		closed := make(chan struct{}, 1)
+		helloSeen := make(chan struct{}, 1)
+		client := New().SetDial(func(string) (net.Conn, error) {
+			conn, server := net.Pipe()
+			t.Cleanup(func() { _ = server.Close() }) //nolint:errcheck // best-effort cleanup after test
+			go func() {
+				var buf [1]byte
+				if _, err := server.Read(buf[:]); err == nil {
+					helloSeen <- struct{}{}
+					_, _ = io.Copy(io.Discard, server) //nolint:errcheck // server never replies
+				}
+			}()
+			return &faultConn{Conn: conn, closed: closed}, nil
+		})
+		hc := client.FasthttpClient()
+		hc.ReadTimeout = 5 * time.Second
+		hc.MaxIdemponentCallAttempts = 1
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		go func() {
+			<-helloSeen
+			cancel()
+		}()
+
+		resp, err := client.R().SetContext(ctx).Get("https://127.0.0.1/")
+		if resp != nil {
+			resp.Close()
+		}
+		require.ErrorIs(t, err, ErrTimeoutOrCancel)
+		apptest.Recv(t, closed, 2*time.Second, "the connection of the canceled TLS handshake was not closed")
+	})
+
+	t.Run("pooled TLS connection is reused with ReadTimeout", func(t *testing.T) {
+		t.Parallel()
+		serverTLS, clientTLS, err := tlstest.GetTLSConfigs()
+		require.NoError(t, err)
+		clientTLS.ServerName = "127.0.0.1"
+
+		var dials atomic.Int32
+		client := New().SetTLSConfig(clientTLS).SetDial(func(string) (net.Conn, error) {
+			dials.Add(1)
+			conn, server := net.Pipe()
+			t.Cleanup(func() { _ = server.Close() }) //nolint:errcheck // best-effort cleanup after test
+			go func() {
+				tlsServer := tls.Server(server, serverTLS)
+				defer func() { _ = tlsServer.Close() }() //nolint:errcheck // best-effort cleanup
+				requests := bufio.NewReader(tlsServer)
+				for {
+					if _, rErr := http.ReadRequest(requests); rErr != nil {
+						return
+					}
+					if _, wErr := io.WriteString(tlsServer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); wErr != nil {
+						return
+					}
+				}
+			}()
+			return conn, nil
+		})
+		client.FasthttpClient().ReadTimeout = time.Second
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		for range 2 {
+			resp, rErr := client.R().SetContext(ctx).Get("https://127.0.0.1/")
+			require.NoError(t, rErr)
+			require.Equal(t, "ok", resp.String())
+			resp.Close()
+		}
+		require.Equal(t, int32(1), dials.Load())
+	})
+}
