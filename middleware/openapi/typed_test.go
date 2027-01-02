@@ -2675,6 +2675,14 @@ type RingB struct {
 	*ContactRef
 }
 
+// selfEmbedding can hold itself, and its transform is its own.
+type selfEmbedding struct {
+	*selfEmbedding `json:"-"`
+	Name           string `json:"name"`
+}
+
+func (selfEmbedding) TransformResponse(fiber.Ctx) error { return nil }
+
 func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T) {
 	t.Parallel()
 	type signupRequest struct {
@@ -2684,6 +2692,7 @@ func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T)
 	type promotedResponse struct{ *ContactRef }
 	type nestedResponse struct{ promotedResponse }
 	type interfaceResponse struct{ SchemaProvider }
+	type holdingResponse struct{ ResponseTransformer }
 	type ringResponse struct {
 		Ring RingA `json:"ring"`
 	}
@@ -2702,6 +2711,14 @@ func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T)
 	Typed(app, fiber.MethodGet, "/shared", func(_ fiber.Ctx, _ *Empty) (*promotedResponse, error) { return shared, nil })
 	Typed(app, fiber.MethodGet, "/nested", func(_ fiber.Ctx, _ *Empty) (*nestedResponse, error) { return &nestedResponse{}, nil })
 	Typed(app, fiber.MethodGet, "/ring", func(_ fiber.Ctx, _ *Empty) (*ringResponse, error) { return &ringResponse{}, nil })
+	Typed(app, fiber.MethodGet, "/holding", func(_ fiber.Ctx, _ *Empty) (*holdingResponse, error) {
+		return &holdingResponse{(*ContactRef)(nil)}, nil
+	})
+	Typed(app, fiber.MethodGet, "/self", func(_ fiber.Ctx, _ *Empty) (*selfEmbedding, error) {
+		self := &selfEmbedding{Name: "a"}
+		self.selfEmbedding = self
+		return self, nil
+	})
 	Typed(app, fiber.MethodGet, "/interface", func(_ fiber.Ctx, _ *Empty) (*interfaceResponse, error) { return &interfaceResponse{}, nil })
 	for body, status := range map[string]int{
 		`{"email":"ann@example.com"}`: fiber.StatusNoContent,
@@ -2715,6 +2732,8 @@ func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T)
 	apptest.ExpectBody(t, app, rfJSONPost("/own", `{"name":"a"}`), fiber.StatusOK, `{"name":"a"}`)
 	apptest.ExpectBody(t, app, rfJSONPost("/own", `{}`), fiber.StatusTeapot, "no name") // a panic of its own goes on
 	apptest.Expect(t, app, "/nested", fiber.StatusInternalServerError)
+	apptest.Expect(t, app, "/holding", fiber.StatusInternalServerError)
+	apptest.ExpectBody(t, app, "/self", fiber.StatusOK, `{"name":"a"}`)
 
 	// The handler's value is not written to, which the race detector checks.
 	var wg sync.WaitGroup

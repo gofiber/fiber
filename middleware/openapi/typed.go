@@ -322,7 +322,7 @@ func typedTransform[T any](option any, iface reflect.Type, name string, own func
 // callPromoted runs call, which calls the method of iface on v. If v has an embedded pointer or interface that is nil and
 // has the method too, the method may be the promoted one, and its nil dereference becomes an error instead of a panic.
 func callPromoted(v reflect.Value, iface reflect.Type, call func()) (err error) { //nolint:nonamedreturns // set by the deferred function
-	if promotesThroughNil(v, iface) {
+	if promotesThroughNil(v, iface, map[uintptr]bool{}) {
 		defer func() {
 			recovered := recover()
 			if recovered == nil {
@@ -339,26 +339,29 @@ func callPromoted(v reflect.Value, iface reflect.Type, call func()) (err error) 
 	return nil
 }
 
-// promotesThroughNil reports whether v embeds, at any depth, a nil pointer or interface that has the method of iface.
-func promotesThroughNil(v reflect.Value, iface reflect.Type) bool {
-	if v.Kind() != reflect.Struct {
-		return false
-	}
-	for i := range v.NumField() {
-		field := v.Type().Field(i)
-		if !field.Anonymous || !field.Type.Implements(iface) {
-			continue
-		}
-		embed := v.Field(i)
-		if embed.Kind() == reflect.Pointer || embed.Kind() == reflect.Interface {
-			if embed.IsNil() {
-				return true
-			}
-			embed = embed.Elem()
-		}
-		if promotesThroughNil(embed, iface) {
+// promotesThroughNil reports whether v embeds, at any depth, a nil pointer or interface that has the method of iface. It
+// follows each pointer once, as embedded pointers can lead back.
+func promotesThroughNil(v reflect.Value, iface reflect.Type, followed map[uintptr]bool) bool {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() {
 			return true
 		}
+		if followed[v.Pointer()] {
+			return false
+		}
+		followed[v.Pointer()] = true
+		return promotesThroughNil(v.Elem(), iface, followed)
+	case reflect.Interface:
+		return v.IsNil() || promotesThroughNil(v.Elem(), iface, followed)
+	case reflect.Struct:
+		for i := range v.NumField() {
+			field := v.Type().Field(i)
+			if field.Anonymous && field.Type.Implements(iface) && promotesThroughNil(v.Field(i), iface, followed) {
+				return true
+			}
+		}
+	default:
 	}
 	return false
 }
