@@ -365,6 +365,42 @@ func Test_New_ReplayManyHeaders(t *testing.T) {
 	}
 }
 
+func Test_takeLine(t *testing.T) {
+	t.Parallel()
+	var lines []headerLine
+	for _, line := range [][2]string{
+		{"X-A", "1"},
+		{"X-B", "2"},
+		{"X-Tag", "same"},
+		{"X-Tag", "same"},
+		{"X-Gone", "3"},
+		{"X-Gone", "4"},
+		{fiber.HeaderVary, "Origin"},
+		{fiber.HeaderSetCookie, "a=b"},
+		{fiber.HeaderContentType, "text/plain"},
+	} {
+		lines = append(lines, headerLine{name: []byte(line[0]), value: []byte(line[1])})
+	}
+	for _, step := range []struct {
+		name, value string
+		want        bool
+	}{
+		{name: "X-A", value: "2", want: false}, // the name of one line and the value of another
+		{name: "X-B", value: "1", want: false},
+		{name: "X-Tag", value: "same", want: true},
+		{name: "X-Tag", value: "same", want: true},
+		{name: "X-Tag", value: "same", want: false}, // the handler added a third
+		{name: "X-B", value: "2", want: true},       // in front of the lines taken before it
+		{name: "X-B", value: "2", want: false},
+		{name: "X-A", value: "1", want: true},
+	} {
+		var found bool
+		lines, found = takeLine(lines, []byte(step.name), []byte(step.value))
+		require.Equal(t, step.want, found, "%s: %s", step.name, step.value)
+	}
+	require.Equal(t, []string{"X-Gone"}, replacedHeaders(lines))
+}
+
 func Benchmark_Idempotency_UpstreamHeaders(b *testing.B) {
 	for _, count := range []int{0, 4, 16} {
 		b.Run(fmt.Sprintf("headers=%d", count), func(b *testing.B) {
