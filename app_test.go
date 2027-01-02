@@ -977,6 +977,50 @@ func Test_App_RefusedRequest_Middleware_Status(t *testing.T) {
 	require.Equal(t, StatusRequestEntityTooLarge, <-observed, "Status code seen by middleware")
 }
 
+// Middleware and the ErrorHandler see the error the server refused a request with, and nil for any other request.
+func Test_App_RefusedRequest_Refusal(t *testing.T) {
+	t.Parallel()
+	const head = " / HTTP/1.1\r\nHost: example.com\r\n"
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		seen    []error // by the middleware, then by the ErrorHandler
+		want    int
+		getOnly bool
+	}{
+		{name: "failed in its handler", raw: "GET" + head + "\r\n", want: StatusConflict, seen: []error{nil, nil}},
+		{
+			name: "body over the limit", raw: "POST" + head + "Content-Length: 99\r\n\r\n", want: StatusRequestEntityTooLarge,
+			seen: []error{ErrRequestEntityTooLarge, ErrRequestEntityTooLarge},
+		},
+		{
+			name: "malformed", raw: "GET" + head + "no field\r\n\r\n", want: StatusBadRequest,
+			seen: []error{ErrBadRequest, ErrBadRequest},
+		},
+		{
+			name: "method GETOnly refuses", getOnly: true, raw: "DELETE" + head + "\r\n", want: StatusMethodNotAllowed,
+			seen: []error{ErrMethodNotAllowed}, // no middleware runs
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var seen []error
+			app := New(Config{BodyLimit: 8, GETOnly: tc.getOnly, ErrorHandler: func(c Ctx, err error) error {
+				seen = append(seen, c.Refusal())
+				return DefaultErrorHandler(c, err)
+			}})
+			app.Use(func(c Ctx) error {
+				seen = append(seen, c.Refusal())
+				return c.Status(StatusTeapot).Next() // the status does not change the refusal
+			})
+			app.All("/", func(Ctx) error { return ErrConflict })
+
+			rawExpectStatus(t, startRawServer(t, app), tc.raw, tc.want)
+			require.Equal(t, tc.seen, seen)
+		})
+	}
+}
+
 // The replay would run a Use handler that ends the chain with the method GETOnly refused.
 func Test_App_GETOnly_RefusedMethodIsNotReplayed(t *testing.T) {
 	t.Parallel()
@@ -1088,7 +1132,7 @@ func Test_App_RefusedRequest_ChainBodyIsNotSent(t *testing.T) {
 	})
 
 	app.All("/admin/*", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
-	app.Use(func(c Ctx) error { return c.SendString("TOP-SECRET") })
+	app.Use(func(c Ctx) error { return c.JSON("TOP-SECRET") })
 	ln := startRawServer(t, app)
 
 	const get = "GET /admin/secret.txt HTTP/1.1\r\nHost: example.com\r\n"
@@ -1096,6 +1140,7 @@ func Test_App_RefusedRequest_ChainBodyIsNotSent(t *testing.T) {
 
 	resp := rawExpectStatus(t, ln, get+"Content-Length: 99999\r\n\r\n", StatusRequestEntityTooLarge)
 	require.Equal(t, "Request Entity Too Large", resp.body)
+	require.Equal(t, MIMETextPlainCharsetUTF8, resp.header.Get(HeaderContentType), "it has the type of the other body")
 }
 
 func Test_App_RefusedRequest_ResetContent(t *testing.T) {
@@ -1154,6 +1199,14 @@ func Test_App_RefusedRequest_ChainTimesOut(t *testing.T) {
 	}
 	resp := rawExpectStatus(t, ln, "POST /"+tooLarge, StatusRequestEntityTooLarge)
 	require.Equal(t, "ran", resp.header.Get("X-Chain"))
+
+	base, client := apptest.ServeHTTP2(t, app, ListenConfig{HTTP2: true, DisableStartupMessage: true})
+	for _, path := range []string{"/slow", "/restart"} {
+		resp, err := client.Post(base+path, MIMEOctetStream, strings.NewReader(strings.Repeat("a", 17))) //nolint:noctx // the client has a timeout
+		require.NoError(t, err)
+		require.Equal(t, "late", apptest.Body(t, resp), path)
+		require.Equal(t, StatusRequestTimeout, resp.StatusCode, path)
+	}
 }
 
 // Route handlers stay skipped for a refused request when the ErrorHandler restarts routing, also without a Use chain.

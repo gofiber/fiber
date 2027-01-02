@@ -212,7 +212,7 @@ func serveTagged(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, cano
 
 	switch resp.StatusCode() {
 	case fasthttp.StatusNotModified:
-		serveAgain(ctx, handler, canonical, ahead, partial)
+		serveAgain(ctx, handler, canonical, ahead, unmodified)
 		if int64(resp.Header.ContentLength()) > math.MaxUint32 {
 			ctx.NotModified() // the caller makes no tag of it
 			return
@@ -293,6 +293,8 @@ var (
 	selecting = append([]string{fasthttp.HeaderIfMatch, fasthttp.HeaderIfUnmodifiedSince}, partial...)
 	// stored names those of partial and the one that gives the file a coding, which a part of it never has.
 	stored = append([]string{fasthttp.HeaderAcceptEncoding}, partial...)
+	// unmodified names those of partial and the other one that is answered 304.
+	unmodified = append([]string{fasthttp.HeaderIfNoneMatch}, partial...)
 )
 
 // sendsCondition reports whether the request carries an If-Match or an If-Unmodified-Since. It runs for every
@@ -564,8 +566,9 @@ func serveForIfNoneMatch(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandl
 }
 
 // namesTag reports whether the If-None-Match of the request names the tag set ahead, so that the file is answered 304.
-// The tag is judged, and not the date: it is the only one there is (§13.1.2). Only a GET or a HEAD is answered so:
-// another method has acted by the time its file is sent, so the file goes out.
+// The tag is judged, and not the date: it is the only one there is (§13.1.2), and "*" holds for a file without one as
+// well. Only a GET or a HEAD is answered so: another method has acted by the time its file is sent, so the file goes
+// out.
 func namesTag(ctx *fasthttp.RequestCtx, canonical bool) bool { //nolint:revive // flag-parameter: see Wrap
 	if !ctx.IsGet() && !ctx.IsHead() {
 		return false
@@ -575,7 +578,7 @@ func namesTag(ctx *fasthttp.RequestCtx, canonical bool) bool { //nolint:revive /
 		return false
 	}
 	tag := fieldname.First(&ctx.Response.Header, fasthttp.HeaderETag, false)
-	return len(tag) > 0 && etag.AnyMatch(utils.UnsafeString(noneMatch), utils.UnsafeString(tag))
+	return etag.AnyMatch(utils.UnsafeString(noneMatch), utils.UnsafeString(tag))
 }
 
 // serveWhole runs handler for the whole file, without the fields of partial. It reports whether the request carried

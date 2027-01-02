@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -121,6 +122,13 @@ func Test_OpenAPI_LearnEveryResponse(t *testing.T) {
 			c.Response().Header.SetNoDefaultContentType(true)
 			return c.SendString("hi")
 		}, want: map[string]any{"200": answeredWith("OK", "*/*", nil)}},
+		{name: "sent by c.End ahead of an error", handler: func(c fiber.Ctx) error {
+			return errors.Join(c.Status(fiber.StatusAccepted).JSON(learnUser{}), c.End(), fiber.ErrConflict)
+		}, want: map[string]any{"202": answeredWith("Accepted", fiber.MIMEApplicationJSON, user)}},
+		{name: "a stream sent by c.End", handler: func(c fiber.Ctx) error {
+			c.Set(fiber.HeaderContentType, "text/csv")
+			return errors.Join(c.Status(fiber.StatusAccepted).SendStream(strings.NewReader("a,b")), c.End())
+		}, want: map[string]any{"202": answeredWith("Accepted", "text/csv", stringSchema)}},
 		{name: "server-sent events", handler: sse.New(sse.Config{Handler: func(_ fiber.Ctx, stream *sse.Stream) error { return stream.Event(sse.Event{Data: "1"}) }}), want: map[string]any{
 			"200": answeredWith("OK", "text/event-stream", stringSchema),
 		}},

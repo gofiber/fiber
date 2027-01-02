@@ -24,9 +24,11 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/compress"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttputil"
@@ -985,7 +987,7 @@ func Test_SSE_End(t *testing.T) {
 func Test_SSE_HTTP2(t *testing.T) {
 	t.Parallel()
 	const writeTimeout = 100 * time.Millisecond
-	app, addrs, closeErr, served := fiber.New(), make(chan string, 1), make(chan error, 1), make(chan error, 1)
+	app, closeErr := fiber.New(), make(chan error, 1)
 	app.Get("/events", New(Config{
 		DisableHeartbeat: true,
 		WriteTimeout:     writeTimeout,
@@ -1002,18 +1004,9 @@ func Test_SSE_HTTP2(t *testing.T) {
 		},
 		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
 	}))
-	go func() {
-		served <- app.Listen("127.0.0.1:0", fiber.ListenConfig{
-			HTTP2: true, DisableStartupMessage: true, ListenerAddrFunc: func(addr net.Addr) { addrs <- addr.String() },
-			CertFile: "../../.github/testdata/ssl.pem", CertKeyFile: "../../.github/testdata/ssl.key",
-		})
-	}()
-	target := "https://" + apptest.Recv(t, addrs, 5*time.Second, "the server did not start") + "/events"
-	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
-		ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // self-signed test certificate
-	}}
+	target, client := apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
 
-	resp, err := client.Get(target) //nolint:noctx // the client has a timeout
+	resp, err := client.Get(target + "/events") //nolint:noctx // the client has a timeout
 	require.NoError(t, err)
 	require.Equal(t, 2, resp.ProtoMajor)
 	const want = sseTestOpening + "data: one\n\n"
@@ -1025,7 +1018,93 @@ func Test_SSE_HTTP2(t *testing.T) {
 	require.NoError(t, app.Server().Shutdown())
 	require.ErrorIs(t, apptest.Recv(t, closeErr, 5*time.Second, "the stream went on"), ErrShutdown)
 	require.NoError(t, resp.Body.Close())
-	require.NoError(t, apptest.Recv(t, served, 5*time.Second, "Listen did not return"))
+}
+
+// Test_SSE_HTTP2_ClientLeft pins that a stream ends as its client gives it up over HTTP/2, and not with the next write only:
+// until then it counts for the requests the client can run at once.
+func Test_SSE_HTTP2_ClientLeft(t *testing.T) {
+	t.Parallel()
+	app, closeErr := fiber.New(), make(chan error, 1)
+	app.Get("/events", New(Config{
+		DisableHeartbeat:   true,
+		KeepOpenOnShutdown: true,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			<-stream.Done()
+			return nil
+		},
+		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+	}))
+	target, client := apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
+	resp, err := client.Get(target + "/events") //nolint:noctx // the client has a timeout
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.ErrorIs(t, apptest.Recv(t, closeErr, 5*time.Second, "the stream went on"), errStreamClosed)
+}
+
+// Test_SSE_FiberApp pins that a stream behind a net/http server ends as its client leaves, once the client did not take a write
+// within WriteTimeout, and with a shutdown of the server that calls the one of the app.
+func Test_SSE_FiberApp(t *testing.T) {
+	t.Parallel()
+	wait := func(_ fiber.Ctx, stream *Stream) error {
+		<-stream.Done()
+		return nil
+	}
+	for want, handler := range map[error]Handler{
+		errStreamClosed: wait,
+		ErrShutdown:     wait,
+		ErrWriteTimeout: func(_ fiber.Ctx, stream *Stream) error {
+			for stream.Event(Event{Data: strings.Repeat("x", 64<<10)}) == nil {
+				continue
+			}
+			return nil
+		},
+	} {
+		for _, http2 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v, HTTP/2: %t", want, http2), func(t *testing.T) {
+				t.Parallel()
+				app, closeErr := fiber.New(), make(chan error, 1)
+				app.Get("/", New(Config{
+					DisableHeartbeat: true,
+					WriteTimeout:     100 * time.Millisecond,
+					Handler:          handler,
+					OnClose:          func(_ fiber.Ctx, err error) { closeErr <- err },
+				}))
+				srv := httptest.NewUnstartedServer(adaptor.FiberApp(app))
+				if srv.EnableHTTP2 = http2; http2 {
+					srv.StartTLS()
+				} else {
+					srv.Start() // over TLS, net/http waits five seconds as it closes the connection of such a client
+				}
+				t.Cleanup(srv.Close)
+				resp, err := srv.Client().Get(srv.URL) //nolint:noctx // the server is local
+				require.NoError(t, err)
+				leave := sync.OnceFunc(func() { assert.NoError(t, resp.Body.Close()) })
+				t.Cleanup(leave)
+				if errors.Is(want, errStreamClosed) {
+					leave()
+				}
+				if errors.Is(want, ErrShutdown) {
+					srv.Config.RegisterOnShutdown(func() { assert.NoError(t, app.Shutdown()) })
+					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer cancel()
+					require.NoError(t, srv.Config.Shutdown(ctx), "the server waited for the stream")
+				}
+				require.ErrorIs(t, apptest.Recv(t, closeErr, 5*time.Second, "the stream went on"), want)
+			})
+		}
+	}
+}
+
+// Test_SSE_HTTP2_ClientLeft_WriteTimeout pins that a stream says so when its client did not take a write, also if it learns
+// first that the server has given up the request for that.
+func Test_SSE_HTTP2_ClientLeft_WriteTimeout(t *testing.T) {
+	t.Parallel()
+	stream, _ := sseTestStream(t)
+	body, left := &streamBody{stream: stream, base: time.Now().Add(-time.Second)}, make(chan struct{})
+	body.writeDue.Store(1)
+	close(left)
+	body.endWithRequest(left)
+	require.ErrorIs(t, stream.Err(), ErrWriteTimeout)
 }
 
 // WriteTimeout bounds a write, not the wait for the next event or the end: a client
@@ -1746,6 +1825,143 @@ func Test_SSE_ReplacedResponseRunsOnDiscard(t *testing.T) {
 
 	apptest.ExpectBody(t, app, "/events", fiber.StatusBadGateway, "replaced")
 	require.Equal(t, "alice", apptest.Recv(t, discarded, time.Second, "OnDiscard was not called"))
+}
+
+// The server resets the request before a response that it has not sent, as after c.Drop: OnDiscard reads the request all the
+// same, and what it reads is not left on the context, by which the next request would be routed.
+func Test_SSE_UnsentResponseRunsOnDiscard(t *testing.T) {
+	t.Parallel()
+	var job string
+	app := fiber.New()
+	app.Get("/events", New(Config{
+		Handler:   func(fiber.Ctx, *Stream) error { return nil },
+		OnDiscard: func(c fiber.Ctx) { job = c.Query("job") },
+	}))
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Request.SetRequestURI("/events?job=7")
+	app.Handler()(fctx)
+	fctx.Request.Reset()
+	fctx.Response.Reset()
+	require.Equal(t, "7", job)
+}
+
+// Test_SSE_ContextOfTheApp pins that a stream has the deadline of the context that the app gives the request, and ends with that and for
+// the same cause, at once if it was over before the handler ran or the stream began.
+func Test_SSE_ContextOfTheApp(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		want   error
+		isOver bool // as the stream begins
+	}{
+		"canceled before":                {want: context.Canceled},
+		"a deadline":                     {want: context.DeadlineExceeded},
+		"a deadline before it has begun": {want: context.DeadlineExceeded, isOver: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeoutCause(t.Context(), 100*time.Millisecond, io.ErrNoProgress)
+			defer cancel()
+			if errors.Is(tc.want, context.Canceled) {
+				cancel()
+			}
+			ended := make(chan error, 2)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(ctx)
+				err := c.Next()
+				if tc.isOver {
+					<-ctx.Done()
+				}
+				return err
+			})
+			app.Get("/", New(Config{Handler: func(_ fiber.Ctx, stream *Stream) error {
+				if _, hasDeadline := stream.Context().Deadline(); !hasDeadline {
+					t.Error("the stream has no deadline")
+				}
+				select {
+				case <-stream.Context().Done():
+				case <-time.After(500 * time.Millisecond): // the test notices
+				}
+				ended <- stream.Context().Err()
+				ended <- context.Cause(stream.Context())
+				return nil
+			}}))
+			apptest.Expect(t, app, "/", fiber.StatusOK)
+			require.Equal(t, tc.want, apptest.Recv(t, ended, 5*time.Second))
+			require.Equal(t, context.Cause(ctx), apptest.Recv(t, ended, 5*time.Second))
+		})
+	}
+}
+
+// Test_SSE_ContextBehindACancelingMiddleware pins that a stream has an open context as it begins, although a middleware in front
+// cancels its own as the handlers return, before that. One that is still open then ends that of the stream with it. The stream has
+// the values that its handler had, also a nil in place of one from in front.
+func Test_SSE_ContextBehindACancelingMiddleware(t *testing.T) {
+	t.Parallel()
+	type key string
+	with := func(name key, value any) fiber.Handler {
+		return func(c fiber.Ctx) error { c.SetContext(context.WithValue(c.Context(), name, value)); return c.Next() }
+	}
+	for name, inFront := range map[string]fiber.Handler{
+		"timeout.New": timeout.New(func(c fiber.Ctx) error { return c.Next() }, timeout.Config{Timeout: time.Minute}),
+		"cancel on return": func(c fiber.Ctx) error {
+			ctx, cancel := context.WithCancel(c.Context())
+			defer cancel()
+			c.SetContext(ctx)
+			return c.Next()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			outer, cancelOuter := context.WithCancel(t.Context())
+			defer cancelOuter()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error { c.SetContext(outer); return c.Next() }, with("in front", 1), with("masked", outer))
+			app.Get("/", inFront, with("behind", 3), with("masked", nil), New(Config{Handler: func(_ fiber.Ctx, stream *Stream) error {
+				if err := stream.Context().Err(); err != nil {
+					t.Errorf("the context has ended: %v", err)
+				}
+				for name, want := range map[key]any{"in front": 1, "behind": 3, "masked": nil, "neither": nil} {
+					if got := stream.Context().Value(name); got != want {
+						t.Errorf("%s: %v", name, got)
+					}
+				}
+				if name == "timeout.New" { // which has given c its context back
+					cancelOuter()
+					<-stream.Context().Done()
+				}
+				return stream.Comment("ok")
+			}}))
+			apptest.ExpectBody(t, app, "/", fiber.StatusOK, ":\n\n: ok\n\n")
+		})
+	}
+}
+
+// A handler that calls this one may set a context for the stream alone, and take it off c again before the stream starts.
+func Test_SSE_ContextOfACallerEndsTheStream(t *testing.T) {
+	t.Parallel()
+	cause := make(chan error, 1)
+	stream := New(Config{Handler: func(_ fiber.Ctx, stream *Stream) error {
+		select {
+		case <-stream.Context().Done():
+			cause <- context.Cause(stream.Context())
+		case <-time.After(5 * time.Second):
+			cause <- nil
+		}
+		return nil
+	}})
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error {
+		parent := c.Context()
+		ctx, cancel := context.WithTimeout(parent, 50*time.Millisecond)
+		t.Cleanup(cancel)
+		c.SetContext(ctx)
+		err := stream(c)
+		c.SetContext(parent)
+		return err
+	})
+	apptest.Expect(t, app, "/", fiber.StatusOK)
+	require.ErrorIs(t, apptest.Recv(t, cause, 6*time.Second, "the handler did not run"), context.DeadlineExceeded)
 }
 
 // The timeout middleware answers a request whose handler set up a stream too late,

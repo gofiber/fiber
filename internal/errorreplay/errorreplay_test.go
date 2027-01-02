@@ -12,9 +12,11 @@ func Test_Mark(t *testing.T) {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.SetUserValue("other", true)
 	require.False(t, Active(ctx))
+	require.NoError(t, Err(ctx))
 
-	Mark(ctx)
+	Mark(ctx, fasthttp.ErrBodyTooLarge)
 	require.True(t, Active(ctx))
+	require.Same(t, fasthttp.ErrBodyTooLarge, Err(ctx))
 
 	require.Equal(t, true, ctx.UserValue("other"), "other user values are kept")
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
@@ -105,12 +106,13 @@ func sendable(c fiber.Ctx) bool {
 }
 
 // preParsedForm reports whether the server read the body of c into a form before the handler ran: fasthttp does that
-// for a body of declared length without a Content-Encoding, as read here, unless the application turned it off.
+// for a body of declared length without a Content-Encoding, as read here, unless the application turned it off. net/http's
+// server, which has read a request over HTTP/2 or behind FiberApp, does not.
 func preParsedForm(c fiber.Ctx) bool {
 	cfg := c.App().Config()
 	h := &c.Request().Header
 	return !cfg.DisablePreParseMultipartForm && !cfg.StreamRequestBody && h.ContentLength() > 0 &&
-		len(h.ContentEncoding()) == 0
+		len(h.ContentEncoding()) == 0 && !requesthold.Bridged(c.RequestCtx())
 }
 
 func selectClient(globalClient *fasthttp.Client, clients ...*fasthttp.Client) (*fasthttp.Client, error) {

@@ -1,6 +1,7 @@
 package logger
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -117,12 +118,19 @@ func writeSanitized(output Buffer, p []byte) (int, error) {
 	return logtemplate.WriteSanitized(output, p)
 }
 
+// errBodyInUse is logged in place of a body that is left to the response.
+var errBodyInUse = errors.New("request body not read: the streamed response may come from it")
+
 // bufferBodyStream bounds a streamed body before Body or FormValue would answer one past
-// BodyLimit 413 and so replace the response the handler already chose.
+// BodyLimit 413 and so replace the response the handler already chose. It leaves one alone that
+// nobody has read if the response is a stream, which can be made of it.
 func bufferBodyStream(c fiber.Ctx) error {
 	req := c.Request()
 	if !req.IsBodyStream() {
 		return nil
+	}
+	if c.Response().IsBodyStream() {
+		return errBodyInUse
 	}
 	return bodystream.Buffer(req, c.App().Server().MaxRequestBodySize)
 }

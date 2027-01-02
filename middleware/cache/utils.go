@@ -531,3 +531,27 @@ func appendAuthHash(dst []byte, lines [][]byte) []byte {
 
 	return hex.AppendEncode(dst, sum[:])
 }
+
+// defaultContentType is what fasthttp returns for a response whose handler has set none.
+var defaultContentType = new(fasthttp.ResponseHeader).ContentType()
+
+// sentContentType returns the Content-Type that the response of c goes out with, where method is that of the request as it came.
+// fasthttp leaves its default out if it sends no body, or for a HEAD no length of one, but not the same type set by the handler: only
+// the default itself is in the same place in memory each time.
+func sentContentType(c fiber.Ctx, method string) []byte {
+	resp := c.Response()
+	contentType := resp.Header.ContentType()
+	if len(contentType) == 0 || &contentType[0] != &defaultContentType[0] {
+		return contentType
+	}
+	switch isHead := method == fiber.MethodHead; {
+	case resp.StatusCode() == fiber.StatusNoContent:
+		return nil
+	case len(resp.Body()) > 0, isHead && resp.Header.ContentLength() != 0:
+		return contentType
+	case !isHead && c.Request().Header.IsHTTP11() && len(resp.Header.PeekTrailerKeys()) > 0: // after a chunked body, also an empty one
+		return contentType
+	default:
+		return nil
+	}
+}

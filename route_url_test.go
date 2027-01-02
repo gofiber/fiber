@@ -71,6 +71,7 @@ func Test_Route_URL_ParameterRepresentability(t *testing.T) {
 		{name: "value holds another delimiter", pattern: "/files/:value.:tail", key: "value", value: "my-report", want: "/files/my-report.b"},
 		{name: "last parameter holds delimiter", pattern: "/files/:tail.:value", key: "value", value: "tar.gz", want: "/files/b.tar.gz"},
 		{name: "terminator that ends the segment", pattern: "/p/:value.json/:tail", key: "value", value: "a.json", want: "/p/a.json.json/b"},
+		{name: "terminator that ends the segment after a constraint", pattern: "/p/:value<minLen(2)>.json/:tail", key: "value", value: "a.json", want: "/p/a.json.json/b"},
 		{name: "escaped slash does not form terminator", pattern: "/p/:value/end", key: "value", value: "a/end", want: "/p/a%2Fend/end"},
 	}
 	for _, tc := range cases {

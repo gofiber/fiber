@@ -846,8 +846,9 @@ openapi.Typed(app, fiber.MethodGet, "/users", listUsers, openapi.WithStrict())
 
 Query names match as the binder matches them: case-insensitively, by the name
 before a `[` or `.`, so `ids[]=1` and `filter[name]=x` reach the fields `ids`
-and `filter`. The binder's bracket rules apply: an empty `[]` is dropped
-(`limit[]=2` and `li[]mit=2` are `limit=2`), a key with unmatched brackets
+and `filter`. The binder's bracket rules apply: an empty `[]` is dropped at the
+end of a key (`limit[]=2` is `limit=2`) and matches nothing elsewhere
+(`li[]mit=2`), a key with unmatched brackets
 (`limit[=2`) is rejected as unknown, and what follows the name must suit its
 field, so a nested key (`filter[name]`, `filter.name`, `items[0]`) needs a map,
 a struct or a list of them, and `q.typo` for a plain string is rejected, as the
@@ -2406,7 +2407,7 @@ rather than its shape.
 | `min`, `max`, `len`, `gte`, `lte` | `minimum`/`maximum` for numbers, `minLength`/`maxLength` for strings, `minItems`/`maxItems` for lists, `minProperties`/`maxProperties` for maps |
 | `gt`, `lt` | the same, one step inside the limit (ignored on floats) |
 | `oneof=a b` | `enum`; `'two words'` is one value |
-| `eq=v`, `ne=v` | a one-value `enum`, a `not` |
+| `eq=v`, `ne=v` | a one-value `enum`, a `not` with the value of every `ne` |
 | `unique` | `uniqueItems` on a list |
 | `port` | an integer from 1 to 65535 |
 | `email`, `uuid`, `url`, `uri`, `ipv4`, `ipv6`, `hostname`, `base64`, RFC 3339 `datetime` | `format`, unless the `openapi` tag set one |
@@ -2416,11 +2417,14 @@ rather than its shape.
 The tag's structure is followed: rules after `dive` apply to the elements, rules
 between `keys` and `endkeys` are skipped, and after `omitempty` the rules an
 empty value would break are left out: `min`, `gte`, `gt`, `len`, `oneof`, `eq`,
-`port`, `startswith`, `endswith`, `contains` and every `pattern` rule but
-`ascii`. On a pointer field `omitempty` leaves every rule in, as the validator
-skips only a nil pointer. A `[]byte` gets base64 character counts (item counts in
-a parameter or a form, where it is a list of numbers), a number
-quoted with `json:",string"` gets no bounds, and a rule the schema cannot
+`port`, `startswith`, `endswith`, `contains`, an `ne` with the empty value and
+every `pattern` rule but `ascii`. A number keeps a rule that 0 meets, such as
+`gte=0` or `oneof=0 1`. On a pointer field `omitempty` leaves every rule in, as
+the validator skips only a nil pointer. `omitzero` leaves the same rules out, on
+a pointer field too, as the validator also skips a pointer to an empty value. A
+`[]byte` gets base64 character counts (item counts in a parameter or a form,
+where it is a list of numbers), a number quoted with `json:",string"` gets no
+bounds, and a rule the schema cannot
 express is ignored. Neither of those two gets an `enum` from `oneof`, `eq` or
 `ne`, since the validator compares the bytes or the number and not its JSON
 text. A byte slice that marshals itself, such as `net.IP`, gets no bounds and

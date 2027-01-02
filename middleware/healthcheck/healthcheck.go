@@ -2,6 +2,7 @@ package healthcheck
 
 import (
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 )
 
@@ -36,6 +37,11 @@ func New(config ...Config) fiber.Handler {
 
 		// Set the status code
 		c.Status(statusCode)
+
+		// The answer holds only for now. A cache would repeat a 200 that does not say so once the probe fails.
+		if !fieldname.Has(&c.Response().Header, fiber.HeaderCacheControl) {
+			c.Set(fiber.HeaderCacheControl, "no-store")
+		}
 
 		// Return response based on configured format
 		switch cfg.ResponseFormat {
