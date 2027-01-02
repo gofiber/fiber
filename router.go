@@ -170,9 +170,10 @@ type methodMasks struct {
 // methodTree is the part of a routeTree that belongs to a method.
 type methodTree struct {
 	// positions maps each route of routes to its index, and ids each registration id
-	// to its first route there that is no automatic HEAD route; built on first use
+	// to those of its routes there that are no automatic HEAD routes, one for each time
+	// the app that made the registration is mounted; built on first use
 	positions map[*Route]int
-	ids       map[uint64]int
+	ids       map[uint64][]int
 	// buckets is indexed by the number of a tree path. Bucket 0 has the global
 	// routes, those without a tree path, and also serves the numbers past the end.
 	buckets []routeBucket
@@ -2005,7 +2006,7 @@ func (app *App) routeIndexInTree(c *DefaultCtx) int {
 	// automatic HEAD copy shares the id but is left to routesAhead.
 	pos, ok := method.positions[route]
 	if !ok {
-		pos, ok = method.ids[route.id]
+		pos, ok = app.copyPosition(method, route)
 	}
 	if !ok {
 		ahead, found := app.routesAhead(route)
@@ -2071,14 +2072,35 @@ func (c *DefaultCtx) resumeAt(p *chainPosition, wasAbandoned bool) { //nolint:re
 func (t *methodTree) indexPositions() {
 	t.positionsOnce.Do(func() {
 		t.positions = make(map[*Route]int, len(t.routes))
-		t.ids = make(map[uint64]int, len(t.routes))
+		t.ids = make(map[uint64][]int, len(t.routes))
 		for i, route := range t.routes {
 			t.positions[route] = i
-			if _, ok := t.ids[route.id]; !ok && !route.autoHead {
-				t.ids[route.id] = i
+			if !route.autoHead {
+				t.ids[route.id] = append(t.ids[route.id], i)
 			}
 		}
 	})
+}
+
+// copyPosition returns the index in tree of the copy of route, which another method or the GET route of an automatic HEAD
+// route has: of several, as of an app mounted twice, the one that stands where route does among those of its own method.
+func (app *App) copyPosition(tree *methodTree, route *Route) (int, bool) {
+	copies := tree.ids[route.id]
+	if len(copies) == 0 {
+		return 0, false
+	}
+	nth := 0
+	if own := app.methodInt(route.Method); len(copies) > 1 && own >= 0 {
+		for _, other := range app.tree.methods[own].routes {
+			if other == route {
+				return copies[min(nth, len(copies)-1)], true
+			}
+			if other.id == route.id && other.autoHead == route.autoHead {
+				nth++
+			}
+		}
+	}
+	return copies[0], true
 }
 
 // routesAhead returns route's own method stack up to and including route. An
@@ -2095,7 +2117,7 @@ func (app *App) routesAhead(route *Route) ([]*Route, bool) {
 	tree.indexPositions()
 	end, ok := tree.positions[route]
 	if !ok && route.autoHead {
-		end, ok = tree.ids[route.id]
+		end, ok = app.copyPosition(tree, route)
 	}
 	if !ok {
 		return nil, false

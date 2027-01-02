@@ -2286,3 +2286,65 @@ func Test_App_Mount_PrefixWithoutLeadingSlash(t *testing.T) {
 		})
 	}
 }
+
+// Test_Mount_TwiceResumesInItsOwnCopy pins that Next goes on behind the handler that changed the method in the mount that
+// serves the request, not behind its copy in another mount of the same app.
+func Test_Mount_TwiceResumesInItsOwnCopy(t *testing.T) {
+	t.Parallel()
+	var ran []string
+	api := New()
+	api.Use(func(c Ctx) error {
+		ran = append(ran, "override")
+		if c.Query("as") != "" {
+			c.Method(c.Query("as"))
+		}
+		return c.Next()
+	})
+	api.Use("/item", func(c Ctx) error {
+		ran = append(ran, "guard")
+		return c.Next()
+	})
+	api.Get("/item", func(c Ctx) error { return c.SendString("get") })
+	api.Delete("/item", func(c Ctx) error { return c.SendString("delete") })
+	app := New()
+	app.Use([]string{"/v1", "/v2"}, api)
+	app.Domain("example.com").Use("/v3", api)
+	handler := app.Handler()
+
+	for _, prefix := range []string{"/v1", "/v2", "/v3"} {
+		for _, methods := range [][2]string{{MethodGet, MethodDelete}, {MethodPost, MethodDelete}, {MethodHead, MethodDelete}, {MethodPost, MethodGet}} {
+			fctx := routerTestRequestCtx(methods[0], "http://example.com"+prefix+"/item?as="+methods[1])
+			ran = nil
+			handler(fctx)
+			require.Equal(t, []string{"override", "guard"}, ran, "%s %v", prefix, methods)
+			require.Equal(t, strings.ToLower(methods[1]), string(fctx.Response.Body()), "%s %v", prefix, methods)
+		}
+	}
+}
+
+// Test_Mount_TwiceAutoHeadResumes pins the same for an automatic HEAD route, whose place is that of its GET route.
+func Test_Mount_TwiceAutoHeadResumes(t *testing.T) {
+	t.Parallel()
+	var ran []string
+	api := New()
+	api.Get("/item", func(c Ctx) error {
+		ran = append(ran, "override")
+		c.Method(MethodGet)
+		return c.Next()
+	})
+	api.Get("/item/", func(c Ctx) error {
+		ran = append(ran, "next")
+		return c.SendStatus(StatusAccepted)
+	})
+	api.Get("/:id", func(c Ctx) error { return c.SendStatus(StatusAccepted) })
+	app := New()
+	app.Use([]string{"/v1", "/v2"}, api)
+	handler := app.Handler()
+	for _, path := range []string{"/v1/item", "/v2/item"} {
+		fctx := routerTestRequestCtx(MethodHead, path)
+		ran = nil
+		handler(fctx)
+		require.Equal(t, StatusAccepted, fctx.Response.StatusCode(), path)
+		require.Equal(t, []string{"override", "next"}, ran, path)
+	}
+}
