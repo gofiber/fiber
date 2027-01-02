@@ -2106,7 +2106,6 @@ func Test_Client_PreHookError_ReleasesOwnedRequest(t *testing.T) {
 	client := New()
 	client.AddRequestHook(func(_ *Client, req *Request) error {
 		seen = req
-		require.True(t, req.clientOwned)
 		return errors.New("boom")
 	})
 
@@ -2136,12 +2135,78 @@ func Test_Client_AfterHookError_ReleasesOwnedRequest(t *testing.T) {
 	var seen *Request
 	client.AddResponseHook(func(_ *Client, _ *Response, req *Request) error {
 		seen = req
-		require.True(t, req.clientOwned)
 		return errors.New("boom")
 	})
 
 	// No response reaches the caller, so the request has to go back here.
 	requireOwnedRequestReleased(t, client, "http://example.com/", &seen)
+}
+
+func Test_Client_HookResend_LeavesOwnedRequestToItsCall(t *testing.T) {
+	t.Parallel()
+	const target = "http://example.com/"
+	for _, tc := range []struct {
+		name        string
+		failAt      string // the stage at which the nested send fails; empty when it succeeds
+		requestHook bool   // the resend comes from a request hook instead of a response hook
+		swap        bool   // the hook exchanges the two responses so the caller gets the retried one
+	}{
+		{name: "request hook fails", failAt: "request hook"},
+		{name: "transport fails", failAt: "transport"},
+		{name: "response hook fails", failAt: "response hook"},
+		{name: "succeeds"},
+		{name: "succeeds and replaces the response", swap: true},
+		{name: "from a request hook, fails", failAt: "request hook", requestHook: true},
+		{name: "from a request hook, succeeds", requestHook: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resending := false
+			resend := func(resp *Response, req *Request) {
+				if tc.failAt == "transport" {
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					req.SetContext(ctx)
+				}
+				resending = true
+				again, err := req.Send()
+				resending = false
+				require.Equal(t, tc.failAt != "", err != nil)
+				if err == nil {
+					if tc.swap {
+						*resp, *again = *again, *resp
+					}
+					again.Close()
+				}
+				require.Equal(t, target, req.URL(), "the nested send released a request its outer call still uses")
+			}
+
+			client := clientAOKClient(t)
+			client.AddRequestHook(func(_ *Client, req *Request) error {
+				if resending && tc.failAt == "request hook" {
+					return errors.New("boom")
+				}
+				if !resending && tc.requestHook {
+					resend(nil, req)
+				}
+				return nil
+			})
+			client.AddResponseHook(func(_ *Client, resp *Response, req *Request) error {
+				if resending && tc.failAt == "response hook" {
+					return errors.New("boom")
+				}
+				if !resending && !tc.requestHook {
+					resend(resp, req)
+				}
+				return nil
+			})
+
+			resp, err := client.Get(target)
+			require.NoError(t, err)
+			require.True(t, resp.requestOwned, "closing the returned response must release the helper's request")
+			resp.Close()
+		})
+	}
 }
 
 func Test_CookieJar_MaxAgePrecedence(t *testing.T) {

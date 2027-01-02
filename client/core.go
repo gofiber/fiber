@@ -79,10 +79,6 @@ func (c *core) execFunc() (*Response, error) {
 		reqv.SetBodyStream(bodyStream, size)
 	}
 	// Read what the goroutine needs now; only its own copy is safe to touch later.
-	// Ownership is included: once the caller times out, execute releases a
-	// client-owned request and the pool may hand it to another call while the
-	// transport is still finishing, so reading the flag from the goroutine races.
-	reqOwned := c.req.clientOwned
 	method := string(reqv.Header.Method())
 	var redirects *redirectOptions // nil: the request follows no redirects
 	if c.req.maxRedirects > 0 && (method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodQuery) {
@@ -179,7 +175,6 @@ func (c *core) execFunc() (*Response, error) {
 
 		resp = AcquireResponse()
 		resp.setClient(c.client)
-		resp.setRequest(c.req, reqOwned)
 		// reqv carries the URI of the hop that produced this response, which after a
 		// redirect is not c.req's. Record it before reqv is pooled so the response
 		// hooks can attribute cookies to its real origin — and only where a jar
@@ -432,6 +427,9 @@ func (c *core) execute(ctx context.Context, client *Client, req *Request) (*Resp
 	c.ctx = ctx
 	c.client = client
 	c.req = req
+	// Moved to this call before any hook runs: a hook that sends the request again must not release it.
+	owned := req.clientOwned
+	req.clientOwned = false
 	// Decided before timeout() derives a deadline from it: only the caller's own
 	// context can end before its deadline would.
 	c.cancelable = ctx.Done() != nil
@@ -440,7 +438,7 @@ func (c *core) execute(ctx context.Context, client *Client, req *Request) (*Resp
 	if err := c.preHooks(); err != nil {
 		// Nothing has been dispatched yet, so a request the client created for
 		// this call goes back to the pool: no response will carry it there.
-		if req.clientOwned {
+		if owned {
 			ReleaseRequest(req)
 		}
 		return nil, err
@@ -458,7 +456,7 @@ func (c *core) execute(ctx context.Context, client *Client, req *Request) (*Resp
 		// Nothing carries the request back to the pool: no response reaches the
 		// caller. A streamed body is the exception — the transport goroutine was
 		// handed that reader and closes it when it releases its copy, possibly after this returns.
-		if req.clientOwned && !req.RawRequest.IsBodyStream() {
+		if owned && !req.RawRequest.IsBodyStream() {
 			ReleaseRequest(req)
 		}
 		return nil, err
@@ -467,14 +465,15 @@ func (c *core) execute(ctx context.Context, client *Client, req *Request) (*Resp
 	// Execute after response hooks (built-in and then user-defined).
 	if err := c.afterHooks(resp); err != nil {
 		// No response reaches the caller, so only what the client created is released.
-		resp.request = nil
 		ReleaseResponse(resp)
-		if req.clientOwned {
+		if owned {
 			ReleaseRequest(req)
 		}
 		return nil, err
 	}
 
+	// Only once every hook has run: until then no one but this call releases the request.
+	resp.setRequest(req, owned)
 	return resp, nil
 }
 

@@ -40,11 +40,8 @@ func (r *Response) setClient(c *Client) {
 	r.client = c
 }
 
-// setRequest sets the request object in the response along with a snapshot of
-// its ownership. The caller reads owned before the transport goroutine starts:
-// Request objects are pooled, so req.clientOwned may already be reset, or
-// belong to a new logical request, by the time the response is built or
-// Response.Close is called.
+// setRequest sets the request object in the response and whether Response.Close releases it.
+// The call that sent the request decides that, as the pooled object may belong to another call by then.
 func (r *Response) setRequest(req *Request, owned bool) {
 	r.request = req
 	r.requestOwned = owned
