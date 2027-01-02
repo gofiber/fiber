@@ -8,6 +8,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/sessionvalue"
+	"github.com/gofiber/fiber/v3/internal/storagectx"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/session"
 )
@@ -112,9 +113,15 @@ func (m *sessionManager) hold(c fiber.Ctx, sent string, cfg *Config, singleUse *
 	}
 
 	replaces := sent != "" && cfg.SingleUseToken
+	if cfg.SingleUseToken { // as in storageManager.hold
+		restore := detach(c)
+		defer restore()
+	}
+	ctx, release := storagectx.New(c)
+	defer release()
 	var token Token
 	next := ""
-	err := sessionvalue.Update(c, sess, sessionKey, func(value any) (any, bool) {
+	err := sessionvalue.Update(ctx, sess, sessionKey, func(value any) (any, bool) {
 		var ok bool
 		token, ok = value.(Token)
 		valid := ok && !token.Expiration.Before(time.Now()) && compareTokens(dummyValue, token.Raw) &&

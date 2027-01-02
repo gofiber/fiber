@@ -1227,3 +1227,7 @@ func main() {
     app.Listen(":3000")
 }
 ```
+
+## Request Context and Storage
+
+The storage reads that load a session use a context with the cancellation and deadline of `c.Context()` and the Fiber values. A context that ends during such a read can fail it with the context error; a request whose context was already canceled when the middleware runs can fail the same way when the storage honors context. `store.Get(c)` is not canceled when the context had already ended at the call, so the session can still be read after `c.Next()` when a handler canceled its context. The save after the handler is not canceled either.

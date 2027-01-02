@@ -2126,8 +2126,8 @@ func (r *DefaultRes) Drop() error {
 
 // End immediately flushes the current response and closes the underlying connection.
 //
-// It sends a body stream to its end. In a function that runs once the handler has returned, such as the one given to
-// SendStreamWriter or Hijack, End does nothing and returns nil.
+// It sends a body stream to its end. Do not call it in the function given to SendStreamWriter or Hijack, which must not use the
+// Ctx.
 //
 // After Drop, and once the response is being sent or was sent, End returns net.ErrClosed and does nothing. The latter is so in
 // the handler of the sse middleware, and in a handler that goes on after its request timed out.
@@ -2156,7 +2156,7 @@ func (r *DefaultRes) End() error {
 	// The response is sent before it is back at the middleware in front: encryptcookie encrypts its cookies for that now.
 	takeOff := cookielayer.Keep(ctx)
 	defer takeOff()
-	if err := cookielayer.PutOn(ctx); err != nil {
+	if err := cookielayer.Send(ctx); err != nil {
 		return err
 	}
 	end := wiretarget.BeginEnd(ctx)

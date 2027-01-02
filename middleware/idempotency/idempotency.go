@@ -25,6 +25,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/sizedstream"
+	"github.com/gofiber/fiber/v3/internal/storagectx"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -175,6 +176,17 @@ func bufferBodyStream(c fiber.Ctx) error {
 	return nil
 }
 
+// readStored returns what storage has under key. The read ends with the request.
+func readStored(c fiber.Ctx, storage fiber.Storage, key string) ([]byte, error) {
+	ctx, release := storagectx.New(c)
+	defer release()
+	val, err := storage.GetWithContext(ctx, key)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+	return val, nil
+}
+
 // IsFromCache reports whether the middleware served the response from the
 // cache for the current request.
 func IsFromCache(c fiber.Ctx) bool {
@@ -228,8 +240,8 @@ func New(config ...Config) fiber.Handler {
 	// host or path other than route's, or with a fingerprint other than digest, answers another request: nothing
 	// of it is written, and the request ends with ErrReusedIdempotencyKey.
 	maybeWriteCachedResponse := func(c fiber.Ctx, key string, route [sha256.Size]byte, digest []byte) (bool, error) {
-		if val, err := cfg.Storage.GetWithContext(c, key); err != nil {
-			return false, fmt.Errorf("failed to read response: %w", err)
+		if val, err := readStored(c, cfg.Storage, key); err != nil {
+			return false, err
 		} else if val != nil {
 			var res response
 			if err := res.decode(val); err != nil {

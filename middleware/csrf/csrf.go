@@ -1,6 +1,7 @@
 package csrf
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -203,6 +204,8 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		changes := singleUse.changes.Load()
+		// A context that has ended already is left to the storage, which refuses or ignores it.
+		endedBefore := c.Context().Err() != nil
 		var token string
 		var expires time.Time
 		var err error
@@ -233,6 +236,14 @@ func New(config ...Config) fiber.Handler {
 
 		// Store the token in the context
 		fiber.StoreInContext(c, tokenKey, token)
+
+		// What is written to a session, and for a single-use token, was waited for. The client keeps the token that was
+		// stored for it. Any other request only fails when the storage itself reports the end of the context.
+		if (cfg.SingleUseToken || cfg.Session != nil) && !endedBefore {
+			if err = c.Context().Err(); err != nil {
+				return cfg.ErrorHandler(c, err)
+			}
+		}
 
 		// Continue stack
 		err = c.Next()
@@ -279,6 +290,8 @@ func HandlerFromContext(ctx any) *Handler {
 }
 
 func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) error {
+	restore := detach(c)
+	defer restore()
 	var err error
 	if cfg.Session != nil {
 		err = sessionManager.delRaw(c)
@@ -289,6 +302,16 @@ func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManag
 		return fmt.Errorf("csrf: failed to delete token from storage: %w", err)
 	}
 	return nil
+}
+
+// detach has c.Context() go on without the end of the request, until the returned function is called.
+func detach(c fiber.Ctx) func() {
+	original := c.Context()
+	if original.Done() == nil {
+		return func() {}
+	}
+	c.SetContext(context.WithoutCancel(original))
+	return func() { c.SetContext(original) }
 }
 
 // expireCSRFCookie has the browser drop the cookie at once.
