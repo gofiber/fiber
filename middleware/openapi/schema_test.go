@@ -1528,6 +1528,25 @@ func Test_OpenAPI_ValidateNeOfListItemsWithoutGoType(t *testing.T) {
 	require.Equal(t, map[string]any{"type": "integer", "not": map[string]any{"enum": []any{float64(22)}}}, property["items"])
 }
 
+func Test_OpenAPI_ValidateNeOfInterfacesAfterOmitempty(t *testing.T) {
+	t.Parallel()
+	type interfaceModel struct {
+		Value any   `json:"value" validate:"omitempty,ne=0"`
+		Limit any   `json:"limit" validate:"omitempty,gte=1"`
+		List  []any `json:"list" validate:"dive,omitempty,ne=0,ne=22"`
+	}
+	spec := rfSpec(t, func(app *fiber.App) { Doc(app.Post("/c", listUsers)).Accepts(interfaceModel{}) },
+		Config{TypeSchemas: map[reflect.Type]any{reflect.TypeFor[any](): map[string]any{"type": "number"}}})
+	properties := requireMap(t, requireMap(t, modelSchemas(t, spec)["interfaceModel"])["properties"])
+	require.Equal(t, map[string]any{
+		"value": map[string]any{"type": "number", "not": map[string]any{"enum": []any{float64(0)}}},
+		"limit": map[string]any{"type": "number", "minimum": float64(1)},
+		"list": map[string]any{"type": "array", "items": map[string]any{
+			"type": "number", "not": map[string]any{"enum": []any{float64(0), float64(22)}},
+		}},
+	}, properties)
+}
+
 func Test_SchemaOf_ValidateSyntax(t *testing.T) {
 	t.Parallel()
 	str := rfM{"type": "string"}

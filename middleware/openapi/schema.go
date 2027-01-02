@@ -1115,7 +1115,7 @@ type validateTarget struct {
 	// typ is the Go type of the value the schema describes.
 	typ reflect.Type
 	// bytes: byte slice value; base64: one written as base64; ownForm: see hasOwnForm; quoted: see isQuoted;
-	// pointer: pointer value.
+	// pointer: pointer or interface value.
 	bytes, base64, ownForm, quoted, pointer bool
 	omitted                                 bool
 }
@@ -1134,7 +1134,7 @@ func newValidateTarget(schema map[string]any, typ reflect.Type, asString bool) v
 		base64:  bytes && !marshalsItself(derefType(typ)),
 		ownForm: !bytes && hasOwnForm(schema, derefType(typ)) && (quoted || !handsValue(typ)),
 		quoted:  quoted,
-		pointer: typ.Kind() == reflect.Pointer,
+		pointer: typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Interface,
 	}
 	// XML has the bytes as they are, in a schema without a format.
 	target.base64 = target.base64 && schema[schemaKeyFormat] != nil
