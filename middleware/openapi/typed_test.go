@@ -2766,3 +2766,40 @@ func Test_OpenAPI_TypedFormWithoutABody(t *testing.T) {
 	}
 	apptest.Expect(t, app, header(fiber.HeaderContentEncoding, "gzip"), fiber.StatusOK)
 }
+
+func Test_OpenAPI_TypedFormRequiresWhatItHoldsByValue(t *testing.T) {
+	t.Parallel()
+	type key struct {
+		Key string `form:"key,required"`
+	}
+	type nestedRequest struct {
+		Child key `form:"child"`
+	}
+	type pointerRequest struct {
+		Child *key `form:"child"`
+	}
+	type fileRequest struct {
+		File *multipart.FileHeader `form:"file,required" xml:"file"`
+	}
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/nested", func(_ fiber.Ctx, _ *nestedRequest) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/pointer", func(_ fiber.Ctx, _ *pointerRequest) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/file", func(_ fiber.Ctx, _ *fileRequest) (*Empty, error) { return &Empty{}, nil })
+	for _, tc := range []struct {
+		path, contentType, body string
+		status                  int
+	}{
+		{"/nested", "", "", fiber.StatusBadRequest},
+		{"/nested", fiber.MIMEApplicationForm, "child.key=", fiber.StatusBadRequest},
+		{"/nested", fiber.MIMEApplicationForm, "child.key=a", fiber.StatusNoContent},
+		{"/nested", fiber.MIMEApplicationJSON, "{}", fiber.StatusUnsupportedMediaType},
+		{"/pointer", "", "", fiber.StatusNoContent},
+		{"/pointer", fiber.MIMEApplicationJSON, "{}", fiber.StatusNoContent},
+		{"/file", fiber.MIMEApplicationXML, "<r><file>a</file></r>", fiber.StatusUnsupportedMediaType},
+	} {
+		apptest.Expect(t, app, strictPost(tc.path, tc.contentType, tc.body), tc.status)
+	}
+	app.Use(New(Config{Defaults: []Defaults{{Responses: map[int]RouteResponse{415: {Description: "Send a form"}}}}}))
+	responses := omMap(t, fetchJSON(t, app), "paths", "/nested", "post", "responses", "415")
+	require.Equal(t, "Send a form", responses["description"])
+}

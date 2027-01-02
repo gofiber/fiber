@@ -730,9 +730,13 @@ body when only `form` or `xml` tags bind it (a field tagged
   and the other one is a field of the body. That goes for the fields of two
   embedded structs too, in the order of the embeds.
 - Forms: the `required` option of a `form` tag also applies to a request without
-  a body. Only the form binder reads it, so a route documented as a form answers `415` to a JSON, XML, CBOR or MessagePack body if a
-  `required` field of its request type has no tag for that format. The `415` is
-  documented.
+  a body. Only the form binder reads it, so a route documented as a form answers
+  `415` to a JSON, XML, CBOR or MessagePack body if a `required` field of its
+  request type, or of a struct in it that is no pointer, has no tag for that
+  format or is a file. The `415` is documented. A field with a tag for the format
+  is bound from it and not required there: check it with a `StructValidator`. A
+  request type with its own `UnmarshalJSON` decides itself which fields it
+  requires of a JSON body, files aside.
 - Files: a `*multipart.FileHeader` field, or a slice of them, is filled from the
   file parts of a form only. A JSON, XML, CBOR or MessagePack body leaves it
   empty.

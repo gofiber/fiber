@@ -734,25 +734,35 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 }
 
 // readForm has the required fields of request type t required of any body: an empty one is read as a form, so that the
-// form binder misses them, and one in a format that such a field has no tag for is refused.
+// form binder misses them, and one in a format that such a field has no tag for is refused, as for a file any other is.
 func (b *typedBinding) readForm(t reflect.Type) {
-	required := func(field *reflect.StructField) bool {
-		_, required := binderOption(field, tagForm, "required")
-		return required
-	}
-	if b.needsForm = anyBodyField(t, required); !b.needsForm {
+	if b.needsForm = requiresFormField(t, func(*reflect.StructField) bool { return true }); !b.needsForm {
 		return
 	}
 	for _, tag := range bodyTags {
-		skipsRequired := func(field *reflect.StructField) bool {
-			value := fieldTag(field, tag)
-			return required(field) && (value == "" || value == "-")
-		}
 		ownDecoder := tag == tagJSON && b.root != nil // it says itself what JSON needs
-		if tag != tagForm && !ownDecoder && anyBodyField(t, skipsRequired) {
+		lost := func(field *reflect.StructField) bool {
+			value := fieldTag(field, tag)
+			return isFileField(field) || (!ownDecoder && (value == "" || value == "-"))
+		}
+		if tag != tagForm && requiresFormField(t, lost) {
 			b.refused = append(b.refused, tag)
 		}
 	}
+}
+
+// requiresFormField reports whether the form binder always requires a field of t that match accepts: one of t, or of a
+// struct it holds by value. It requires those behind a named pointer only of a form that names the pointer.
+func requiresFormField(t reflect.Type, match func(*reflect.StructField) bool) bool {
+	return anyBodyField(t, func(field *reflect.StructField) bool {
+		if fieldTag(field, tagForm) == "-" {
+			return false
+		}
+		if _, required := binderOption(field, tagForm, "required"); required && match(field) {
+			return true
+		}
+		return field.Type.Kind() == reflect.Struct && !decodesItself(field.Type) && requiresFormField(field.Type, match)
+	})
 }
 
 // decodeInto has the body decoded into the request type t itself, whose parameter-only fields are cleared after.
