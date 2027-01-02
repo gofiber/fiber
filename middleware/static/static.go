@@ -2,6 +2,7 @@ package static
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -56,6 +57,7 @@ var rewritePool = sync.Pool{
 type fileServer struct {
 	fsys          fs.FS
 	handler       fasthttp.RequestHandler
+	lister        fasthttp.RequestHandler // sends only listings, never a file; nil unless Browse and Download are on
 	key           fileServerKey
 	config        *fiber.Config // the app's, to match the pattern before the wildcard
 	root          string
@@ -190,37 +192,34 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 }
 
 // serve runs the file server; a caller's fs.FS runs its code while the response is written.
-func (s *fileServer) serve(fctx *fasthttp.RequestCtx) {
+func (s *fileServer) serve(fctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler) {
 	if s.fsys == nil {
-		filestream.Serve(fctx, s.handler)
+		filestream.Serve(fctx, handler)
 		return
 	}
-	s.handler(fctx)
+	handler(fctx)
 }
 
-// listsDirectory reports whether the file server answers name, the path it opened, with a listing:
-// name is a directory that holds none of the index files.
+// listsDirectory reports whether the lister answers name, the path to open: a directory that holds none of the
+// index files. In doubt the file server answers, and what it sends is an attachment.
 func (s *fileServer) listsDirectory(name []byte, indexNames []string) bool {
-	if s.rootIsFile {
+	if s.lister == nil || (s.strictRouting && !bytes.HasSuffix(name, []byte{'/'})) {
 		return false
+	}
+	fsys := s.fsys
+	if fsys == nil {
+		fsys = os.DirFS(s.root)
 	}
 	dir := strings.Trim(string(name), "/")
-	stat := func(elem string) (fs.FileInfo, error) {
-		file := strings.Trim(dir+"/"+elem, "/")
-		if s.fsys == nil {
-			return os.Stat(filepath.Join(s.root, filepath.FromSlash(file)))
-		}
-		if file == "" {
-			file = "."
-		}
-		return fs.Stat(s.fsys, file)
-	}
-	if info, err := stat(""); err != nil || !info.IsDir() {
+	if info, err := fs.Stat(fsys, cmp.Or(dir, ".")); err != nil || !info.IsDir() {
 		return false
 	}
+	if dir != "" {
+		dir += "/"
+	}
 	return !slices.ContainsFunc(indexNames, func(index string) bool {
-		_, err := stat(index)
-		return err == nil
+		_, err := fs.Lstat(fsys, dir+index)
+		return !errors.Is(err, fs.ErrNotExist)
 	})
 }
 
@@ -330,49 +329,50 @@ func New(root string, cfg ...Config) fiber.Handler {
 		}
 
 		// a listing links below the prefix, which the cache key leaves out; fasthttp
-		// can only skip its whole cache, so files on such a route are not cached either.
-		// With Download, a cached listing or index file could disagree with listsDirectory
-		skipCache := config.CacheDuration < 0 || (config.Browse && (wildcard != "" || unrouted || config.Download))
+		// can only skip its whole cache, so files on such a route are not cached either
+		skipCache := config.CacheDuration < 0 || (config.Browse && (wildcard != "" || unrouted))
 
-		files := &fasthttp.FS{
-			Root: fsRoot,
-			FS:   config.FS,
-			// An io/fs root is served at "" (see fsRoot above); a root on disk is never empty.
-			AllowEmptyRoot:           config.FS != nil,
-			AllowSymlinksOutsideRoot: config.AllowSymlinksOutsideRoot,
-			GenerateIndexPages:       config.Browse,
-			AcceptByteRange:          config.ByteRange,
-			Compress:                 config.Compress,
-			CompressedFileSuffixes:   cfg.CompressedFileSuffixes,
-			CacheDuration:            config.CacheDuration,
-			SkipCache:                skipCache,
-			IndexNames:               config.IndexNames,
-			KeepHeadersOnError:       true,
-			PathNotFound: func(fctx *fasthttp.RequestCtx) {
-				fctx.Response.SetStatusCode(fiber.StatusNotFound)
-			},
-		}
-
-		// serve the path the handler built from the one the router matched,
-		// not fasthttp's own decoding of the request
-		files.PathRewrite = func(fctx *fasthttp.RequestCtx) []byte {
-			if rw, ok := fctx.UserValue(rewriteKey{}).(*rewrite); ok {
-				return rw.path
+		newHandler := func(indexNames []string) fasthttp.RequestHandler {
+			files := &fasthttp.FS{
+				Root: fsRoot,
+				FS:   config.FS,
+				// An io/fs root is served at "" (see fsRoot above); a root on disk is never empty.
+				AllowEmptyRoot:           config.FS != nil,
+				AllowSymlinksOutsideRoot: config.AllowSymlinksOutsideRoot,
+				GenerateIndexPages:       config.Browse,
+				AcceptByteRange:          config.ByteRange,
+				Compress:                 config.Compress,
+				CompressedFileSuffixes:   cfg.CompressedFileSuffixes,
+				CacheDuration:            config.CacheDuration,
+				SkipCache:                skipCache,
+				IndexNames:               indexNames,
+				KeepHeadersOnError:       true,
+				PathNotFound: func(fctx *fasthttp.RequestCtx) {
+					fctx.Response.SetStatusCode(fiber.StatusNotFound)
+				},
 			}
-			return []byte(invalidPathSentinel)
-		}
 
-		handler := filecompress.Handler(files, true)
-		if config.ByteRange {
-			handler = byterange.Wrap(handler, !cfg.DisableHeaderNormalizing)
-			if config.Compress {
-				handler = byterange.IgnoreDate(handler, !cfg.DisableHeaderNormalizing)
+			// serve the path the handler built from the one the router matched,
+			// not fasthttp's own decoding of the request
+			files.PathRewrite = func(fctx *fasthttp.RequestCtx) []byte {
+				if rw, ok := fctx.UserValue(rewriteKey{}).(*rewrite); ok {
+					return rw.path
+				}
+				return []byte(invalidPathSentinel)
 			}
+
+			handler := filecompress.Handler(files, true)
+			if config.ByteRange {
+				handler = byterange.Wrap(handler, !cfg.DisableHeaderNormalizing)
+				if config.Compress {
+					handler = byterange.IgnoreDate(handler, !cfg.DisableHeaderNormalizing)
+				}
+			}
+			return precondition.Wrap(handler, !cfg.DisableHeaderNormalizing)
 		}
-		handler = precondition.Wrap(handler, !cfg.DisableHeaderNormalizing)
 
 		server := &fileServer{
-			handler:       handler,
+			handler:       newHandler(config.IndexNames),
 			fsys:          config.FS,
 			config:        cfg,
 			root:          root,
@@ -386,6 +386,9 @@ func New(root string, cfg ...Config) fiber.Handler {
 			browse:        config.Browse,
 			invalid:       rootCheckErr != nil && config.FS != nil,
 			unrouted:      unrouted,
+		}
+		if config.Browse && config.Download && !rootIsFile {
+			server.lister = newHandler(nil)
 		}
 		if prefixLen > 0 {
 			server.prefix = prefix[:prefixLen]
@@ -455,7 +458,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 		if !ok {
 			rw = &rewrite{}
 		}
-		var valid bool
+		var valid, listing bool
 		path := c.Path()
 		rw.path, valid = server.requestPath(rw.path[:0], path, server.prefixEnd(c, path))
 		fctx := c.RequestCtx()
@@ -484,13 +487,22 @@ func New(root string, cfg ...Config) fiber.Handler {
 			// A file goes out as 200 whatever status was set ahead, the 404 of a miss that NotFoundHandler answers
 			// for one, so the request is judged as one for a 200 (RFC 9110 §13.2.1).
 			fctx.Response.SetStatusCode(fiber.StatusOK)
-			server.serve(fctx)
+			// Only a listing goes out without the attachment header, so only the lister may send one: the file server
+			// may still have a deleted file of that name in its cache, or open one that took the directory's place.
+			handler := server.handler
+			if listing = server.listsDirectory(rw.path, config.IndexNames); listing {
+				handler = server.lister
+				if !bytes.HasSuffix(rw.path, []byte{'/'}) {
+					rw.path = append(rw.path, '/') // fasthttp opens nothing but a directory under such a path
+				}
+			}
+			server.serve(fctx, handler)
 			// the router matches dir as dir/ without StrictRouting, so a directory is served, not redirected
 			if !server.strictRouting && fctx.Response.StatusCode() == fiber.StatusFound {
 				fctx.Response.Header.Del(fiber.HeaderLocation)
 				fctx.Response.SetStatusCode(fiber.StatusOK)
 				rw.path = append(rw.path, '/')
-				server.serve(fctx)
+				server.serve(fctx, handler)
 			}
 			if conditional && fctx.Response.StatusCode() == fiber.StatusNotModified &&
 				filestream.NotModified(&fctx.Response, &rw.header) {
@@ -520,7 +532,6 @@ func New(root string, cfg ...Config) fiber.Handler {
 			// A refused path is a miss as fasthttp reports one, without a lookup
 			fctx.Response.SetStatusCode(fiber.StatusNotFound)
 		}
-		listing := valid && config.Download && config.Browse && server.listsDirectory(rw.path, config.IndexNames)
 		rewritePool.Put(rw)
 
 		// Return request if found and not forbidden

@@ -2055,6 +2055,35 @@ func Test_Static_Download_ListingFollowsIndexFile(t *testing.T) {
 	require.NoError(t, os.Remove(index))
 	resp = apptest.Expect(t, app, "/files", fiber.StatusOK)
 	require.Empty(t, resp.Header.Get(fiber.HeaderContentDisposition))
+	require.Contains(t, apptest.Body(t, resp), "<h1>/files</h1>")
+}
+
+// deletedOnOpenFS deletes its index file as soon as it is opened.
+type deletedOnOpenFS struct{ fstest.MapFS }
+
+func (f deletedOnOpenFS) Open(name string) (fs.File, error) {
+	file, err := f.MapFS.Open(name)
+	if name == "docs/index.html" {
+		delete(f.MapFS, name)
+	}
+	return file, err //nolint:wrapcheck // passed on as it is
+}
+
+func Test_Static_Download_FileDeletedWhileServedIsAttachment(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/files*", New("", Config{
+		FS: deletedOnOpenFS{fstest.MapFS{
+			"docs/index.html": {Data: []byte("index")},
+			"docs/a.txt":      {Data: []byte("a")},
+		}},
+		Browse:        true,
+		Download:      true,
+		CacheDuration: -1,
+	}))
+
+	resp := apptest.ExpectBody(t, app, "/files/docs/", fiber.StatusOK, "index")
+	require.Equal(t, `attachment; filename="docs"`, resp.Header.Get(fiber.HeaderContentDisposition))
 }
 
 func Test_Static_Download_KeepsDetectedContentType(t *testing.T) {
