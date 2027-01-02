@@ -154,7 +154,7 @@ var ConfigDefault = Config{
 
 ## Subdomain Matching
 
-The `AllowOrigins` configuration supports matching subdomains at any level. This means you can use a value like `"https://*.example.com"` to allow any subdomain of `example.com` to submit requests, including multiple subdomain levels such as `"https://sub.sub.example.com"`.
+The `AllowOrigins` configuration supports matching subdomains at any level. This means you can use a value like `"https://*.example.com"` to allow any subdomain of `example.com` to submit requests, including multiple subdomain levels such as `"https://sub.sub.example.com"`. A pattern without a name behind the wildcard, such as `"https://*.:8443"`, is invalid, and `New` panics for it.
 
 ### Example
 
