@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/extractors"
 	internalanswer "github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
@@ -37,6 +39,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/etag"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
 	"github.com/gofiber/fiber/v3/middleware/hostauthorization"
+	"github.com/gofiber/fiber/v3/middleware/ipfilter"
 	"github.com/gofiber/fiber/v3/middleware/keyauth"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
 	"github.com/gofiber/fiber/v3/middleware/proxy"
@@ -79,6 +82,39 @@ func performOversizedRequest(t *testing.T, app *fiber.App, configure func(req *f
 
 	require.NoError(t, client.Do(req, resp))
 	return resp
+}
+
+// The ErrorHandler gets the page for a refused request from a route of another app. The middleware in front does not.
+func Test_RefusedRequest_ErrorPageOfAnotherApp(t *testing.T) {
+	t.Parallel()
+	pages := fiber.New()
+	pages.All("/*", func(c fiber.Ctx) error { return c.Status(fiber.StatusRequestEntityTooLarge).SendString("page") })
+	for name, page := range map[string]fiber.Handler{
+		"Handler":  func(c fiber.Ctx) error { pages.Handler()(c.RequestCtx()); return nil },
+		"FiberApp": adaptor.HTTPHandler(adaptor.FiberApp(pages)),
+	} {
+		for _, chain := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, chain %t", name, chain), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{BodyLimit: 16, ErrorHandler: func(c fiber.Ctx, _ error) error { return page(c) }})
+				inChain := make(chan string, 1)
+				if chain {
+					app.Use(func(c fiber.Ctx) error {
+						err := page(c)
+						inChain <- string(c.Response().Body())
+						return err
+					})
+				}
+				app.Post("/", func(c fiber.Ctx) error { return c.SendString("route") })
+				resp := performOversizedRequest(t, app, nil)
+				require.Equal(t, fiber.StatusRequestEntityTooLarge, resp.StatusCode())
+				require.Equal(t, "page", string(resp.Body()))
+				if chain {
+					require.NotEqual(t, "page", <-inChain)
+				}
+			})
+		}
+	}
 }
 
 var integrationEncryptCookieKey = encryptcookie.GenerateKey(32)
@@ -1536,5 +1572,282 @@ func Test_Integration_FiberApp_FieldsInFront(t *testing.T) {
 			}
 			require.Subset(t, lists, repeated)
 		})
+	}
+}
+
+// A refusal judges one client by what no cache keys on, so it goes out without the freshness set for the page.
+func Test_Integration_RefusalCarriesNoFreshness(t *testing.T) {
+	t.Parallel()
+	page := func(c fiber.Ctx) error { return c.SendString("page") }
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "public, max-age=300")
+		c.Set("CDN-Cache-Control", "max-age=300")
+		return c.Next()
+	})
+	app.Get("/ip", ipfilter.New(ipfilter.Config{AllowedIPs: []string{"192.0.2.1"}}), page)
+	app.Get("/open", ipfilter.New(ipfilter.Config{DeniedIPs: []string{"192.0.2.1"}}), page)
+	app.Get("/key", keyauth.New(keyauth.Config{Validator: func(fiber.Ctx, string) (bool, error) { return false, nil }}), page)
+	for path, status := range map[string]int{"/key403": fiber.StatusForbidden, "/keyend": fiber.StatusUnauthorized} {
+		app.Get(path, keyauth.New(keyauth.Config{
+			Validator: func(fiber.Ctx, string) (bool, error) { return false, nil },
+			ErrorHandler: func(c fiber.Ctx, _ error) error {
+				if err := c.SendStatus(status); err != nil || status == fiber.StatusForbidden {
+					return err
+				}
+				return c.End()
+			},
+		}), page)
+	}
+	app.Get("/basic", basicauth.New(basicauth.Config{Users: map[string]string{}, HeaderLimit: 100}), page)
+	app.Get("/limit", limiter.New(limiter.Config{Max: 1}), page)
+	app.Get("/range", func(c fiber.Ctx) error {
+		if _, err := c.Range(10); err != nil {
+			return err
+		}
+		return page(c)
+	})
+	app.Get("/rangeown/:status", func(c fiber.Ctx) error {
+		_, err := c.Range(10)
+		require.Error(t, err)
+		if c.Params("status") == "set" {
+			return c.SendString("") // with the status Range has set
+		}
+		return c.SendStatus(fiber.Params[int](c, "status"))
+	})
+	app.Get("/limit503", limiter.New(limiter.Config{
+		Max: 1, KeyGenerator: func(fiber.Ctx) string { return "503" },
+		LimitReached: func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusServiceUnavailable) },
+	}), page)
+	app.Get("/416", func(fiber.Ctx) error { return fiber.ErrRequestedRangeNotSatisfiable })
+	app.Get("/own", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusForbidden) })
+
+	for _, tc := range []struct {
+		path, name, value string
+		status            int
+		fresh             bool
+	}{
+		{path: "/ip", status: fiber.StatusForbidden},
+		{path: "/open", status: fiber.StatusOK, fresh: true},
+		{path: "/key", status: fiber.StatusUnauthorized},
+		{path: "/key403", status: fiber.StatusForbidden},
+		{path: "/keyend", status: fiber.StatusUnauthorized},
+		{path: "/basic", status: fiber.StatusUnauthorized},
+		{path: "/basic", name: fiber.HeaderAuthorization, value: "Basic !", status: fiber.StatusBadRequest},
+		{path: "/basic", name: fiber.HeaderAuthorization, value: strings.Repeat("x", 101), status: fiber.StatusRequestHeaderFieldsTooLarge},
+		{path: "/limit", status: fiber.StatusOK, fresh: true},
+		{path: "/limit", status: fiber.StatusTooManyRequests},
+		{path: "/range", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/range", name: fiber.HeaderRange, value: "bytes=x-", status: fiber.StatusBadRequest},
+		{path: "/range", name: fiber.HeaderRange, value: "bytes=0-1", status: fiber.StatusOK, fresh: true},
+		{path: "/range", name: fiber.HeaderRange, value: "bytes=" + strings.Repeat("0-1,", 20), status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/rangeown/set", name: fiber.HeaderRange, value: "bytes=" + strings.Repeat("0-1,", 20), status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/rangeown/416", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/rangeown/416", name: fiber.HeaderRange, value: "bytes=x-", status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/rangeown/400", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusBadRequest, fresh: true},
+		{path: "/rangeown/404", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusNotFound, fresh: true},
+		{path: "/rangeown/200", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusOK, fresh: true},
+		{path: "/limit503", status: fiber.StatusOK, fresh: true},
+		{path: "/limit503", status: fiber.StatusServiceUnavailable},
+		{path: "/416", status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/own", status: fiber.StatusForbidden, fresh: true},
+	} {
+		resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, tc.path, apptest.WithHeaderIf(cmp.Or(tc.name, "X-None"), tc.value)))
+		require.Equal(t, tc.status, resp.StatusCode, tc.path)
+		require.Equal(t, tc.fresh, strings.Contains(resp.Header.Get(fiber.HeaderCacheControl), "max-age"), "%s %d", tc.path, tc.status)
+		require.Equal(t, tc.fresh, resp.Header.Get("CDN-Cache-Control") != "", "%s %d", tc.path, tc.status)
+	}
+
+	// The limiter refuses an address it cannot tell.
+	app = fiber.New(fiber.Config{
+		ProxyHeader: fiber.HeaderXForwardedFor, TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}},
+	})
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "public, max-age=300")
+		return c.Next()
+	}, limiter.New(limiter.Config{RequireClientIP: true}))
+	resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderXForwardedFor, "unknown")))
+	require.Equal(t, fiber.StatusForbidden, resp.StatusCode)
+	require.Empty(t, resp.Header.Get(fiber.HeaderCacheControl))
+}
+
+// A cache in front keys on the URL alone, so the 416 to one client's Range must not become the page of the others.
+func Test_Integration_RefusedRangeIsNotStoredInFront(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/:own", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "public, max-age=3600")
+		if c.HasHeader(fiber.HeaderRange) {
+			if _, err := c.Range(10); err != nil && c.Params("own") == "own" {
+				return c.Status(fiber.StatusRequestedRangeNotSatisfiable).SendString("own")
+			} else if err != nil {
+				return err
+			}
+		}
+		return c.SendString("page")
+	})
+	front := httptest.NewServer(sharedCache(adaptor.FiberApp(app)))
+	defer front.Close()
+
+	for _, path := range []string{"/own", "/returned"} {
+		for _, tc := range []struct {
+			ranges, body string
+			status       int
+		}{
+			{ranges: "bytes=99-", status: fiber.StatusRequestedRangeNotSatisfiable},
+			{status: fiber.StatusOK, body: "page"},
+			{ranges: "bytes=99-", status: fiber.StatusOK, body: "page"}, // stored by the one before
+		} {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, front.URL+path, http.NoBody)
+			require.NoError(t, err)
+			if tc.ranges != "" {
+				req.Header.Set(fiber.HeaderRange, tc.ranges)
+			}
+			resp, err := front.Client().Do(req)
+			require.NoError(t, err)
+			body := apptest.Body(t, resp)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, tc.status, resp.StatusCode, path)
+			if tc.body != "" {
+				require.Equal(t, tc.body, body, path)
+			}
+		}
+	}
+}
+
+// sharedCache keeps by URL every response whose Cache-Control allows it, whatever its status (RFC 9111 Section 3).
+func sharedCache(next http.Handler) http.Handler {
+	var stored sync.Map
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		if kept, ok := stored.Load(r.URL.Path); ok {
+			rec = kept.(*httptest.ResponseRecorder) //nolint:errcheck,forcetypeassert // nothing else is stored
+		} else {
+			next.ServeHTTP(rec, r)
+			if strings.Contains(rec.Header().Get(fiber.HeaderCacheControl), "max-age") {
+				stored.Store(r.URL.Path, rec)
+			}
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes()) //nolint:errcheck // checked by the body the client reads
+	})
+}
+
+// Test_OverrideParam_IsNotDecoded pins that PathValue and FromParam take a value of OverrideParam as it is, and decode
+// one of the path once, also where the routing was restarted in between.
+func Test_OverrideParam_IsNotDecoded(t *testing.T) {
+	t.Parallel()
+	// decode checks a parameter in its decoded form and hands that on, as an app does that refuses slashes.
+	decode := func(c fiber.Ctx) error {
+		value, err := url.PathUnescape(c.Params("name"))
+		if err != nil {
+			return fiber.ErrBadRequest
+		}
+		c.OverrideParam("name", value)
+		return c.Next()
+	}
+	restart := func(c fiber.Ctx) error {
+		if c.Locals("restarted") != nil {
+			return c.Next()
+		}
+		c.Locals("restarted", true)
+		c.OverrideParam("name", "100%25")
+		return c.RestartRouting()
+	}
+	// No route takes the other path, so the parameters stay.
+	restartElsewhere := func(c fiber.Ctx) error {
+		path := c.Path()
+		c.OverrideParam("name", "..%2Fa")
+		c.Path("/elsewhere")
+		if err := c.RestartRouting(); err == nil {
+			return fiber.ErrTeapot
+		}
+		c.Path(path)
+		return c.Next()
+	}
+	restartAnswered := func(c fiber.Ctx) error {
+		path := c.Path()
+		c.OverrideParam("name", "..%2Fa")
+		c.Path("/answered/b")
+		if err := c.RestartRouting(); err != nil {
+			return err
+		}
+		c.Path(path)
+		return c.Next()
+	}
+	overrideOnReturn := func(c fiber.Ctx) error {
+		path := c.Path()
+		c.Path("/elsewhere")
+		if err := c.RestartRouting(); err == nil {
+			return fiber.ErrTeapot
+		}
+		c.Path(path)
+		c.OverrideParam("name", "..%2Fa")
+		return c.Next()
+	}
+	pass := func(c fiber.Ctx) error { return c.Next() }
+
+	fromParam := func(c fiber.Ctx) error {
+		value, err := extractors.FromParam("name").Extract(c)
+		if err != nil {
+			return err
+		}
+		return c.SendString(value)
+	}
+	pathValue := func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(r.PathValue("name"))) //nolint:errcheck // the test reads what arrives
+	}
+
+	for name, tc := range map[string]struct {
+		first fiber.Handler
+		want  string
+	}{
+		"overridden":                  {first: decode, want: "..%2Fa"},
+		"not overridden":              {first: pass, want: "..%2Fa"},
+		"route matched again":         {first: restart, want: "..%2Fa"},
+		"restarted for another path":  {first: restartElsewhere, want: "..%2Fa"},
+		"restarted for another route": {first: restartAnswered, want: "..%2Fa"},
+		"overridden after a restart":  {first: overrideOnReturn, want: "..%2Fa"},
+	} {
+		for kind, last := range map[string]any{"FromParam": fromParam, "PathValue": pathValue} {
+			for _, sensitive := range []bool{false, true} {
+				t.Run(name+" "+kind, func(t *testing.T) {
+					t.Parallel()
+					app := fiber.New(fiber.Config{CaseSensitive: sensitive})
+					app.Get("/answered/:name", func(fiber.Ctx) error { return nil })
+					app.Get("/files/:name", tc.first, last)
+					resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/files/..%252Fa"))
+					require.Equal(t, tc.want, apptest.Body(t, resp))
+				})
+			}
+		}
+	}
+}
+
+// Test_OverrideParam_LastsForItsRun pins that the mark of an overridden parameter stays as long as its value: over a
+// restart that no route answers, but not into the next request on the context.
+func Test_OverrideParam_LastsForItsRun(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/files/:name", func(c fiber.Ctx) error {
+		if c.Query("override") != "" {
+			c.OverrideParam("name", "..%2Fa")
+			c.Path("/elsewhere")
+			if err := c.RestartRouting(); err == nil {
+				return fiber.ErrTeapot
+			}
+		}
+		value, err := extractors.FromParam("name").Extract(c)
+		if err != nil {
+			return err
+		}
+		return c.SendString(value)
+	})
+	handler := app.Handler()
+	fctx := &fasthttp.RequestCtx{}
+	for _, tc := range [][2]string{{"/files/a%2520b?override=1", "..%2Fa"}, {"/files/a%2520b", "a%20b"}} {
+		fctx.Request.SetRequestURI(tc[0])
+		handler(fctx)
+		require.Equal(t, tc[1], string(fctx.Response.Body()), tc[0])
 	}
 }

@@ -70,6 +70,10 @@ func Test_Withhold(t *testing.T) {
 		{name: "freshness for one CDN", fields: []string{"Cloudflare-CDN-Cache-Control", "max-age=600"}},
 		{name: "no-store for CDNs", fields: []string{"CDN-Cache-Control", "no-store"}, kept: []string{"Cdn-Cache-Control", "no-store"}},
 		{name: "freshness for surrogates", fields: []string{"Surrogate-Control", "max-age=3600"}},
+		{name: "no-store set to false", fields: []string{"CDN-Cache-Control", "no-store=?0, max-age=60"}},
+		{name: "no-store set to true with a parameter", fields: []string{"CDN-Cache-Control", "no-store=?1;note=1, max-age=60"}, kept: []string{"Cdn-Cache-Control", "no-store=?1;note=1, max-age=60"}},
+		{name: "no-store set to false with a parameter", fields: []string{"CDN-Cache-Control", "no-store=?0;note=1, max-age=60"}},
+		{name: "no-store set to true", fields: []string{"CDN-Cache-Control", "no-store=?1, max-age=60"}, kept: []string{"Cdn-Cache-Control", "no-store=?1, max-age=60"}},
 		{name: "no-store for surrogates", fields: []string{"Surrogate-Control", "no-store"}, kept: []string{"Surrogate-Control", "no-store"}},
 		{name: "a time for nginx", fields: []string{"X-Accel-Expires", "3600"}},
 		{name: "no time for nginx", fields: []string{"X-Accel-Expires", "0"}, kept: []string{"X-Accel-Expires", "0"}},
@@ -139,6 +143,59 @@ func Test_Finish(t *testing.T) {
 
 			require.Equal(t, tc.kept, string(ctx.Response.Header.Peek(fasthttp.HeaderCacheControl)))
 			require.Equal(t, !tc.marked, len(ctx.Response.Header.Peek(fasthttp.HeaderExpires)) > 0)
+		})
+	}
+}
+
+func Test_Private(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		lines []string
+		want  []string
+	}{
+		"none":               {want: []string{"private"}},
+		"max-age":            {lines: []string{"max-age=60"}, want: []string{"private, max-age=60"}},
+		"no-cache":           {lines: []string{"no-cache"}, want: []string{"private, no-cache"}},
+		"two lines":          {lines: []string{"max-age=60", "immutable"}, want: []string{"private, max-age=60, immutable"}},
+		"quoted":             {lines: []string{`ext="public", max-age=60`}, want: []string{`private, ext="public", max-age=60`}},
+		"no-store":           {lines: []string{"No-Store"}, want: []string{"No-Store"}},
+		"private":            {lines: []string{"max-age=60, private"}, want: []string{"max-age=60, private"}},
+		"private for fields": {lines: []string{`private="X-A"`}, want: []string{`private, private="X-A"`}},
+		"public":             {lines: []string{"public, max-age=60"}, want: []string{"public, max-age=60"}},
+		"s-maxage":           {lines: []string{"max-age=0", "s-maxage=60"}, want: []string{"max-age=0", "s-maxage=60"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var h fasthttp.ResponseHeader
+			for _, line := range tc.lines {
+				h.Add(fasthttp.HeaderCacheControl, line)
+			}
+			for range 2 { // a session can be saved more than once
+				Private(&h)
+				var got []string
+				for _, line := range h.PeekAll(fasthttp.HeaderCacheControl) {
+					got = append(got, string(line))
+				}
+				require.Equal(t, tc.want, got)
+			}
+		})
+	}
+}
+
+func Benchmark_Private(b *testing.B) {
+	for _, sent := range []string{"", "max-age=60", "no-store"} {
+		b.Run(sent, func(b *testing.B) {
+			var h fasthttp.ResponseHeader
+			b.ReportAllocs()
+			for b.Loop() {
+				h.Reset()
+				h.SetContentType("text/plain")
+				h.Set("X-Session-Id", "id")
+				if sent != "" {
+					h.Set(fasthttp.HeaderCacheControl, sent)
+				}
+				Private(&h)
+			}
 		})
 	}
 }

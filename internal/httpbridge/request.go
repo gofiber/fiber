@@ -14,6 +14,7 @@ import (
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -319,4 +320,5 @@ func (x *Exchange) SetContext(r *http.Request) {
 		reqCtx = context.WithoutCancel(reqCtx)
 	}
 	x.Ctx.SetUserValue(requesthold.UserContextKey{}, reqCtx)
+	errorreplay.Follow(&x.Ctx, reqCtx)
 }
