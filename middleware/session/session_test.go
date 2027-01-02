@@ -6,6 +6,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -2660,6 +2661,45 @@ func Test_Session_TakingARightAway(t *testing.T) {
 				require.Equal(t, "alice", stored.Get("user"))
 			})
 		}
+	}
+}
+
+// Test_Session_RegenerateComparesEncodings: with a codec, a value that was read counts as changed when its encoding differs.
+func Test_Session_RegenerateComparesEncodings(t *testing.T) {
+	t.Parallel()
+	type user struct {
+		Name string `json:"name"`
+		ID   int    `json:"id"`
+	}
+	asStruct, asMap := user{Name: "alice", ID: 1}, map[string]any{"name": "alice", "id": 1}
+	for _, tc := range []struct {
+		codec         Codec
+		before, after any
+		name, role    string
+	}{
+		{name: "gob, same value", before: asMap, after: maps.Clone(asMap), role: "user"},
+		{name: "codec, same encoding", codec: JSONCodec{}, before: asStruct, after: asStruct, role: "user"},
+		{name: "codec, other encoding", codec: JSONCodec{}, before: asStruct, after: asMap, role: "admin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			store := NewStore(Config{Storage: memory.New(), Codec: tc.codec})
+			store.RegisterType(map[string]any{})
+			id := seedSession(t, app, store, func(s *Session) { s.Set("user", tc.before); s.Set("role", "admin") })
+
+			inFlight := loadSession(t, app, store, id)
+			require.NotNil(t, inFlight.Get("user"))
+			other := loadSession(t, app, store, id)
+			other.Set("user", tc.after)
+			other.Set("role", "user")
+			require.NoError(t, other.Save())
+
+			require.NoError(t, inFlight.Regenerate())
+			inFlight.Set("verified", true)
+			require.NoError(t, inFlight.Save())
+			require.Equal(t, tc.role, sessionTestStored(t, store, inFlight.ID()).Get("role"))
+		})
 	}
 }
 
