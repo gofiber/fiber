@@ -166,3 +166,48 @@ func Test_HeaderBinder_Bind_Promoted(t *testing.T) {
 		})
 	}
 }
+
+// Test_HeaderBinders_LinesInAnotherCase pins that the lines of a header bind together whatever the case of each name,
+// which a store that does not normalize names keeps as sent.
+func Test_HeaderBinders_LinesInAnotherCase(t *testing.T) {
+	t.Parallel()
+	type target struct {
+		Last   string   `header:"X-Tenant" respHeader:"X-Tenant"`
+		All    []string `header:"X-Tenant-All" respHeader:"X-Tenant-All"`
+		Spaced []string `header:"X Spaced" respHeader:"X Spaced"` //nolint:tagliatelle // a name fasthttp does not normalize
+	}
+	lines := [][2]string{
+		{"X-Tenant", "a"},
+		{"x-tenant", "b"},
+		{"X-Tenant", "c"},
+		{"x-tenant-all", "a"},
+		{"X-Tenant-All", "b"},
+		{"X-TENANT-ALL", "c"},
+		{"X Spaced", "a"},
+		{"x spaced", "b"},
+	}
+	var req fasthttp.Request
+	var resp fasthttp.Response
+	req.Header.DisableNormalizing()
+	resp.Header.DisableNormalizing()
+	for _, line := range lines {
+		req.Header.Add(line[0], line[1])
+		resp.Header.Add(line[0], line[1])
+	}
+	for name, bind := range map[string]func(out any) error{
+		"request":  func(out any) error { return (&HeaderBinding{}).Bind(&req, out) },
+		"response": func(out any) error { return (&RespHeaderBinding{}).Bind(&resp, out) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var out target
+			require.NoError(t, bind(&out))
+			require.Equal(t, target{Last: "c", All: []string{"a", "b", "c"}, Spaced: []string{"a", "b"}}, out)
+
+			asSent := map[string][]string{}
+			require.NoError(t, bind(&asSent))
+			require.Equal(t, []string{"a", "c"}, asSent["X-Tenant"], "a map keeps the names as sent")
+			require.Equal(t, []string{"b"}, asSent["x-tenant"])
+		})
+	}
+}

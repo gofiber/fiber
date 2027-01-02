@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"golang.org/x/net/dns/dnsmessage"
@@ -208,7 +211,7 @@ type recordedDial struct {
 	timeout time.Duration
 }
 
-// withRecordedDialers puts stand-ins for the five dialers a guard connects through where it finds
+// withRecordedDialers puts stand-ins for the six dialers a guard connects through where it finds
 // them, for the duration of t, and returns the connects they are asked for. Process-wide: not parallel.
 func withRecordedDialers(t *testing.T) *[]recordedDial {
 	t.Helper()
@@ -228,6 +231,9 @@ func withRecordedDialers(t *testing.T) *[]recordedDial {
 			return record("DialDualStackTimeout", addr, timeout), nil
 		},
 		netDialer: func(_, addr string) (net.Conn, error) { return record("net.Dialer", addr, 0), nil },
+		dialResolvedTimeout: func(addr string, timeout time.Duration) (net.Conn, error) {
+			return record("uncached", addr, timeout), nil
+		},
 	})
 	t.Cleanup(func() { fasthttpDialers.Store(prev) })
 	return &dials
@@ -294,6 +300,7 @@ func Test_Security_Do_BlocksDNSRebinding(t *testing.T) {
 			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
 			require.NotContains(t, body, "SECRET_INTERNAL_DATA")
 			require.Contains(t, body, "blocked")
+			require.NotContains(t, body, "127.0.0.1", "the client does not learn the address")
 			// >= 2 A lookups proves the up-front validation lookup (public,
 			// allowed) happened AND a second dial-time lookup (rebound,
 			// blocked) happened — i.e. the block is genuinely at dial time,
@@ -534,6 +541,28 @@ func Test_Security_DefaultDialTimeout_ConnectsThroughFasthttp(t *testing.T) {
 	}
 }
 
+// Test_Security_DialResolvedTimeout_ResolvesNothing pins that the dialer for validated addresses connects with
+// fasthttp's own resolution off, as that caches each address it resolves, and times out as fasthttp's does.
+func Test_Security_DialResolvedTimeout_ResolvesNothing(t *testing.T) {
+	t.Parallel()
+	ln := proxyTestListen(t)
+	t.Cleanup(func() { ln.Close() }) //nolint:errcheck // best-effort close in cleanup
+	dial := fasthttpDialers.Load().dialResolvedTimeout
+
+	conn, err := dial(ln.Addr().String(), time.Second)
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+
+	// fasthttp's resolution would write the port back without its zero; with it off the connect gets it as given.
+	_, err = dial("127.0.0.1:070000", time.Second)
+	dialErr, ok := errors.AsType[*fasthttp.ErrDialWithUpstream](err)
+	require.True(t, ok, "%v", err)
+	require.Equal(t, "127.0.0.1:070000", dialErr.Upstream)
+
+	_, err = dial(ln.Addr().String(), -time.Second)
+	require.ErrorIs(t, err, fasthttp.ErrDialTimeout)
+}
+
 // Test_Security_DefaultDialTimeout_ChoosesTheDialer pins which of fasthttp's four dialers connects.
 // conventions:ignore parallel: legacy, sequential before the rule; make it parallel and delete this line
 func Test_Security_DefaultDialTimeout_ChoosesTheDialer(t *testing.T) {
@@ -578,10 +607,6 @@ func Test_Security_GuardedDialTimeouts_HandTheTimeoutOn(t *testing.T) {
 			},
 			"the guard": func() fasthttp.DialFuncWithTimeout { return newDialGuard(dualStack).dialCheckedTimeout },
 		}
-		viaTimeout := "DialTimeout"
-		if dualStack {
-			viaTimeout = "DialDualStackTimeout"
-		}
 		for name, build := range guarded {
 			dial := build()
 			require.NotNil(t, dial, "%s, dual stack %v", name, dualStack)
@@ -591,7 +616,7 @@ func Test_Security_GuardedDialTimeouts_HandTheTimeoutOn(t *testing.T) {
 			require.NoError(t, err, "%s, dual stack %v", name, dualStack)
 			require.Len(t, *dials, 1, "%s, dual stack %v", name, dualStack)
 			got := (*dials)[0]
-			require.Equal(t, viaTimeout, got.via, "%s, dual stack %v", name, dualStack)
+			require.Equal(t, "uncached", got.via, "%s, dual stack %v: fasthttp's would cache the address", name, dualStack)
 			require.Equal(t, "198.51.100.7:80", got.addr, "%s, dual stack %v", name, dualStack)
 			require.Positive(t, got.timeout, "%s, dual stack %v: the connect gets a timeout", name, dualStack)
 			require.LessOrEqual(t, got.timeout, 2*time.Second, "%s, dual stack %v: and not fasthttp's default of %v", name, dualStack, fasthttp.DefaultDialTimeout)
@@ -756,7 +781,7 @@ func Test_Security_RequestTimeout_ReachesTheConnect(t *testing.T) {
 
 		require.NotEmpty(t, *dials, name)
 		first := (*dials)[0]
-		require.Equal(t, "DialTimeout", first.via, name)
+		require.Equal(t, "uncached", first.via, name)
 		require.Equal(t, "198.51.100.9:80", first.addr, name)
 		require.Positive(t, first.timeout, name)
 		require.LessOrEqual(t, first.timeout, timeout, name)
@@ -860,4 +885,65 @@ func Test_Security_ClientDialer_DialsValidatedIPWithGuardDialer(t *testing.T) {
 	require.NotNil(t, conn)
 	require.Equal(t, "tcp", network)
 	require.Equal(t, "198.51.100.7:8080", address)
+}
+
+// A connection that fails is reported without the addresses it was made between, which the cause still has.
+func Test_Proxy_ConnectionErrorHidesAddresses(t *testing.T) {
+	t.Parallel()
+	// A port that was just closed can go to the server of a parallel test.
+	const addr = "127.0.0.1:1"
+	policy := proxyTestAllowPrivatePolicy()
+	for name, handler := range map[string]fiber.Handler{
+		"Balancer": Balancer(Config{Servers: []string{addr}, SecurityPolicy: &policy}),
+		"Do": func(c fiber.Ctx) error {
+			return doActionWithPolicy(c, "http://"+addr, normalizePolicy(policy), nil,
+				func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
+					return cli.Do(req, res)
+				})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := handler(c)
+				_, ok := errors.AsType[*net.OpError](err)
+				assert.True(t, ok, "%v", err)
+				return err
+			})
+			body := apptest.Body(t, apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/")))
+			require.Contains(t, body, "proxy: upstream connection failed: ")
+			require.NotContains(t, body, "127.0.0.1")
+		})
+	}
+}
+
+func Test_hideAddresses(t *testing.T) {
+	t.Parallel()
+	inner := &net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 80}, Err: errors.New("connect: refused")}
+	for name, tc := range map[string]struct {
+		err  error
+		want string // "" for the error itself
+	}{
+		"none":              {},
+		"another error":     {err: io.ErrUnexpectedEOF},
+		"the proxy's own":   {err: &unresolvableError{host: "a.test", cause: &net.DNSError{Err: "no such host", Server: "10.0.0.2:53"}}},
+		"read":              {err: fmt.Errorf("read: %w", &net.OpError{Op: "read", Err: errors.New("reset")}), want: "reset"},
+		"through a proxy":   {err: &net.OpError{Op: "socks connect", Err: inner}, want: "connect: refused"},
+		"lookup":            {err: &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host", Server: "10.0.0.2:53"}}, want: "no such host"},
+		"OpError, no cause": {err: &net.OpError{Op: "read"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got := hideAddresses(tc.err)
+			if tc.want == "" {
+				require.Equal(t, tc.err, got)
+				return
+			}
+			require.EqualError(t, got, "proxy: upstream connection failed: "+tc.want)
+			require.ErrorIs(t, got, tc.err)
+		})
+	}
+	_, err := fasthttpDialers.Load().dialResolvedTimeout("127.0.0.1:1", -time.Second)
+	require.EqualError(t, hideAddresses(err), "proxy: upstream connection failed: "+fasthttp.ErrDialTimeout.Error())
 }

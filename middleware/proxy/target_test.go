@@ -10,6 +10,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -224,6 +225,159 @@ func Test_Proxy_Balancer_ModifyRequestCanRetarget(t *testing.T) {
 
 	resp = apptest.Do(t, app, "/set-uri?x=1")
 	require.Equal(t, "/other?y=2", apptest.Body(t, resp))
+}
+
+// The Host field that ModifyRequest sets is the one the upstream gets, also when the hook read the URI before.
+func Test_Proxy_Balancer_ModifyRequestSetsHost(t *testing.T) {
+	t.Parallel()
+	upstream := fiber.New()
+	upstream.Use(func(c fiber.Ctx) error { return c.SendString(c.Host() + c.OriginalURL()) })
+	addr := listenUpstream(t, upstream)
+
+	for _, tc := range []struct {
+		hook   func(c fiber.Ctx)
+		name   string
+		want   string
+		client string // the Host received, unless the usual one
+		noHost bool
+	}{
+		{name: "field", want: "pinned.example", hook: func(c fiber.Ctx) { c.Request().Header.SetHost("pinned.example") }},
+		{name: "field after the host was read", want: "pinned.example", hook: func(c fiber.Ctx) {
+			c.Request().Header.Set(fiber.HeaderXForwardedHost, c.Hostname())
+			c.Request().Header.Set(fiber.HeaderHost, "Pinned.example")
+		}},
+		{name: "field after the query was read, no Host received", noHost: true, want: "pinned.example", hook: func(c fiber.Ctx) {
+			_ = c.Query("x")
+			c.Request().Header.SetHost("pinned.example")
+		}},
+		{name: "field after the query was read, escaped Host received", client: "m%C3%BCnchen.example", want: "pinned.example", hook: func(c fiber.Ctx) {
+			_ = c.Query("x")
+			c.Request().Header.SetHost("pinned.example")
+		}},
+		{name: "field with userinfo after the host was read", want: "pinned.example", hook: func(c fiber.Ctx) {
+			_ = c.Hostname()
+			c.Request().Header.SetHost("svc:pw@pinned.example")
+		}},
+		{name: "URI", want: "uri.example", hook: func(c fiber.Ctx) { c.Request().SetHost("uri.example") }},
+		{name: "URI, then the field", want: "uri.example", hook: func(c fiber.Ctx) {
+			c.Request().SetHost("uri.example")
+			c.Request().Header.SetHost("pinned.example")
+		}},
+		{name: "field removed after the host was read", want: "public.example", hook: func(c fiber.Ctx) {
+			_ = c.Hostname()
+			c.Request().Header.Del(fiber.HeaderHost)
+		}},
+		{name: "neither", want: "public.example", hook: func(c fiber.Ctx) { _ = c.Hostname() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(Balancer(Config{Servers: []string{addr}, ModifyRequest: func(c fiber.Ctx) error {
+				tc.hook(c)
+				return nil
+			}}))
+			client := "Public.example"
+			if tc.client != "" || tc.noHost {
+				client = tc.client
+			}
+			require.Equal(t, tc.want+"/a?x=1", string(rawRequest(t, app, "/a?x=1", client).Body()))
+		})
+	}
+}
+
+func Test_Proxy_Balancer_ModifyRequestRefuses(t *testing.T) {
+	t.Parallel()
+	var executed atomic.Int32
+	upstream := fiber.New()
+	upstream.Use(func(c fiber.Ctx) error {
+		executed.Add(1)
+		return c.SendString("executed")
+	})
+	addr := listenUpstream(t, upstream)
+	forward := func(hook fiber.Handler) fiber.Handler {
+		return Balancer(Config{Servers: []string{addr}, ModifyRequest: hook})
+	}
+
+	app := fiber.New()
+	app.Use("/drop", forward(func(c fiber.Ctx) error { return c.Drop() }))
+	app.Use("/end", forward(func(c fiber.Ctx) error {
+		c.Status(fiber.StatusForbidden)
+		return c.End()
+	}))
+	_, err := app.Test(apptest.Req(fiber.MethodGet, "/drop"))
+	require.ErrorIs(t, err, fiber.ErrTestGotEmptyResponse)
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/end"), fiber.StatusForbidden)
+	require.Zero(t, executed.Load())
+
+	late := make(chan error, 1)
+	proxied := forward(func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		for c.RequestCtx().LastTimeoutErrorResponse() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		_ = c.Drop() //nolint:errcheck // the connection may be closed already
+		return nil
+	})
+	app.Use("/late", timeout.New(func(c fiber.Ctx) error {
+		refused := proxied(c)
+		late <- refused
+		return refused
+	}, timeout.Config{Timeout: 10 * time.Millisecond}))
+	if _, err = app.Test(apptest.Req(fiber.MethodGet, "/late")); err != nil { // the drop can come before the 503 is read
+		require.ErrorIs(t, err, fiber.ErrTestGotEmptyResponse)
+	}
+	require.NoError(t, apptest.Recv(t, late, 5*time.Second))
+	require.Zero(t, executed.Load(), "dropped after the deadline")
+
+	// A drop or an answer before the proxy ran is not the hook's: the request is forwarded as without a hook.
+	dropFirst := func(c fiber.Ctx) error {
+		if dropErr := c.Drop(); dropErr != nil {
+			return dropErr
+		}
+		return c.Next()
+	}
+	app.Use("/dropped", dropFirst, forward(nil))
+	app.Use("/dropped-hook", dropFirst, forward(func(fiber.Ctx) error { return nil }))
+	for i, path := range []string{"/dropped", "/dropped-hook"} {
+		_, err = app.Test(apptest.Req(fiber.MethodGet, path))
+		require.ErrorIs(t, err, fiber.ErrTestGotEmptyResponse)
+		require.Eventually(t, func() bool { return int(executed.Load()) == i+1 }, 5*time.Second, time.Millisecond, path)
+	}
+	app.Use("/ended", func(c fiber.Ctx) error {
+		if err := c.Status(fiber.StatusAccepted).End(); err != nil {
+			return err
+		}
+		return c.Next()
+	}, forward(func(fiber.Ctx) error { return nil }))
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/ended"), fiber.StatusAccepted)
+	require.Eventually(t, func() bool { return executed.Load() == 3 }, 5*time.Second, time.Millisecond)
+}
+
+// Under UnescapePath, c.Path() is decoded, so a hook that strips a prefix with it hands the decoded path back.
+func Test_Proxy_Balancer_ModifyRequestStripsPrefix(t *testing.T) {
+	t.Parallel()
+	addr := echoTarget(t)
+	strip := func(c fiber.Ctx) error {
+		c.Path(strings.TrimPrefix(c.Path(), "/api"))
+		return nil
+	}
+	for _, unescape := range []bool{true, false} {
+		app := fiber.New(fiber.Config{UnescapePath: unescape})
+		app.Use(Balancer(Config{Servers: []string{addr}, ModifyRequest: strip}))
+		for target, want := range map[string]string{
+			"/api/admin?x=%2F":   "/admin?x=%2F",
+			"/api/admin%3F":      "/admin%3F",
+			"/api/admin%3F?x=1":  "/admin%3F?x=1",
+			"/api/admin%23a":     "/admin%23a",
+			"/api/admin%3Bx/s":   "/admin%3Bx/s",
+			"/api/100%25":        "/100%25",
+			"/api/a%20b/%C3%BCx": "/a%20b/%C3%BCx",
+
+			"/api/x%00": "/x%00",
+		} {
+			require.Equal(t, want, string(rawRequest(t, app, target, "example.com").Body()), "%s, UnescapePath %v", target, unescape)
+		}
+	}
 }
 
 func Test_Proxy_Balancer_RestoresRequestLine(t *testing.T) {

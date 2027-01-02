@@ -15,14 +15,16 @@ type Config struct {
 	// Optional. Default: nil
 	Next func(c fiber.Ctx) bool
 
-	// ModifyRequest allows you to alter the request
+	// ModifyRequest allows you to alter the request. An error it returns is the answer, and a
+	// request it ends with c.Drop or c.End is not forwarded either.
 	//
 	// Optional. Default: nil
 	ModifyRequest fiber.Handler
 
 	// ModifyResponse allows you to alter the response. It runs on the upstream's
 	// response with its trailer section already dropped and, unless the policy
-	// keeps them, its hop-by-hop fields stripped.
+	// keeps them, its hop-by-hop fields stripped. Call c.Response().Reset() before
+	// returning an error that refuses the response: its fields go out otherwise.
 	//
 	// Optional. Default: nil
 	ModifyResponse fiber.Handler

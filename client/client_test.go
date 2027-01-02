@@ -2106,7 +2106,6 @@ func Test_Client_PreHookError_ReleasesOwnedRequest(t *testing.T) {
 	client := New()
 	client.AddRequestHook(func(_ *Client, req *Request) error {
 		seen = req
-		require.True(t, req.clientOwned)
 		return errors.New("boom")
 	})
 
@@ -2136,12 +2135,78 @@ func Test_Client_AfterHookError_ReleasesOwnedRequest(t *testing.T) {
 	var seen *Request
 	client.AddResponseHook(func(_ *Client, _ *Response, req *Request) error {
 		seen = req
-		require.True(t, req.clientOwned)
 		return errors.New("boom")
 	})
 
 	// No response reaches the caller, so the request has to go back here.
 	requireOwnedRequestReleased(t, client, "http://example.com/", &seen)
+}
+
+func Test_Client_HookResend_LeavesOwnedRequestToItsCall(t *testing.T) {
+	t.Parallel()
+	const target = "http://example.com/"
+	for _, tc := range []struct {
+		name        string
+		failAt      string // the stage at which the nested send fails; empty when it succeeds
+		requestHook bool   // the resend comes from a request hook instead of a response hook
+		swap        bool   // the hook exchanges the two responses so the caller gets the retried one
+	}{
+		{name: "request hook fails", failAt: "request hook"},
+		{name: "transport fails", failAt: "transport"},
+		{name: "response hook fails", failAt: "response hook"},
+		{name: "succeeds"},
+		{name: "succeeds and replaces the response", swap: true},
+		{name: "from a request hook, fails", failAt: "request hook", requestHook: true},
+		{name: "from a request hook, succeeds", requestHook: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resending := false
+			resend := func(resp *Response, req *Request) {
+				if tc.failAt == "transport" {
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					req.SetContext(ctx)
+				}
+				resending = true
+				again, err := req.Send()
+				resending = false
+				require.Equal(t, tc.failAt != "", err != nil)
+				if err == nil {
+					if tc.swap {
+						*resp, *again = *again, *resp
+					}
+					again.Close()
+				}
+				require.Equal(t, target, req.URL(), "the nested send released a request its outer call still uses")
+			}
+
+			client := clientAOKClient(t)
+			client.AddRequestHook(func(_ *Client, req *Request) error {
+				if resending && tc.failAt == "request hook" {
+					return errors.New("boom")
+				}
+				if !resending && tc.requestHook {
+					resend(nil, req)
+				}
+				return nil
+			})
+			client.AddResponseHook(func(_ *Client, resp *Response, req *Request) error {
+				if resending && tc.failAt == "response hook" {
+					return errors.New("boom")
+				}
+				if !resending && !tc.requestHook {
+					resend(resp, req)
+				}
+				return nil
+			})
+
+			resp, err := client.Get(target)
+			require.NoError(t, err)
+			require.True(t, resp.requestOwned, "closing the returned response must release the helper's request")
+			resp.Close()
+		})
+	}
 }
 
 func Test_CookieJar_MaxAgePrecedence(t *testing.T) {
@@ -2653,6 +2718,58 @@ func Test_Request_Resend_DropsPreviousClientHeaders(t *testing.T) {
 		require.Equal(t, "Bearer billing|", send(t, req, billing, "http://billing.example/"))
 		require.Equal(t, "Bearer signed|", send(t, req, signing, "http://signing.example/"))
 	})
+}
+
+// Test_Client_Config_FormDataAndFile checks that a Config with form fields and files sends both in one multipart body,
+// as a Request with both does, and that a Body still comes before them.
+func Test_Client_Config_FormDataAndFile(t *testing.T) {
+	t.Parallel()
+	client := clientTestAClient(t, func(app *fiber.App) {
+		app.Post("/", func(c fiber.Ctx) error {
+			contentType, _, err := mime.ParseMediaType(c.Get(fiber.HeaderContentType))
+			if err != nil || contentType != fiber.MIMEMultipartForm {
+				return c.SendString(contentType + "|" + string(c.Body()))
+			}
+			fh, err := c.FormFile("avatar")
+			if err != nil {
+				return err
+			}
+			f, err := fh.Open()
+			if err != nil {
+				return fmt.Errorf("open: %w", err)
+			}
+			defer f.Close() //nolint:errcheck // only read
+			content, err := io.ReadAll(f)
+			if err != nil {
+				return fmt.Errorf("read: %w", err)
+			}
+			return c.SendString(contentType + "|" + c.FormValue("name") + "|" + fh.Filename + "|" + string(content))
+		})
+	})
+
+	for _, tc := range []struct {
+		name string
+		want string
+		cfg  Config
+	}{
+		{name: "form and file", cfg: Config{FormData: map[string]string{"name": "john"}}, want: "multipart/form-data|john|a.txt|hello"},
+		{name: "empty form and file", cfg: Config{FormData: map[string]string{}}, want: "multipart/form-data||a.txt|hello"},
+		{
+			name: "body, form and file", cfg: Config{Body: "raw", FormData: map[string]string{"name": "john"}},
+			want: "application/octet-stream|raw",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.cfg.File = []*File{AcquireFile(
+				SetFileName("a.txt"),
+				SetFileFieldName("avatar"),
+				SetFileReader(io.NopCloser(strings.NewReader("hello"))),
+			)}
+			resp, err := client.Post("http://example.com", tc.cfg)
+			clientTestARequireOK(t, resp, err, tc.want)
+		})
+	}
 }
 
 func Test_Request_Resend_DropsPreviousBodyHeaders(t *testing.T) {
