@@ -33,6 +33,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
+	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 
 	"github.com/stretchr/testify/assert"
@@ -1143,6 +1145,203 @@ func Test_App_RefusedRequest_ChainBodyIsNotSent(t *testing.T) {
 	require.Equal(t, MIMETextPlainCharsetUTF8, resp.header.Get(HeaderContentType), "it has the type of the other body")
 }
 
+// A handler that restarts for a route, which is skipped for a refused request, does so only a few times.
+func Test_App_RefusedRequest_RestartsEnd(t *testing.T) {
+	t.Parallel()
+	restartAt := func(path string) Handler {
+		return func(c Ctx) error {
+			c.Path(path)
+			return c.RestartRouting()
+		}
+	}
+	for name, app := range map[string]*App{
+		"default": New(Config{BodyLimit: 16}),
+		"custom":  NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} }, Config{BodyLimit: 16}),
+		"ErrorHandler": New(Config{BodyLimit: 16, ErrorHandler: func(c Ctx, err error) error {
+			if restartErr := restartAt("/home")(c); restartErr != nil {
+				return DefaultErrorHandler(c, err)
+			}
+			return nil
+		}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app.All("/home", func(c Ctx) error { return c.SendString("home") })
+			app.Use(restartAt("/home"))
+			ln := startRawServer(t, app)
+			require.Equal(t, "home", rawExpectStatus(t, ln, "GET /other HTTP/1.1\r\nHost: example.com\r\n\r\n", StatusOK).body)
+			rawExpectStatus(t, ln, "GET /other HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99999\r\n\r\n", StatusRequestEntityTooLarge)
+		})
+	}
+}
+
+// No route handler of another app runs either, which a Use handler hands the request to.
+func Test_App_RefusedRequest_AnotherAppSkipsRoutes(t *testing.T) {
+	t.Parallel()
+	for name, handler := range map[string]func(app *App) any{
+		"Handler": func(app *App) any { return func(c Ctx) error { app.Handler()(c.RequestCtx()); return nil } },
+		"bridge": func(app *App) any {
+			return func(w http.ResponseWriter, r *http.Request) {
+				x := httpbridge.Acquire()
+				defer x.Release(nil)
+				x.Begin(w, r, app.Server())
+				x.SetHeader(r, r.URL.Path, 0)
+				x.SetContext(r)
+				app.Handler()(&x.Ctx)
+				x.Answer()
+			}
+		},
+	} {
+		for _, other := range []*App{New(), NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} })} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				ran := make(chan string, 4)
+				other.Use(func(c Ctx) error { ran <- "use"; return c.Next() })
+				other.Post("/", func(c Ctx) error { ran <- "route"; return c.SendString("ok") })
+				app := New(Config{BodyLimit: 16})
+				app.Use(handler(other))
+				ln := startRawServer(t, app)
+				rawExpectStatus(t, ln, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99999\r\n\r\n", StatusRequestEntityTooLarge)
+				require.Equal(t, "use", apptest.Recv(t, ran, 10*time.Second))
+				require.Empty(t, ran)
+				rawExpectStatus(t, ln, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n", StatusOK)
+				require.Equal(t, []string{"use", "route"}, []string{apptest.Recv(t, ran, 10*time.Second), apptest.Recv(t, ran, 10*time.Second)})
+			})
+		}
+	}
+}
+
+// What a handler answered before it returned an error is not sent when the ErrorHandler fails.
+func Test_App_ErrorHandler_FailureDropsTheBody(t *testing.T) {
+	t.Parallel()
+	failing := Config{ErrorHandler: func(Ctx, error) error { return errors.New("no encoder") }}
+	mounted := New()
+	mounted.Use("/", New(failing))
+	for name, app := range map[string]*App{
+		"default": New(failing),
+		"custom":  NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} }, failing),
+		"mounted": mounted,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app.Get("/buffered", func(c Ctx) error {
+				c.Set(HeaderContentEncoding, "gzip")
+				c.Set(HeaderETag, `"secret"`)
+				c.Set(HeaderContentDisposition, `attachment; filename="secret.json"`)
+				c.Set(HeaderCacheControl, "public, max-age=3600")
+				return errors.Join(c.JSON("TOP-SECRET"), ErrForbidden)
+			})
+			app.Get("/streamed", func(c Ctx) error {
+				return errors.Join(c.SendStream(strings.NewReader("TOP-SECRET")), ErrForbidden)
+			})
+			app.Get("/guarded", func(c Ctx) error {
+				c.Set(HeaderCacheControl, "private, no-store")
+				return ErrForbidden
+			})
+			resp := apptest.ExpectBody(t, app, "/guarded", StatusInternalServerError, "Internal Server Error")
+			require.Equal(t, "private, no-store", resp.Header.Get(HeaderCacheControl))
+			for _, path := range []string{"/buffered", "/streamed"} {
+				resp := apptest.ExpectBody(t, app, path, StatusInternalServerError, "Internal Server Error")
+				for _, field := range []string{HeaderContentEncoding, HeaderETag, HeaderContentDisposition, HeaderCacheControl} {
+					require.Empty(t, resp.Header.Get(field), field)
+				}
+				require.Equal(t, MIMETextPlainCharsetUTF8, resp.Header.Get(HeaderContentType))
+			}
+		})
+	}
+}
+
+// An error page that is missing leaves nothing of what the handler answered before it failed.
+func Test_App_ErrorHandler_MissingFileDropsTheBody(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "directory"), 0o750))
+	for _, name := range []string{"404.html", "directory"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{ErrorHandler: func(c Ctx, _ error) error {
+				return c.Status(StatusNotFound).SendFile(filepath.Join(dir, name))
+			}})
+			app.Get("/", func(c Ctx) error {
+				c.Set(HeaderETag, `"secret"`)
+				c.Set(HeaderContentDisposition, `attachment; filename="secret.json"`)
+				c.Set(HeaderCacheControl, "public, max-age=3600")
+				return errors.Join(c.JSON("TOP-SECRET"), ErrForbidden)
+			})
+			resp := apptest.ExpectBody(t, app, "/", StatusNotFound, "")
+			require.Empty(t, resp.Header.Get(HeaderCacheControl))
+			require.Empty(t, resp.Header.Get(HeaderETag))
+			require.Empty(t, resp.Header.Get(HeaderContentDisposition))
+			require.NotEqual(t, MIMEApplicationJSONCharsetUTF8, resp.Header.Get(HeaderContentType))
+		})
+	}
+}
+
+// The response of an ErrorHandler that timed out is left to the handler that it gave up on, also when it returns an error.
+func Test_App_ErrorHandler_FailsAfterItTimedOut(t *testing.T) {
+	t.Parallel()
+	for _, skip := range []bool{false, true} {
+		for name, newApp := range map[string]func(config Config) *App{
+			"default": func(config Config) *App { return New(config) },
+			"custom": func(config Config) *App {
+				return NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} }, config)
+			},
+		} {
+			t.Run(fmt.Sprintf("%s, skip %t", name, skip), func(t *testing.T) {
+				t.Parallel()
+				done := make(chan struct{})
+				contexts := make(chan Ctx, 4)
+				var handlers sync.WaitGroup
+				app := newApp(Config{BodyLimit: 16, SkipUnmatchedRoutes: skip, ErrorHandler: func(c Ctx, err error) error {
+					resp := c.Response()
+					handlers.Go(func() {
+						for {
+							select {
+							case <-done:
+								return
+							default:
+								resp.SetBodyString("the handler's")
+							}
+						}
+					})
+					contexts <- c
+					c.RequestCtx().TimeoutError("late")
+					return err
+				}})
+				app.Use(func(c Ctx) error { return c.Next() })
+				app.Post("/", func(Ctx) error { return ErrForbidden })
+				ln := startRawServer(t, app)
+				for _, request := range []string{"POST / HTTP/1.1\r\nContent-Length: 0", "POST /none HTTP/1.1\r\nContent-Length: 0", "POST / HTTP/1.1\r\nContent-Length: 99999"} {
+					resp := rawExpectStatus(t, ln, request+"\r\nHost: example.com\r\n\r\n", StatusRequestTimeout)
+					require.Equal(t, "late", resp.body)
+					require.True(t, apptest.Recv(t, contexts, 10*time.Second).IsAbandoned())
+				}
+				close(done)
+				handlers.Wait()
+			})
+		}
+	}
+}
+
+// An error of the chain or of the ErrorHandler is one line of the log, whatever it quotes of the request.
+//
+// conventions:ignore parallel: redirects the output of the package-level logger
+func Test_App_RefusedRequest_LogsOneLine(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	app := New(Config{ErrorHandler: func(c Ctx, _ error) error { return errors.New("handler: " + c.Query("q")) }})
+	app.Use(func(c Ctx) error { return errors.New("chain: " + c.Query("q")) })
+	app.Handler()
+	fctx := wireRequestCtx(t, "GET /?q=a%0D%0Ab%1B HTTP/1.1\r\nHost: example.com\r\n\r\n", nil)
+	app.serverErrorHandler(fctx, fasthttp.ErrBodyTooLarge)
+	require.Equal(t, StatusInternalServerError, fctx.Response.StatusCode())
+	require.Equal(t, 2, strings.Count(logged.String(), "\n"), logged.String())
+	require.Contains(t, logged.String(), "chain: a  b \n")
+	require.Contains(t, logged.String(), "handler: a  b \n")
+}
+
 func Test_App_RefusedRequest_ResetContent(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1332,6 +1531,73 @@ func Test_App_RefusedRequest_StreamedAnswer(t *testing.T) {
 	require.Equal(t, "ran", resp.header.Get("X-Chain"))
 	require.True(t, resp.closes)
 	apptest.Recv(t, closed, time.Second, "the local is closed")
+}
+
+// blockedStream is a body whose first Read waits for proceed, and that fails once it is closed.
+type blockedStream struct {
+	io.Reader
+	reading, proceed chan struct{}
+	once             sync.Once
+	closed           atomic.Bool
+}
+
+func (s *blockedStream) Read(p []byte) (int, error) {
+	s.once.Do(func() { close(s.reading); <-s.proceed })
+	if s.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	return s.Reader.Read(p) //nolint:wrapcheck // it passes io.EOF on
+}
+
+func (s *blockedStream) Close() error { s.closed.Store(true); return nil }
+
+// The end of a net/http handler that took the connection of a refused request over leaves the answer of the ErrorHandler, which the
+// server may be reading, alone.
+func Test_App_RefusedRequest_HijackedChainLeavesTheAnswer(t *testing.T) {
+	t.Parallel()
+	stream := &blockedStream{Reader: strings.NewReader("too large"), reading: make(chan struct{}), proceed: make(chan struct{})}
+	app := New(Config{BodyLimit: 16, ErrorHandler: func(c Ctx, _ error) error {
+		return c.Status(StatusRequestEntityTooLarge).SendStream(stream)
+	}})
+	app.Use(func(c Ctx) error {
+		// Closed behind the hold, once the handler has returned.
+		c.Locals("last", apptest.Closer(func() { close(stream.proceed) }))
+		return c.Next()
+	}, func(w http.ResponseWriter, _ *http.Request) {
+		_, _, err := http.NewResponseController(w).Hijack()
+		assert.NoError(t, err)
+		<-stream.reading
+	})
+	app.Handler()
+
+	fctx := wireRequestCtx(t, "POST / HTTP/1.1\r\nHost: example.com\r\n\r\n", nil)
+	app.serverErrorHandler(fctx, fasthttp.ErrBodyTooLarge)
+	require.Equal(t, StatusRequestEntityTooLarge, fctx.Response.StatusCode())
+	body, err := io.ReadAll(fctx.Response.BodyStream())
+	require.NoError(t, err)
+	require.Equal(t, "too large", string(body))
+	require.False(t, stream.closed.Load())
+}
+
+// What the chain of a refused request left open is closed once a handler that a fasthttp.TimeoutHandler gave up on is done.
+func Test_App_RefusedRequest_TimedOutChainIsClosed(t *testing.T) {
+	t.Parallel()
+	app := New(Config{BodyLimit: 16})
+	closed, release := make(closedLocal), make(chan struct{})
+	app.Use(func(c Ctx) error {
+		c.Locals("local", closed)
+		return c.Next()
+	}, fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, 20*time.Millisecond, "late"))
+
+	resp := rawExpectStatus(t, startRawServer(t, app), "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99999\r\n\r\n", StatusRequestTimeout)
+	require.Equal(t, "late", resp.body)
+	select {
+	case <-closed:
+		require.Fail(t, "closed while the handler still runs")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	apptest.Recv(t, closed, 5*time.Second, "the local is not closed")
 }
 
 // A refused request with no Use chain and the default ErrorHandler is answered in place, with few allocations.

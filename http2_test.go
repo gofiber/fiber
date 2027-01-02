@@ -1206,3 +1206,27 @@ func Test_offerHTTP2(t *testing.T) {
 		require.Equal(t, tc.has, has, "a clone of the config shares the slice")
 	}
 }
+
+// Test_Listen_DropEndsTheConnection pins that the requests a client has sent behind a dropped one are not run, and that over HTTP/2
+// only the request is dropped.
+func Test_Listen_DropEndsTheConnection(t *testing.T) {
+	t.Parallel()
+	app, ran := New(), make(chan struct{}, 2)
+	app.Get("/", func(c Ctx) error { return c.Drop() })
+	app.Get("/next", func(c Ctx) error {
+		ran <- struct{}{}
+		return c.SendString("next")
+	})
+	const host = " HTTP/1.1\r\nHost: example.com\r\n\r\n"
+	_, after := rawExchange(t, startRawServer(t, app), "GET /"+host+"GET /next"+host, 0)
+	require.Equal(t, connClosed, after)
+	require.NoError(t, app.Shutdown()) // waits for the connection
+	require.Empty(t, ran)
+
+	client, url := protocolClient(t, true), listenHTTP2(t, app)
+	_, isReused := post(t, client, url+"/missing", "")
+	require.False(t, isReused)
+	require.Equal(t, "no response", exchange(t, client, MethodGet, url, nil, nil))
+	_, isReused = post(t, client, url+"/missing", "")
+	require.True(t, isReused)
+}

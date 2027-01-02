@@ -30,7 +30,7 @@ func (c fiber.Ctx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context.C
 | `Abandon()`    | Marks the context as abandoned. ReleaseCtx becomes a no-op for this context. |
 | `IsAbandoned()`| Returns `true` if `Abandon()` was called on this context.                   |
 | `ForceRelease()`| Releases an abandoned context back to the pool. Must only be called after every goroutine that touches the context has finished, Fiber's own request handler and `ErrorHandler` included; calling it earlier races with them. |
-| `ScheduleReclaim(handlerDone, cancel)`| Abandons the context and returns it to the pool by itself once that is safe: after `handlerDone` is closed and Fiber has released the context. `cancel`, when not `nil`, is called as soon as `handlerDone` is closed. |
+| `ScheduleReclaim(handlerDone, cancel)`| Abandons the context and releases it by itself once that is safe: after `handlerDone` is closed and Fiber has released the context. `cancel`, when not `nil`, is called as soon as `handlerDone` is closed. |
 
 `ScheduleReclaim` is the race-free alternative to calling `ForceRelease` yourself, and the way the timeout middleware hands the context to a handler that outlives the request. It calls `Abandon` itself, so calling `Abandon` first is harmless. Close `handlerDone` once the goroutine that still uses the context has completely finished. If it never closes, because the handler never returns, the context is deliberately never reclaimed. It may be called more than once for a request, as happens when one timeout middleware runs inside another: the context is then reclaimed once every `handlerDone` is closed.
 
@@ -666,6 +666,8 @@ Overwrites the value of an existing route parameter.
 
 :::note
 If the parameter does not exist, this method does nothing.
+
+The value is taken as it is. [`extractors.FromParam`](../guide/extractors.md) and `r.PathValue` of a `net/http` handler, which decode a parameter that comes from the path, do not decode it.
 :::
 
 The value is read like one from the path: without [`UnescapePath`](./fiber.md#unescapepath), `r.PathValue` of a `net/http` handler and [`extractors.FromParam`](../guide/extractors.md) decode its percent-encoding. Set a value you have decoded and checked with `url.PathEscape`, so that it is not decoded a second time.
@@ -824,7 +826,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### RestartRouting
 
-Instead of executing the next method when calling [Next](ctx.md#next), **RestartRouting** restarts execution from the first method that matches the current route. This may be helpful after overriding the path, i.e., an internal redirect. Note that handlers might be executed again, which could result in an infinite loop.
+Instead of executing the next method when calling [Next](ctx.md#next), **RestartRouting** restarts execution from the first method that matches the current route. This may be helpful after overriding the path, i.e., an internal redirect. Note that handlers might be executed again, which could result in an infinite loop. For a [refused request](../guide/error-handling.md), whose route handlers are skipped, it returns `fiber.ErrNotFound` after ten restarts.
 
 ```go title="Signature"
 func (c fiber.Ctx) RestartRouting() error
@@ -3488,6 +3490,8 @@ Terminates the client connection silently without sending any HTTP headers or re
 
 Use it to block certain requests without notifying the client, for example to mitigate
 DDoS attacks or to protect sensitive endpoints from unauthorized access.
+
+Requests that the client has sent behind the dropped one on the same connection are not run.
 
 Over [HTTP/2](./fiber.md#http2), it ends the request only: the connection stays open for the client's other requests.
 

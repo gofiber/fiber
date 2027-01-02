@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -550,11 +551,12 @@ func New(config ...Config) fiber.Handler {
 			slot := purges.slot(c.Host(), c.Path()) // before the handler, which may rewrite the path
 			err := c.Next()
 			// An abandoned write may still complete, so its entries end, its status unread as it may still be written.
-			if answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() {
+			got := answer.Of(c.IsAbandoned(), c.RequestCtx())
+			if got.TimedOut() {
 				endPath(slot)
 				return err
 			}
-			if err != nil {
+			if err != nil || got.Dropped() { // the 200 of a dropped request is the one it started with
 				return err
 			}
 			if status := c.Response().StatusCode(); status >= fiber.StatusOK && status < fiber.StatusBadRequest {
@@ -607,8 +609,9 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
-		// The default key holds the body, and the body of a multipart form fasthttp parsed is not the one sent.
-		if cfg.usesDefaultKeyGenerator && preParsedMultipart(c) {
+		// The default key holds the body: that of a multipart form fasthttp parsed is not the one sent, and of a
+		// stream that fails Request.Body would keep the error's text, where Buffer leaves the error to the handler.
+		if cfg.usesDefaultKeyGenerator && (preParsedMultipart(c) || !bufferDeclaredBody(c)) {
 			c.Set(cfg.CacheHeader, cacheUnreachable)
 			if reqDirectives.onlyIfCached {
 				return c.SendStatus(fiber.StatusGatewayTimeout)
@@ -1009,7 +1012,13 @@ func New(config ...Config) fiber.Handler {
 					// cache that selected by it has to say so (RFC 9111 §4.1), or the
 					// next cache downstream keys the hit on the URL alone.
 					if len(e.vary) > 0 {
-						setFieldLine(&c.Response().Header, fiber.HeaderVary, e.vary, canonical)
+						// With what middleware in front of this one has the response to this request vary on.
+						var namesBuf [8]string
+						inFront := joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical)
+						names := headerlist.Append(namesBuf[:0], utils.UnsafeString(inFront))
+						if !extendVary(&c.Response().Header, e.vary, names, canonical) {
+							setFieldLine(&c.Response().Header, fiber.HeaderVary, e.vary, canonical)
+						}
 					}
 					clampedDate := clampDateSeconds(e.date, ts)
 					// Formatted into a local array rather than a fresh slice: the value
@@ -1041,6 +1050,14 @@ func New(config ...Config) fiber.Handler {
 							continue
 						}
 						name := utils.UnsafeString(e.headers[i].key)
+						// A field of middleware in front that keeps caches from storing this hit stays beside the stored
+						// one: the strictest directive applies. X-Accel-Expires is no list, so the stored one goes.
+						if freshness.Restricts(&c.Response().Header, e.headers[i].key) {
+							if utils.EqualFold(name, "X-Accel-Expires") {
+								skipped[i/64] |= bit
+							}
+							continue
+						}
 						if !canonical {
 							// Set is byte-exact, so lines under other spellings are cleared first.
 							fieldname.DelOthers(&c.Response().Header, name)
@@ -1069,7 +1086,8 @@ func New(config ...Config) fiber.Handler {
 						// private for an entry that holds one user's response: public, or
 						// a bare max-age, lets a shared cache downstream store this hit
 						// and serve it to whoever asks for the URL next.
-						// So does one for a request with a body, a QUERY's aside (RFC 10008): the key may hold it.
+						// So does one for a request with a body, a QUERY's aside (RFC 10008): the key may hold it. And one
+						// that middleware in front of this one made this client's, as by a cookie.
 						bodyKeyed := false
 						length := c.Request().Header.ContentLength() // -1 is chunked, -2 no body framing at all
 						carriesBody := length > 0 || length == -1
@@ -1079,7 +1097,8 @@ func New(config ...Config) fiber.Handler {
 							carriesBody = len(body) > 0
 						}
 						directive := publicMaxAge
-						if holdsCredential() || (carriesBody && requestMethod != fiber.MethodQuery) {
+						if holdsCredential() || (carriesBody && requestMethod != fiber.MethodQuery) ||
+							personalizedInFront(c, canonical) {
 							directive = privateMaxAge
 						}
 						// Built in a local array: FormatUint and the join were two
@@ -1098,11 +1117,12 @@ func New(config ...Config) fiber.Handler {
 						case len(fieldname.First(&c.Response().Header, fiber.HeaderVary, canonical)) == 0:
 							setFieldLine(&c.Response().Header, fiber.HeaderVary, varyValue, canonical)
 						default:
-							var varyBuf [256]byte
-							current := joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical)
-							if merged, added := appendMissingFields(varyBuf[:0], current, vary); added {
-								setFieldLine(&c.Response().Header, fiber.HeaderVary, merged, canonical)
-							}
+							extendVary(&c.Response().Header, joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical), vary, canonical)
+						}
+						// Behind a trusted proxy the host and the scheme in the key come from its headers.
+						if cfg.usesDefaultKeyGenerator && c.IsProxyTrusted() {
+							extendVary(&c.Response().Header, joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical),
+								forwardedVaryOf(&c.Request().Header, canonical), canonical)
 						}
 					}
 
@@ -1237,6 +1257,7 @@ func New(config ...Config) fiber.Handler {
 		// The key holds the collected cookies, so the handler is given those as well, whether or not its page turns out to
 		// vary on them: a page built from another spelling, such as lang="de", would be served for lang=de.
 		fieldname.CollectCookies(&c.Request().Header)
+		ambiguousCookies := cfg.usesDefaultKeyGenerator && len(cfg.KeyCookies) > 0 && !cookiesReadAlike(&c.Request().Header)
 
 		// Read before the handler can clear the credential or rewrite the path.
 		urlGroup := refusals.group(c, generatedKey)
@@ -1350,7 +1371,7 @@ func New(config ...Config) fiber.Handler {
 		// Middleware before the cache runs again on a hit: its lines, copied before handlers can reuse the
 		// buffers, are not stored unless something behind the cache changed them.
 		var upstream map[string][]string
-		if cfg.StoreResponseHeaders {
+		if cfg.StoreResponseHeaders || freshness.RestrictsAny(&c.Response().Header) {
 			upstream = storableFieldLines(&c.Response().Header)
 		}
 
@@ -1397,6 +1418,11 @@ func New(config ...Config) fiber.Handler {
 			markUnreachable()
 			return nil
 		}
+		// The entries of this request's key are not its own, nor is its status a verdict on them.
+		if after.Replayed() {
+			markUnreachable()
+			return nil
+		}
 		if ended := after.Ended(); ended != nil {
 			cookielayer.PutBack(c.RequestCtx(), ended)
 		}
@@ -1413,8 +1439,9 @@ func New(config ...Config) fiber.Handler {
 			return nil
 		}
 
-		// The origin accepting a credential recorded as refused ends the record, stored or not.
-		if refusalRecorded && acceptsCredential(status) {
+		// The origin accepting a credential recorded as refused ends the record, stored or not. It may have read another
+		// one in cookies that parsers disagree on.
+		if refusalRecorded && acceptsCredential(status) && !ambiguousCookies {
 			refusals.forget(reqCtx, recordKey)
 		}
 
@@ -1480,7 +1507,7 @@ func New(config ...Config) fiber.Handler {
 		// be stored for the requests that never sent it.
 		keyReadsCookies := (cfg.usesDefaultKeyGenerator && (len(cfg.KeyCookies) > 0 || slices.Contains(cfg.KeyHeaders, "cookie"))) ||
 			(!cfg.DisableVaryHeaders && slices.Contains(respVaryNames, "cookie"))
-		if keyReadsCookies && droppedReceivedCookie(c.Request()) {
+		if ambiguousCookies || (keyReadsCookies && droppedReceivedCookie(c.Request())) {
 			markUnreachable()
 			return nil
 		}
@@ -1661,14 +1688,16 @@ func New(config ...Config) fiber.Handler {
 				}
 			} else if !isKeptHeader(key) && // no kept name is ignored, so the one lookup settles both
 				// A 405 must carry Allow (RFC 9110 Section 15.5.6).
-				(status != fiber.StatusMethodNotAllowed || !utils.EqualFold(utils.UnsafeString(key), fiber.HeaderAllow)) {
+				(status != fiber.StatusMethodNotAllowed || !utils.EqualFold(utils.UnsafeString(key), fiber.HeaderAllow)) &&
+				// The caches in front would go by the Cache-Control of a hit without it.
+				!freshness.Restricts(&c.Response().Header, key) {
 				continue
 			}
 			if personal.Has(key) || (connection != "" && headerlist.ContainsFold(connection, utils.UnsafeString(key))) {
 				continue
 			}
-			// Whole fields: a hit clears a stored name before appending its lines. One that restricts the body is
-			// kept whoever wrote it, as a hit sends it with the body it was stored with.
+			// Whole fields: a hit clears a stored name before appending its lines. One the handler set to what it already
+			// was counts as unchanged, as the middleware in front sends it on hits too.
 			if len(upstream) > 0 && !isKeptHeader(key) {
 				name := utilsstrings.ToLower(string(key))
 				if lines, ok := upstream[name]; ok && slices.Equal(lines, downstream[name]) {

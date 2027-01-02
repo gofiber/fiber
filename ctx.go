@@ -23,6 +23,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/underway"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
@@ -81,6 +82,7 @@ type DefaultCtx struct {
 	pathOriginal           string                       // Original HTTP path
 	flashMessages          redirectionMsgs              // Flash messages
 	path                   []byte                       // HTTP path with the modifications by the configuration
+	overridden             overriddenParams             // Parameters that OverrideParam set
 	detectionPath          []byte                       // Route detection path, with swar.WordLen bytes to spare
 	pathSpare              []byte                       // Buffer the first Path override of a request writes to
 	scan                   pathScan                     // Scan through the filter of the route bucket, for the detection path
@@ -109,6 +111,7 @@ type DefaultCtx struct {
 	isNextOK               bool                         // Next has returned without an error, or found no route
 	isChainOver            bool                         // An ErrorHandler runs, for which Next finds no handler
 	errorHandlerRuns       uint8                        // The ErrorHandler that runs, and the runs its restarts have led to
+	refusedRestarts        uint8                        // Restarts of a request the server refused, see maxRefusedRestarts
 	cookieLayers           int                          // The encryptcookie instances of another app in front of this one
 }
 
@@ -459,9 +462,14 @@ func (c *DefaultCtx) nextKeepingParams() error {
 		kept := c.values
 		values = kept[:]
 	}
+	overridden := c.overridden
+	if c.indexRoute < 0 {
+		c.overridden.bits = 0 // c.route can match again, with the values of the path
+	}
 	matched, err := c.nextRoute()
 	if !matched && !c.isAbandoned.Load() { // others may read the values by now, as in nextDone
 		copy(c.values[:], values)
+		c.overridden = overridden
 	}
 	return err
 }
@@ -469,10 +477,20 @@ func (c *DefaultCtx) nextKeepingParams() error {
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again. Next
 // goes on behind the handler that restarted once RestartRouting has returned.
+//
+// No route handler runs for a request the server refused (see Refusal), so a
+// handler registered with Use that restarts for one runs again. After ten
+// restarts of such a request, RestartRouting returns ErrNotFound.
 func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
 		return ErrNotImplemented
+	}
+	if c.shouldSkipNonUseRoutes { // a Use handler that restarts for a route gets here again instead of there
+		if c.refusedRestarts >= maxRefusedRestarts {
+			return ErrNotFound
+		}
+		c.refusedRestarts++
 	}
 	if c.isChainOver {
 		defer c.setChainOver(c.setChainOver(false))
@@ -736,6 +754,13 @@ func (c *DefaultCtx) OverrideParam(name, value string) {
 		return
 	}
 
+	if i := paramIndex(c, name); i >= 0 {
+		c.setParam(i, value)
+	}
+}
+
+// paramIndex returns the index of the parameter name of the running route, or -1.
+func paramIndex(c *DefaultCtx, name string) int {
 	// Normalize wildcard (*) and plus (+) tokens to their internal
 	// representations (*1, +1) used by the router.
 	if name == "*" || name == "+" {
@@ -743,29 +768,31 @@ func (c *DefaultCtx) OverrideParam(name, value string) {
 	}
 
 	if c.app.config.CaseSensitive {
-		for i, param := range c.route.Params {
-			if param == name {
-				c.setParam(i, value)
-				return
-			}
-		}
-		return
+		return slices.Index(c.route.Params, name)
 	}
-
-	nameBytes := utils.UnsafeBytes(name)
-	for i, param := range c.route.Params {
-		if utils.EqualFold(utils.UnsafeBytes(param), nameBytes) {
-			c.setParam(i, value)
-			return
-		}
-	}
+	return slices.IndexFunc(c.route.Params, func(param string) bool { return utils.EqualFold(param, name) })
 }
+
+// overriddenParams tells which parameters of route hold a value of OverrideParam, which is no text of the path that a
+// reader would have to decode. Those of another route are stale.
+type overriddenParams struct {
+	route *Route
+	bits  uint32
+}
+
+// Every parameter has a bit.
+const _ = uint32(1) << (maxParams - 1)
 
 func (c *DefaultCtx) setParam(i int, value string) {
 	c.values[i] = value
+	if c.overridden.route != c.route {
+		c.overridden = overriddenParams{route: c.route}
+	}
+	c.overridden.bits |= 1 << i
 	// Next restores the parameters a handler had before it restarted the routing.
 	if c.resume != nil && c.resume.route == c.route {
 		c.resume.params[i] = value
+		c.resume.overridden = c.overridden
 	}
 }
 
@@ -1025,11 +1052,13 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset route and handler index
 	c.indexRoute = -1
 	c.indexHandler = 0
+	c.overridden.bits = 0
 	c.resume = nil
 	c.underway.Clear()
 	// Reset matched flag
 	c.isMatched = false
-	c.shouldSkipNonUseRoutes = false
+	c.shouldSkipNonUseRoutes = errorreplay.InChain(fctx) // of an app in front that hands it on
+	c.refusedRestarts = 0
 	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
 	c.sentHead = false
 	c.pathSwapped = false
@@ -1118,7 +1147,7 @@ func (c *DefaultCtx) release() {
 }
 
 // reclaimLatch coordinates the safe, automatic reclamation of an abandoned
-// context back into the pool. It is armed only via ScheduleReclaim (currently by
+// context. It is armed only via ScheduleReclaim (currently by
 // the timeout middleware) and stays nil on the common request path, so requests
 // that are not abandoned pay no additional cost.
 type reclaimLatch struct {
@@ -1167,14 +1196,7 @@ func (c *DefaultCtx) ForceRelease() {
 }
 
 func (c *DefaultCtx) releaseAbandoned() {
-	c.isReleased.Store(false)
-	if c.timeouts != nil {
-		c.timeouts.Leave(nil)
-		c.timeouts = nil
-	}
-	// The request may be over and its RequestCtx serve another one, so nothing asks it whether a handler still runs: the
-	// path is left to one in any case, as in release.
-	c.fasthttp, c.path, c.pathSpare = nil, nil, nil
+	leaveRequest(c)
 	// Promoted to a custom ctx, c is only its embedded DefaultCtx: pool the ctx the app built.
 	if c.handlerCtx != nil {
 		c.app.ReleaseCtx(c.handlerCtx)
@@ -1183,8 +1205,21 @@ func (c *DefaultCtx) releaseAbandoned() {
 	c.app.ReleaseCtx(c)
 }
 
-// ScheduleReclaim arms automatic reclamation of an abandoned context, returning
-// it to the pool once it is safe to do so.
+// leaveRequest takes the request off an abandoned context that is about to be released.
+func leaveRequest(c *DefaultCtx) {
+	c.isReleased.Store(false)
+	if c.timeouts != nil {
+		c.timeouts.Leave(nil)
+		c.timeouts = nil
+	}
+	// The request may be over and its RequestCtx serve another one, so nothing asks it whether a handler still runs: the
+	// path is left to one in any case, as in release.
+	c.fasthttp, c.path, c.pathSpare = nil, nil, nil
+}
+
+// ScheduleReclaim arms automatic reclamation of an abandoned context, releasing
+// it once it is safe to do so. It is left to the garbage collector then, not pooled:
+// a ForceRelease that comes late cannot reach another request.
 //
 // handlerDone must be closed once the goroutine that still uses this context
 // (for the timeout middleware, the handler goroutine) has completely finished.
@@ -1217,8 +1252,10 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 		<-latch.releasedCh
 		if latch.owners.Add(-1) == 0 {
 			latch.timeouts.Done(func() {
+				// Not pooled: a ForceRelease that the application calls late would release the next request that has c.
 				c.isAbandoned.Store(false)
-				c.releaseAbandoned()
+				leaveRequest(c)
+				c.release()
 			})
 		}
 	}()
@@ -1257,12 +1294,12 @@ func closeTimedOut(fctx *fasthttp.RequestCtx, answer *fasthttp.Response, pool []
 	}
 	// Before pooling: the Close of the body stream may still use a ctx, as an sse stream's OnDiscard does.
 	// A Close that blocks keeps the ctx out of the pool until it returns.
-	closeTimedOutResponse(fctx)
+	httpbridge.LogPanic("the close of a response that timed out", func() { closeTimedOutResponse(fctx) })
 	for _, release := range pool {
 		release()
 	}
 	// After pooling: a value's Close may wait for a goroutine the handler left behind.
-	closeTimedOutRequest(fctx)
+	httpbridge.LogPanic("the close of a request that timed out", func() { closeTimedOutRequest(fctx) })
 }
 
 // closeTimedOutResponse closes the body stream of a response fasthttp never sends, as it answered the request with
@@ -1280,6 +1317,7 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 	if fctx.LastTimeoutErrorResponse() == nil {
 		return
 	}
+	defer fctx.Request.RemoveMultipartFormFiles() // also after a Close that panics
 	if isCopied(fctx) {
 		// A Ctx built of a copy closes none of its Locals (see CtxCopy.Ctx): they are taken off instead.
 		var keys []any
@@ -1288,7 +1326,6 @@ func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
 		// Cleared too: a Close may pool its value for another request.
 		fctx.ResetUserValues()
 	}
-	fctx.Request.RemoveMultipartFormFiles()
 }
 
 // signalReleased records that the request handler is done touching an abandoned,
@@ -1399,12 +1436,18 @@ func (c *DefaultCtx) setChainOver(over bool) bool {
 // that restarts the routing leads to another run, one for each error page that fails.
 const maxErrorHandlerRuns = 10
 
+// maxRefusedRestarts is how often the chain of a request the server refused restarts the routing, and how often its ErrorHandler does.
+const maxRefusedRestarts = 10
+
 // enterErrorHandler notes that an ErrorHandler is about to run, unless ok is false: then its restarts have led to
 // maxErrorHandlerRuns runs, and one more would likely restart as well. Both other results are for leaveErrorHandler.
 func (c *DefaultCtx) enterErrorHandler() (runs uint8, wasOver, ok bool) { //nolint:nonamedreturns // they read better named
 	runs = c.errorHandlerRuns
 	if runs >= maxErrorHandlerRuns {
 		return runs, false, false
+	}
+	if runs == 0 {
+		c.refusedRestarts = 0
 	}
 	c.errorHandlerRuns = runs + 1
 	return runs, c.setChainOver(true), true

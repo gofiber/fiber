@@ -1095,6 +1095,28 @@ func Test_SSE_FiberApp(t *testing.T) {
 	}
 }
 
+// A shutdown behind a net/http server is over at once, here before the stream has started.
+func Test_SSE_FiberApp_ShutdownBeforeTheStreamStarts(t *testing.T) {
+	t.Parallel()
+	app, closeErr := fiber.New(), make(chan error, 1)
+	app.Get("/", func(c fiber.Ctx) error {
+		return errors.Join(c.Next(), app.Shutdown())
+	}, New(Config{
+		DisableHeartbeat: true,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			<-stream.Done()
+			return nil
+		},
+		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+	}))
+	srv := httptest.NewServer(adaptor.FiberApp(app))
+	t.Cleanup(srv.Close)
+	resp, err := srv.Client().Get(srv.URL) //nolint:noctx // the server is local
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, resp.Body.Close()) })
+	require.ErrorIs(t, apptest.Recv(t, closeErr, 5*time.Second, "the stream went on"), ErrShutdown)
+}
+
 // Test_SSE_HTTP2_ClientLeft_WriteTimeout pins that a stream says so when its client did not take a write, also if it learns
 // first that the server has given up the request for that.
 func Test_SSE_HTTP2_ClientLeft_WriteTimeout(t *testing.T) {
@@ -2060,4 +2082,33 @@ func Test_SSE_CloseWaitsForCallbacks(t *testing.T) {
 		t.Fatal("OnClose had not run when the body was closed")
 	}
 	require.Equal(t, "first-request", (<-started).LastEventID())
+}
+
+func Test_SSE_KeepsAnEarlierCacheControl(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/events", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "private")
+		return c.Next()
+	}, New(Config{Handler: func(fiber.Ctx, *Stream) error { return nil }}))
+	resp := apptest.Expect(t, app, "/events", fiber.StatusOK)
+	require.Equal(t, fiber.MIMETextEventStream, resp.Header.Get(fiber.HeaderContentType))
+	require.Equal(t, []string{"private, no-cache"}, resp.Header.Values(fiber.HeaderCacheControl))
+}
+
+// Test_SSE_CallbackPanics pins that a panic in a callback that runs once the handlers have returned does not end the process.
+func Test_SSE_CallbackPanics(t *testing.T) {
+	t.Parallel()
+	app, called := fiber.New(), make(chan string, 2)
+	call := func(name string) { called <- name; panic("boom") }
+	app.Get("/", New(Config{
+		Handler:   func(fiber.Ctx, *Stream) error { return nil },
+		OnClose:   func(fiber.Ctx, error) { call("OnClose") },
+		OnDiscard: func(fiber.Ctx) { call("OnDiscard") },
+	}))
+	apptest.Body(t, apptest.Expect(t, app, "/", fiber.StatusOK))
+	require.Equal(t, "OnClose", apptest.Recv(t, called, 5*time.Second))
+	apptest.Do(t, app, apptest.Req(fiber.MethodHead, "/"))
+	require.Equal(t, "OnDiscard", apptest.Recv(t, called, 5*time.Second))
+	apptest.Expect(t, app, "/missing", fiber.StatusNotFound)
 }
