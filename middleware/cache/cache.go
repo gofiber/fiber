@@ -607,8 +607,9 @@ func New(config ...Config) fiber.Handler {
 			}
 		}
 
-		// The default key holds the body, and the body of a multipart form fasthttp parsed is not the one sent.
-		if cfg.usesDefaultKeyGenerator && preParsedMultipart(c) {
+		// The default key holds the body: that of a multipart form fasthttp parsed is not the one sent, and of a
+		// stream that fails Request.Body would keep the error's text, where Buffer leaves the error to the handler.
+		if cfg.usesDefaultKeyGenerator && (preParsedMultipart(c) || !bufferDeclaredBody(c)) {
 			c.Set(cfg.CacheHeader, cacheUnreachable)
 			if reqDirectives.onlyIfCached {
 				return c.SendStatus(fiber.StatusGatewayTimeout)

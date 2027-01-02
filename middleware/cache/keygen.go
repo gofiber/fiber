@@ -12,6 +12,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 )
 
@@ -154,10 +155,10 @@ func appendBodyKey(dst []byte, header *fasthttp.RequestHeader, body []byte, cred
 	return appendQueryBodySegment(dst, body)
 }
 
-// bodySegment returns the body and whether the key holds it, leaving unread a stream that declares none.
+// bodySegment returns the body and whether the key holds it. A stream that declares a body was buffered before.
 func bodySegment(c fiber.Ctx, normalized bool) ([]byte, bool) { //nolint:revive // flag-parameter: normalized is a property of the header store
 	var body []byte
-	if req := c.Request(); !req.IsBodyStream() || req.Header.ContentLength() > 0 {
+	if req := c.Request(); !req.IsBodyStream() {
 		body = req.Body()
 	}
 	// A Content-Encoding with no body counts, as c.Body() answers by it, but not on a GET or HEAD: what such a
@@ -165,6 +166,13 @@ func bodySegment(c fiber.Ctx, normalized bool) ([]byte, bool) { //nolint:revive 
 	method := c.Method()
 	return body, len(body) > 0 || method == fiber.MethodQuery ||
 		(method != fiber.MethodGet && method != fiber.MethodHead && len(keyFieldLines(&c.Request().Header, "content-encoding", normalized)) > 0)
+}
+
+// bufferDeclaredBody reads a stream that declares a body into the request and reports whether that went well.
+func bufferDeclaredBody(c fiber.Ctx) bool {
+	req := c.Request()
+	return !req.IsBodyStream() || req.Header.ContentLength() <= 0 ||
+		bodystream.Buffer(req, c.App().Server().MaxRequestBodySize) == nil
 }
 
 // preParsedMultipart reports whether fasthttp parsed the multipart form while reading it, keeping no copy of the body.

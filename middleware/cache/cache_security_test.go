@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -1384,6 +1385,32 @@ func Test_Cache_BodyStreamIsLeftToTheHandlerUnlessTheKeyReadsIt(t *testing.T) {
 			apptest.ExpectBody(t, app, req, fiber.StatusOK, tc.want)
 		})
 	}
+}
+
+// A body that fails to arrive is no body to key by: the handler gets the error of the read, never its text as the body.
+func Test_Cache_FailedBodyStreamIsLeftToTheHandler(t *testing.T) {
+	t.Parallel()
+	errRead := errors.New("read failed")
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error {
+		body, err := c.Bind().BodyBytes()
+		require.ErrorIs(t, err, errRead)
+		require.Empty(t, body)
+		return c.SendString("incomplete")
+	})
+	serve := func(cacheControl string) *fasthttp.RequestCtx {
+		fctx := &fasthttp.RequestCtx{}
+		fctx.Request.SetRequestURI("/")
+		fctx.Request.Header.Set(fiber.HeaderCacheControl, cacheControl)
+		fctx.Request.SetBodyStream(io.MultiReader(strings.NewReader("ab"), iotest.ErrReader(errRead)), 5)
+		app.Handler()(fctx)
+		require.Equal(t, cacheUnreachable, cacheTestXCache(fctx))
+		return fctx
+	}
+
+	require.Equal(t, "incomplete", string(serve("").Response.Body()))
+	require.Equal(t, fiber.StatusGatewayTimeout, serve("only-if-cached").Response.StatusCode())
 }
 
 // countingReader yields zeros and counts how many were read.
@@ -3125,6 +3152,12 @@ func Test_Cache_CookieTheCollectionDropsIsNotStored(t *testing.T) {
 			// Framing quotes are no part of the value.
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/?framed", fiber.HeaderCookie, `session="tok"`), cacheMiss, `cookie=session="tok"`)
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/", fiber.HeaderCookie, `session="a\"b"`), cacheUnreachable, `cookie=session="a\"b"`)
+			// A field folded over two lines may split a value.
+			wire := cacheTestCWire{t: t, app: app}
+			for _, fold := range []string{"Cookie: session=tok\r\n \"\"", "Cookie:\r\n\tsession=tok", "cookie: a=1;\r\n session=tok"} {
+				require.Equal(t, cacheUnreachable, wire.target("/?folded", fold).cache, "%q", fold)
+			}
+			cacheTestCRequireReply(t, wire.target("/?folded", "X-Note: a\r\n b"), cacheMiss, "cookie=")
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheMiss, "cookie=")
 		})
 	}
@@ -3152,12 +3185,6 @@ func Test_Cache_HandlerReadsTheCookiesOfTheKey(t *testing.T) {
 					return c.Next()
 				}, New(cfg))
 				app.Get("/", func(c fiber.Ctx) error {
-			// A field folded over two lines may split a value.
-			wire := cacheTestCWire{t: t, app: app}
-			for _, fold := range []string{"Cookie: session=tok\r\n \"\"", "Cookie:\r\n\tsession=tok", "cookie: a=1;\r\n session=tok"} {
-				require.Equal(t, cacheUnreachable, wire.target("/?folded", fold).cache, "%q", fold)
-			}
-			cacheTestCRequireReply(t, wire.target("/?folded", "X-Note: a\r\n b"), cacheMiss, "cookie=")
 					c.Request().Header.Set("X-Written", "later")
 					c.Set(fiber.HeaderVary, fiber.HeaderCookie)
 					return c.SendString(fmt.Sprintf("%q", c.GetAll(fiber.HeaderCookie)))
