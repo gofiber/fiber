@@ -19,16 +19,21 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/extractors"
+	internalanswer "github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/clocktest"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
+	"github.com/gofiber/fiber/v3/middleware/session"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -436,6 +441,283 @@ func Test_Cache_Security_HitNamesTheHeadersTheKeySplitsBy(t *testing.T) {
 				require.Equal(t, []string{tc.wantVary}, hit.Header.Values(fiber.HeaderVary))
 			}
 		})
+	}
+}
+
+// A cache in front reads the field written for it in place of Cache-Control, so a hit has to keep it from storing the page
+// as the miss did. A field that lets it store the page is left out, as it says nothing of the time the entry was kept.
+func Test_Cache_Security_HitKeepsCachesInFrontFromStoring(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		kept  bool
+	}{
+		{name: "CDN-Cache-Control", lines: []string{"no-store"}, kept: true},
+		{name: "Cdn-Cache-Control", lines: []string{"max-age=60", "private"}, kept: true},
+		{name: "Example-CDN-Cache-Control", lines: []string{"max-age=0"}, kept: true},
+		{name: "Surrogate-Control", lines: []string{"no-store"}, kept: true},
+		{name: "X-Accel-Expires", lines: []string{"0"}, kept: true},
+		{name: "CDN-Cache-Control", lines: []string{"max-age=600"}},
+		{name: "X-Accel-Expires", lines: []string{"600"}},
+		{name: "X-Cache-Control-Note", lines: []string{"no-store"}},
+	} {
+		t.Run(tc.name+"/"+strings.Join(tc.lines, ","), func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New())
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderCacheControl, "max-age=60")
+				for _, line := range tc.lines {
+					c.Response().Header.Add(tc.name, line)
+				}
+				return c.SendString("page")
+			})
+			for _, want := range []string{cacheMiss, cacheHit} {
+				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/"))
+				require.Equal(t, want, resp.Header.Get("X-Cache"))
+				if want == cacheMiss || tc.kept {
+					require.Equal(t, tc.lines, resp.Header.Values(tc.name))
+				} else {
+					require.Empty(t, resp.Header.Values(tc.name))
+				}
+			}
+		})
+	}
+}
+
+// What middleware in front says about this hit and what the entry was stored with both hold.
+func Test_Cache_Security_HitKeepsRestrictionOfMiddlewareInFront(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, field, front, stored string
+		want                       []string // on a hit the middleware in front restricts
+		without                    []string // on one it does not
+	}{
+		{name: "both restrict", field: "CDN-Cache-Control", front: "no-store", stored: "no-cache", want: []string{"no-store", "no-cache"}, without: []string{"no-cache"}},
+		{name: "stored grants", field: "Surrogate-Control", front: "no-store", stored: "max-age=600", want: []string{"no-store", "max-age=600"}, without: []string{"max-age=600"}},
+		{name: "no list", field: "X-Accel-Expires", front: "0", stored: "600", want: []string{"0"}, without: []string{"600"}},
+	} {
+		for _, raw := range []bool{false, true} {
+			t.Run(tc.name+"/DisableHeaderNormalizing="+strconv.FormatBool(raw), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{DisableHeaderNormalizing: raw})
+				app.Use(func(c fiber.Ctx) error {
+					if c.Get("X-Front") != "" {
+						c.Set(strings.ToLower(tc.field), tc.front)
+					}
+					return c.Next()
+				}, New(Config{StoreResponseHeaders: true}))
+				app.Get("/", func(c fiber.Ctx) error {
+					c.Set(fiber.HeaderCacheControl, "max-age=60")
+					c.Set(tc.field, tc.stored)
+					return c.SendString("page")
+				})
+				require.Equal(t, cacheMiss, apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/")).Header.Get("X-Cache"))
+				for front, want := range map[string][]string{"1": tc.want, "": tc.without} {
+					resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeaderIf("X-Front", front)))
+					require.Equal(t, cacheHit, resp.Header.Get("X-Cache"))
+					require.Equal(t, want, resp.Header.Values(tc.field))
+				}
+			})
+		}
+	}
+}
+
+// A response that answers an earlier request is stored for no one, and ends no entry.
+func Test_Cache_Security_ReplayedResponseIsNotStored(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error {
+		if c.Get("X-Replay") != "" {
+			internalanswer.MarkReplayed(c.RequestCtx())
+			c.Set(fiber.HeaderCacheControl, "no-store")
+		}
+		return c.SendString("page" + c.Get("X-Replay"))
+	})
+	replay := []string{"X-Replay", "1", fiber.HeaderCacheControl, "no-cache"}
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/", replay...), cacheUnreachable, "page1")
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheMiss, "page")
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/", replay...), cacheUnreachable, "page1")
+	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheHit, "page")
+}
+
+// What middleware in front sets for one request is not the page's, so it is not stored for the others.
+func Test_Cache_Security_RestrictionOfMiddlewareInFrontIsNotStored(t *testing.T) {
+	t.Parallel()
+	for _, store := range []bool{false, true} {
+		for name, tc := range map[string]struct{ handler, want string }{
+			"of the front alone":      {},
+			"replaced by the handler": {handler: "no-cache", want: "no-cache"},
+		} {
+			t.Run(name+"/StoreResponseHeaders="+strconv.FormatBool(store), func(t *testing.T) {
+				t.Parallel()
+				const field = "CDN-Cache-Control"
+				app := fiber.New()
+				app.Use(func(c fiber.Ctx) error {
+					if c.Get("X-Front") != "" {
+						c.Set(field, "no-store")
+					}
+					return c.Next()
+				}, New(Config{StoreResponseHeaders: store}))
+				app.Get("/", func(c fiber.Ctx) error {
+					if tc.handler != "" {
+						c.Set(field, tc.handler)
+					}
+					return c.SendString("page")
+				})
+				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Front", "1")))
+				require.Equal(t, cacheMiss, resp.Header.Get("X-Cache"))
+				resp = apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/"))
+				require.Equal(t, cacheHit, resp.Header.Get("X-Cache"))
+				require.Equal(t, tc.want, resp.Header.Get(field))
+				resp = apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Front", "1")))
+				require.Contains(t, resp.Header.Values(field), "no-store")
+			})
+		}
+	}
+}
+
+// The session middleware in front of the cache sends its ID once the hit is written, so the hit has to be private before.
+func Test_Cache_HitBehindASessionIsPrivate(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		sentIn       string
+		cacheControl string // the handler's own
+		want         string
+		extractor    extractors.Extractor
+	}{
+		"cookie":                         {extractor: extractors.FromCookie("sid"), sentIn: fiber.HeaderSetCookie, want: "private, max-age="},
+		"header":                         {extractor: extractors.FromHeader("X-Session"), sentIn: "X-Session", want: "private, max-age="},
+		"Cache-Control of the handler's": {extractor: extractors.FromCookie("sid"), sentIn: fiber.HeaderSetCookie, cacheControl: "public, max-age=60", want: "public, max-age=60"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(session.New(session.Config{Extractor: tc.extractor}), New())
+			app.Get("/", func(c fiber.Ctx) error {
+				if tc.cacheControl != "" {
+					c.Set(fiber.HeaderCacheControl, tc.cacheControl)
+				}
+				return c.SendString("page")
+			})
+			for _, want := range []string{cacheMiss, cacheHit} {
+				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/"))
+				require.Equal(t, want, resp.Header.Get("X-Cache"))
+				require.NotEmpty(t, resp.Header.Get(tc.sentIn))
+				if want == cacheHit {
+					require.True(t, strings.HasPrefix(resp.Header.Get(fiber.HeaderCacheControl), tc.want), "Cache-Control %q", resp.Header.Get(fiber.HeaderCacheControl))
+				}
+			}
+		})
+	}
+}
+
+// Behind a trusted proxy the key takes the host and the scheme from its headers, which a hit has to name as well.
+func Test_Cache_Security_HitNamesTheForwardedHeaders(t *testing.T) {
+	t.Parallel()
+	const forwarded = "X-Forwarded-Host, X-Forwarded-Proto"
+	const all = forwarded + ", X-Forwarded-Protocol, X-Forwarded-Ssl, X-Url-Scheme"
+	for name, tc := range map[string]struct {
+		handlerCC string
+		want      string
+		proto     string
+		cfg       Config
+		untrusted bool
+	}{
+		"trusted peer":                 {proto: "https", cfg: Config{KeyHeaders: []string{fiber.HeaderAccept}}, want: "Accept, " + forwarded},
+		"trusted peer, no KeyHeaders":  {proto: "HTTP , https", cfg: Config{KeyHeaders: []string{}}, want: forwarded},
+		"no X-Forwarded-Proto":         {cfg: Config{KeyHeaders: []string{}}, want: all},
+		"it names no scheme":           {proto: "ws", cfg: Config{KeyHeaders: []string{}}, want: all},
+		"other peer":                   {cfg: Config{KeyHeaders: []string{}}, untrusted: true},
+		"a KeyGenerator of its own":    {cfg: Config{KeyGenerator: pathKey}},
+		"Cache-Control of the handler": {handlerCC: "max-age=60"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			trusted := []string{"0.0.0.0"} // the peer of app.Test
+			if tc.untrusted {
+				trusted = []string{"192.0.2.1"}
+			}
+			app := fiber.New(fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: trusted}})
+			app.Use(New(tc.cfg))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderCacheControl, tc.handlerCC)
+				return c.SendString("page")
+			})
+
+			for _, want := range []string{cacheMiss, cacheHit} {
+				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderXForwardedHost, "a.example.com"))
+				if tc.proto != "" {
+					req.Header.Set(fiber.HeaderXForwardedProto, tc.proto)
+				}
+				resp := apptest.Do(t, app, req)
+				require.Equal(t, want, resp.Header.Get("X-Cache"))
+				if want == cacheHit {
+					require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderVary))
+				}
+			}
+		})
+	}
+}
+
+// A cache in front keeps the page of one scheme from the requests of the other, whichever header the proxy sets.
+func Test_Cache_Security_SharedCacheKeepsSchemesApart(t *testing.T) {
+	t.Parallel()
+	plain := [2]string{"X-None", "-"}
+	for name, requests := range map[string][2][2]string{
+		"X-Forwarded-Ssl alone":   {plain, {fiber.HeaderXForwardedSsl, "on"}},
+		"X-Forwarded-Proto":       {{fiber.HeaderXForwardedProto, "http"}, {fiber.HeaderXForwardedProto, "https"}},
+		"X-Forwarded-Proto or no": {plain, {fiber.HeaderXForwardedProto, "https"}},
+		"X-Url-Scheme alone":      {plain, {fiber.HeaderXUrlScheme, "https"}},
+		"no header at all":        {plain, plain},
+	} {
+		for _, order := range [][2]int{{0, 1}, {1, 0}} {
+			t.Run(fmt.Sprint(name, order), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}})
+				app.Use(New())
+				app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.Scheme()) })
+				schemeOf := func(header [2]string) (string, http.Header) {
+					resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(header[0], header[1])))
+					return apptest.Body(t, resp), resp.Header
+				}
+				first, second := requests[order[0]], requests[order[1]]
+				schemeOf(first)
+				stored, h := schemeOf(first)
+				require.Equal(t, cacheHit, h.Get("X-Cache"))
+
+				selected := true
+				for field := range strings.SplitSeq(h.Get(fiber.HeaderVary), ", ") {
+					sent := func(header [2]string) string {
+						if header[0] == field {
+							return header[1]
+						}
+						return ""
+					}
+					selected = selected && sent(first) == sent(second)
+				}
+				want, _ := schemeOf(second)
+				require.Equal(t, want == stored, selected, "%q for a request over %s", stored, want)
+			})
+		}
+	}
+}
+
+// nginx stores no response whose Vary is longer.
+func Test_Cache_Security_DefaultVaryBehindProxyFitsNginx(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}})
+	app.Use(cors.New(cors.Config{AllowOrigins: []string{"https://a.example.com", "https://b.example.com"}}), New(Config{KeyCookies: []string{"lang"}}))
+	app.Get("/", func(c fiber.Ctx) error { return c.SendString("page") })
+	for _, want := range []string{cacheMiss, cacheHit} {
+		resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/",
+			apptest.WithHeader(fiber.HeaderXForwardedProto, "https"), apptest.WithHeader(fiber.HeaderOrigin, "https://a.example.com")))
+		require.Equal(t, want, resp.Header.Get("X-Cache"))
+		vary := resp.Header.Values(fiber.HeaderVary)
+		require.Contains(t, vary[0], fiber.HeaderOrigin)
+		require.LessOrEqual(t, len(strings.Join(vary, ", ")), 128, vary)
 	}
 }
 
@@ -1385,6 +1667,32 @@ func Test_Cache_BodyStreamIsLeftToTheHandlerUnlessTheKeyReadsIt(t *testing.T) {
 			apptest.ExpectBody(t, app, req, fiber.StatusOK, tc.want)
 		})
 	}
+}
+
+// A body that fails to arrive is no body to key by: the handler gets the error of the read, never its text as the body.
+func Test_Cache_FailedBodyStreamIsLeftToTheHandler(t *testing.T) {
+	t.Parallel()
+	errRead := errors.New("read failed")
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Use(New())
+	app.Get("/", func(c fiber.Ctx) error {
+		body, err := c.Bind().BodyBytes()
+		require.ErrorIs(t, err, errRead)
+		require.Empty(t, body)
+		return c.SendString("incomplete")
+	})
+	serve := func(cacheControl string) *fasthttp.RequestCtx {
+		fctx := &fasthttp.RequestCtx{}
+		fctx.Request.SetRequestURI("/")
+		fctx.Request.Header.Set(fiber.HeaderCacheControl, cacheControl)
+		fctx.Request.SetBodyStream(io.MultiReader(strings.NewReader("ab"), iotest.ErrReader(errRead)), 5)
+		app.Handler()(fctx)
+		require.Equal(t, cacheUnreachable, cacheTestXCache(fctx))
+		return fctx
+	}
+
+	require.Equal(t, "incomplete", string(serve("").Response.Body()))
+	require.Equal(t, fiber.StatusGatewayTimeout, serve("only-if-cached").Response.StatusCode())
 }
 
 // countingReader yields zeros and counts how many were read.
@@ -3126,9 +3434,68 @@ func Test_Cache_CookieTheCollectionDropsIsNotStored(t *testing.T) {
 			// Framing quotes are no part of the value.
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/?framed", fiber.HeaderCookie, `session="tok"`), cacheMiss, `cookie=session="tok"`)
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/", fiber.HeaderCookie, `session="a\"b"`), cacheUnreachable, `cookie=session="a\"b"`)
+			// A field folded over two lines may split a value.
+			wire := cacheTestCWire{t: t, app: app}
+			for _, fold := range []string{"Cookie: session=tok\r\n \"\"", "Cookie:\r\n\tsession=tok", "cookie: a=1;\r\n session=tok"} {
+				require.Equal(t, cacheUnreachable, wire.target("/?folded", fold).cache, "%q", fold)
+			}
+			cacheTestCRequireReply(t, wire.target("/?folded", "X-Note: a\r\n b"), cacheMiss, "cookie=")
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), cacheMiss, "cookie=")
 		})
 	}
+}
+
+// KeyCookies keys the cookies fasthttp finds. A net/http handler or an upstream may find others in such a field, so what it
+// answers is not stored under them. A key that holds the whole field tells these requests apart by itself.
+func Test_Cache_KeyCookiesLeavesOutCookiesReadInMoreWays(t *testing.T) {
+	t.Parallel()
+	route := adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		value := "none"
+		if cookie, err := r.Cookie("lang"); err == nil {
+			value = cookie.Value
+		}
+		_, _ = io.WriteString(w, "lang="+value) //nolint:errcheck // checked by the body
+	})
+	for _, tc := range []struct {
+		name, cookie string
+		unstored     bool
+	}{
+		{name: "pairs", cookie: "a=1; lang=de; b="},
+		{name: "a quoted value", cookie: `lang="de"`},
+		{name: "empty cookies", cookie: "lang=de;; a=1;"},
+		{name: "a name alone", cookie: "lang; lang=de", unstored: true},
+		{name: "another name alone", cookie: "junk; lang=de", unstored: true},
+		{name: "a space in a value", cookie: "lang=de; a=1 lang=fr", unstored: true},
+		{name: "a space in a name", cookie: "lang=de; a lang=fr", unstored: true},
+		{name: "a tab in a name", cookie: "lang=de; a\tlang=fr", unstored: true},
+		{name: "a tab in a quoted value", cookie: "lang=de; a=\"1\tlang=fr\"", unstored: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wire := cacheTestCWireOf(t, &Config{KeyCookies: []string{"lang"}}, route)
+			want := cacheMiss
+			if tc.unstored {
+				want = cacheUnreachable
+			}
+			require.Equal(t, want, wire.get("Cookie: "+tc.cookie).cache)
+			if tc.unstored {
+				cacheTestCRequireReply(t, wire.get("Cookie: lang=de"), cacheMiss, "lang=de")
+			}
+			require.Equal(t, cacheHit, wire.get("Cookie: "+tc.cookie).cache, "a hit serves what the key selects")
+
+			wire = cacheTestCWireOf(t, &Config{KeyHeaders: []string{fiber.HeaderCookie}}, route)
+			require.Equal(t, cacheMiss, wire.get("Cookie: "+tc.cookie).cache)
+		})
+	}
+}
+
+func Test_cookiesReadAlike_count(t *testing.T) {
+	t.Parallel()
+	var h fasthttp.RequestHeader
+	h.Set(fiber.HeaderCookie, strings.Repeat("a=1;", maxReadCookies))
+	require.True(t, cookiesReadAlike(&h))
+	h.Set(fiber.HeaderCookie, strings.Repeat("a=1;", maxReadCookies+1))
+	require.False(t, cookiesReadAlike(&h))
 }
 
 // The key holds the collected cookies, so the handler reads those as well, also on the first request for a page that turns
@@ -3233,6 +3600,33 @@ func Test_Cache_ContentEncodingBehindAnEmptyLineIsNotStored(t *testing.T) {
 		require.Equal(t, cacheUnreachable, serve(fctx, coded), name)
 	}
 	require.Equal(t, cacheMiss, serve(&fasthttp.RequestCtx{}, ""))
+}
+
+// The key of a request without a body names its coding, also one behind an empty line as above: c.Body answers by it.
+func Test_Cache_KeyHoldsTheContentEncodingBehindAnEmptyLine(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Methods: []string{fiber.MethodGet, fiber.MethodPost}}))
+	app.Post("/", func(c fiber.Ctx) error { return c.Send(c.Body()) })
+	serve := func(lines string) (string, int) {
+		fctx := &fasthttp.RequestCtx{}
+		raw := "POST / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\nX-B: 2\r\nX-C: 3\r\n" + lines + "\r\n"
+		require.NoError(t, fctx.Request.Read(bufio.NewReader(strings.NewReader(raw))))
+		app.Handler()(fctx)
+		return cacheTestXCache(fctx), fctx.Response.StatusCode()
+	}
+	for _, step := range []struct {
+		lines, cache string
+		status       int
+	}{
+		{lines: "Content-Encoding:\r\nContent-Encoding: compress\r\n", cache: cacheMiss, status: fiber.StatusNotImplemented},
+		{cache: cacheMiss, status: fiber.StatusOK},
+		{cache: cacheHit, status: fiber.StatusOK},
+	} {
+		got, status := serve(step.lines)
+		require.Equal(t, step.cache, got, "%q", step.lines)
+		require.Equal(t, step.status, status, "%q", step.lines)
+	}
 }
 
 // A dropped or hijacked connection is sent nothing: the untouched 200 must neither be stored nor replace an entry.

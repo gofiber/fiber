@@ -19,6 +19,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
@@ -115,7 +116,7 @@ func New(config ...Config) fiber.Handler {
 					if finalErr == nil {
 						finalErr = stream.Err()
 					}
-					cfg.OnClose(c, finalErr)
+					httpbridge.LogPanic("OnClose of an sse stream", func() { cfg.OnClose(c, finalErr) })
 				}
 			}()
 			defer func() {
@@ -300,7 +301,7 @@ func (b *streamBody) Close() error {
 	})
 	// Outside closeOnce: replacing the response through c in OnDiscard closes this body again.
 	if discarded && b.onDiscard != nil {
-		b.onDiscard(b.c)
+		httpbridge.LogPanic("OnDiscard of an sse stream", func() { b.onDiscard(b.c) })
 	}
 	return b.closeErr
 }

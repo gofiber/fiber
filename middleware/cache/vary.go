@@ -147,6 +147,24 @@ func varyHeadersChanged(names []string, lookup, live *fasthttp.RequestHeader, no
 	return !bytes.Equal(appendVaryKey(atLookup[:0], names, lookup, normalized), appendVaryKey(now[:0], names, live, normalized))
 }
 
+// forwardedVary are the headers c.Host and c.Scheme read behind a trusted proxy, those that count most first.
+var forwardedVary = []string{
+	fiber.HeaderXForwardedHost, fiber.HeaderXForwardedProto, fiber.HeaderXForwardedProtocol,
+	fiber.HeaderXForwardedSsl, fiber.HeaderXUrlScheme,
+}
+
+// forwardedVaryOf returns the ones that settle the host and the scheme of h. Any X-Forwarded-Proto that names a scheme
+// outranks the rest, and nginx stores no response whose Vary is longer than 128 bytes. Without one, a missing header counts too.
+func forwardedVaryOf(h *fasthttp.RequestHeader, normalized bool) []string { //nolint:revive // flag-parameter: normalized is a property of the header store
+	for _, line := range fieldname.Lines(h, fiber.HeaderXForwardedProto, normalized) {
+		scheme := utils.TrimSpace(headerlist.First(utils.UnsafeString(line)))
+		if utils.EqualFold(scheme, "https") || utils.EqualFold(scheme, "http") {
+			return forwardedVary[:2]
+		}
+	}
+	return forwardedVary
+}
+
 // keyVaryFields returns the request headers the key splits by, leaving out Authorization, whose entries
 // keep a Cache-Control of their own; with body, the fields appendBodyKey keys too.
 func (cfg *Config) keyVaryFields(body bool) []string { //nolint:revive // flag-parameter: the two lists differ by the key segment it names
@@ -188,6 +206,16 @@ func appendMissingFields(dst, list []byte, names []string) ([]byte, bool) {
 		added = true
 	}
 	return dst, added
+}
+
+// extendVary sets the Vary of h to list and the names it lacks, and reports whether it lacked any.
+func extendVary(h *fasthttp.ResponseHeader, list []byte, names []string, normalized bool) bool { //nolint:revive // flag-parameter: normalized is a property of the header store
+	var buf [256]byte
+	merged, added := appendMissingFields(buf[:0], list, names)
+	if added {
+		setFieldLine(h, fiber.HeaderVary, merged, normalized)
+	}
+	return added
 }
 
 // lookupHeaders pools the copies of the request headers a miss keeps while the handler runs.

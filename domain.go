@@ -27,10 +27,10 @@ type domainParams struct {
 	values []string
 }
 
-// clone copies the values, which point into the memory of the request, for a CtxCopy.
-func (p *domainParams) clone() *domainParams {
+// CtxCopyClone copies the values, which point into the memory of the request.
+func (p *domainParams) CtxCopyClone() any {
 	if p == nil {
-		return nil
+		return (*domainParams)(nil)
 	}
 	values := make([]string, len(p.values))
 	for i, value := range p.values {
@@ -597,7 +597,9 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 		mount := &pending[i]
 		recorded := d.app.newDomainMount(mount.app, mount.path, append(slices.Clone(mount.matchers), d.matcher), mount.ancestors, mount.declared, deferring)
 
+		mountLists.Lock()
 		d.app.mountFields.domainAppList = addDomainMount(d.app.mountFields.domainAppList, &recorded)
+		mountLists.Unlock()
 	}
 	d.app.mutex.Unlock()
 	d.app.resolveDeferredConstraints(regexes)

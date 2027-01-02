@@ -80,7 +80,7 @@ func (x *Exchange) Release(conn interface{ Release() }) {
 	switch {
 	case fctx.LastTimeoutErrorResponse() != nil:
 		// As with fasthttp's server, the handler that timed out may still run on the ctx.
-		go logPanic(func() { wiretarget.CloseTimedOut(fctx) })
+		go LogPanic(resetOf, func() { wiretarget.CloseTimedOut(fctx) })
 	case fctx.Hijacked() || requesthold.Pending(fctx):
 		// A net/http handler flushed and outlived its response, as it does once the client has left, or a handler
 		// hijacked the connection, which stays on the ctx whatever is reset. The reset waits for a net/http handler,
@@ -91,7 +91,7 @@ func (x *Exchange) Release(conn interface{ Release() }) {
 		// A server of the app waits here once the client has left. That keeps nobody waiting, and the handler counts for
 		// the requests that the client can run at once.
 		if x.stream != nil && x.stream.request.Context().Err() != nil {
-			logPanic(x.reset)
+			LogPanic(resetOf, x.reset)
 			break
 		}
 		isOver = false
@@ -99,7 +99,7 @@ func (x *Exchange) Release(conn interface{ Release() }) {
 			if conn != nil {
 				defer conn.Release()
 			}
-			logPanic(x.reset)
+			LogPanic(resetOf, x.reset)
 		}()
 	default:
 		x.reset()
@@ -129,18 +129,20 @@ func (x *Exchange) reset() {
 	x.conn, x.stream = nil, nil
 }
 
-// logPanic runs end, which closes the values of a request whose handler outlived the response. That of a net/http handler
-// waits for it: the hold is the first value of the request, and its Close waits before any other value is closed and
-// before anything of the request is given up. It runs on a goroutine of its own, where the panic of a value's Close would
-// end the process and not the one exchange net/http's server ends for a panic in its handler, so it is logged with its
-// stack and goes no further.
-func logPanic(end func()) {
+const resetOf = "the reset of a request"
+
+// LogPanic runs fn, which closes what a request left behind or calls back once its handlers have returned. Nothing else recovers a
+// panic there, where it would end the process, so it is logged with its stack, as one in what, and goes no further.
+//
+// For the values of a request whose net/http handler outlived the response, fn waits for that handler: the hold is the first value
+// of the request, and its Close waits before any other value is closed and before anything of the request is given up.
+func LogPanic(what string, fn func()) {
 	defer func() {
 		if rec := recover(); rec != nil {
-			log.Errorw("panic recovered in the reset of a request", "panic", rec, "stack", string(debug.Stack()))
+			log.Errorw("panic recovered in "+what, "panic", rec, "stack", string(debug.Stack()))
 		}
 	}()
-	end()
+	fn()
 }
 
 // rootTarget is the target a host is parsed with; shared and never written.

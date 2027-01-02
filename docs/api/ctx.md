@@ -30,7 +30,7 @@ func (c fiber.Ctx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context.C
 | `Abandon()`    | Marks the context as abandoned. ReleaseCtx becomes a no-op for this context. |
 | `IsAbandoned()`| Returns `true` if `Abandon()` was called on this context.                   |
 | `ForceRelease()`| Releases an abandoned context back to the pool. Must only be called after every goroutine that touches the context has finished, Fiber's own request handler and `ErrorHandler` included; calling it earlier races with them. |
-| `ScheduleReclaim(handlerDone, cancel)`| Abandons the context and returns it to the pool by itself once that is safe: after `handlerDone` is closed and Fiber has released the context. `cancel`, when not `nil`, is called as soon as `handlerDone` is closed. |
+| `ScheduleReclaim(handlerDone, cancel)`| Abandons the context and releases it by itself once that is safe: after `handlerDone` is closed and Fiber has released the context. `cancel`, when not `nil`, is called as soon as `handlerDone` is closed. |
 
 `ScheduleReclaim` is the race-free alternative to calling `ForceRelease` yourself, and the way the timeout middleware hands the context to a handler that outlives the request. It calls `Abandon` itself, so calling `Abandon` first is harmless. Close `handlerDone` once the goroutine that still uses the context has completely finished. If it never closes, because the handler never returns, the context is deliberately never reclaimed. It may be called more than once for a request, as happens when one timeout middleware runs inside another: the context is then reclaimed once every `handlerDone` is closed.
 
@@ -3485,6 +3485,8 @@ Terminates the client connection silently without sending any HTTP headers or re
 
 Use it to block certain requests without notifying the client, for example to mitigate
 DDoS attacks or to protect sensitive endpoints from unauthorized access.
+
+Requests that the client has sent behind the dropped one on the same connection are not run.
 
 Over [HTTP/2](./fiber.md#http2), it ends the request only: the connection stays open for the client's other requests.
 
