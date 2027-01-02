@@ -1299,7 +1299,9 @@ func Test_Middleware_EncryptsResponsesSentPastIt(t *testing.T) {
 			cookies := apptest.Expect(t, app, "/", tc.status).Header.Values(fiber.HeaderSetCookie)
 			require.NotEmpty(t, cookies)
 			if tc.status == fiber.StatusOK {
-				cookies = append(cookies, apptest.Recv(t, left, time.Second)...)
+				inFront := apptest.Recv(t, left, time.Second)
+				require.Len(t, inFront, len(cookies))
+				cookies = append(cookies, inFront...)
 			}
 			for _, line := range cookies {
 				ck, err := http.ParseSetCookie(line)
@@ -1438,7 +1440,9 @@ func Test_Middleware_RestartRouting_ToOtherInstances(t *testing.T) {
 				for _, ck := range apptest.ExpectBody(t, app, req, fiber.StatusOK, body).Cookies() {
 					value, isEncrypted := strings.CutPrefix(ck.Value, front)
 					require.True(t, isEncrypted, ck)
-					got[ck.Name] = strings.TrimSuffix(value, "-"+ck.Name)
+					layers, isWhole := strings.CutSuffix(value, "-"+ck.Name)
+					require.True(t, isWhole, ck)
+					got[ck.Name] = layers
 				}
 				require.Equal(t, want, got)
 			})
@@ -1507,7 +1511,9 @@ func Test_Middleware_RestartRouting_Timeout(t *testing.T) {
 			require.NoError(t, err)
 			got := map[string]string{}
 			for _, ck := range resp.Cookies() {
-				got[ck.Name] = strings.TrimSuffix(ck.Value, "-"+ck.Name)
+				layers, isWhole := strings.CutSuffix(ck.Value, "-"+ck.Name)
+				require.True(t, isWhole, ck)
+				got[ck.Name] = layers
 			}
 			require.Equal(t, tc.want, got)
 		})
