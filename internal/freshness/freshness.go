@@ -263,3 +263,31 @@ func expired(value []byte) bool {
 	date, err := fasthttp.ParseHTTPDate(value)
 	return err != nil || !date.After(time.Now())
 }
+
+// Private puts "private" in front of the Cache-Control of h, which tells no shared cache to store the response, for a
+// header that only this client may see. One that says "no-store" or "private" already, or hands the response to shared
+// caches with "public" or "s-maxage", stays as it is.
+func Private(h *fasthttp.ResponseHeader) {
+	canonical := fieldname.Canonical(h)
+	var buf [128]byte
+	value := append(buf[:0], "private"...)
+	for _, line := range fieldname.Lines(h, fasthttp.HeaderCacheControl, canonical) {
+		value = append(append(value, ", "...), line...)
+	}
+	for start := len("private"); start <= len(value); {
+		var element []byte
+		element, start = headerlist.NextQuoted(value, start)
+		name, argument, _ := utils.CutByte(headerlist.TrimOWS(element), '=')
+		switch d := utils.UnsafeString(headerlist.TrimOWS(name)); {
+		case utils.EqualFold(d, "no-store"), utils.EqualFold(d, "public"), utils.EqualFold(d, "s-maxage"):
+			return
+		case utils.EqualFold(d, "private"):
+			if len(argument) == 0 { // else it is for some fields only
+				return
+			}
+		default:
+		}
+	}
+	fieldname.Del(h, fasthttp.HeaderCacheControl, canonical)
+	h.SetBytesV(fasthttp.HeaderCacheControl, value)
+}
