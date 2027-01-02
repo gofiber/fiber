@@ -31,13 +31,15 @@ const dnsLookupTimeout = 5 * time.Second
 // direct swap a data race under -race.
 var dnsResolver atomic.Pointer[net.Resolver]
 
-// dialFuncs holds the dialers a guard connects through: fasthttp's four, and the bounded net.Dialer.
+// dialFuncs holds the dialers a guard connects through: fasthttp's four for an address it does not check, and the bounded
+// net.Dialer and a timed dialer for the ones it resolved.
 type dialFuncs struct {
 	dial                 fasthttp.DialFunc
 	dialDualStack        fasthttp.DialFunc
 	dialTimeout          fasthttp.DialFuncWithTimeout
 	dialDualStackTimeout fasthttp.DialFuncWithTimeout
 	netDialer            ssrfDialFunc
+	dialResolvedTimeout  fasthttp.DialFuncWithTimeout
 }
 
 // fasthttpDialers is swapped only by tests, like dnsResolver.
@@ -51,6 +53,8 @@ func init() {
 		dialTimeout:          fasthttp.DialTimeout,
 		dialDualStackTimeout: fasthttp.DialDualStackTimeout,
 		netDialer:            (&net.Dialer{Timeout: dnsLookupTimeout}).Dial,
+		// fasthttp's own dialer, with its limit on concurrent dials, keeps every address it is given for minutes.
+		dialResolvedTimeout: (&fasthttp.TCPDialer{Concurrency: 1000, DisableDNSResolution: true}).DialDualStackTimeout,
 	})
 }
 
@@ -146,7 +150,8 @@ func checkResolved(host string, addrs []net.IPAddr) error {
 	}
 	for _, addr := range addrs {
 		if isBlockedIP(addr.IP) {
-			return fmt.Errorf("%w: %s -> %s", ErrUpstreamHostBlocked, host, addr.IP)
+			// Without the address: the default error handler sends this text, and it is the internal one.
+			return fmt.Errorf("%w: %s", ErrUpstreamHostBlocked, host)
 		}
 	}
 	return nil
@@ -173,12 +178,43 @@ type unresolvableError struct {
 	host  string
 }
 
+// Error leaves out the cause, which names the resolver: the default error handler sends this text.
 func (e *unresolvableError) Error() string {
-	return "proxy: upstream host " + e.host + " could not be resolved: " + e.cause.Error()
+	return "proxy: upstream host " + e.host + " could not be resolved"
 }
 
 func (e *unresolvableError) Unwrap() []error {
 	return []error{ErrUpstreamHostBlocked, ErrUpstreamHostUnresolvable, e.cause}
+}
+
+// connectionError is a failed connection to an upstream without the addresses of its ends in the text.
+type connectionError struct {
+	cause  error
+	reason string
+}
+
+func (e *connectionError) Error() string { return "proxy: upstream connection failed: " + e.reason }
+
+func (e *connectionError) Unwrap() error { return e.cause }
+
+// hideAddresses keeps the addresses an upstream connection was made to, from and through out of the text of err, which
+// the default error handler sends.
+func hideAddresses(err error) error {
+	reason := ""
+	if dial, ok := errors.AsType[*fasthttp.ErrDialWithUpstream](err); ok {
+		reason = dial.Unwrap().Error()
+	}
+	for op, ok := errors.AsType[*net.OpError](err); ok && op.Err != nil; op, ok = errors.AsType[*net.OpError](op.Err) {
+		reason = op.Err.Error()
+	}
+	if dns, ok := errors.AsType[*net.DNSError](err); ok {
+		reason = dns.Err
+	}
+	// An error of the proxy's own names the host alone already, and callers compare its text.
+	if reason == "" || errors.Is(err, ErrUpstreamHostBlocked) {
+		return err
+	}
+	return &connectionError{cause: err, reason: reason}
 }
 
 // ssrfDialFunc is the (network, address) -> conn signature consumed by
@@ -190,7 +226,7 @@ type ssrfDialFunc func(network, address string) (net.Conn, error)
 // any resolved IP is blocked, and only then dials, which defeats DNS rebinding.
 type dialGuard struct {
 	dial ssrfDialFunc
-	// dialTimeout connects with the time the request leaves: defaultDialTimeout, built once.
+	// dialTimeout connects to an address nothing checked (AllowPrivateIPs): defaultDialTimeout, built once.
 	dialTimeout fasthttp.DialFuncWithTimeout
 
 	// dualStack mirrors fasthttp's DialDualStack: IPv6 is dialed only when set.
@@ -198,7 +234,7 @@ type dialGuard struct {
 }
 
 // newDialGuard returns a guard that connects through the dialers fasthttpDialers holds: the
-// bounded net.Dialer for an address the request gives no time, fasthttp's timed dialer otherwise.
+// bounded net.Dialer for an address the request gives no time, the timed dialer that caches nothing otherwise.
 func newDialGuard(dualStack bool) dialGuard {
 	return dialGuard{dial: netDial, dialTimeout: defaultDialTimeout(dualStack), dualStack: dualStack}
 }
@@ -271,7 +307,7 @@ func (g dialGuard) dialCheckedTimeout(addr string, timeout time.Duration) (net.C
 	if timeout <= 0 {
 		return g.dialChecked(addr)
 	}
-	return g.dialWithin(addr, timeout, g.dialTimeout)
+	return g.dialWithin(addr, timeout, fasthttpDialers.Load().dialResolvedTimeout)
 }
 
 // dialWithin is dialChecked through dial, with timeout shared by the lookup and the connects, as
@@ -301,6 +337,10 @@ func (g dialGuard) dialBy(addr string, deadline time.Time) (net.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("proxy: invalid dial address %q: %w", addr, err)
 	}
+	// As in parseAllowedUpstream, for the callers that use a guarded client without the proxy.
+	if !validPort(port) {
+		return nil, ErrUpstreamHostInvalid
+	}
 	// The owner of the name chooses how many addresses there are, and a dial given no time takes
 	// a whole connect timeout for each.
 	until := deadline
@@ -317,9 +357,13 @@ func (g dialGuard) dialBy(addr string, deadline time.Time) (net.Conn, error) {
 // errIPv6Only is why a host that passed the blocklist still has nothing to dial.
 var errIPv6Only = errors.New("only IPv6 addresses, and DialDualStack is off")
 
+// maxDialedAddrs is the most addresses of a name a dial tries: whoever owns the name decides how many it has.
+const maxDialedAddrs = lookupCacheMaxAddrs
+
 // dialValidatedIPs dials the first non-skipped address, skipping IPv6 unless the guard is
 // dual-stack, as fasthttp does. If every candidate is skipped the error says so (nothing was
-// blocked); otherwise it is the last dial error. A third address and later are tried only before until.
+// blocked); otherwise it is the last dial error. A third address and later are tried only before until,
+// and no more than maxDialedAddrs in all.
 func (g dialGuard) dialValidatedIPs(ips []net.IP, host, port string, until time.Time) (net.Conn, error) {
 	var lastErr error
 	tried := 0
@@ -329,7 +373,7 @@ func (g dialGuard) dialValidatedIPs(ips []net.IP, host, port string, until time.
 			continue
 		}
 		// The second goes on regardless, so a first address that hangs still fails over.
-		if tried >= 2 && !time.Now().Before(until) {
+		if tried >= maxDialedAddrs || (tried >= 2 && !time.Now().Before(until)) {
 			break
 		}
 		tried++

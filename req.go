@@ -1357,7 +1357,7 @@ func (r *DefaultReq) MultipartForm() (*multipart.Form, error) {
 		}
 	}
 	form, err := bodystream.MultipartForm(&r.c.fasthttp.Request, limit)
-	return form, formError(err)
+	return form, clipError(formError(err))
 }
 
 // refuseForm returns the error for a form whose Content-Encoding is not undone. If the app takes no compressed body, it
@@ -1930,12 +1930,26 @@ func (r *DefaultReq) IsFromUnixSocket() bool {
 }
 
 // rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
-// failed, where getBody returns its text. It answers nothing.
+// failed, or of a multipart form that cannot be written back, where getBody returns its text. It answers nothing.
 func (r *DefaultReq) rawBody() ([]byte, error) {
 	if r.c.hadBodyStream || r.c.fasthttp.Request.IsBodyStream() {
 		return r.streamedBody((*DefaultReq).bufferBody)
 	}
-	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
+	return bufferedBody(r.c)
+}
+
+// bufferedBody returns the body of a request that is no stream. Once fasthttp has parsed a multipart form, it writes the
+// body from the form, which fails for a part with a line that starts with the delimiter, and returns the text of the error.
+func bufferedBody(c *DefaultCtx) ([]byte, error) {
+	req := &c.fasthttp.Request
+	body := req.Body()
+	// A form that could be written starts with its delimiter.
+	if len(req.Header.MultipartFormBoundary()) > 0 && !bytes.HasPrefix(body, []byte("--")) {
+		if err := req.BodyWriteTo(io.Discard); err != nil {
+			return nil, err
+		}
+	}
+	return c.app.GetBytes(body), nil
 }
 
 func (r *DefaultReq) getBody() []byte {
@@ -1960,7 +1974,7 @@ func (r *DefaultReq) streamedBody(buffer func(*DefaultReq) error) ([]byte, error
 		}
 	}
 	keepBody(r.c)
-	return r.c.app.GetBytes(r.c.fasthttp.Request.Body()), nil
+	return bufferedBody(r.c)
 }
 
 // bufferBody reads a streamed body into memory, up to BodyLimit.

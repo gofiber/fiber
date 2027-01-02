@@ -195,6 +195,7 @@ func (b *upstreamBody) Read(p []byte) (int, error) {
 		if errors.Is(err, io.ErrClosedPipe) && b.timedOut.Load() {
 			err = fasthttp.ErrTimeout
 		}
+		err = hideAddresses(err)
 		// Kept with or without a limit: fasthttp's Body hands the caller the error's text, not the error.
 		b.err = err
 	}
