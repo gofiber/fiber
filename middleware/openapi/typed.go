@@ -739,13 +739,22 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 // readForm has the required fields of a form required of any body. Only the form binder knows them, so it is asked which
 // it misses in an empty form.
 func (b *typedBinding) readForm() {
-	t := b.root
-	if t == nil {
-		t = b.body.typ
+	view := b.body
+	if b.root != nil { // it has the fields of the parameters too
+		if view = newBodyView(b.root); view == nil {
+			return
+		}
+		view.isolateNested(false)
 	}
-	var missing schema.MultiError
-	err := new(binder.FormBinding).Bind(&fasthttp.Request{}, reflect.New(t).Interface())
-	b.formOnly = errors.As(err, &missing)
+	var errs schema.MultiError
+	if !errors.As(new(binder.FormBinding).Bind(&fasthttp.Request{}, reflect.New(view.typ).Interface()), &errs) {
+		return
+	}
+	for _, err := range errs { // a default that the field cannot have is an error too
+		if _, b.formOnly = err.(schema.EmptyFieldError); b.formOnly { //nolint:errorlint // schema returns it unwrapped
+			return
+		}
+	}
 }
 
 // decodeInto has the body decoded into the request type t itself, whose parameter-only fields are cleared after.

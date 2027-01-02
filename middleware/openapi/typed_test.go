@@ -2832,6 +2832,56 @@ type formKeyText struct {
 
 func (*formKeyText) UnmarshalText([]byte) error { return nil }
 
+type formKeyFilter struct {
+	Key string `form:"key,required"`
+}
+
+// formJSONWithFilter decodes its own JSON and requires a form field of a parameter only.
+type formJSONWithFilter struct {
+	Filter formKeyFilter `query:"filter"`
+	Note   string        `form:"note"`
+}
+
+func (*formJSONWithFilter) UnmarshalJSON([]byte) error { return nil }
+
+// formJSONHidden decodes its own JSON, and no decoder fills the field behind its nil embedded pointer.
+type formJSONHidden struct {
+	*formHidden
+}
+
+type formHidden struct {
+	Key string `form:"key,required"`
+}
+
+func (*formJSONHidden) UnmarshalJSON([]byte) error { return nil }
+
+func Test_OpenAPI_TypedFormTakesOtherBodiesWithoutARequiredField(t *testing.T) {
+	t.Parallel()
+	type badDefault struct {
+		Numbers []int `form:"numbers,default:bad"`
+	}
+	type unsupportedDefault struct {
+		Values map[string]string `form:"values,default:x"`
+	}
+	type jsonTagged struct {
+		Key  string `json:"key" form:"key,required"`
+		Note string `form:"note"`
+	}
+	for name, register := range map[string]func(*fiber.App){
+		"own JSON, parameter": registerLoop[formJSONWithFilter], "own JSON, unfillable": registerLoop[formJSONHidden],
+		"default that does not convert": registerLoop[badDefault], "default of a map": registerLoop[unsupportedDefault],
+		"json tag": registerLoop[jsonTagged],
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			register(app)
+			apptest.Expect(t, app, strictPost("/typed", fiber.MIMEApplicationJSON, "{}"), fiber.StatusNoContent)
+			apptest.Expect(t, app, strictPost("/typed", "", ""), fiber.StatusNoContent)
+		})
+	}
+}
+
 func Test_OpenAPI_TypedFormTakesNoOtherBodyForARequiredField(t *testing.T) {
 	t.Parallel()
 	type hiddenParent struct {
@@ -2853,16 +2903,25 @@ func Test_OpenAPI_TypedFormTakesNoOtherBodyForARequiredField(t *testing.T) {
 		Keys []formKey `form:"keys"`
 		Tags []string  `form:"tags,required" cbor:"tags" msgpack:"tags"`
 	}
+	type requiredDefault struct {
+		Key string `form:"key,required,default:x"`
+	}
+	type besideBadDefault struct {
+		Key     string `form:"key,required"`
+		Numbers []int  `form:"numbers,default:bad"`
+	}
 	for name, tc := range map[string]struct {
 		register func(*fiber.App)
 		requires bool
 	}{
-		"hidden parent":  {registerLoop[hiddenParent], true},
-		"own JSON":       {registerLoop[formKeyJSON], true},
-		"own JSON below": {registerLoop[ownJSONChild], true},
-		"own text below": {registerLoop[ownTextChild], false},
-		"pointer":        {registerLoop[requiredPointer], true},
-		"list":           {registerLoop[requiredList], true},
+		"required default":   {registerLoop[requiredDefault], true},
+		"beside bad default": {registerLoop[besideBadDefault], true},
+		"hidden parent":      {registerLoop[hiddenParent], true},
+		"own JSON":           {registerLoop[formKeyJSON], true},
+		"own JSON below":     {registerLoop[ownJSONChild], true},
+		"own text below":     {registerLoop[ownTextChild], false},
+		"pointer":            {registerLoop[requiredPointer], true},
+		"list":               {registerLoop[requiredList], true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

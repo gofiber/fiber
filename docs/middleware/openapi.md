@@ -734,7 +734,9 @@ body when only `form` or `xml` tags bind it (a field tagged
   `415` to a JSON, XML, CBOR or MessagePack body, also if the field has a tag for
   that format, and `400` to a request without a body. The `415` is documented. To
   take other formats too, check the field with a `StructValidator` instead. A
-  field behind a pointer is not required, unless the pointer is.
+  route with a `json` tag on a body field is documented as JSON, so it takes both,
+  and only a form has to have the field. A field behind a pointer is not required,
+  unless the pointer is.
 - Files: a `*multipart.FileHeader` field, or a slice of them, is filled from the
   file parts of a form only. A JSON, XML, CBOR or MessagePack body leaves it
   empty.
