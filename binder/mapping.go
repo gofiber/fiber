@@ -443,11 +443,30 @@ func parseToStruct(aliasTag string, out any, data map[string][]string, files ...
 
 	// Alias tag is baked in at build time (see newDecoder); setting it here
 	// would reset the decoder's type cache on every request.
-	if err := schemaDecoder.Decode(out, data, files...); err != nil {
-		return err //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
-	}
+	return ownKeys(schemaDecoder.Decode(out, data, files...))
+}
 
-	return nil
+// ownKeys copies the request keys a decode error names, which lie in buffers that the next request overwrites: the
+// application may keep the error, and its text is only built when it is asked for.
+func ownKeys(err error) error {
+	multiErr, ok := err.(schema.MultiError) //nolint:errorlint // schema returns it unwrapped
+	if !ok {
+		return err
+	}
+	owned := make(schema.MultiError, len(multiErr))
+	for key, fieldErr := range multiErr {
+		key = strings.Clone(key)
+		switch e := fieldErr.(type) { //nolint:errorlint // as above
+		case schema.ConversionError:
+			e.Key = strings.Clone(e.Key)
+			fieldErr = e
+		case schema.UnknownKeyError:
+			e.Key = strings.Clone(e.Key)
+			fieldErr = e
+		}
+		owned[key] = fieldErr
+	}
+	return owned
 }
 
 // formKeys yields keys, the keys of data and those of each of files.
@@ -482,7 +501,7 @@ func parseValuesToStruct(aliasTag string, out any, keys, values []string, files 
 
 	d := getDecoders(aliasTag)
 	if !anyNested(keys, files) {
-		return d.flat.DecodeValues(out, keys, values, files...) //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
+		return ownKeys(d.flat.DecodeValues(out, keys, values, files...))
 	}
 
 	schemaDecoder := d.nested.Get().(*pooledDecoder) //nolint:errcheck,forcetypeassert // not needed
@@ -504,11 +523,7 @@ func parseValuesToStruct(aliasTag string, out any, keys, values []string, files 
 		return err
 	}
 
-	if err := schemaDecoder.DecodeValues(out, keys, values, files...); err != nil {
-		return err //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
-	}
-
-	return nil
+	return ownKeys(schemaDecoder.DecodeValues(out, keys, values, files...))
 }
 
 // anyNested reports whether one of keys, or of those of files, has a dot, as each does that

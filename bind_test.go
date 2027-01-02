@@ -264,6 +264,70 @@ func Test_BindError_Unwrap(t *testing.T) {
 	require.Equal(t, BindSourceQuery, extracted.Source)
 }
 
+// Test_BindError_OutlivesRequest pins that a bind error names the keys of its own request for as long as it is kept.
+func Test_BindError_OutlivesRequest(t *testing.T) {
+	t.Parallel()
+	type dest struct {
+		Limits map[string]int `form:"limits" query:"limits" cookie:"limits"`
+		Count  int            `form:"count" query:"count" header:"X-Count" cookie:"count" respHeader:"X-Count"`
+	}
+	app := New(Config{Immutable: true})
+	for name, tc := range map[string]struct {
+		fill func(c Ctx, key string)
+		bind func(c Ctx) error
+		keys []string // keys whose value x fails
+	}{
+		"form": {
+			keys: []string{"count", "limits.alice"},
+			fill: func(c Ctx, key string) {
+				c.Request().Header.SetContentType(MIMEApplicationForm)
+				c.Request().SetBodyString(key + "=x")
+			},
+			bind: func(c Ctx) error { return c.Bind().Form(new(dest)) },
+		},
+		"query": {
+			keys: []string{"count", "limits.alice"},
+			fill: func(c Ctx, key string) { c.Request().URI().SetQueryString(key + "=x") },
+			bind: func(c Ctx) error { return c.Bind().Query(new(dest)) },
+		},
+		"cookie": {
+			keys: []string{"count", "limits.alice"},
+			fill: func(c Ctx, key string) { c.Request().Header.Set(HeaderCookie, key+"=x") },
+			bind: func(c Ctx) error { return c.Bind().Cookie(new(dest)) },
+		},
+		"header": {
+			keys: []string{"X-Count"},
+			fill: func(c Ctx, key string) { c.Request().Header.Set(key, "x") },
+			bind: func(c Ctx) error { return c.Bind().Header(new(dest)) },
+		},
+		"response header": {
+			keys: []string{"X-Count"},
+			fill: func(c Ctx, key string) { c.Response().Header.Set(key, "x") },
+			bind: func(c Ctx) error { return c.Bind().RespHeader(new(dest)) },
+		},
+	} {
+		for _, key := range tc.keys {
+			t.Run(name+" "+key, func(t *testing.T) {
+				t.Parallel()
+				c := apptest.Ctx(t, app)
+				tc.fill(c, key)
+				err := tc.bind(c)
+				var bindErr *BindError
+				require.ErrorAs(t, err, &bindErr)
+				field, text := strings.Clone(bindErr.Field), strings.Clone(err.Error())
+				require.Contains(t, text, key)
+
+				c.Request().Reset()
+				c.Response().Reset()
+				tc.fill(c, strings.Repeat("z", len(key)))
+				require.NoError(t, tc.bind(c))
+				require.Equal(t, field, bindErr.Field)
+				require.Equal(t, text, err.Error())
+			})
+		}
+	}
+}
+
 func Test_BindError_ErrorFormat(t *testing.T) {
 	t.Parallel()
 	t.Run("with field", func(t *testing.T) {

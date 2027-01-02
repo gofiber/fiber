@@ -965,6 +965,8 @@ if err := c.Bind().All(&req); err != nil {
 
 `Field` is taken from a `ConversionError`, `UnknownKeyError`, `EmptyFieldError`, `MultiError` (one of its keys, so any of them when several fields failed; the message gives the error of that key and counts the others), or `UnmarshalTypeError`. For any other error it stays empty.
 
+The request keys these errors name are copies, so you can keep the error after the handler returns. The error of a converter of your own is kept as it is: if its text holds the value it got, which aliases the request buffers, copy the value with `strings.Clone` first.
+
 ```go title="Example"
 var req struct {
     Age int `query:"age,required"`
