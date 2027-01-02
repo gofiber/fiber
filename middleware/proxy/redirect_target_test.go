@@ -283,6 +283,53 @@ func Test_Proxy_FollowRedirects_CarriesRestrictiveCaching(t *testing.T) {
 	}
 }
 
+// A page of another origin may read the response a chain ends with, with the user's credentials, only if every redirect
+// that led to it allows that origin to, as for a browser that follows the chain itself.
+func Test_Proxy_DoRedirects_CrossOriginCredentials(t *testing.T) {
+	t.Parallel()
+	const page, other = "https://app.example", "https://other.example"
+	for _, tc := range []struct {
+		name          string
+		first, second string // the origin that each redirect allows
+		want          string
+	}{
+		{name: "every redirect allows it", first: page, second: page, want: "true"},
+		{name: "no redirect does"},
+		{name: "only the first does", first: page},
+		{name: "only the second does", second: page},
+		{name: "another origin is allowed", first: other, second: other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			upstream := fiber.New()
+			step := func(origin, location string) fiber.Handler {
+				return func(c fiber.Ctx) error {
+					if origin != "" {
+						c.Set(fiber.HeaderAccessControlAllowOrigin, origin)
+						c.Set(fiber.HeaderAccessControlAllowCredentials, "true")
+					}
+					if location == "" {
+						return c.SendString("ok")
+					}
+					return c.Redirect().To(location)
+				}
+			}
+			upstream.Get("/start", step(tc.first, "/next"))
+			upstream.Get("/next", step(tc.second, "/final"))
+			upstream.Get("/final", step(page, ""))
+			addr := listenUpstream(t, upstream)
+
+			app := fiber.New()
+			app.Get("/*", func(c fiber.Ctx) error { return DoRedirects(c, "http://"+addr+c.Path(), 3) })
+			resp := apptest.ExpectBody(t, app, "/start", fiber.StatusOK, "ok")
+			require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderAccessControlAllowCredentials))
+			require.Equal(t, page, resp.Header.Get(fiber.HeaderAccessControlAllowOrigin))
+			resp = apptest.ExpectBody(t, app, "/final", fiber.StatusOK, "ok")
+			require.Equal(t, "true", resp.Header.Get(fiber.HeaderAccessControlAllowCredentials), "no redirect followed")
+		})
+	}
+}
+
 // The restrictions go on once the upstream's hop-by-hop fields are gone: a final response listing
 // Cache-Control and Vary in Connection still goes out with those the redirect carried.
 func Test_Proxy_DoRedirects_CarriesRestrictiveCachingPastConnection(t *testing.T) {

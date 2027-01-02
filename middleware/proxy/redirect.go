@@ -121,10 +121,13 @@ func followRedirects(cli *fasthttp.Client, req *fasthttp.Request, resp *fasthttp
 }
 
 // hopCaching keeps the restrictive caching of the followed redirects, their bare no-store, private and
-// no-cache and their Vary names, for the response a chain ends with, which depends on them.
+// no-cache and their Vary names, for the response a chain ends with, which depends on them. So does whether a page of
+// another origin may read it with the user's credentials: a browser asks that of every redirect it follows.
 type hopCaching struct {
-	directives []string
-	vary       []string
+	credentialsFor string // the origin every redirect so far allowed credentials for, or ""
+	directives     []string
+	vary           []string
+	followed       bool
 }
 
 // maxCarriedVary bounds the Vary names of a chain: one that names more varies on "*", which stands for any field.
@@ -134,6 +137,12 @@ const maxCarriedVary = 64
 var restrictiveDirectives = [...]string{"no-store", "private", "no-cache"}
 
 func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
+	canonical := fieldname.Canonical(h)
+	if origin := credentialsFor(h, canonical); !k.followed {
+		k.followed, k.credentialsFor = true, origin
+	} else if origin != k.credentialsFor {
+		k.credentialsFor = ""
+	}
 	for field, line := range h.All() {
 		if f := utils.UnsafeString(field); !utils.EqualFold(f, fiber.HeaderCacheControl) && !freshness.IsTargeted(f) {
 			continue
@@ -144,7 +153,6 @@ func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
 			}
 		}
 	}
-	canonical := fieldname.Canonical(h)
 	if slices.Contains(k.vary, "*") {
 		return
 	}
@@ -161,10 +169,13 @@ func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
 }
 
 func (k *hopCaching) apply(h *fasthttp.ResponseHeader) {
-	if len(k.directives) == 0 && len(k.vary) == 0 {
+	if !k.followed {
 		return
 	}
 	canonical := fieldname.Canonical(h)
+	if origin := credentialsFor(h, canonical); origin != "" && origin != k.credentialsFor {
+		fieldname.Del(h, fiber.HeaderAccessControlAllowCredentials, canonical)
+	}
 	cacheControl := string(headerlist.Join(fieldname.Lines(h, fiber.HeaderCacheControl, canonical)))
 	updated := cacheControl
 	for _, name := range k.directives {
@@ -190,6 +201,14 @@ func (k *hopCaching) apply(h *fasthttp.ResponseHeader) {
 		fieldname.Del(h, fiber.HeaderVary, canonical)
 		h.Set(fiber.HeaderVary, vary)
 	}
+}
+
+// credentialsFor returns the origin h lets read the response to a request with credentials, or "" without one.
+func credentialsFor(h *fasthttp.ResponseHeader, canonical bool) string { //nolint:revive // flag-parameter: canonical is a property of the header store
+	if string(headerlist.Join(fieldname.Lines(h, fiber.HeaderAccessControlAllowCredentials, canonical))) != "true" {
+		return ""
+	}
+	return string(headerlist.Join(fieldname.Lines(h, fiber.HeaderAccessControlAllowOrigin, canonical)))
 }
 
 // dropTargeted removes the fields that caches read in place of Cache-Control, and so of the directives carried there,
