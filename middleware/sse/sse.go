@@ -65,7 +65,7 @@ func New(config ...Config) fiber.Handler {
 
 	return func(c fiber.Ctx) error {
 		c.Set(fiber.HeaderContentType, fiber.MIMETextEventStream)
-		c.Set(fiber.HeaderCacheControl, "no-cache")
+		c.Append(fiber.HeaderCacheControl, "no-cache") // a guard ahead may have set "private"
 		// No Connection field: an HTTP/1.1 connection persists by default, and the server sends
 		// keep-alive to an HTTP/1.0 client that asked for it and close when it ends the connection.
 		c.Set("X-Accel-Buffering", "no")

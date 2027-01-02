@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math/rand"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"regexp"
@@ -2285,4 +2286,21 @@ func Test_OpenAPI_DynamicMountPrefixMatchesThePattern(t *testing.T) {
 	apptest.Expect(t, app, "/files/a/docs/swagger", fiber.StatusOK)
 	apptest.Expect(t, app, "/files/a/docs/foo/swagger", fiber.StatusNotFound) // /files/a/docs/foo is no prefix the mount names
 	apptest.Expect(t, app, "/files/a/b/docs/swagger", fiber.StatusOK)
+}
+
+func Test_OpenAPI_KeepsAnEarlierCacheControl(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "private")
+		return c.Next()
+	}, New())
+	for _, path := range []string{"/openapi.json", "/swagger"} {
+		resp := apptest.Expect(t, app, path, fiber.StatusOK)
+		require.Equal(t, []string{"private, no-cache"}, resp.Header.Values(fiber.HeaderCacheControl))
+		req := httptest.NewRequest(fiber.MethodGet, path, http.NoBody)
+		req.Header.Set(fiber.HeaderIfNoneMatch, resp.Header.Get(fiber.HeaderETag))
+		resp = apptest.Expect(t, app, req, fiber.StatusNotModified)
+		require.Equal(t, []string{"private, no-cache"}, resp.Header.Values(fiber.HeaderCacheControl))
+	}
 }

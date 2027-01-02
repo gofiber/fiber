@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -179,4 +180,16 @@ func Test_Favicon_RefusedRequestCarriesNoCacheControl(t *testing.T) {
 	require.Equal(t, "Request Entity Too Large", apptest.Body(t, resp))
 	require.Equal(t, fiber.StatusRequestEntityTooLarge, resp.StatusCode)
 	require.Empty(t, resp.Header.Get(fiber.HeaderCacheControl))
+}
+
+func Test_Favicon_KeepsAnEarlierCacheControl(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "private")
+		return c.Next()
+	}, New(Config{Data: []byte("icon")}))
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/favicon.ico", http.NoBody))
+	require.NoError(t, err)
+	require.Equal(t, []string{"private"}, resp.Header.Values(fiber.HeaderCacheControl))
 }

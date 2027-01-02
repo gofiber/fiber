@@ -1942,3 +1942,15 @@ func Test_SSE_CloseWaitsForCallbacks(t *testing.T) {
 	}
 	require.Equal(t, "first-request", (<-started).LastEventID())
 }
+
+func Test_SSE_KeepsAnEarlierCacheControl(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/events", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "private")
+		return c.Next()
+	}, New(Config{Handler: func(fiber.Ctx, *Stream) error { return nil }}))
+	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/events", http.NoBody))
+	require.NoError(t, err)
+	require.Equal(t, []string{"private, no-cache"}, resp.Header.Values(fiber.HeaderCacheControl))
+}

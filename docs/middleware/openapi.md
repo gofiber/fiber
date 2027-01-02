@@ -2038,6 +2038,8 @@ on a prefix that covers its path, documents itself:
   clients revalidate and refetch only after a change. An `If-Match` that does not
   name that `ETag` is answered with `412 Precondition Failed`
   ([RFC 9110, Section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1)).
+  Directives an earlier middleware has set in `Cache-Control`, such as
+  `private`, stay in front of `no-cache`.
 - Generating the document while routes are being registered is safe.
 - `New` validates its config at startup and panics on:
   - an `OpenAPIVersion` that is not a 3.0.x, 3.1.x or 3.2.x release;

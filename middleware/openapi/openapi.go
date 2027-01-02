@@ -65,7 +65,7 @@ func newCachedBody(data []byte) cachedBody {
 // matching If-None-Match with 304 (RFC 9110 Section 13.2.2).
 func (b cachedBody) send(c fiber.Ctx, contentType string) error {
 	c.Set(fiber.HeaderETag, b.etag)
-	c.Set(fiber.HeaderCacheControl, "no-cache")
+	c.Append(fiber.HeaderCacheControl, "no-cache") // a guard ahead may have set "private"
 	if match := headerlookup.Combined(c, fiber.HeaderIfMatch); match != "" && !etag.Wildcard(match) && !etag.AnyStrongMatch(match, b.etag) {
 		return c.Status(fiber.StatusPreconditionFailed).Send(nil)
 	}
