@@ -38,8 +38,10 @@ type (
 	// customTop loses its method in a struct that embeds another type with one.
 	customTop struct{ Top Self }
 	// attr and attrs decode themselves as an attribute, but not as an element.
-	attr   struct{ *attr }
-	attrs  []attrs
+	attr  struct{ *attr }
+	attrs []attrs
+	// elem decodes itself as an element, but not as an attribute.
+	elem   []elem
 	hidden struct {
 		time.Time
 		*customTop
@@ -52,6 +54,10 @@ func (*custom) UnmarshalXML(d *xml.Decoder, _ xml.StartElement) error {
 
 func (*attr) UnmarshalXMLAttr(xml.Attr) error  { return nil }
 func (*attrs) UnmarshalXMLAttr(xml.Attr) error { return nil }
+
+func (*elem) UnmarshalXML(d *xml.Decoder, _ xml.StartElement) error {
+	return d.Skip() //nolint:wrapcheck // a test type
+}
 
 func (*customTop) UnmarshalText([]byte) error { return nil }
 
@@ -83,6 +89,15 @@ func Test_Check(t *testing.T) {
 		"attribute, slice of itself": {v: new(struct {
 			A tree `xml:"a,attr"`
 		}), cyclic: true},
+		"attribute of an element's type": {v: new(struct {
+			A elem `xml:"a,attr"`
+		}), cyclic: true},
+		"element that decodes itself":    {v: new(struct{ A elem })},
+		"held by an interface":           {v: new(any(new(Self))), cyclic: true},
+		"interface, harmless":            {v: new(any(new(node)))},
+		"interface, no pointer":          {v: new(any(1))},
+		"interface, nil":                 {v: new(any)},
+		"interface, nil pointer":         {v: new(any((*Self)(nil)))},
 		"element of an attribute's type": {v: new(struct{ A attr }), cyclic: true},
 		"codes itself":                   {v: new(custom)},
 		"slice that codes itself":        {v: new([]custom)},

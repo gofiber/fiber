@@ -14,12 +14,12 @@ import (
 var types sync.Map
 
 // Check returns an *xml.UnsupportedTypeError if decoding into v can reach a type that xml.Unmarshal never gets through:
-// a struct that embeds itself, or a slice of itself.
+// a struct that embeds itself, or a slice of itself. It does not see what an interface field of the destination holds.
 func Check(v any) error {
-	t := reflect.TypeOf(v)
-	if t == nil {
+	if v == nil {
 		return nil
 	}
+	t := destination(reflect.ValueOf(v)).Type()
 	if found, ok := types.Load(t); ok {
 		err, _ := found.(error) //nolint:errcheck // nil for most types
 		return err
@@ -31,6 +31,16 @@ func Check(v any) error {
 	}
 	types.Store(t, err)
 	return err
+}
+
+// destination returns the pointer xml.Unmarshal decodes into: the one held by the interface v points to, if any.
+func destination(v reflect.Value) reflect.Value {
+	if v.Kind() == reflect.Pointer && v.Elem().Kind() == reflect.Interface {
+		if held := v.Elem().Elem(); held.Kind() == reflect.Pointer && !held.IsNil() {
+			return held
+		}
+	}
+	return v
 }
 
 // walk visits the types encoding/xml can reach from a root.
@@ -117,7 +127,8 @@ func isWhole(t reflect.Type) bool {
 func findInAttr(t reflect.Type) reflect.Type {
 	seen := make(map[reflect.Type]bool)
 	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
-		if isWhole(t) || reflect.PointerTo(t).Implements(reflect.TypeFor[xml.UnmarshalerAttr]()) {
+		ptr := reflect.PointerTo(t)
+		if ptr.Implements(reflect.TypeFor[xml.UnmarshalerAttr]()) || ptr.Implements(reflect.TypeFor[encoding.TextUnmarshaler]()) {
 			return nil
 		}
 		if seen[t] {
