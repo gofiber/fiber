@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/crosshost"
 	"github.com/gofiber/fiber/v3/internal/escapedpath"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -38,7 +39,7 @@ func followRedirects(cli *fasthttp.Client, req *fasthttp.Request, resp *fasthttp
 	}
 	hop := req
 	// Asked before the first hop: sending the request consumes the stream.
-	streamed, declared := req.IsBodyStream(), req.Header.ContentLength()
+	streamed, declared, ahead := req.IsBodyStream(), req.Header.ContentLength(), bodystream.ReadAhead(req)
 	lookups := lookupsFor(cli)
 	currentURL := initialURL
 	currentURLStr := "" // rendered when a redirect needs it as the base of Location
@@ -80,8 +81,11 @@ func followRedirects(cli *fasthttp.Client, req *fasthttp.Request, resp *fasthttp
 			if changesMethod {
 				// The body is gone for the rest of the chain.
 				streamed = false
-			} else if !holdsBody(hop, declared) {
-				return fasthttp.ErrRedirectBodyStream
+			} else {
+				putBack(hop, ahead)
+				if !holdsBody(hop, declared) {
+					return fasthttp.ErrRedirectBodyStream
+				}
 			}
 		}
 		if crossOrigin || changesMethod {
@@ -212,6 +216,13 @@ func copyRequest(req *fasthttp.Request) *fasthttp.Request {
 	req.CopyTo(hop)
 	req.VisitUserValuesAll(hop.SetUserValue)
 	return hop
+}
+
+// putBack gives req, which was sent, the body that bodystream.ReadAhead returned for it before.
+func putBack(req *fasthttp.Request, ahead []byte) {
+	if len(ahead) > 0 && !req.IsBodyStream() && len(req.Body()) == 0 {
+		req.SetBodyRaw(ahead)
+	}
 }
 
 // holdsBody reports whether req still has all declared bytes of a body it was sent as a stream.
