@@ -2099,6 +2099,34 @@ func Test_Static_Download_FileDeletedWhileServedIsAttachment(t *testing.T) {
 	require.Equal(t, `attachment; filename="docs"`, resp.Header.Get(fiber.HeaderContentDisposition))
 }
 
+// replacedOnListFS puts a file in the place of a directory as soon as it is listed.
+type replacedOnListFS struct{ fstest.MapFS }
+
+func (f replacedOnListFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	entries, err := f.MapFS.ReadDir(name)
+	delete(f.MapFS, "docs/a.txt")
+	f.MapFS["docs"] = &fstest.MapFile{Data: bytes.Repeat([]byte("<b>file</b>"), 200)}
+	return entries, err //nolint:wrapcheck // passed on as it is
+}
+
+func Test_Static_Download_DirectoryReplacedWhileListed(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/files*", New("", Config{
+		FS:            replacedOnListFS{fstest.MapFS{"docs/a.txt": {Data: []byte("a")}}},
+		Browse:        true,
+		Download:      true,
+		Compress:      true,
+		CacheDuration: -1,
+	}))
+
+	req := httptest.NewRequest(fiber.MethodGet, "/files/docs/", http.NoBody)
+	req.Header.Set(fiber.HeaderAcceptEncoding, "gzip")
+	resp, err := app.Test(req)
+	require.NoError(t, err)
+	require.Equal(t, fiber.StatusNotFound, resp.StatusCode)
+}
+
 func Test_Static_Download_KeepsDetectedContentType(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
