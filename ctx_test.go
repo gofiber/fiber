@@ -609,6 +609,12 @@ func Test_Ctx_Accepts_HeaderForms(t *testing.T) {
 		{name: "uppercase Q=0", lines: []string{"text/html;Q=0"}, offers: []string{"html"}},
 		// Weight ordering must apply regardless of case.
 		{name: "uppercase Q orders by weight", lines: []string{"text/html;Q=0.2, application/json;q=0.8"}, offers: []string{"html", "json"}, want: "json"},
+		// A quoted weight follows the same parameter parser whether or not a space precedes it.
+		{name: "quoted Q=0", lines: []string{`text/html;q="0"`}, offers: []string{"html"}},
+		{name: "quoted Q=0 after space", lines: []string{`text/html; q="0"`}, offers: []string{"html"}},
+		{name: "quoted Q=0.5", lines: []string{`text/html;q="0.5"`}, offers: []string{"html"}, want: "html"},
+		{name: "quoted Q=0.5 orders by weight", lines: []string{`text/html;q="0.5", application/json;q=0.8`}, offers: []string{"html", "json"}, want: "json"},
+		{name: "empty Q weight", lines: []string{"text/html;q="}, offers: []string{"html"}, want: "html"},
 
 		{name: "repeated field lines", lines: []string{"text/plain;q=0.5", "application/json"}, offers: []string{"text/plain", "application/json"}, want: "application/json"},
 		{name: "no Accept header", offers: []string{".forwarded"}, want: ".forwarded"},
