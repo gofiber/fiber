@@ -3,6 +3,7 @@ package binder
 import (
 	"fmt"
 
+	"github.com/gofiber/fiber/v3/internal/xmlcycle"
 	"github.com/gofiber/utils/v2"
 )
 
@@ -18,7 +19,12 @@ func (*XMLBinding) Name() string {
 
 // Bind parses the request body as XML and returns the result.
 func (b *XMLBinding) Bind(body []byte, out any) error {
-	if err := decodeBody(b.XMLDecoder, body, out); err != nil {
+	// The client picks XML for any type a route binds, and a stack overflow ends the server.
+	err := xmlcycle.Check(out)
+	if err == nil {
+		err = decodeBody(b.XMLDecoder, body, out)
+	}
+	if err != nil {
 		return fmt.Errorf("failed to unmarshal xml: %w", err)
 	}
 

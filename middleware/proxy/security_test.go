@@ -164,6 +164,11 @@ func Test_Security_ValidateUpstream_Rejects(t *testing.T) {
 		// "http:///path" parses with scheme "http" and no host, which the post-scheme-check
 		// "host empty" guard rejects.
 		{upstream: "http:///path", policy: strict, err: ErrUpstreamHostInvalid},
+		// Under either policy, fasthttp's dialer holds on to the address, as written, past the request.
+		{upstream: "http://8.8.8.8:65536", policy: strict, err: ErrUpstreamHostInvalid},
+		{upstream: "http://8.8.8.8:000080", policy: strict, err: ErrUpstreamHostInvalid},
+		{upstream: "http://127.0.0.1:000080", policy: allowPrivate, err: ErrUpstreamHostInvalid},
+		{upstream: "http://[::ffff:127.0.0.1%25" + strings.Repeat("z", 254) + "]", policy: allowPrivate, err: ErrUpstreamHostInvalid},
 	} {
 		t.Run(cmp.Or(tc.upstream, "empty"), func(t *testing.T) {
 			t.Parallel()
@@ -186,6 +191,8 @@ func Test_Security_ValidateUpstream_Accepts(t *testing.T) {
 			policy: proxyTestAllowPrivatePolicy(),
 		},
 		{name: "public IP literal", upstream: "http://8.8.8.8", host: "8.8.8.8", policy: DefaultSecurityPolicy()},
+		{name: "highest port", upstream: "http://8.8.8.8:65535", host: "8.8.8.8:65535", policy: DefaultSecurityPolicy()},
+		{name: "empty port", upstream: "http://8.8.8.8:", host: "8.8.8.8:", policy: DefaultSecurityPolicy()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -635,7 +642,7 @@ func Test_Security_ValidateHostForSSRF_LookupFailure(t *testing.T) {
 	require.ErrorIs(t, err, ErrUpstreamHostUnresolvable)
 	var dnsErr *net.DNSError
 	require.ErrorAs(t, err, &dnsErr)
-	require.NotContains(t, err.Error(), "blocked address")
+	require.EqualError(t, err, "proxy: upstream host does-not-exist.invalid could not be resolved", "the resolver stays out of the text")
 }
 
 // Test_Security_ValidateHostForSSRF_IPLiteralAllocs pins that an IP literal costs no allocation and no lookup.
@@ -656,7 +663,7 @@ func Test_Security_ValidateHostForSSRF_ZonedLiteral(t *testing.T) {
 	t.Parallel()
 	err := validateHostForSSRF("fe80::1%eth0", nil)
 	require.ErrorIs(t, err, ErrUpstreamHostBlocked)
-	require.ErrorContains(t, err, "fe80::1%eth0 -> fe80::1")
+	require.ErrorContains(t, err, "fe80::1%eth0")
 	require.NoError(t, validateHostForSSRF("2606:4700:4700::1111%eth0", nil))
 }
 
@@ -669,12 +676,13 @@ func Test_Security_ValidateResolved(t *testing.T) {
 	_, err := validateResolved("empty.test", nil)
 	require.ErrorIs(t, err, ErrUpstreamHostBlocked)
 	require.ErrorIs(t, err, ErrUpstreamHostUnresolvable)
-	require.ErrorContains(t, err, "empty.test could not be resolved: no addresses")
+	require.ErrorIs(t, err, errNoAddresses)
+	require.EqualError(t, err, "proxy: upstream host empty.test could not be resolved")
 
 	_, err = validateResolved("mixed.test", []net.IPAddr{public, private})
 	require.ErrorIs(t, err, ErrUpstreamHostBlocked)
 	require.NotErrorIs(t, err, ErrUpstreamHostUnresolvable)
-	require.ErrorContains(t, err, "mixed.test -> 10.0.0.1")
+	require.EqualError(t, err, ErrUpstreamHostBlocked.Error()+": mixed.test", "the address stays out of the text")
 
 	ips, err := validateResolved("ok.test", []net.IPAddr{public})
 	require.NoError(t, err)
@@ -2129,6 +2137,43 @@ func Test_Security_Do_UnparsableAddressStaysOutOfTheAnswer(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_Security_ValidateUpstream_SchemelessAddressHoldingSchemeSeparator(t *testing.T) {
+	t.Parallel()
+	policy := proxyTestAllowPrivatePolicy()
+	for _, base := range []string{
+		"t0ken:x@backend.internal:8080", "t0ken@backend.internal", "backend.internal:8080", "backend.internal",
+	} {
+		for _, rest := range []string{"/a://b", "/a?next=://", "?next=https://example.com", "/a#://", "#://"} {
+			u, err := validateUpstream(base+rest, policy, nil)
+			require.NoError(t, err, base+rest)
+			require.Equal(t, "http://"+base+rest, u.String())
+			require.Equal(t, "backend.internal", u.Hostname(), base+rest)
+		}
+	}
+
+	// Right behind the authority, as an absolute-form c.OriginalURL() would be, it leaves no host.
+	for _, raw := range []string{
+		"t0ken:x@backend.internal:8080http://example.com/", "t0ken:x@backend.internala.example://b/", "t0ken:://",
+		"t0ken@backend.internala://b/", "backend.internal:8080://", `t0ken:x@backend.internal\a://b`,
+	} {
+		_, err := validateUpstream(raw, policy, nil)
+		require.ErrorIs(t, err, ErrUpstreamHostInvalid, raw)
+		require.NotContains(t, err.Error(), "t0ken", raw)
+		require.NotContains(t, err.Error(), "backend.internal", raw)
+	}
+}
+
+func Test_Security_Do_SchemelessAddressForwardsSchemeSeparator(t *testing.T) {
+	t.Parallel()
+	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString(c.Query("next")) })
+
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		return Do(c, "t0ken:x@"+addr+c.Path()+"?"+string(c.Request().URI().QueryString()))
+	})
+	apptest.ExpectBody(t, app, "/?next=https://example.com/", fiber.StatusOK, "https://example.com/")
 }
 
 // Test_Security_ValidateUpstreamForBalancer_Schemes pins the scheme of each accepted Balancer server

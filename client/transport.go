@@ -48,14 +48,37 @@ type redirectOptions struct {
 	call *cancelContext
 	// caller tells the cookies the caller gave the request from the jar's, of which a hop carries at
 	// most maxCookiesPerRequest, as the first one does. nil: they cannot be told apart, and none is dropped.
-	caller           cookieCaller
+	caller cookieCaller
+	// ownHost and ownHTTPS are the origin the call was made for, set with ownAddr.
+	ownHost          string
 	sensitiveHeaders crosshost.HeaderNames
 	maxRedirects     int
+	// ownAddr marks a transport that dials addresses of its own, not the host a URL names.
+	ownAddr  bool
+	ownHTTPS bool
+}
+
+// dialsOwnAddr marks the transport as one that dials its own address for uri, whatever a redirect names.
+// A retry can start on the hop the attempt before it reached, so only the first one sets the origin.
+func (o *redirectOptions) dialsOwnAddr(uri *fasthttp.URI) {
+	if o.ownAddr || o.jar == nil {
+		return
+	}
+	o.ownAddr = true
+	o.ownHost = normalizeCookieHost(string(uri.Host()))
+	o.ownHTTPS = utils.EqualFold(uri.Scheme(), httpsScheme)
+}
+
+// jarSitsOut reports whether the jar takes no part in the exchange for uri: it goes by the URL, and the
+// server at a fixed address would get, and could set, the cookies of any origin it redirects to.
+func (o *redirectOptions) jarSitsOut(uri *fasthttp.URI) bool {
+	return o.ownAddr && (normalizeCookieHost(string(uri.Host())) != o.ownHost ||
+		utils.EqualFold(uri.Scheme(), httpsScheme) != o.ownHTTPS)
 }
 
 // readCookies hands resp, a redirect that answered req and that the chain will not return, to the jar.
 func (o *redirectOptions) readCookies(req *fasthttp.Request, resp *fasthttp.Response) {
-	if o.jar == nil || !o.call.hold() {
+	if o.jar == nil || o.jarSitsOut(req.URI()) || !o.call.hold() {
 		return
 	}
 	o.jar.readRedirect(req, resp)
@@ -72,7 +95,11 @@ func (o *redirectOptions) writeCookies(req *fasthttp.Request) bool {
 	if !o.call.hold() {
 		return false
 	}
-	o.jar.writeRedirectCookies(req, o.caller)
+	var cookies []*fasthttp.Cookie
+	if uri := req.URI(); !o.jarSitsOut(uri) {
+		cookies = o.jar.getByHostAndPath(uri.Host(), uri.Path(), utils.EqualFold(uri.Scheme(), httpsScheme))
+	}
+	writeRedirectCookies(req, cookies, o.caller)
 	o.call.release()
 	return true
 }
@@ -368,6 +395,7 @@ func (h *hostClientTransport) DoRedirects(req *fasthttp.Request, resp *fasthttp.
 	if h.client.DisablePathNormalizing {
 		req.URI().DisablePathNormalizing = true
 	}
+	opts.dialsOwnAddr(req.URI())
 	return doRedirectsWithClient(req, resp, opts, h.client)
 }
 
@@ -452,6 +480,7 @@ func (l *lbClientTransport) DoRedirects(req *fasthttp.Request, resp *fasthttp.Re
 	if l.DisablePathNormalizing() {
 		req.URI().DisablePathNormalizing = true
 	}
+	opts.dialsOwnAddr(req.URI())
 	return doRedirectsWithClient(req, resp, opts, l.client)
 }
 
@@ -691,7 +720,7 @@ type redirectClient interface {
 // redirect response instead left a caller unable to tell a request that finished
 // from one that stopped at a hop, and it is what the DoRedirects this stands in
 // for does.
-func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts *redirectOptions, client redirectClient) error {
+func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts *redirectOptions, client redirectClient) (err error) { //nolint:nonamedreturns // the deferred close needs the error
 	if resp == nil {
 		// "Response is ignored if resp is nil", per fasthttp's own DoRedirects
 		// doc. Its loop reads resp.Header regardless and panics, so honor the
@@ -699,6 +728,12 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 		resp = fasthttp.AcquireResponse()
 		defer fasthttp.ReleaseResponse(resp)
 	}
+	// An open stream holds its connection, and a caller that gets an error has no response to close.
+	defer func() {
+		if err != nil {
+			_ = resp.CloseBodyStream() //nolint:errcheck // the chain reports its own error
+		}
+	}()
 
 	currentURL := req.URI().String()
 	// Read before the loop: every SetRequestURI parses the URI anew, which resets the flag.
@@ -744,7 +779,12 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 			return errExchangeCanceled
 		}
 
-		if err := client.Do(req, resp); err != nil {
+		// A 307 or 308 sends the body again, and a PipelineClient takes that of a request that does not keep it.
+		keepBody := req.KeepBodyBuffer
+		req.KeepBodyBuffer = true
+		err := client.Do(req, resp)
+		req.KeepBodyBuffer = keepBody
+		if err != nil {
 			return err
 		}
 

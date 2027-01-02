@@ -1326,7 +1326,7 @@ func hasMediaType(ct []byte, mime string) bool {
 
 // bindMediaType returns the request's media type, lowered for comparison against
 // the MIME constants. The request's own bytes are folded only for a form, the
-// one case needing it in place; anything else is compared on a copy.
+// one case needing it in place. The result can alias the header.
 func bindMediaType(h *fasthttp.RequestHeader) string {
 	ct := h.ContentType()
 

@@ -220,7 +220,7 @@ func setRealIP(c fiber.Ctx, ip []byte) bool {
 
 // screenFieldNames refuses a field name that is not a token, which fasthttp forwards as sent and an upstream may end
 // the header section at, hiding the lines written behind it. With realIP it removes the names a CGI upstream reads as
-// X-Real-IP, "_" standing for "-" there (RFC 3875 Section 4.1.18), within maxConnectionOptions.
+// X-Real-IP, within maxConnectionOptions: "_" stands for "-" there (RFC 3875 Section 4.1.18), in some for any punctuation.
 func screenFieldNames(h *fasthttp.RequestHeader, realIP bool) error { //nolint:revive // flag-parameter: realIP says whether the caller writes X-Real-IP
 	var err error
 	var aliases []string
@@ -247,20 +247,17 @@ func screenFieldNames(h *fasthttp.RequestHeader, realIP bool) error { //nolint:r
 	return nil
 }
 
-// isRealIPAlias reports whether name is X-Real-IP, in any case, with "_" in place of at least one "-".
+// isRealIPAlias reports whether name is X-Real-IP, in any case, with other punctuation in place of at least one "-".
 func isRealIPAlias(name []byte) bool {
-	if len(name) != len(realIPHeader) || !slices.Contains(name, '_') {
+	if len(name) != len(realIPHeader) {
 		return false
 	}
 	for i, c := range name {
-		if c == '_' {
-			c = '-'
-		}
-		if c|0x20 != realIPHeader[i]|0x20 {
+		if want := realIPHeader[i]; want == '-' && isAlnum(c) || want != '-' && c|0x20 != want|0x20 {
 			return false
 		}
 	}
-	return true
+	return !utils.EqualFold(utils.UnsafeString(name), realIPHeader)
 }
 
 // lastHop applies Max-Forwards to a TRACE or an OPTIONS, the two methods an intermediary MUST check and update it
@@ -379,9 +376,8 @@ func answerOptions(c fiber.Ctx) {
 	c.Append(fiber.HeaderAllow, c.App().Config().RequestMethods...)
 }
 
-// keepForwardingOrder puts the forwarding fields sent on several lines back in the order they were received,
-// as the last header step before a request goes out: fasthttp moves the last line into the slot of each one
-// it removes. It reports false for more forwarding lines than fieldname.MaxOrderedLines.
+// keepForwardingOrder puts the forwarding fields sent on several lines in the order they were received, those
+// written in code last, as the last header step before a request goes out. It reports false for more forwarding lines than fieldname.MaxOrderedLines.
 func keepForwardingOrder(req *fasthttp.Request) bool {
 	return fieldname.KeepReceivedOrder(&req.Header, fieldname.Received(req), isOrderedForwardingHeader)
 }

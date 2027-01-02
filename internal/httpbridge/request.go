@@ -283,7 +283,6 @@ func (x *Exchange) SetHeader(r *http.Request, target string, bodyLength int64) b
 	}
 	x.received = received
 	if len(received) > 0 {
-		// A removed line moves the store's last one into its slot; c.IP() and the proxy read this order instead.
 		fieldname.SetReceived(req, &x.received)
 	}
 	return true

@@ -2,7 +2,9 @@ package bodystream
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"mime/multipart"
@@ -234,5 +236,52 @@ func Test_MultipartForm_Parsed(t *testing.T) {
 		again, err := MultipartForm(&req, limit)
 		require.NoError(t, err)
 		require.Same(t, form, again)
+	}
+}
+
+// Test_MultipartForm_CompressedHeldToLimitAsSent pins that a compressed form that decompresses to little is not read
+// past the limit: a gzip member can hold any number of empty blocks.
+func Test_MultipartForm_CompressedHeldToLimitAsSent(t *testing.T) {
+	t.Parallel()
+	const body = "--X\r\nContent-Disposition: form-data; name=\"role\"\r\n\r\nadmin\r\n--X--\r\n"
+	var packed bytes.Buffer
+	w := gzip.NewWriter(&packed)
+	_, err := w.Write([]byte(body))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	const header = 10 // bytes of a gzip header without optional fields
+	padded := func(size int) string {
+		blocks := strings.Repeat("\x00\x00\x00\xff\xff", size/5)
+		return packed.String()[:header] + blocks + packed.String()[header:]
+	}
+	const limit = 64 << 10
+
+	for _, coding := range []string{"gzip", "x-gzip", "GZIP"} {
+		for _, declared := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, declared %t", coding, declared), func(t *testing.T) {
+				t.Parallel()
+				read := func(sent string) (*multipart.Form, *strings.Reader, *fasthttp.Request, error) {
+					req := &fasthttp.Request{}
+					req.Header.SetContentType("multipart/form-data; boundary=X")
+					req.Header.Set(fasthttp.HeaderContentEncoding, coding)
+					stream, length := strings.NewReader(sent), -1
+					if declared {
+						length = len(sent)
+					}
+					req.SetBodyStream(stream, length)
+					form, err := MultipartForm(req, limit)
+					return form, stream, req, err
+				}
+
+				form, _, _, err := read(padded(limit / 2))
+				require.NoError(t, err)
+				require.Equal(t, []string{"admin"}, form.Value["role"])
+
+				_, stream, req, err := read(padded(100 * limit))
+				require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+				require.Greater(t, stream.Len(), 98*limit, "the rest is not read")
+				require.ErrorIs(t, Buffer(req, 1000*limit), fasthttp.ErrBodyTooLarge, "the failure is final")
+			})
+		}
 	}
 }
