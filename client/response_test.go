@@ -597,6 +597,20 @@ func Test_Response_DecodeHelpers_ClientNilSafety(t *testing.T) {
 
 func Test_Response_Save(t *testing.T) {
 	t.Parallel()
+	t.Run("failed write after response reuse leaves the next stream intact", func(t *testing.T) {
+		t.Parallel()
+		resp := clientTestBResponse(t)
+		resp.RawResponse.SetBodyStream(strings.NewReader("first"), 5)
+		dst := &errorWriter{err: io.ErrClosedPipe, beforeError: func() {
+			// Model Close and immediate reuse without depending on sync.Pool ordering.
+			resp.Reset()
+			resp.RawResponse.SetBodyStream(strings.NewReader("second"), 6)
+		}}
+		require.ErrorIs(t, resp.Save(dst), io.ErrClosedPipe)
+		var out bytes.Buffer
+		require.NoError(t, resp.Save(&out))
+		require.Equal(t, "second", out.String())
+	})
 	t.Run("stream spanning multiple copy buffers", func(t *testing.T) {
 		t.Parallel()
 		resp := clientTestBResponse(t)
@@ -616,6 +630,8 @@ func Test_Response_Save(t *testing.T) {
 		target := filepath.Join(t.TempDir(), "retry.txt")
 		require.ErrorIs(t, resp.Save(target), io.ErrClosedPipe)
 		require.NoFileExists(t, target)
+		_, readErr := resp.BodyStream().Read(make([]byte, 1))
+		require.ErrorIs(t, readErr, io.ErrClosedPipe)
 		require.Empty(t, resp.Body())
 	})
 	routes := func(app *fiber.App) {
@@ -819,10 +835,14 @@ func (m *errorReader) Read(_ []byte) (int, error) {
 }
 
 type errorWriter struct {
-	err error
+	beforeError func()
+	err         error
 }
 
 func (m *errorWriter) Write(_ []byte) (int, error) {
+	if m.beforeError != nil {
+		m.beforeError()
+	}
 	return 0, m.err
 }
 
