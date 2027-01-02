@@ -2798,10 +2798,13 @@ type (
 	nestedBox  struct{ Inner any }
 	nestedNode struct{ Kids []*nestedNode }
 
-	// The three that gob writes with a method of their own, and so never looks inside.
+	// The two that gob writes with a method of their own, and so never looks inside.
 	nestedGob    struct{ Inner any }
 	nestedBinary struct{ Inner any }
-	nestedText   struct{ Inner any }
+
+	// Gob does not call MarshalText.
+	nestedText    struct{ Inner any }
+	nestedTextPtr map[string]any
 )
 
 func (nestedGob) GobEncode() ([]byte, error)        { return []byte("gob"), nil }
@@ -2809,7 +2812,7 @@ func (*nestedGob) GobDecode([]byte) error           { return nil }
 func (nestedBinary) MarshalBinary() ([]byte, error) { return []byte("binary"), nil }
 func (*nestedBinary) UnmarshalBinary([]byte) error  { return nil }
 func (nestedText) MarshalText() ([]byte, error)     { return []byte("text"), nil }
-func (*nestedText) UnmarshalText([]byte) error      { return nil }
+func (*nestedTextPtr) MarshalText() ([]byte, error) { return []byte("text"), nil } //nolint:revive // marshal-receiver: the pointer method is the case
 
 // Gob encodes the value an interface holds into a buffer of its own and copies it into the one of
 // the value around it, so a value n interfaces deep costs n times its size, which a client can shape
@@ -2817,7 +2820,7 @@ func (*nestedText) UnmarshalText([]byte) error      { return nil }
 // whatever holds the interfaces, and one at the limit is.
 func Test_Codec_GobRefusesValuesNestedTooDeep(t *testing.T) {
 	t.Parallel()
-	for _, registered := range []any{map[string]any{}, []any{}, map[any]any{}, nestedMap{}, nestedBox{}, [1]any{}, time.Time{}} {
+	for _, registered := range []any{map[string]any{}, []any{}, map[any]any{}, nestedMap{}, nestedBox{}, [1]any{}, time.Time{}, nestedText{}, nestedTextPtr{}} {
 		gob.Register(registered)
 	}
 	for _, tc := range []struct {
@@ -2831,6 +2834,8 @@ func Test_Codec_GobRefusesValuesNestedTooDeep(t *testing.T) {
 		{name: "array", wrap: func(v any) any { return [1]any{v} }},
 		{name: "struct", wrap: func(v any) any { return nestedBox{Inner: v} }},
 		{name: "pointer to struct", wrap: func(v any) any { return &nestedBox{Inner: v} }},
+		{name: "struct with MarshalText", wrap: func(v any) any { return nestedText{Inner: v} }},
+		{name: "map with MarshalText on its pointer", wrap: func(v any) any { return nestedTextPtr{"k": v} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -2899,7 +2904,7 @@ func Test_Codec_GobRefusesValuesNestedTooDeep(t *testing.T) {
 	})
 	t.Run("a value that encodes itself is not looked into", func(t *testing.T) {
 		t.Parallel()
-		for _, registered := range []any{nestedGob{}, nestedBinary{}, nestedText{}} {
+		for _, registered := range []any{nestedGob{}, nestedBinary{}} {
 			gob.Register(registered)
 		}
 		var deep any = "leaf"
@@ -2911,7 +2916,6 @@ func Test_Codec_GobRefusesValuesNestedTooDeep(t *testing.T) {
 		for name, wrapped := range map[string]any{
 			"GobEncoder":      nestedGob{Inner: deep},
 			"BinaryMarshaler": &nestedBinary{Inner: deep},
-			"TextMarshaler":   nestedText{Inner: deep},
 		} {
 			_, err := gobStream.encode(map[any]any{"k": wrapped})
 			require.NoError(t, err, name)

@@ -200,7 +200,7 @@ func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 		// An http.Transport may still send it once the handler has returned, and the next request overwrites the buffer.
 		req.Body = io.NopCloser(bytes.NewReader(bytes.Clone(c.Request().Body())))
 	}
-	fieldname.OrderValues(fieldname.Received(c.Request()), req.Header)
+	fieldname.OrderValues(c.Request(), req.Header)
 	attachRoute(c, &req)
 	return &req, nil
 }

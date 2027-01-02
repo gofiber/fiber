@@ -744,7 +744,12 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 			return errExchangeCanceled
 		}
 
-		if err := client.Do(req, resp); err != nil {
+		// A 307 or 308 sends the body again, and a PipelineClient takes that of a request that does not keep it.
+		keepBody := req.KeepBodyBuffer
+		req.KeepBodyBuffer = true
+		err := client.Do(req, resp)
+		req.KeepBodyBuffer = keepBody
+		if err != nil {
 			return err
 		}
 
