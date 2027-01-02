@@ -170,7 +170,7 @@ func (m *domainMountedApp) covers(detectionPath, path string) bool {
 	if m.parser != nil {
 		var params [maxParams]string
 
-		return m.parser.getMatch(detectionPath, path, &params, true)
+		return m.parser.getMatch(detectionPath, path, &params, pathSlashes{}, true)
 	}
 
 	return strings.HasPrefix(utils.AddTrailingSlashString(detectionPath), utils.AddTrailingSlashString(m.path))
@@ -529,6 +529,25 @@ func (app *App) mountedApps() []*App {
 		}
 	}
 
+	return apps
+}
+
+// appsInnermostFirst returns this app and every app mounted below it, each one behind the apps that are mounted on it.
+func (app *App) appsInnermostFirst() []*App {
+	var apps []*App
+	seen := make(map[*App]bool)
+	var visit func(*App)
+	visit = func(a *App) {
+		if seen[a] {
+			return
+		}
+		seen[a] = true
+		for _, mounted := range slices.Backward(a.mountedAppsSnapshot()) {
+			visit(mounted)
+		}
+		apps = append(apps, a)
+	}
+	visit(app)
 	return apps
 }
 
