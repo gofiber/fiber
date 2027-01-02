@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2088,9 +2089,54 @@ func Test_Group_Mount_SelfPanics(t *testing.T) {
 	})
 }
 
+// Test_Mount_StartedTogether pins, under the race detector, that apps which take in the mounts of one app may do so at
+// the same time, and while that app starts by itself.
+func Test_Mount_StartedTogether(t *testing.T) {
+	t.Parallel()
+	for range 20 {
+		leaf, shared := New(), New()
+		leaf.Get("/", func(c Ctx) error { return c.SendString("leaf") })
+		mid := New()
+		mid.Use("/leaf", leaf)
+		mid.Domain("example.com").Use("/host", leaf)
+		shared.Use("/mid", mid)
+		first, second := New(), New()
+		first.Use("/shared", shared)
+		second.Domain("example.com").Use("/other", New())
+
+		var wg sync.WaitGroup
+		for _, app := range []*App{mid, shared, first} {
+			wg.Go(func() { app.Handler() })
+		}
+		wg.Go(func() {
+			second.Use("/shared", shared)
+			second.Handler()
+		})
+		wg.Wait()
+
+		for app, path := range map[*App]string{mid: "/leaf", shared: "/mid/leaf", first: "/shared/mid/leaf", second: "/shared/mid/leaf"} {
+			resp, err := app.Test(httptest.NewRequest(MethodGet, path, http.NoBody))
+			require.NoError(t, err)
+			require.Equal(t, StatusOK, resp.StatusCode, path)
+		}
+	}
+}
+
 func Test_Mount_CyclePanicsAtStart(t *testing.T) {
 	t.Parallel()
 	const msg = "fiber: an app cannot be mounted inside an app it mounts"
+
+	t.Run("two apps starting together", func(t *testing.T) {
+		t.Parallel()
+		a, b := New(), New()
+		a.Use("/b", b)
+		b.Use("/a", a)
+		var wg sync.WaitGroup
+		for _, app := range []*App{a, b} {
+			wg.Go(func() { assert.PanicsWithValue(t, msg, app.startupProcess) })
+		}
+		wg.Wait()
+	})
 
 	t.Run("two apps", func(t *testing.T) {
 		t.Parallel()

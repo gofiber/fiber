@@ -1078,6 +1078,8 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   ([RFC 9110, Section 8.8.3](https://www.rfc-editor.org/rfc/rfc9110#section-8.8.3)), so a client that sends it in
   `If-Match` is answered `412 Precondition Failed`. Set a strong `ETag` to let clients resume a file that goes out
   uncompressed.
+- **static middleware, on a miss**: A `Content-Type` that middleware in front of `static` has set is kept when `static`
+  passes a request on. It used to be cleared, so the next handler sent the type it detected itself.
 - **SendFile() and the static middleware, with `MaxAge`**: The header is now `Cache-Control: max-age=<MaxAge>`, without
   `public`, and it is set only when the response has no `Cache-Control` yet, so a guard's `private, no-store` is kept.
   `public` let a shared cache, the [cache](./middleware/cache.md) middleware included, store a file sent with a cookie.
