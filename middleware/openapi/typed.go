@@ -744,7 +744,7 @@ func (b *typedBinding) readForm() {
 		if view = newBodyView(b.root); view == nil {
 			return
 		}
-		view.isolateNested(false)
+		view.isolateNested(isParamOnlyField, false)
 	}
 	var errs schema.MultiError
 	if !errors.As(new(binder.FormBinding).Bind(&fasthttp.Request{}, reflect.New(view.typ).Interface()), &errs) {
@@ -755,6 +755,18 @@ func (b *typedBinding) readForm() {
 			return
 		}
 	}
+}
+
+// readStrict has the JSON body reject unknown fields. Files, which only a form fills, are among them, unless a type that
+// is kept has them (isolateNested).
+func (b *typedBinding) readStrict(t reflect.Type) {
+	b.strict = true
+	if b.root != nil {
+		return
+	}
+	keep := func(field *reflect.StructField) bool { return isBodyField(field) && !isFileField(field) }
+	b.body = cmp.Or(newSourceView(t, embedsBodyStruct, keep, bodyDecoders[:]), &sourceView{typ: reflect.TypeFor[struct{}]()})
+	b.decodeView(false)
 }
 
 // decodeInto has the body decoded into the request type t itself, whose parameter-only fields are cleared after.
@@ -769,7 +781,11 @@ func (b *typedBinding) decodeInto(t reflect.Type) {
 // (isolateNested).
 func (b *typedBinding) decodeView(keepArrays bool) bool { //nolint:revive // flag-parameter: see isolateNested
 	var arrays bool
-	b.paramOnly, arrays = b.body.isolateNested(keepArrays)
+	drops := isParamOnlyField
+	if b.strict {
+		drops = func(field *reflect.StructField) bool { return isParamOnlyField(field) || isFileField(field) }
+	}
+	b.paramOnly, arrays = b.body.isolateNested(drops, keepArrays)
 	b.hiddenJSON = newHiddenJSONTypes(b.body.typ)
 	b.files = newClearedTypes(isFileField, b.body.typ)
 	return arrays
@@ -1007,7 +1023,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 			return nil, fiber.ErrUnsupportedMediaType
 		}
 		decoder = b.forBody(bind)
-		hasBody = decoder.readsFields()
+		hasBody = decoder.strict || decoder.readsFields() // without a field, a strict body rejects each
 	case b.formOnly:
 		hasBody, decode = true, bind.Form
 	default:
@@ -1462,15 +1478,15 @@ func fieldAt(v reflect.Value, path []int) (reflect.Value, bool) {
 	return v, true
 }
 
-// isolateNested rebuilds the type of each body field that holds, at any depth, a struct with a field bound only
-// from a parameter, leaving that field out, so the body cannot set it inside a nested value either, as the body
+// isolateNested rebuilds the type of each body field that holds, at any depth, a struct with a field that drops accepts,
+// such as one bound only from a parameter, leaving that field out, so the body cannot set it inside a nested value either, as the body
 // schema leaves it out. A type that cannot be rebuilt is kept: one that decodes itself keeps its decoder, one that is
 // part of a recursive type is not rebuilt, and one with an unexported embedded struct keeps its promoted fields. It
-// returns those of them that reach a parameter-only field, whose values have the field cleared once decoded, and whether
+// returns those of them that reach such a field, whose values have the field cleared once decoded, and whether
 // it rebuilt a struct that cbor writes as an array. A rebuilt one has neither the option nor all the items of the array,
 // so the view for a CBOR body keeps it with keepArrays.
-func (v *sourceView) isolateNested(keepArrays bool) (clearedTypes, bool) { //nolint:revive // flag-parameter: the two views differ in this alone
-	b := newBodyTypes()
+func (v *sourceView) isolateNested(drops func(*reflect.StructField) bool, keepArrays bool) (clearedTypes, bool) { //nolint:revive // flag-parameter: the two views differ in this alone
+	b := newBodyTypes(drops)
 	b.keepArrays = keepArrays
 	fields := make([]reflect.StructField, v.typ.NumField())
 	changed := false
@@ -1484,18 +1500,19 @@ func (v *sourceView) isolateNested(keepArrays bool) (clearedTypes, bool) { //nol
 	if changed {
 		v.typ = reflect.StructOf(fields)
 	}
-	b.paramOnly.prepare(v.typ)
-	return b.paramOnly, b.arrays
+	b.dropped.prepare(v.typ)
+	return b.dropped, b.arrays
 }
 
-// bodyTypes rebuilds the types of body values without their parameter-only fields. Each type is analyzed once, and
+// bodyTypes rebuilds the types of body values without the fields that drops accepts, the parameter-only ones at least. Each type is analyzed once, and
 // its result reused wherever it appears again, so a model that reuses a type in many fields costs its size, not the
 // number of its paths. A type that is part of a recursive type is found before rebuilding (recursiveTypes) and kept.
 type bodyTypes struct {
 	done      map[reflect.Type]rebuiltType
 	recursive map[reflect.Type]bool
 	analyzed  map[reflect.Type]bool // the types recursiveTypes has looked at
-	paramOnly clearedTypes
+	drops     func(*reflect.StructField) bool
+	dropped   clearedTypes // the kept types that have such a field
 
 	keepArrays bool // keep a struct that cbor writes as an array
 	arrays     bool // such a struct was rebuilt
@@ -1506,12 +1523,13 @@ type rebuiltType struct {
 	changed bool
 }
 
-func newBodyTypes() *bodyTypes {
+func newBodyTypes(drops func(*reflect.StructField) bool) *bodyTypes {
 	return &bodyTypes{
 		done:      map[reflect.Type]rebuiltType{},
 		recursive: map[reflect.Type]bool{},
 		analyzed:  map[reflect.Type]bool{},
-		paramOnly: newClearedTypes(isParamOnlyField),
+		drops:     drops,
+		dropped:   newClearedTypes(drops),
 	}
 }
 
@@ -1612,7 +1630,7 @@ func (b *bodyTypes) recursiveTypes(t reflect.Type) {
 	visit(t)
 }
 
-// rebuild returns t with every struct it reaches rebuilt without the fields bound only from a parameter, and true
+// rebuild returns t with every struct it reaches rebuilt without the fields that drops accepts, and true
 // when that changed anything.
 func (b *bodyTypes) rebuild(t reflect.Type) (reflect.Type, bool) {
 	if done, ok := b.done[t]; ok {
@@ -1622,9 +1640,9 @@ func (b *bodyTypes) rebuild(t reflect.Type) (reflect.Type, bool) {
 	result := rebuiltType{typ: t}
 	switch {
 	case decodesItself(t), b.recursive[t]:
-		// A type that decodes itself keeps its decoder, and a recursive one cannot be rebuilt: their parameter-only
-		// fields are cleared after decoding instead.
-		b.paramOnly.mark(t)
+		// A type that decodes itself keeps its decoder, and a recursive one cannot be rebuilt: such fields of
+		// theirs are cleared after decoding instead.
+		b.dropped.mark(t)
 	default:
 		result.typ, result.changed = b.rebuildKind(t)
 	}
@@ -1659,7 +1677,7 @@ func (b *bodyTypes) rebuildKind(t reflect.Type) (reflect.Type, bool) {
 func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 	asArray := writtenAsArray(t)
 	if asArray && b.keepArrays {
-		b.paramOnly.mark(t)
+		b.dropped.mark(t)
 		return t, false
 	}
 	fields := make([]reflect.StructField, 0, t.NumField())
@@ -1668,14 +1686,14 @@ func (b *bodyTypes) rebuildStruct(t reflect.Type) (reflect.Type, bool) {
 		field := t.Field(i)
 		if !field.IsExported() {
 			if field.Anonymous {
-				// Its promoted fields cannot be kept in a rebuilt struct, so the struct is kept, and its
-				// parameter-only fields are cleared after decoding.
-				b.paramOnly.mark(t)
+				// Its promoted fields cannot be kept in a rebuilt struct, so the struct is kept, and those
+				// fields are cleared after decoding.
+				b.dropped.mark(t)
 				return t, false
 			}
 			continue // encoding/json ignores it, so a rebuilt struct leaves it out
 		}
-		if isParamOnlyField(&field) {
+		if b.drops(&field) {
 			changed = true
 			continue
 		}
@@ -2285,7 +2303,9 @@ func newTypedRequest[Req any](method, path string, cfg *typedConfig) *typedReque
 	if cfg.strict && !jsonBody {
 		panic("openapi: WithStrictBody needs a route with a JSON body, which " + method + " " + path + " has not")
 	}
-	r.binding.strict = cfg.strict || (cfg.strictAll && jsonBody)
+	if cfg.strict || (cfg.strictAll && jsonBody) {
+		r.binding.readStrict(derefType(reqType))
+	}
 	if cfg.strictAll {
 		r.strictQuery = map[string]querySuffixes{}
 		for _, source := range r.binding.locations {

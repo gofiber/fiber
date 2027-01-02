@@ -807,7 +807,7 @@ func Test_OpenAPI_TypedAnalysesEachNestedTypeOnce(t *testing.T) {
 	var b *bodyTypes
 	var changed bool
 	apptest.Bounded(t, boundedTimeout, "rebuilding a type with many paths", func() {
-		b = newBodyTypes()
+		b = newBodyTypes(isParamOnlyField)
 		_, changed = b.rebuild(level)
 	})
 	require.True(t, changed)
@@ -823,11 +823,11 @@ func Test_OpenAPI_TypedAnalysesEachNestedTypeOnce(t *testing.T) {
 		})
 	}
 	apptest.Bounded(t, boundedTimeout, "rebuilding a type with many paths to a recursive leaf", func() {
-		b = newBodyTypes()
+		b = newBodyTypes(isParamOnlyField)
 		_, changed = b.rebuild(level)
 	})
 	require.False(t, changed, "nothing above the recursive leaf needs rebuilding")
-	require.True(t, b.paramOnly.marked[reflect.TypeFor[*cyclicNode]()], "the recursive leaf, reached through its pointer, is cleared after decoding")
+	require.True(t, b.dropped.marked[reflect.TypeFor[*cyclicNode]()], "the recursive leaf, reached through its pointer, is cleared after decoding")
 	require.Equal(t, 12+12, len(b.done), "each of the 12 levels and 12 pointers is analyzed once") //nolint:testifylint // len, so a failure does not print the types
 }
 
@@ -2556,6 +2556,48 @@ func Test_OpenAPI_TypedFillsFilesFromAFormOnly(t *testing.T) {
 	require.NoError(t, writer.Close())
 	apptest.ExpectBody(t, app, strictPost("/view", writer.FormDataContentType(), form.String()), fiber.StatusOK,
 		`{"echo":"t [files.txt files.txt] false true"}`)
+}
+
+// strictFileNode is part of a recursive type, which keeps its file field.
+type strictFileNode struct {
+	File *multipart.FileHeader `json:"file"`
+	Next *strictFileNode       `json:"next"`
+}
+
+func Test_OpenAPI_TypedStrictBodyRejectsFiles(t *testing.T) {
+	t.Parallel()
+	type Title struct {
+		Title string `json:"title"`
+	}
+	type upload struct {
+		Title
+		File *multipart.FileHeader `json:"file" form:"file"`
+	}
+	type strictRequest struct {
+		File   *multipart.FileHeader `json:"file" form:"file"`
+		Name   string                `json:"name" form:"name"`
+		Nested upload                `json:"nested" form:"nested"`
+		List   []upload              `json:"list"`
+		Node   strictFileNode        `json:"node"`
+	}
+	type fileOnly struct {
+		File *multipart.FileHeader `json:"file"`
+	}
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/strict", func(_ fiber.Ctx, req *strictRequest) (*userResponse, error) {
+		noFile := req.File == nil && req.Nested.File == nil && req.Node.File == nil
+		return &userResponse{Echo: fmt.Sprint(req.Name, req.Nested.Title.Title, len(req.List), noFile)}, nil
+	}, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/only", func(_ fiber.Ctx, _ *fileOnly) (*Empty, error) { return &Empty{}, nil }, WithStrict())
+	for _, body := range []string{
+		`{"file":{"Filename":"x"}}`, `{"File":null}`, `{"nested":{"file":{"Filename":"x"}}}`, `{"list":[{"file":{}}]}`,
+	} {
+		apptest.Expect(t, app, strictPost("/strict", fiber.MIMEApplicationJSON, body), fiber.StatusBadRequest)
+	}
+	apptest.ExpectBody(t, app, strictPost("/strict", fiber.MIMEApplicationJSON,
+		`{"name":"n","nested":{"title":"t"},"list":[{"title":"l"}],"node":{"file":{"Filename":"x"}}}`), fiber.StatusOK, `{"echo":"nt1 true"}`)
+	apptest.Expect(t, app, strictPost("/only", fiber.MIMEApplicationJSON, `{"file":{}}`), fiber.StatusBadRequest)
+	apptest.Expect(t, app, strictPost("/only", fiber.MIMEApplicationJSON, `{}`), fiber.StatusNoContent)
 }
 
 type requiredFormRequest struct {

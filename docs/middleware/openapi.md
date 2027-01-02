@@ -739,7 +739,10 @@ body when only `form` or `xml` tags bind it (a field tagged
   unless the pointer is.
 - Files: a `*multipart.FileHeader` field, or a slice of them, is filled from the
   file parts of a form only. A JSON, XML, CBOR or MessagePack body leaves it
-  empty.
+  empty, and a strict JSON body that names it answers `400`.
+- Custom binders: the two rules above hold for the built-in formats. A binder
+  registered with `RegisterCustomBinder` has to check for itself that a required
+  form field is there and that a file was uploaded.
 - Shared Go names: two embedded structs can each declare a field of the same Go
   name under different tags, such as `query:"page_by"` and `query:"sort_by"`.
   Both are filled.
