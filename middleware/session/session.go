@@ -353,14 +353,27 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 }
 
 // yieldTo takes over raw, which another request changed, and reports whether it did. It does not if a value that the
-// handler has read is another one there, as what the handler sets next may rest on it. The caller holds s.mu.
+// handler has read is another one there, as what the handler sets next may rest on it, but then drops what the other
+// request deleted. The caller holds s.mu.
 func (s *Session) yieldTo(raw []byte) (bool, error) {
 	own, snapshot := s.data.hold(), s.rawData
 	if err := s.decodeSessionData(raw); err != nil || s.data.sameReads(own.values) {
 		return true, err
 	}
+	dropped := s.data.dropMissing(own.values)
 	s.data.putBack(own)
 	s.rawData = snapshot
+	if !dropped {
+		return false, nil
+	}
+	// Or the save takes the dropped keys for an edit of this request.
+	s.data.RLock()
+	defer s.data.RUnlock()
+	encoded, err := s.data.encode()
+	if err != nil {
+		return false, fmt.Errorf("failed to encode data: %w", err)
+	}
+	s.rawData = encoded
 	return false, nil
 }
 

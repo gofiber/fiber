@@ -39,9 +39,10 @@ type data struct {
 	// later Set or Delete of the key forgets its error. Allocated by the first failure.
 	errs map[any]error
 
-	// reads are the keys the handler has read, under readMu as a Get holds the read lock only. They are few, so a list
-	// is faster than a map.
+	// reads are the keys the handler has read, under readMu as a Get holds the read lock only.
 	reads []any
+	// readSet holds them as well once they are more than maxListedReads.
+	readSet map[any]struct{}
 
 	sync.RWMutex `msg:"-"`
 
@@ -52,7 +53,7 @@ type data struct {
 	// mutated is set by Set, Delete and Reset: the request changed the session, so its save
 	// stands over a change another request stored meanwhile. Only a decode clears it.
 	mutated atomic.Bool
-	readMu  sync.Mutex // guards reads
+	readMu  sync.Mutex // guards reads and readSet
 }
 
 // valueMayAlias reports whether the caller could mutate the session through v
@@ -144,6 +145,9 @@ func (d *data) reset(f format) {
 	d.errs = nil
 	clear(d.Data)
 	d.readMu.Lock()
+	if len(d.reads) > maxListedReads {
+		clear(d.readSet)
+	}
 	clear(d.reads) // the keys may refer to a request
 	d.reads = d.reads[:0]
 	d.readMu.Unlock()
@@ -460,14 +464,34 @@ func (d *data) decodeRecord(rawData []byte, codec *namedCodec) ([]byte, error) {
 	return snapshot, err
 }
 
+// maxListedReads is up to how many keys a list finds a key as fast as a map.
+const maxListedReads = 16
+
 // noteRead notes that the handler was given the value under key, or was told that there is none. It comes after that read,
 // which panics for a key that cannot be compared.
 func (d *data) noteRead(key any) {
 	d.readMu.Lock()
-	if !slices.Contains(d.reads, key) {
+	defer d.readMu.Unlock()
+	if len(d.reads) <= maxListedReads {
+		if slices.Contains(d.reads, key) {
+			return
+		}
+		d.reads = append(d.reads, key)
+		if len(d.reads) <= maxListedReads {
+			return
+		}
+		if d.readSet == nil {
+			d.readSet = make(map[any]struct{})
+		}
+		for _, read := range d.reads {
+			d.readSet[read] = struct{}{}
+		}
+		return
+	}
+	if _, ok := d.readSet[key]; !ok {
+		d.readSet[key] = struct{}{}
 		d.reads = append(d.reads, key)
 	}
-	d.readMu.Unlock()
 }
 
 // heldData is what hold returns of a data.
@@ -494,6 +518,18 @@ func (d *data) putBack(held heldData) {
 	defer d.Unlock()
 	d.format, d.Data = held.format, held.values
 	d.dirty.Store(held.isDirty)
+}
+
+// dropMissing deletes the keys from values that the data does not have, and reports whether there were any.
+func (d *data) dropMissing(values map[any]any) bool {
+	d.RLock()
+	defer d.RUnlock()
+	before := len(values)
+	maps.DeleteFunc(values, func(key, _ any) bool {
+		_, ok := d.Data[key]
+		return !ok
+	})
+	return len(values) != before
 }
 
 // sameReads reports whether the values that the handler has read are the same in before, which it read them from.
