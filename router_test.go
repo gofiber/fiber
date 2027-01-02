@@ -938,10 +938,13 @@ func Test_Route_Match_Guard_ParamStartsWithConst(t *testing.T) {
 		// the guard needs ':a' behind the text, so it does not end the wildcard at a text that ends the path
 		app.Use("/range/*/edit/:a-:b?", deny)
 		app.Get("/range/*/edit/:a-:b?/:id", ok)
+		// with StrictRouting, the '/' at the end of the guard is not optional
+		app.Use("/slash/*/edit/:a?/", deny)
+		app.Get("/slash/*/edit/:a?/:id", ok)
 
 		routerTestExpectStatus(t, app, MethodGet, StatusUnauthorized,
 			"/docs/a/edit/42", "/docs/a/edit/editor", "/docs/a/edit/editor/raw", "/docs/edit/edit/edits", "/repos/a/tags/1/tags/2",
-			"/files/a/edit/editor.json.json/raw", "/files/a/edit/editor.json.json/x", "/range/a/edit/1-2/edit")
+			"/files/a/edit/editor.json.json/raw", "/files/a/edit/editor.json.json/x", "/range/a/edit/1-2/edit", "/slash/a/edit/1/edit")
 		routerTestExpectStatus(t, app, MethodGet, StatusNotFound, "/docs/a/editor/42", "/repos/a/tags/tags-1/tags/tags")
 	}
 }

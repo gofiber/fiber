@@ -421,6 +421,7 @@ func (parser *routeParser) applyStrictRouting() {
 	if n := len(parser.segs); n > 0 {
 		if last := parser.segs[n-1]; !last.IsParam && last.HasOptionalSlash {
 			last.HasOptionalSlash = false
+			markPartAtSlash(parser.segs) // its PartAtEnd depends on that slash
 		}
 	}
 	parser.computeSlashBounds()
