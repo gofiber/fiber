@@ -101,6 +101,16 @@ func ResponseMarked(rctx *fasthttp.RequestCtx) bool {
 	return ok && marked
 }
 
+// expectedKey is the request value Expect sets.
+type expectedKey struct{}
+
+// Expect records that middleware may write a cookie or header of this client once c.Next() returned, which a cache behind
+// it cannot see when it answers. Unlike MarkResponse, it does not say that the response is for this client as a whole.
+func Expect(rctx *fasthttp.RequestCtx) { rctx.SetUserValue(expectedKey{}, true) }
+
+// Expected reports whether Expect was called for the request of rctx.
+func Expected(rctx *fasthttp.RequestCtx) bool { return rctx.UserValue(expectedKey{}) != nil }
+
 // Marked returns the names that were marked for the request of rctx, or nil.
 func Marked(rctx *fasthttp.RequestCtx) *Names {
 	if rctx == nil {

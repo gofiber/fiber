@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math/rand"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"regexp"
@@ -19,7 +20,6 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1691,7 +1691,8 @@ func Test_OpenAPI_DynamicMountPrefix(t *testing.T) {
 		{"optional between literals", "/api/:tenant?/docs", "/api/acme/docs/openapi.json", fiber.StatusOK},
 		{"greedy segment", "/files/*", "/files/a/b/openapi.json", fiber.StatusOK},
 		{"greedy segment with no target", "/files/*", "/files/a/b", fiber.StatusNotFound},
-		{"greedy segment falls back to the static prefix", "/files/+", "/files/openapi.json", fiber.StatusOK},
+		{"greedy segment falls back to the static prefix", "/files/*", "/files/openapi.json", fiber.StatusOK},
+		{"the document as the wildcard", "/files/+", "/files/openapi.json", fiber.StatusNotFound},
 		{"static mount", "/v1", "/v1/openapi.json", fiber.StatusOK},
 		{"static mount is not global", "/v1", "/openapi.json", fiber.StatusNotFound},
 		{"global mount", "/", "/openapi.json", fiber.StatusOK},
@@ -1699,6 +1700,26 @@ func Test_OpenAPI_DynamicMountPrefix(t *testing.T) {
 		{"optional trailing segment present", "/:tenant/:ver?", "/acme/v1/openapi.json", fiber.StatusOK},
 		{"optional trailing segment with a slash", "/:tenant/:ver?", "/acme/v1/openapi.json/", fiber.StatusOK},
 		{"optional trailing segment omitted with a slash", "/:tenant/:ver?", "/acme/openapi.json/", fiber.StatusOK},
+		{"the document as the parameter", "/tenants/:tenant", "/tenants/openapi.json", fiber.StatusNotFound},
+		{"the ui as the parameter", "/tenants/:tenant", "/tenants/swagger", fiber.StatusNotFound},
+		{"the document as a tenant of its own", "/:tenant", "/openapi.json/openapi.json", fiber.StatusOK},
+		{"the document as the parameter before an optional one", "/:tenant/:ver?", "/openapi.json", fiber.StatusNotFound},
+		{"the document as the parameter behind an optional one", "/:region?/:shop", "/eu/openapi.json", fiber.StatusNotFound},
+		{"the document as the parameter of a mixed segment", "/:genus.:species", "/a/openapi.json", fiber.StatusNotFound},
+		{"constraint with a slash", "/:id<regex(^[^/.]{1,9}$)>", "/acme/openapi.json", fiber.StatusOK},
+		{"escaped byte", `/v1\:x/:tenant`, "/v1:x/acme/openapi.json", fiber.StatusOK},
+		{"pinned on the document", "/:tenant/openapi.json", "/acme/openapi.json", fiber.StatusOK},
+		{"pinned on the ui", "/:tenant/swagger", "/acme/swagger", fiber.StatusOK},
+		{"pinned on the ui, its document", "/:tenant/swagger", "/acme/swagger/openapi.json", fiber.StatusOK},
+		{"pinned on the ui with a wildcard", "/:tenant/swagger/*", "/acme/swagger", fiber.StatusOK},
+		{"static and pinned on the ui with a wildcard", "/swagger/*", "/swagger", fiber.StatusOK},
+		{"empty segment behind a wildcard mount", "/projects/*/api", "/projects/acme/api//openapi.json", fiber.StatusNotFound},
+		{"empty segments behind a wildcard mount", "/projects/*/api", "/projects/acme/api///swagger", fiber.StatusNotFound},
+		{"empty segment behind a wildcard", "/files/+", "/files//openapi.json", fiber.StatusNotFound},
+		{"empty segment of an optional parameter", "/:tenant?", "//openapi.json", fiber.StatusNotFound},
+		{"text behind a wildcard", "/repos/*.git", "/repos/a.git/openapi.json", fiber.StatusOK},
+		{"below the text behind a wildcard", "/repos/*.git", "/repos/a.git/x/openapi.json", fiber.StatusNotFound},
+		{"two wildcards", "/orgs/*/repos/*/docs", "/orgs/a/b/repos/c/docs/openapi.json", fiber.StatusOK},
 	}
 
 	for _, tc := range cases {
@@ -1712,57 +1733,100 @@ func Test_OpenAPI_DynamicMountPrefix(t *testing.T) {
 	}
 }
 
-func Test_PrefixSegmentBounds(t *testing.T) {
+func Test_OpenAPI_DynamicEndpoint(t *testing.T) {
 	t.Parallel()
-	cases := []struct {
-		pattern         string
-		lowest, highest int
-		dynamic         bool
+	nested := Config{Path: "/docs/openapi.json", UIPath: "/docs/ui"}
+	for _, tc := range []struct {
+		pattern, request string
+		config           Config
+		status           int
 	}{
-		{"/", 0, 0, false},
-		{"/v1", 1, 1, false},
-		{"/v1/api", 2, 2, false},
-		{"/:tenant", 1, 1, true},
-		{"/:tenant?", 0, 1, true},
-		{"/api/:tenant?/docs", 2, 3, true},
-		{"/files/*", 1, -1, true},
-		{"/files/+", 2, -1, true},
-		{"/:id<int>", 1, 1, true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.pattern, func(t *testing.T) {
-			t.Parallel()
-			minSegments, maxSegments, dynamic := prefixSegmentBounds(tc.pattern)
-			require.Equal(t, tc.lowest, minSegments, "min")
-			require.Equal(t, tc.highest, maxSegments, "max")
-			require.Equal(t, tc.dynamic, dynamic, "dynamic")
-		})
+		{"/tenants/:tenant/*", "/tenants/acme/openapi.json", Config{}, fiber.StatusOK},
+		{"/tenants/:tenant/*", "/tenants/acme/swagger", Config{}, fiber.StatusOK},
+		{"/tenants/:tenant/*", "/tenants/openapi.json", Config{}, fiber.StatusNotFound},
+		{"/tenants/:tenant/*", "/tenants/acme//openapi.json", Config{}, fiber.StatusNotFound},
+		{"/:tenant/*", "/docs/openapi.json", nested, fiber.StatusNotFound},
+		{"/:tenant/*", "/acme/docs/openapi.json", nested, fiber.StatusOK},
+		{"/docs/:page", "/docs/ui", nested, fiber.StatusOK},
+		{"/docs/*", "/docs/openapi.json", nested, fiber.StatusOK},
+		{"/*", "/docs/openapi.json", nested, fiber.StatusOK},
+		{"/:page", "/openapi.json", Config{}, fiber.StatusOK},
+		{"/docs/*", "/docs", Config{Path: "/docs/openapi.json", UIPath: "/docs"}, fiber.StatusOK},
+		{"/:tenant/swagger/*", "/acme/swagger", Config{}, fiber.StatusOK},
+		{"/docs/*", "/docs/other", Config{Path: "/", UIPath: "/ui"}, fiber.StatusNotFound},
+		{"/:page", "/other", Config{}, fiber.StatusNotFound},
+		{"/:id<int>*", "/12/a/openapi.json", Config{}, fiber.StatusOK},
+		{"/:id<int>*", "/a/openapi.json", Config{}, fiber.StatusNotFound},
+		{"/:tenant/*", "/acme/docs/openapi.json", Config{UIPath: "/docs/openapi.json", DisableUI: true}, fiber.StatusOK},
+	} {
+		app := fiber.New()
+		app.Get(tc.pattern, New(tc.config))
+		apptest.Expect(t, app, tc.request, tc.status)
 	}
 }
 
-func Test_PathPrefixSegments(t *testing.T) {
+// Every page served under a dynamic mount is one that a guard on the mount and the page covers.
+func Test_OpenAPI_DynamicMountPrefixKeepsTheGuard(t *testing.T) {
+	t.Parallel()
+	for _, mount := range []string{"/:tenant", "/tenants/:tenant", "/:region?/:shop", "/projects/*/api", "/repos/*.git", "/p/*/api/:id"} {
+		app := fiber.New()
+		group := app.Group(mount)
+		group.Use([]string{"/openapi.json", "/swagger"}, func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusUnauthorized) })
+		group.Use(New())
+		segments := []string{"", "tenants", "projects", "repos", "p", "a.git", "api", "openapi.json", "swagger"}
+		rng := rand.New(rand.NewSource(1))
+		for range 3000 {
+			parts := make([]string, 1+rng.Intn(5))
+			for i := range parts {
+				parts[i] = segments[rng.Intn(len(segments))]
+			}
+			request := "/" + strings.Join(parts, "/")
+			require.NotEqual(t, fiber.StatusOK, apptest.Do(t, app, request).StatusCode, "%s under %s", request, mount)
+		}
+	}
+}
+
+func Test_OpenAPI_DynamicMountPrefixStaysFastOnALongPath(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{ReadBufferSize: 1 << 20})
+	app.Use("/api/v*/svc-*/docs", New())
+	app.Use("/files/*", New())
+	// A search quadratic in the segments takes minutes on these paths.
+	apptest.Bounded(t, boundedTimeout, "resolving a mount prefix on a long path", func() {
+		apptest.Expect(t, app, "/api/v1/svc-a"+strings.Repeat("/", 200_000)+"b/docs/y/openapi.json", fiber.StatusNotFound)
+		apptest.Expect(t, app, "/files"+strings.Repeat("/a", 100_000)+"/openapi.json", fiber.StatusOK)
+	})
+}
+
+func Test_OpenAPI_MountWithConstraintsServesWhatAGuardMatches(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		path, prefix string
-		n            int
-		ok           bool
+		mount, request string
+		status         int
 	}{
-		{"/acme/openapi.json", "/acme", 1, true},
-		{"/a/b/c", "/a/b", 2, true},
-		{"/acme/openapi.json", "", 0, true},
-		{"/acme/openapi.json", "", 2, false},
-		{"", "", 1, false},
+		{"/*/:id<maxLen(12)>", "/a/short/openapi.json", fiber.StatusOK},
+		{"/*/:id<maxLen(12)>", "/a/longer-than-12/openapi.json", fiber.StatusNotFound}, // the mount has the page as :id
+		{"/:id<datetime(15:04)>?", "/12:30/openapi.json", fiber.StatusOK},
+		{"/:id<even>", "/22/openapi.json", fiber.StatusOK},
+		{"/:id<even>", "/333/openapi.json", fiber.StatusNotFound},
 	} {
-		prefix, ok := pathPrefixSegments(tc.path, tc.n)
-		require.Equal(t, tc.ok, ok, "%s %d", tc.path, tc.n)
-		require.Equal(t, tc.prefix, prefix, "%s %d", tc.path, tc.n)
-	}
+		app := fiber.New()
+		app.RegisterCustomConstraint(evenLength{})
+		app.Use(tc.mount, New())
+		apptest.Expect(t, app, tc.request, tc.status)
 
-	require.Equal(t, 0, countPathSegments("/"))
-	require.Equal(t, 1, countPathSegments("/a"))
-	require.Equal(t, 3, countPathSegments("/a/b/c"))
+		guarded := fiber.New()
+		guarded.RegisterCustomConstraint(evenLength{})
+		guarded.Get(tc.mount+"/openapi.json", omOK)
+		apptest.Expect(t, guarded, tc.request, tc.status)
+	}
 }
+
+type evenLength struct{ fiber.CustomConstraint }
+
+func (evenLength) Name() string { return "even" }
+
+func (evenLength) Execute(param string, _ ...string) bool { return len(param)%2 == 0 }
 
 func Test_uniqueOperationID(t *testing.T) {
 	t.Parallel()
@@ -2183,80 +2247,6 @@ func Test_OpenAPI_ConditionalRequests(t *testing.T) {
 	require.NotEqual(t, before, tag())
 }
 
-// countPathSegments counts the segments of requestPath, for legacyResolveDynamicMountPrefix.
-func countPathSegments(requestPath string) int {
-	trimmed := utils.Trim(requestPath, '/')
-	if trimmed == "" {
-		return 0
-	}
-	return strings.Count(trimmed, "/") + 1
-}
-
-// legacyResolveDynamicMountPrefix is the original split-by-split search, kept to check the linear version.
-func legacyResolveDynamicMountPrefix(pattern, requestPath, specPath, uiPath string, equal segmentEqual) (string, bool) {
-	minSegments, maxSegments, dynamic := prefixSegmentBounds(pattern)
-	if !dynamic {
-		return "", false
-	}
-	if maxSegments < 0 || maxSegments > countPathSegments(requestPath) {
-		maxSegments = countPathSegments(requestPath)
-	}
-	for n := minSegments; n <= maxSegments; n++ {
-		candidate, ok := pathPrefixSegments(requestPath, n)
-		if !ok {
-			break
-		}
-		if !mountPatternMatches(pattern, candidate, equal) {
-			continue // a prefix the mount pattern's literal segments reject is no mount prefix
-		}
-		if specPath != "" && equal(candidate+specPath, requestPath) {
-			return candidate, true
-		}
-		if uiPath != "" && equal(candidate+uiPath, requestPath) {
-			return candidate, true
-		}
-	}
-	return "", false
-}
-
-func Test_resolveDynamicMountPrefix_MatchesSplitBySplitSearch(t *testing.T) {
-	t.Parallel()
-	patterns := []string{"/*", "/+", "/:a?", "/:a?/:b?", "/files/*", "/:a/*", "/api/:v?/*", "/:a/:b", "/x", "/*/y"}
-	targets := [][2]string{{"/openapi.json", "/swagger"}, {"/openapi.json", ""}, {"", "/swagger"}, {"/a/openapi.json", "/swagger"}}
-	segments := []string{"a", "files", "api", "v1", "openapi.json", "OPENAPI.JSON", "swagger", "Swagger"}
-	rng := rand.New(rand.NewSource(1))
-
-	for range 20000 {
-		parts := make([]string, rng.Intn(6))
-		for i := range parts {
-			parts[i] = segments[rng.Intn(len(segments))]
-		}
-		request := ""
-		if len(parts) > 0 {
-			request = "/" + strings.Join(parts, "/")
-		}
-		pattern := patterns[rng.Intn(len(patterns))]
-		pair := targets[rng.Intn(len(targets))]
-		for _, equal := range []segmentEqual{stringsEqual, utils.EqualFold[string]} {
-			wantPrefix, wantOK := legacyResolveDynamicMountPrefix(pattern, request, pair[0], pair[1], equal)
-			gotPrefix, gotOK := resolveDynamicMountPrefix(pattern, request, pair[0], pair[1], equal)
-			require.Equal(t, wantOK, gotOK, "pattern %q request %q targets %v", pattern, request, pair)
-			require.Equal(t, wantPrefix, gotPrefix, "pattern %q request %q targets %v", pattern, request, pair)
-		}
-	}
-}
-
-func Test_resolveDynamicMountPrefix_LongPathStaysLinear(t *testing.T) {
-	t.Parallel()
-	// A quadratic search takes minutes on this path; a linear one takes microseconds.
-	request := strings.Repeat("/a", 100_000) + "/openapi.json"
-	apptest.Bounded(t, boundedTimeout, "resolving a mount prefix on a long path", func() {
-		prefix, ok := resolveDynamicMountPrefix("/*", request, "/openapi.json", "/swagger", stringsEqual)
-		require.True(t, ok)
-		require.Len(t, prefix, len(request)-len("/openapi.json"))
-	})
-}
-
 func Test_exampleObjects(t *testing.T) {
 	t.Parallel()
 	require.Nil(t, exampleObjects(nil))
@@ -2331,17 +2321,22 @@ func Test_OpenAPI_DynamicMountPrefixMatchesThePattern(t *testing.T) {
 	app.Use("/files/*/docs", New())
 	apptest.Expect(t, app, "/files/a/docs/swagger", fiber.StatusOK)
 	apptest.Expect(t, app, "/files/a/docs/foo/swagger", fiber.StatusNotFound) // /files/a/docs/foo is no prefix the mount names
-	require.True(t, mountPatternMatches("/files/*/docs", "/files/a/b/docs", stringsEqual))
-	require.False(t, mountPatternMatches("/files/+/docs", "/files/docs", stringsEqual))
-	require.True(t, mountPatternMatches("/:v?/x", "/x", stringsEqual))
-	require.False(t, mountPatternMatches("/:a", "", stringsEqual))
-	require.True(t, mountPatternMatches("", "", stringsEqual))
+	apptest.Expect(t, app, "/files/a/b/docs/swagger", fiber.StatusOK)
+}
 
-	// Every optional segment present before a literal that does not match: the states are each tried once.
-	pattern := strings.Repeat("/:p?", 24) + "/never"
-	path := strings.Repeat("/x", 24) + "/other"
-	apptest.Bounded(t, boundedTimeout, "matching many optional segments", func() {
-		require.False(t, mountPatternMatches(pattern, path, stringsEqual))
-		require.True(t, mountPatternMatches(pattern, strings.Repeat("/x", 24)+"/never", stringsEqual))
-	})
+func Test_OpenAPI_KeepsAnEarlierCacheControl(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "private")
+		return c.Next()
+	}, New())
+	for _, path := range []string{"/openapi.json", "/swagger"} {
+		resp := apptest.Expect(t, app, path, fiber.StatusOK)
+		require.Equal(t, []string{"private, no-cache"}, resp.Header.Values(fiber.HeaderCacheControl))
+		req := httptest.NewRequest(fiber.MethodGet, path, http.NoBody)
+		req.Header.Set(fiber.HeaderIfNoneMatch, resp.Header.Get(fiber.HeaderETag))
+		resp = apptest.Expect(t, app, req, fiber.StatusNotModified)
+		require.Equal(t, []string{"private, no-cache"}, resp.Header.Values(fiber.HeaderCacheControl))
+	}
 }
