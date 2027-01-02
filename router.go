@@ -1473,10 +1473,9 @@ func (app *App) pruneAutoHeadRouteLocked(route *Route) {
 	}
 
 	key := app.autoHeadKey(route)
-	owner := app.routeOwner(route)
 	app.stack[headIndex] = slices.DeleteFunc(app.stack[headIndex], func(head *Route) bool {
 		// Only one of route's own app: another app's GET route keeps its generated route, as before startup.
-		if head.mount || head.use || !app.isAutoHeadForLocked(head, key) || app.routeOwner(head) != owner {
+		if head.mount || head.use || !app.isAutoHeadForLocked(head, key) {
 			return false
 		}
 
@@ -1492,7 +1491,7 @@ func (app *App) isAutoHeadForLocked(head *Route, key autoHeadKey) bool {
 		head.routeParser.patternKey() != key.pattern {
 		return false
 	}
-	return !app.mountFields.hostScopedRoutes || app.routeOwner(head) == key.owner
+	return app.routeOwner(head) == key.owner
 }
 
 // autoHeadTwinLocked finds the auto-HEAD route built from the GET route get, or nil. The twin shares the
@@ -1764,8 +1763,8 @@ func (app *App) ensureAutoHeadRoutes() []*Route {
 // autoHeadKey identifies the route an automatic HEAD companion would collide
 // with.
 type autoHeadKey struct {
-	// owner is set only where routes are host-scoped, and is what keeps the
-	// HEAD route of one mounted app from standing in for another app's GET
+	// owner keeps the HEAD route of one mounted app from standing in for the GET
+	// of another, or of the app itself, which has none
 	owner *App
 	path  string
 	// pattern keeps the HEAD route of one pattern from standing in for the GET of
@@ -1775,18 +1774,23 @@ type autoHeadKey struct {
 	hosts string
 }
 
-// autoHeadKey returns the key route is deduplicated under. Where an app's
-// routes are host-scoped — the wrapper a domain mount builds — a HEAD route
-// only covers the GET routes of the same mounted app: on a hostname that app's
-// pattern rejects it declines, leaving a GET route of another one there without
-// a companion to answer for it.
+// autoHeadKey returns the key route is deduplicated under. A HEAD route only
+// covers the GET routes of its own app, as it does while the mounts of an app
+// that was not started yet are not expanded.
 func (app *App) autoHeadKey(route *Route) autoHeadKey {
-	key := autoHeadKey{path: route.path, pattern: route.routeParser.patternKey(), hosts: matchersKey(route.hosts)}
-	if app.mountFields.hostScopedRoutes {
-		key.owner = app.routeOwner(route)
+	return autoHeadKey{
+		owner: app.routeOwner(route), path: route.path, pattern: route.routeParser.patternKey(), hosts: matchersKey(route.hosts),
 	}
+}
 
-	return key
+// placeIDLocked returns the id that tells where route was registered on app: that of the mount it came through, as its
+// own can be older. The caller holds app.mutex.
+func (app *App) placeIDLocked(route *Route) uint64 {
+	id := route.id
+	for owner := app.mountFields.routeOwners[route]; owner != nil; owner = owner.outer {
+		id = owner.id
+	}
+	return id
 }
 
 // routeCopyKey pairs the copies one registration leaves in different method
@@ -1881,7 +1885,8 @@ func (app *App) ensureAutoHeadRoutesLocked() []*Route {
 		}
 
 		// A HEAD-only route has no GET position; one registered earlier stays ahead.
-		for next < len(headStack) && headStack[next].id < route.id &&
+		place := app.placeIDLocked(route)
+		for next < len(headStack) && app.placeIDLocked(headStack[next]) < place &&
 			onGet[routeCopyKey{path: headStack[next].Path, id: headStack[next].id}] == 0 {
 			merged = append(merged, headStack[next])
 			next++
