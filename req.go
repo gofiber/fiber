@@ -1407,6 +1407,9 @@ func (r *DefaultReq) Path(override ...string) string {
 		}
 		// Prettify path
 		r.c.configDependentPaths()
+		if r.c.app.config.UnescapePath { // as it stands, a "?" that is part of a name would begin the query
+			r.c.fasthttp.Request.URI().SetPathBytes(utils.AppendPathSegmentsEscape(nil, r.c.path))
+		}
 		// The new path may live in another bucket, so place this route there for
 		// Next to resume after it.
 		r.c.indexRoute = r.c.app.routeIndexInTree(r.c)
