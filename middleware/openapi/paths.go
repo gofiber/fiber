@@ -357,7 +357,7 @@ func routeTokens(seg string) string {
 // matches the pattern followed by the page, as a guard registered there does: what a client sends for a parameter never
 // counts as the page.
 func dynamicTargets(route *fiber.Route, request, specPath, uiPath string, cfg *fiber.Config, equal segmentEqual) specTargets {
-	pattern := withoutConstraints(utils.TrimRight(route.Path, '/')) // the router has checked them
+	pattern := utils.TrimRight(route.Path, '/')
 	serves := func(page string) bool {
 		return servesBelow(pattern, request, page, cfg) ||
 			(!route.IsMiddleware() && (pinnedAt(pattern, request, page, cfg, equal) || standsFor(pattern, request, page, cfg)))
@@ -413,7 +413,7 @@ func pinnedAt(pattern, request, page string, cfg *fiber.Config, equal segmentEqu
 // standsFor reports whether the last segments of an endpoint's pattern stand for page, as those of "/docs/:page" do for
 // "/docs/openapi.json". A wildcard behind a parameter does not: the endpoint serves the page below the parameter.
 func standsFor(pattern, request, page string, cfg *fiber.Config) bool {
-	segments := strings.Split(pattern, "/")
+	segments := splitPattern(pattern)
 	rest := len(segments) - strings.Count(page, "/")
 	if page == "" || rest <= 0 {
 		return false
@@ -437,13 +437,13 @@ func endsIn(pattern, page string, equal segmentEqual) bool {
 	return false
 }
 
-// withoutOptionalEnd returns a pattern without its last segment when that is an optional parameter or a wildcard alone.
+// withoutOptionalEnd returns a pattern without its last segment when that is an optional parameter or a "*" alone.
 func withoutOptionalEnd(pattern string) (string, bool) {
-	slash := strings.LastIndexByte(pattern, '/')
-	last := pattern[slash+1:]
-	kind, _ := classifySegment(last)
-	if slash >= 0 && (last == "*" || last == "+" || (kind == segmentOptional && last[0] == ':' && strings.Count(last, ":") == 1)) {
-		return pattern[:slash], true
+	segments := splitPattern(pattern)
+	last := segments[len(segments)-1]
+	kind, tokens := classifySegment(last)
+	if len(segments) > 1 && (last == "*" || (kind == segmentOptional && last[0] == ':' && strings.Count(tokens, ":") == 1)) {
+		return pattern[:len(pattern)-len(last)-1], true
 	}
 	return pattern, false
 }
@@ -451,30 +451,29 @@ func withoutOptionalEnd(pattern string) (string, bool) {
 // literalPattern escapes the bytes of a configured path that a pattern reads as parameters.
 var literalPattern = strings.NewReplacer(`\`, `\\`, ":", `\:`, "*", `\*`, "+", `\+`)
 
-// withoutConstraints returns a pattern without the "<...>" of its parameters, which can hold a slash.
-func withoutConstraints(pattern string) string {
-	var b strings.Builder
-	inName := false
+// splitPattern splits a pattern at its slashes. One in the "<...>" of a parameter is part of the constraint.
+func splitPattern(pattern string) []string {
+	var segments []string
+	start, inName := 0, false
 	for i := 0; i < len(pattern); i++ {
-		ch := pattern[i]
-		switch {
-		case ch == constraintEscapeChar && i+1 < len(pattern):
+		switch ch := pattern[i]; {
+		case ch == constraintEscapeChar:
 			inName = false
-			_, _ = b.WriteString(pattern[i : i+2]) //nolint:errcheck // strings.Builder.WriteString never returns an error
-			i++
-			continue
+			i++ // the escaped character is a literal
 		case inName && ch == constraintSpanStart:
 			_, next := scanConstraintSpan(pattern, i)
+			inName = false
 			i = next - 1
-			continue
+		case ch == '/':
+			segments = append(segments, pattern[start:i])
+			start, inName = i+1, false
 		case ch == ':':
 			inName = true
 		default:
 			inName = inName && !parameterEnd[ch]
 		}
-		_ = b.WriteByte(ch) //nolint:errcheck // strings.Builder.WriteByte never returns an error
 	}
-	return b.String()
+	return append(segments, pattern[start:])
 }
 
 type segmentKind uint8

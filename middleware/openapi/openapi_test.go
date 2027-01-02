@@ -1691,7 +1691,8 @@ func Test_OpenAPI_DynamicMountPrefix(t *testing.T) {
 		{"optional between literals", "/api/:tenant?/docs", "/api/acme/docs/openapi.json", fiber.StatusOK},
 		{"greedy segment", "/files/*", "/files/a/b/openapi.json", fiber.StatusOK},
 		{"greedy segment with no target", "/files/*", "/files/a/b", fiber.StatusNotFound},
-		{"greedy segment falls back to the static prefix", "/files/+", "/files/openapi.json", fiber.StatusOK},
+		{"greedy segment falls back to the static prefix", "/files/*", "/files/openapi.json", fiber.StatusOK},
+		{"the document as the wildcard", "/files/+", "/files/openapi.json", fiber.StatusNotFound},
 		{"static mount", "/v1", "/v1/openapi.json", fiber.StatusOK},
 		{"static mount is not global", "/v1", "/openapi.json", fiber.StatusNotFound},
 		{"global mount", "/", "/openapi.json", fiber.StatusOK},
@@ -1754,6 +1755,9 @@ func Test_OpenAPI_DynamicEndpoint(t *testing.T) {
 		{"/:tenant/swagger/*", "/acme/swagger", Config{}, fiber.StatusOK},
 		{"/docs/*", "/docs/other", Config{Path: "/", UIPath: "/ui"}, fiber.StatusNotFound},
 		{"/:page", "/other", Config{}, fiber.StatusNotFound},
+		{"/:id<int>*", "/12/a/openapi.json", Config{}, fiber.StatusOK},
+		{"/:id<int>*", "/a/openapi.json", Config{}, fiber.StatusNotFound},
+		{"/:tenant/*", "/acme/docs/openapi.json", Config{UIPath: "/docs/openapi.json", DisableUI: true}, fiber.StatusOK},
 	} {
 		app := fiber.New()
 		app.Get(tc.pattern, New(tc.config))
@@ -1793,6 +1797,36 @@ func Test_OpenAPI_DynamicMountPrefixStaysFastOnALongPath(t *testing.T) {
 		apptest.Expect(t, app, "/files"+strings.Repeat("/a", 100_000)+"/openapi.json", fiber.StatusOK)
 	})
 }
+
+func Test_OpenAPI_MountWithConstraintsServesWhatAGuardMatches(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		mount, request string
+		status         int
+	}{
+		{"/*/:id<maxLen(12)>", "/a/short/openapi.json", fiber.StatusOK},
+		{"/*/:id<maxLen(12)>", "/a/longer-than-12/openapi.json", fiber.StatusNotFound}, // the mount has the page as :id
+		{"/:id<datetime(15:04)>?", "/12:30/openapi.json", fiber.StatusOK},
+		{"/:id<even>", "/22/openapi.json", fiber.StatusOK},
+		{"/:id<even>", "/333/openapi.json", fiber.StatusNotFound},
+	} {
+		app := fiber.New()
+		app.RegisterCustomConstraint(evenLength{})
+		app.Use(tc.mount, New())
+		apptest.Expect(t, app, tc.request, tc.status)
+
+		guarded := fiber.New()
+		guarded.RegisterCustomConstraint(evenLength{})
+		guarded.Get(tc.mount+"/openapi.json", omOK)
+		apptest.Expect(t, guarded, tc.request, tc.status)
+	}
+}
+
+type evenLength struct{ fiber.CustomConstraint }
+
+func (evenLength) Name() string { return "even" }
+
+func (evenLength) Execute(param string, _ ...string) bool { return len(param)%2 == 0 }
 
 func Test_uniqueOperationID(t *testing.T) {
 	t.Parallel()

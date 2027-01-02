@@ -203,7 +203,11 @@ func New(config ...Config) fiber.Handler {
 			return c.Next()
 		}
 
-		targets := resolveTargets(c, specPath, uiPath, equal)
+		pagePath := uiPath
+		if !uiOn {
+			pagePath = specPath // a page that is off must not decide where the document is
+		}
+		targets := resolveTargets(c, specPath, pagePath, equal)
 		targets.uiOK = targets.uiOK && uiOn
 
 		switch {
