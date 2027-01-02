@@ -235,7 +235,11 @@ the request carries a `RequestURI`; `RemoteAddr` and `TLS` are filled in either 
 
 The request reads the params of the route with `r.PathValue` and its path with `r.Pattern`, and its
 context answers with `c.Locals` and the values of `c.Context()`, as for an adapted handler (see the
-[notes and limitations](#notes-and-limitations)).
+[notes and limitations](#notes-and-limitations)). Its body is a copy, which stays valid after the
+handler has returned.
+
+Nothing removes the temporary files of a multipart form that is parsed on the request, as `net/http`'s
+server and the adapted handlers do: call `RemoveAll` on its `MultipartForm` once you are done with it.
 
 ```go
 package main
@@ -263,6 +267,9 @@ func handleRequest(c fiber.Ctx) error {
     // Pass the request to a net/http handler.
     recorder := httptest.NewRecorder()
     http.DefaultServeMux.ServeHTTP(recorder, httpReq)
+    if httpReq.MultipartForm != nil {
+        _ = httpReq.MultipartForm.RemoveAll()
+    }
 
     return c.SendString("Converted Request URL: " + httpReq.URL.String())
 }

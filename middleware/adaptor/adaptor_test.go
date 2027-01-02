@@ -974,6 +974,34 @@ func Test_StreamedBodyLimit(t *testing.T) {
 	}
 }
 
+func Test_ConvertRequest_BodyOutlivesTheRequest(t *testing.T) {
+	t.Parallel()
+	var kept []*http.Request
+	app := fiber.New()
+	app.Post("/", func(c fiber.Ctx) error {
+		r, err := ConvertRequest(c, true)
+		kept = append(kept, r)
+		return err
+	})
+	bodies := []string{"first", "other"}
+	fctx := new(fasthttp.RequestCtx)
+	fctx.Request.KeepBodyBuffer = true // as the server keeps it
+	for _, body := range bodies {
+		fctx.Request.SetRequestURI("http://example.com/")
+		fctx.Request.Header.SetMethod(fiber.MethodPost)
+		fctx.Request.SetBodyString(body)
+		app.Handler()(fctx)
+		require.Equal(t, fiber.StatusOK, fctx.Response.StatusCode())
+		fctx.Request.Reset()
+		fctx.Response.Reset()
+	}
+	for i, r := range kept {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, bodies[i], string(body))
+	}
+}
+
 // The Use middleware runs for a refused request as well, and must not take the body the server dropped for an empty one.
 func Test_RefusedRequest_BodyFails(t *testing.T) {
 	t.Parallel()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -170,11 +171,14 @@ func LocalContextFromHTTPRequest(r *http.Request) (context.Context, bool) {
 // wiretarget.HasStrayPercent), as net/http's server answers it: URL.Path
 // would be the same for "/100%" and "/100%25", which the router keeps apart.
 // A streamed body over the app's BodyLimit returns
-// fiber.ErrRequestEntityTooLarge. The lines of a repeated header are in the
-// order they were received. The request is given what the request of an
+// fiber.ErrRequestEntityTooLarge. The body is a copy. The lines of a repeated
+// header are in the order they were received. The request is given what the request of an
 // adapted handler is: the params of the route as path values, its path as
 // the pattern unless c runs a middleware, and a context that answers with
 // c.Locals as they are now, then with c.Context(), and that never ends.
+//
+// Call RemoveAll on the MultipartForm of the request once it has been parsed,
+// as net/http's server does after a handler: nothing else removes its files.
 func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 	if wiretarget.StrayPercent(c) {
 		return nil, fiber.ErrBadRequest
@@ -190,6 +194,10 @@ func ConvertRequest(c fiber.Ctx, forServer bool) (*http.Request, error) {
 	var req http.Request
 	if err := fasthttpadaptor.ConvertRequest(c.RequestCtx(), &req, forServer); err != nil {
 		return nil, err //nolint:wrapcheck // This must not be wrapped
+	}
+	if req.ContentLength > 0 {
+		// An http.Transport may still send it once the handler has returned, and the next request overwrites the buffer.
+		req.Body = io.NopCloser(bytes.NewReader(bytes.Clone(c.Request().Body())))
 	}
 	fieldname.OrderValues(fieldname.Received(c.Request()), req.Header)
 	attachRoute(c, &req)
