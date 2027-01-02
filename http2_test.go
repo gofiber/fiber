@@ -418,9 +418,10 @@ func Test_Listen_HTTP2_StreamRequestBody(t *testing.T) {
 	})
 	url, client := listenHTTP2(t, app), protocolClient(t, true)
 	for _, size := range []int{1, 8 << 10} {
-		for _, http2 := range []bool{false, true} {
+		// Over HTTP/1.1 the guard of the stream holds it instead, see bodystream.ReadAhead.
+		for http2, held := range map[bool]int{false: 0, true: size} {
 			got := exchange(t, protocolClient(t, http2), MethodPost, url, strings.NewReader(strings.Repeat("a", size)), nil)
-			require.Contains(t, got, fmt.Sprint(size, " held: ", size))
+			require.Contains(t, got, fmt.Sprint(size, " held: ", held))
 		}
 	}
 
