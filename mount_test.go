@@ -2474,3 +2474,85 @@ func Test_Mount_SharedResumesAsSeparate(t *testing.T) {
 		})
 	}
 }
+
+// prefixConstraint is a custom constraint that takes the values with a prefix which its Analyze has seen.
+type prefixConstraint struct {
+	analyze func() // runs ahead of Analyze, once armed
+	known   sync.Map
+	armed   atomic.Bool
+}
+
+func (*prefixConstraint) Name() string { return "prefixed" }
+
+func (p *prefixConstraint) Analyze(args []string) ([]any, error) {
+	if p.armed.CompareAndSwap(true, false) {
+		p.analyze()
+	}
+	p.known.Store(args[0], true)
+	return nil, nil
+}
+
+func (p *prefixConstraint) Execute(value string, args ...string) bool {
+	_, known := p.known.Load(args[0])
+	return known && strings.HasPrefix(value, args[0])
+}
+
+// Test_Mount_ConstraintSettlesBeforeItsFirstUse pins that an app which serves by itself while the app it is mounted on
+// starts does not pass over middleware whose custom constraint the other one has yet to analyze.
+func Test_Mount_ConstraintSettlesBeforeItsFirstUse(t *testing.T) {
+	t.Parallel()
+	setup := func(analyze func(api *App)) (site, api *App) { //nolint:nonamedreturns // two apps of one type
+		records := New()
+		records.Use("/:id<prefixed(staff)>", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+		records.Get("/:id", func(c Ctx) error { return c.SendString("record") })
+		api = New()
+		constraint := &prefixConstraint{analyze: func() { analyze(api) }}
+		constraint.armed.Store(true)
+		api.RegisterCustomConstraint(constraint)
+		api.Use("/records", records)
+		site = New()
+		site.Use("/api", api)
+		return site, api
+	}
+	status := func(app *App, path string) int {
+		fctx := routerTestRequestCtx(MethodGet, path)
+		app.Handler()(fctx)
+		return fctx.Response.StatusCode()
+	}
+
+	t.Run("a request waits", func(t *testing.T) {
+		t.Parallel()
+		analyzing, goOn := make(chan struct{}), make(chan struct{})
+		site, api := setup(func(*App) {
+			close(analyzing)
+			<-goOn
+		})
+		var wg sync.WaitGroup
+		wg.Go(func() { site.Handler() })
+		<-analyzing
+		handler := api.Handler() // the start does not wait
+		answered := make(chan int, 1)
+		wg.Go(func() {
+			fctx := routerTestRequestCtx(MethodGet, "/records/staff-1")
+			handler(fctx)
+			answered <- fctx.Response.StatusCode()
+		})
+		select {
+		case got := <-answered:
+			answered <- got
+		case <-time.After(100 * time.Millisecond): // it waits
+		}
+		close(goOn)
+		wg.Wait()
+		require.Equal(t, StatusUnauthorized, <-answered)
+		require.Equal(t, StatusUnauthorized, status(site, "/api/records/staff-1"))
+		require.Equal(t, StatusOK, status(api, "/records/public-1"))
+	})
+
+	t.Run("Analyze may start the mounted app", func(t *testing.T) {
+		t.Parallel()
+		site, api := setup(func(api *App) { api.Handler() })
+		apptest.Bounded(t, boundedTimeout, "the start", func() { site.Handler() })
+		require.Equal(t, StatusUnauthorized, status(api, "/records/staff-1"))
+	})
+}
