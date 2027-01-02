@@ -2345,8 +2345,9 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	c.setSkipNonUseRoutes(true)
 	// A method GETOnly refuses is not replayed: a Use handler that ends the chain would carry it out.
 	methodRefused := app.getOnlyRefuses(fctx)
-	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names.
-	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
+	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names. A host
+	// they refuse is not replayed either: the chain would check one name and a Use handler read another.
+	if !methodRefused && c.getMethodInt() != -1 && !c.defaultCtx().cutsHost() && dropTrailers(&fctx.Request) {
 		refusal.SetInChain(true)
 		_, nextErr := app.next(c.defaultCtx())
 		refusal.SetInChain(false)
