@@ -755,6 +755,32 @@ func Test_Adaptor_KeepsAbsoluteFormHost(t *testing.T) {
 	})
 }
 
+func Test_HTTPMiddleware_KeepsHostSetInFront(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		edit func(r *http.Request)
+		want string
+	}{
+		"untouched": {edit: func(*http.Request) {}, want: "set.example|example.com"},
+		"path":      {edit: func(r *http.Request) { r.URL.Path = "/y" }, want: "set.example|example.com"},
+		"host":      {edit: func(r *http.Request) { r.Host = "mw.example" }, want: "mw.example|mw.example"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Request().Header.SetHost("set.example")
+				return c.Next()
+			})
+			app.Use(HTTPMiddleware(adaptorTestRewriteRequest(tc.edit)))
+			app.Use(func(c fiber.Ctx) error {
+				return c.SendString(string(c.Request().Header.Host()) + "|" + c.Host())
+			})
+			adaptorTestRequireRawOK(t, app, "/x", tc.want)
+		})
+	}
+}
+
 // Test_HTTPMiddleware_ForwardsQueryAsSent pins that a net/http middleware sees
 // the query the client sent although a Fiber handler before it read the
 // arguments, which fasthttp would otherwise serialize again ("%20" as "+",

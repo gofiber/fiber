@@ -554,7 +554,10 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 			}
 			// The Host header goes first: a target that begins with "//" is a path read with it, which the
 			// rewrite may have left holding "://" (wiretarget.RestoreTarget reads it as one, as Reset does).
-			fhdr.SetHostBytes(host)
+			// Unchanged, it is left alone: an earlier handler may have set another host there than the URI has.
+			if !bytes.Equal(host, freq.URI().Host()) {
+				fhdr.SetHostBytes(host)
+			}
 			wiretarget.RestoreTarget(c.RequestCtx(), requestURI)
 			freq.URI().SetHostBytes(host)
 			// Only a genuine rewrite re-routes. The decoded path differs from the raw
