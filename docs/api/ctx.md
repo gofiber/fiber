@@ -668,6 +668,8 @@ Overwrites the value of an existing route parameter.
 If the parameter does not exist, this method does nothing.
 :::
 
+The value is read like one from the path: without [`UnescapePath`](./fiber.md#unescapepath), `r.PathValue` of a `net/http` handler and [`extractors.FromParam`](../guide/extractors.md) decode its percent-encoding. Set a value you have decoded and checked with `url.PathEscape`, so that it is not decoded a second time.
+
 ```go title="Signature"
 func (c fiber.Ctx) OverrideParam(name, value string)
 ```
