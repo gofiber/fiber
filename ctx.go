@@ -102,6 +102,7 @@ type DefaultCtx struct {
 	hadBodyStream          bool                         // The request came with its body as a stream
 	isMatched              bool                         // Non use route matched
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
+	shouldSkipUseRoutes    bool                         // Nor run those on a restart: no middleware runs for a refused request
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
 	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
@@ -480,14 +481,15 @@ func (c *DefaultCtx) nextKeepingParams() error {
 //
 // No route handler runs for a request the server refused (see Refusal), so a
 // handler registered with Use that restarts for one runs again. After ten
-// restarts of such a request, RestartRouting returns ErrNotFound.
+// restarts of such a request, RestartRouting returns ErrNotFound, and at once for
+// one that no middleware has run for.
 func (c *DefaultCtx) RestartRouting() error {
 	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
 	if c.methodInt == -1 {
 		return ErrNotImplemented
 	}
 	if c.shouldSkipNonUseRoutes { // a Use handler that restarts for a route gets here again instead of there
-		if c.refusedRestarts >= maxRefusedRestarts {
+		if c.shouldSkipUseRoutes || c.refusedRestarts >= maxRefusedRestarts {
 			return ErrNotFound
 		}
 		c.refusedRestarts++
@@ -1058,6 +1060,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = errorreplay.InChain(fctx) // of an app in front that hands it on
+	c.shouldSkipUseRoutes = false
 	c.refusedRestarts = 0
 	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
 	c.sentHead = false

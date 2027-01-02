@@ -2370,7 +2370,10 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	methodRefused := app.getOnlyRefuses(fctx)
 	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names. A host
 	// they refuse is not replayed either: the chain would check one name and a Use handler read another.
-	if !methodRefused && !lostProxyHeaders(c) && c.getMethodInt() != -1 && !c.defaultCtx().cutsHost() && dropTrailers(&fctx.Request) {
+	misread := lostProxyHeaders(c) || c.defaultCtx().cutsHost() || !dropTrailers(&fctx.Request)
+	// A restart of the ErrorHandler does not run the chain either, whatever it has set on the request.
+	c.defaultCtx().shouldSkipUseRoutes = misread
+	if !misread && !methodRefused && c.getMethodInt() != -1 {
 		refusal.SetInChain(true)
 		_, nextErr := app.next(c.defaultCtx())
 		refusal.SetInChain(false)

@@ -111,7 +111,8 @@ type Ctx interface {
 	//
 	// No route handler runs for a request the server refused (see Refusal), so a
 	// handler registered with Use that restarts for one runs again. After ten
-	// restarts of such a request, RestartRouting returns ErrNotFound.
+	// restarts of such a request, RestartRouting returns ErrNotFound, and at once for
+	// one that no middleware has run for.
 	RestartRouting() error
 	// ctxForHandlers returns the context user code is handed: the custom context
 	// when the app uses one, otherwise the DefaultCtx itself, as Next does.

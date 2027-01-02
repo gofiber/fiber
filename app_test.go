@@ -1439,6 +1439,57 @@ func Test_App_RefusedRequest_LostProxyHeaders(t *testing.T) {
 	}
 }
 
+// An ErrorHandler that restarts the routing does not run the middleware a refused request was kept from.
+func Test_App_RefusedRequest_NoMiddlewareOnRestart(t *testing.T) {
+	t.Parallel()
+	names := make([]string, 20)
+	for i := range names {
+		names[i] = fmt.Sprintf("X-%d", i)
+	}
+	trailers := "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTrailer: " + strings.Join(names, ", ")
+	for _, tc := range []struct {
+		want error
+		name string
+		raw  string
+	}{
+		{name: "header of a trusted proxy not readable", raw: "GET / HTTP/1.1\r\nHost: example.com\r\nno field\r\n\r\n", want: ErrNotFound},
+		{name: "two readings of the host", raw: "POST / HTTP/1.1\r\nHost: a.test,b.test\r\nX-Forwarded-Host: a.test,b.test\r\nContent-Length: 99\r\n\r\n", want: ErrNotFound},
+		{name: "too many trailers", raw: trailers + "\r\n\r\n63\r\n" + strings.Repeat("x", 99) + "\r\n0\r\n\r\n", want: ErrNotFound},
+		{name: "middleware ran", raw: "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99\r\n\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var ran atomic.Int32
+			results := make(chan error, 2)
+			app := New(Config{
+				BodyLimit: 8, TrustProxy: true, ProxyHeader: HeaderXForwardedFor,
+				TrustProxyConfig: TrustProxyConfig{Proxies: []string{"127.0.0.1"}},
+				ErrorHandler: func(c Ctx, _ error) error {
+					results <- c.RestartRouting()
+					c.Request().Header.Set(HeaderXForwardedFor, "203.0.113.9")
+					c.Method(MethodGet)
+					c.Path("/other")
+					results <- c.RestartRouting()
+					return c.SendStatus(StatusTeapot)
+				},
+			})
+			app.Use(func(c Ctx) error {
+				ran.Add(1)
+				return c.SendString("middleware")
+			})
+			rawExpectStatus(t, loopbackDialer{ln: startRawServer(t, app)}, tc.raw, StatusTeapot)
+			for range 2 {
+				require.ErrorIs(t, <-results, tc.want)
+			}
+			if tc.want != nil {
+				require.Zero(t, ran.Load())
+				return
+			}
+			require.EqualValues(t, 3, ran.Load())
+		})
+	}
+}
+
 // Route handlers stay skipped for a refused request when the ErrorHandler restarts routing, also without a Use chain.
 func Test_App_RefusedRequest_RestartSkipsRoutes(t *testing.T) {
 	t.Parallel()
