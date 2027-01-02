@@ -142,7 +142,7 @@ func Withhold(h *fasthttp.ResponseHeader) {
 func Retain(dst, src *fasthttp.ResponseHeader) {
 	var names []string
 	retained := func(name string, v []byte) bool {
-		return utils.EqualFold(name, fasthttp.HeaderVary) || (isDirectives(name) && keepsFromCaches(v))
+		return utils.EqualFold(name, fasthttp.HeaderVary) || (IsDirectives(name) && keepsFromCaches(v))
 	}
 	for k, v := range src.All() {
 		if name := utils.UnsafeString(k); retained(name, v) {
