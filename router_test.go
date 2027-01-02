@@ -6638,3 +6638,81 @@ func Benchmark_Ctx_Method_Next(b *testing.B) {
 		fctx.Request.Header.SetMethod(MethodPost)
 	}
 }
+
+// Test_AutoHead_MountedHeadKeepsOrderAfterStart pins that a route registered after a start runs for HEAD where it does
+// without that start, next to an explicit HEAD route of a mounted app, which is older than its mount.
+func Test_AutoHead_MountedHeadKeepsOrderAfterStart(t *testing.T) {
+	t.Parallel()
+	type register func(app *App, handler Handler)
+	early := map[string]register{
+		"nothing": func(*App, Handler) {},
+		"Get":     func(app *App, handler Handler) { app.Get("/ops/*", handler) },
+	}
+	mounts := map[string]func(app, sub *App){
+		"mount":  func(app, sub *App) { app.Use("/ops", sub) },
+		"group":  func(app, sub *App) { app.Group("/ops").Use(sub) },
+		"Domain": func(app, sub *App) { app.Domain("example.com").Use("/ops", sub) },
+		"nested": func(app, sub *App) {
+			outer := New()
+			outer.Use("/", sub)
+			app.Use("/ops", outer)
+		},
+	}
+	late := map[string]register{
+		"Get":    func(app *App, handler Handler) { app.Get("/ops/*", handler) },
+		"All":    func(app *App, handler Handler) { app.All("/ops/*", handler) },
+		"Add":    func(app *App, handler Handler) { app.Add([]string{MethodGet, MethodHead}, "/ops/*", handler) },
+		"Head":   func(app *App, handler Handler) { app.Head("/ops/*", handler) },
+		"group":  func(app *App, handler Handler) { app.Group("/ops").Get("/*", handler) },
+		"Domain": func(app *App, handler Handler) { app.Domain("example.com").Get("/ops/*", handler) },
+		"mount": func(app *App, handler Handler) {
+			sub := New()
+			sub.Get("/*", handler)
+			app.Use("/ops", sub)
+		},
+	}
+
+	for earlyName, registerEarly := range early {
+		for mountName, mount := range mounts {
+			for lateName, registerLate := range late {
+				for _, subPath := range []string{"/1", "/*"} {
+					t.Run(strings.Join([]string{earlyName, mountName, lateName, subPath}, " "), func(t *testing.T) {
+						t.Parallel()
+						// run returns the handlers each method runs, and the routes GetRoutes lists.
+						run := func(started bool) (ran, listed []string) { //nolint:nonamedreturns // two lists of one type
+							note := func(name string) Handler {
+								return func(c Ctx) error {
+									ran = append(ran, c.Method()+" "+name)
+									return c.Next()
+								}
+							}
+							sub := New()
+							sub.Head(subPath, note("mounted"))
+							app := New()
+							registerEarly(app, note("early"))
+							mount(app, sub)
+							if started {
+								app.Handler()
+							}
+							registerLate(app, note("late"))
+							handler := app.Handler()
+							for _, method := range []string{MethodGet, MethodHead, MethodPost} {
+								handler(routerTestRequestCtx(method, "http://example.com/ops/1"))
+							}
+							for _, route := range app.GetRoutes() {
+								listed = append(listed, route.Method+" "+route.Path)
+							}
+							return ran, listed
+						}
+						ran, listed := run(false)
+						ranAfterStart, listedAfterStart := run(true)
+						require.Contains(t, ran, "HEAD mounted")
+						require.Contains(t, ran, "HEAD late")
+						require.Equal(t, ran, ranAfterStart)
+						require.Equal(t, listed, listedAfterStart)
+					})
+				}
+			}
+		}
+	}
+}
