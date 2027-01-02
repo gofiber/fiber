@@ -1448,8 +1448,17 @@ func (parser *routeParser) matchAnyEnd(detectionPath, path string, params *[maxP
 	if words := len(parser.segs)*(len(detectionPath)+1)/64 + 1; words > len(walk.seen) {
 		walk.seenLong = make([]uint64, words)
 	}
-	return walk.match(params, 0, 0, 0)
+	matched := walk.match(params, 0, 0, 0)
+	if walk.checks > maxConstraintChecks {
+		clear(params[:len(parser.params)])
+		return true
+	}
+	return matched
 }
+
+// maxConstraintChecks is how many values matchAnyEnd asks the constraints about. Behind that the prefix covers the path
+// with empty parameters: a long path must neither get past a guard nor show it a value a constraint refuses.
+const maxConstraintChecks = 64
 
 // prefixWalk is the state of matchAnyEnd. It visits a segment at most once at each position of the path, which bounds
 // the work by the product of both.
@@ -1459,6 +1468,7 @@ type prefixWalk struct {
 	path          string
 	seenLong      []uint64   // in place of seen where that is too short
 	seen          [32]uint64 // a bit for each segment and position
+	checks        int        // the values constraints were asked about
 }
 
 // visit reports whether segment i is at this position for the first time.
@@ -1497,7 +1507,12 @@ func (w *prefixWalk) match(params *[maxParams]string, i, param, at int) bool {
 		value := w.path[at : at+n]
 		params[param] = value
 		failed := func(c *Constraint) bool { return !c.matchConstraint(value) }
-		if !slices.ContainsFunc(w.parser.constraintsOf(param), failed) && w.match(params, i+1, param+1, at+n) {
+		constraints := w.parser.constraintsOf(param)
+		if len(constraints) > 0 {
+			w.checks++
+		}
+		if w.checks > maxConstraintChecks ||
+			(!slices.ContainsFunc(constraints, failed) && w.match(params, i+1, param+1, at+n)) {
 			return true
 		}
 	}
