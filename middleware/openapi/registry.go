@@ -214,7 +214,7 @@ func (reg *schemaRegistry) component(key *schemaKey, describe func() map[string]
 // decodes its own fields, and a type with a schema of its own describes itself.
 func (reg *schemaRegistry) strictFor(t reflect.Type) bool {
 	return reg != nil && reg.strict && reg.request && reg.tagKey() == tagJSON && t.Kind() == reflect.Struct &&
-		!hasCustomSchema(t, reg) && !implementsMarshaler(t, jsonUnmarshalerType)
+		!hasCustomSchema(t, reg) && !unmarshalsJSON(t)
 }
 
 // strictSchema adds additionalProperties: false to the schema of a struct strictFor accepts.

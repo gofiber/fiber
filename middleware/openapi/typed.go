@@ -578,7 +578,7 @@ func hasBodyFields(t reflect.Type) bool { return anyBodyField(t, isBodyField) }
 // anyBodyField reports whether a body can fill a field of t that matches. Only the UnmarshalJSON of t itself can fill
 // one behind an unfillable embedded pointer.
 func anyBodyField(t reflect.Type, match func(*reflect.StructField) bool) bool {
-	decodesItself := reflect.PointerTo(t).Implements(jsonUnmarshalerType)
+	decodesItself := unmarshalsJSON(t)
 	descend := func(field *reflect.StructField) bool {
 		return embedsBodyStruct(field) && (decodesItself || !unfillableEmbed(field))
 	}
@@ -712,7 +712,7 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 		binding.body = &sourceView{typ: reflect.TypeFor[struct{}]()} // only the array may have a field to read
 	}
 	switch {
-	case reflect.PointerTo(t).Implements(jsonUnmarshalerType):
+	case unmarshalsJSON(t):
 		// Its own UnmarshalJSON decides which keys mean what, so the body is decoded into the type itself.
 		binding.decodeInto(t)
 		if binding.body == nil {
@@ -1510,7 +1510,12 @@ func newBodyTypes() *bodyTypes {
 
 // decodesItself reports whether a type decodes its own JSON or text, so its form is its own business.
 func decodesItself(t reflect.Type) bool {
-	return t == timeType || implementsMarshaler(t, jsonUnmarshalerType) || implementsMarshaler(t, textUnmarshalerType)
+	return t == timeType || unmarshalsJSON(t) || implementsMarshaler(t, textUnmarshalerType)
+}
+
+// unmarshalsJSON reports whether encoding/json leaves the decoding of t to a method of t.
+func unmarshalsJSON(t reflect.Type) bool {
+	return implementsMarshaler(t, jsonUnmarshalerType) || unmarshalsJSONFrom(t)
 }
 
 // decodesFormat reports whether t implements its own decoder for the request's decoded body mediaType.

@@ -708,9 +708,10 @@ body when only `form` or `xml` tags bind it (a field tagged
   not for the body is that parameter, so the body fills none of its fields.
   This holds in nested values too: a nested struct's
   parameter-only fields are left out of the type the body decodes into, or,
-  where that type is kept (one with its own `UnmarshalJSON`, one a recursive
-  type reaches again, or one embedding an unexported struct), cleared after
-  decoding, promoted fields included. A request that does not bind or validate
+  where that type is kept (one with its own `UnmarshalJSON`, or
+  `UnmarshalJSONFrom` with Go 1.27, one a recursive type reaches again, or one
+  embedding an unexported struct), cleared after decoding, promoted fields
+  included. A request that does not bind or validate
   gets a `400`, unless the binder returns its own `*fiber.Error`, such as the
   `422` for a body whose `Content-Type` it cannot decode. A route that binds a
   body or parameters documents that `400` with or without a `StructValidator`,
