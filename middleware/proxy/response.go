@@ -114,7 +114,9 @@ type unreadableFieldsError struct {
 	cause error
 }
 
-func (unreadableFieldsError) Error() string { return "proxy: cannot read the header fields of the upstream response" }
+func (unreadableFieldsError) Error() string {
+	return "proxy: cannot read the header fields of the upstream response"
+}
 
 func (e unreadableFieldsError) Unwrap() error { return e.cause }
 
@@ -128,12 +130,14 @@ func hideUpstreamFields(err error) error {
 }
 
 // resetUpstreamResponse empties a failed upstream response, whose fields were neither stripped nor seen by
-// ModifyResponse, keeping the app's choice of no default Content-Type.
+// ModifyResponse, keeping the app's choices of no default Content-Type and of what to stream, for a further exchange.
 func resetUpstreamResponse(res *fasthttp.Response) {
 	// The option has no getter: without a Content-Type, one is reported only where the default is added.
 	res.Header.SetContentTypeBytes(nil)
 	noDefaultContentType := len(res.Header.ContentType()) == 0
+	streamBody, streamBodyIf := res.StreamBody, res.StreamBodyIf
 	res.Reset()
+	res.StreamBody, res.StreamBodyIf = streamBody, streamBodyIf
 	res.Header.SetNoDefaultContentType(noDefaultContentType)
 }
 

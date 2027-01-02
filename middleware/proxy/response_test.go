@@ -892,6 +892,54 @@ func Test_Proxy_UnreadableFieldsAreNotQuoted(t *testing.T) {
 	}
 }
 
+// Test_Proxy_FailedExchangeKeepsStreamChoice checks that a response set to stream stays so for the exchange a handler tries
+// after one failed, and is then held to the same bound, and that a choice ModifyRequest made ends with its exchange.
+func Test_Proxy_FailedExchangeKeepsStreamChoice(t *testing.T) {
+	t.Parallel()
+	const bound = 1024
+	addr := proxyTestSizedUpstream(t)
+	policy := proxyTestAllowPrivatePolicy()
+	balancer := func(modify, answer fiber.Handler) fiber.Handler {
+		return Balancer(Config{
+			Client:         &fasthttp.LBClient{Clients: []fasthttp.BalancingClient{&fasthttp.HostClient{Addr: addr}}},
+			SecurityPolicy: &policy, MaxResponseBodySize: bound, ModifyRequest: modify, ModifyResponse: answer,
+		})
+	}
+	stream := func(c fiber.Ctx) error { c.Response().StreamBody = true; return nil }
+	for name, tc := range map[string]struct {
+		handler fiber.Handler
+		chunked string
+		chosen  bool // by the handler in front
+	}{
+		"Balancer":                      {handler: balancer(nil, nil), chosen: true},
+		"Balancer, hook reads past":     {handler: balancer(nil, func(c fiber.Ctx) error { c.Response().Body(); return nil }), chunked: "1", chosen: true},
+		"Balancer, chosen by the hook":  {handler: balancer(stream, nil)},
+		"Balancer, hook chooses, reads": {handler: balancer(stream, func(c fiber.Ctx) error { c.Response().Body(); return nil }), chunked: "1"},
+		"Do":                            {handler: proxyTestStreamedHandlers(addr, bound)["Do, response streamed"], chosen: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Get("/", func(c fiber.Ctx) error {
+				if tc.chosen {
+					c.Response().StreamBody = true
+					c.Response().StreamBodyIf = func(*fasthttp.ResponseHeader) bool { return true }
+				}
+				var err error
+				for range 2 {
+					err = tc.handler(c)
+					assert.ErrorIs(t, err, fasthttp.ErrBodyTooLarge) //nolint:testifylint // in a handler
+					assert.Equal(t, tc.chosen, c.Response().StreamBody)
+					assert.Equal(t, tc.chosen, c.Response().StreamBodyIf != nil)
+				}
+				return err
+			})
+			req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-Size", strconv.Itoa(4*bound)), apptest.WithHeaderIf("X-Chunked", tc.chunked))
+			apptest.Expect(t, app, req, fiber.StatusInternalServerError)
+		})
+	}
+}
+
 // A failed exchange leaves the response empty whichever response the client filled, as fasthttp does for its own.
 func Test_Proxy_FailedExchangeEmptiesTheResponse(t *testing.T) {
 	t.Parallel()

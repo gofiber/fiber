@@ -185,6 +185,8 @@ func Balancer(config ...Config) fiber.Handler {
 		// Modify request. The client and whatever is in front of it go by the method that arrived, so a CONNECT
 		// stays one for the answer even if the hook sends the upstream another method.
 		connect := req.Header.IsConnect()
+		// What the hook chooses to stream is for this exchange, not for one the handler tries after it failed.
+		streamBody, streamBodyIf := res.StreamBody, res.StreamBodyIf
 		if cfg.ModifyRequest != nil {
 			if err := cfg.ModifyRequest(c); err != nil {
 				return err
@@ -239,6 +241,7 @@ func Balancer(config ...Config) fiber.Handler {
 		sent := sendUpload(req, func() error { return lbc.Do(req, upstream) })
 		hold.release()
 		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, streamLimit, timeout, keepHeaders...); err != nil {
+			res.StreamBody, res.StreamBodyIf = streamBody, streamBodyIf
 			return err
 		}
 
@@ -254,6 +257,7 @@ func Balancer(config ...Config) fiber.Handler {
 			if streamed && body.failureStands(res) {
 				// As in adoptUpstreamResponse: the failed response's fields are not the error's.
 				resetUpstreamResponse(res)
+				res.StreamBody, res.StreamBodyIf = streamBody, streamBodyIf
 				return body.err
 			}
 		}
