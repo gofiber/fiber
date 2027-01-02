@@ -812,6 +812,30 @@ func Test_Cache_RefusedCredentialRecoversWhenAccepted(t *testing.T) {
 }
 
 // A redirect answering a refused credential, as a login page's does, is no acceptance: the record stays.
+// A request whose cookies parsers disagree on may have been accepted for another session than the one of its key.
+func Test_Cache_AmbiguousCookiesDoNotForgetTheRefusal(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{KeyCookies: []string{"session"}}))
+	var ended atomic.Bool
+	app.Get("/", func(c fiber.Ctx) error {
+		if ended.Load() && c.Get(fiber.HeaderCookie) == "session=alice" {
+			return c.SendStatus(fiber.StatusForbidden)
+		}
+		return c.SendString("page")
+	})
+	get := func(cookie, lang, cacheControl string) reply {
+		return cacheTestCGet(t, app, "/", fiber.HeaderCookie, cookie, fiber.HeaderAcceptLanguage, lang, fiber.HeaderCacheControl, cacheControl)
+	}
+	require.Equal(t, cacheMiss, get("session=alice", "de", "").cache)
+	require.Equal(t, cacheMiss, get("session=alice", "fr", "").cache)
+	ended.Store(true)
+	require.Equal(t, fiber.StatusForbidden, get("session=alice", "de", "no-cache").status)
+
+	cacheTestCRequireReply(t, get("session; session=alice", "fr", ""), cacheUnreachable, "page")
+	require.Equal(t, fiber.StatusForbidden, get("session=alice", "fr", "").status)
+}
+
 func Test_Cache_RedirectDoesNotForgetTheRefusal(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

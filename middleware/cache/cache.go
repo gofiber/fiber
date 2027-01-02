@@ -1246,6 +1246,7 @@ func New(config ...Config) fiber.Handler {
 		// The key holds the collected cookies, so the handler is given those as well, whether or not its page turns out to
 		// vary on them: a page built from another spelling, such as lang="de", would be served for lang=de.
 		fieldname.CollectCookies(&c.Request().Header)
+		ambiguousCookies := cfg.usesDefaultKeyGenerator && len(cfg.KeyCookies) > 0 && !cookiesReadAlike(&c.Request().Header)
 
 		// Read before the handler can clear the credential or rewrite the path.
 		urlGroup := refusals.group(c, generatedKey)
@@ -1427,8 +1428,9 @@ func New(config ...Config) fiber.Handler {
 			return nil
 		}
 
-		// The origin accepting a credential recorded as refused ends the record, stored or not.
-		if refusalRecorded && acceptsCredential(status) {
+		// The origin accepting a credential recorded as refused ends the record, stored or not. It may have read another
+		// one in cookies that parsers disagree on.
+		if refusalRecorded && acceptsCredential(status) && !ambiguousCookies {
 			refusals.forget(reqCtx, recordKey)
 		}
 
@@ -1494,7 +1496,7 @@ func New(config ...Config) fiber.Handler {
 		// be stored for the requests that never sent it.
 		keyReadsCookies := (cfg.usesDefaultKeyGenerator && (len(cfg.KeyCookies) > 0 || slices.Contains(cfg.KeyHeaders, "cookie"))) ||
 			(!cfg.DisableVaryHeaders && slices.Contains(respVaryNames, "cookie"))
-		if keyReadsCookies && droppedReceivedCookie(c.Request()) {
+		if ambiguousCookies || (keyReadsCookies && droppedReceivedCookie(c.Request())) {
 			markUnreachable()
 			return nil
 		}

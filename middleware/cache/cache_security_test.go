@@ -3203,6 +3203,57 @@ func Test_Cache_CookieTheCollectionDropsIsNotStored(t *testing.T) {
 	}
 }
 
+// KeyCookies keys the cookies fasthttp finds. A net/http handler or an upstream may find others in such a field, so what it
+// answers is not stored under them. A key that holds the whole field tells these requests apart by itself.
+func Test_Cache_KeyCookiesLeavesOutCookiesReadInMoreWays(t *testing.T) {
+	t.Parallel()
+	route := adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		value := "none"
+		if cookie, err := r.Cookie("lang"); err == nil {
+			value = cookie.Value
+		}
+		_, _ = io.WriteString(w, "lang="+value) //nolint:errcheck // checked by the body
+	})
+	for _, tc := range []struct {
+		name, cookie string
+		unstored     bool
+	}{
+		{name: "pairs", cookie: "a=1; lang=de; b="},
+		{name: "a quoted value", cookie: `lang="de"`},
+		{name: "empty cookies", cookie: "lang=de;; a=1;"},
+		{name: "a name alone", cookie: "lang; lang=de", unstored: true},
+		{name: "another name alone", cookie: "junk; lang=de", unstored: true},
+		{name: "a space in a value", cookie: "lang=de; a=1 lang=fr", unstored: true},
+		{name: "a tab in a quoted value", cookie: "lang=de; a=\"1\tlang=fr\"", unstored: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			wire := cacheTestCWireOf(t, &Config{KeyCookies: []string{"lang"}}, route)
+			want := cacheMiss
+			if tc.unstored {
+				want = cacheUnreachable
+			}
+			require.Equal(t, want, wire.get("Cookie: "+tc.cookie).cache)
+			if tc.unstored {
+				cacheTestCRequireReply(t, wire.get("Cookie: lang=de"), cacheMiss, "lang=de")
+			}
+			require.Equal(t, cacheHit, wire.get("Cookie: "+tc.cookie).cache, "a hit serves what the key selects")
+
+			wire = cacheTestCWireOf(t, &Config{KeyHeaders: []string{fiber.HeaderCookie}}, route)
+			require.Equal(t, cacheMiss, wire.get("Cookie: "+tc.cookie).cache)
+		})
+	}
+}
+
+func Test_cookiesReadAlike_count(t *testing.T) {
+	t.Parallel()
+	var h fasthttp.RequestHeader
+	h.Set(fiber.HeaderCookie, strings.Repeat("a=1;", maxReadCookies))
+	require.True(t, cookiesReadAlike(&h))
+	h.Set(fiber.HeaderCookie, strings.Repeat("a=1;", maxReadCookies+1))
+	require.False(t, cookiesReadAlike(&h))
+}
+
 // The key holds the collected cookies, so the handler reads those as well, also on the first request for a page that turns
 // out to vary on them. Otherwise the page an upstream made of lang="de" would be served for lang=de. What middleware in
 // front read of the field stays as it was, also once the handler writes a header.

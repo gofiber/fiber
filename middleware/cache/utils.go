@@ -233,6 +233,22 @@ func droppedReceivedCookie(req *fasthttp.Request) bool {
 	return false
 }
 
+// maxReadCookies is how many cookies net/http reads from a request; of more it reads none.
+const maxReadCookies = 3000
+
+// cookiesReadAlike reports whether any parser finds the same cookies in the request as fasthttp, which KeyCookies goes
+// by: a cookie without "=" has the empty name here and its text as the name elsewhere, and some parsers end a value at a space.
+func cookiesReadAlike(h *fasthttp.RequestHeader) bool {
+	count := 0
+	for name, value := range h.Cookies() {
+		count++
+		if count > maxReadCookies || (len(name) == 0 && len(value) > 0) || bytes.ContainsAny(value, " \t") {
+			return false
+		}
+	}
+	return true
+}
+
 // hopByHopNames are what a request may list in Connection without withholding a header the key can
 // tell requests apart by: the options, the hop-by-hop fields a forwarding handler drops from every
 // request alike, and HTTP2-Settings, which an h2c upgrade must list (RFC 7540 section 3.2.1).
