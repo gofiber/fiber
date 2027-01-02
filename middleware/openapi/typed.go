@@ -564,7 +564,13 @@ func embedsParamStruct(field *reflect.StructField, tag string) bool {
 // promotes as no tag does.
 func embedsBodyStruct(field *reflect.StructField) bool {
 	name, _, _ := strings.Cut(field.Tag.Get(tagJSON), ",")
-	return embedsStruct(field) && name == ""
+	return embedsStruct(field) && name == "" && !isParamEmbed(field)
+}
+
+// isParamEmbed reports whether a field embeds a struct that is itself a parameter, which the body must not fill.
+func isParamEmbed(field *reflect.StructField) bool {
+	location, _ := parameterOf(field)
+	return embedsStruct(field) && location != "" && !hasBodyTag(field)
 }
 
 // anyField reports whether a struct has an exported field that matches, searching the embedded structs descend accepts.
@@ -751,7 +757,7 @@ func newBodyView(t reflect.Type) *sourceView {
 func newArrayView(t reflect.Type) *sourceView {
 	descend := func(field *reflect.StructField) bool {
 		name, _, _ := strings.Cut(fieldTag(field, tagCBOR), ",")
-		return embedsStruct(field) && name == ""
+		return embedsStruct(field) && name == "" && !isParamEmbed(field)
 	}
 	return cmp.Or(newSourceView(t, descend, isBodyField, []viewDecoder{{tag: tagCBOR, name: cborFieldName}}), &sourceView{})
 }

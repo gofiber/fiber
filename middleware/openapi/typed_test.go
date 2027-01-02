@@ -2394,3 +2394,49 @@ func Test_OpenAPI_TypedBadRequestDoesNotPrintAStruct(t *testing.T) {
 	body := apptest.Body(t, apptest.Expect(t, app, strictPost("/orders", fiber.MIMEApplicationJSON, `{"sku":1}`), fiber.StatusBadRequest))
 	require.Contains(t, body, "of type string", "a message that names no view is sent whole")
 }
+
+type callerParameter struct {
+	Role string
+	Note string
+}
+
+type taggedEmbedRequest struct {
+	callerParameter `query:"hidden"` //nolint:unused // unexported, so nothing fills it
+	CallerParameter `header:"X-Caller"`
+	*CallerCookie   `cookie:"caller"`
+	Name            string `json:"name"`
+}
+
+type CallerParameter struct {
+	Role string
+	Note string
+}
+
+type CallerCookie struct{ Theme string }
+
+func Test_OpenAPI_TypedEmbeddedParameterIsNotFilledFromTheBody(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	echo := func(_ fiber.Ctx, req *taggedEmbedRequest) (*userResponse, error) {
+		theme := "none"
+		if req.CallerCookie != nil {
+			theme = req.Theme
+		}
+		return &userResponse{Echo: strings.Join([]string{req.Name, req.CallerParameter.Role, req.callerParameter.Role, theme}, "|")}, nil
+	}
+	Typed(app, fiber.MethodPost, "/typed", echo)
+	Typed(app, fiber.MethodPost, "/strict", echo, WithStrictBody())
+	for _, tc := range []struct{ contentType, body string }{
+		{fiber.MIMEApplicationJSON, `{"name":"a","Role":"admin","Note":"x","Theme":"dark"}`},
+		{fiber.MIMEApplicationForm, "name=a&Role=admin&Note=x&Theme=dark"},
+		{fiber.MIMEApplicationXML, "<r><Name>a</Name><Role>admin</Role><Note>x</Note><Theme>dark</Theme></r>"},
+	} {
+		req := strictPost("/typed", tc.contentType, tc.body)
+		req.Header.Set("X-Caller.Role", "viewer")
+		apptest.ExpectBody(t, app, req, fiber.StatusOK, `{"echo":"a|viewer||none"}`)
+	}
+	apptest.Expect(t, app, strictPost("/strict", fiber.MIMEApplicationJSON, `{"name":"a","Role":"admin"}`), fiber.StatusBadRequest)
+
+	app.Use(New())
+	require.NotContains(t, string(fetchSpecBody(t, app)), `"Role":`, "the document has the embed as header parameters only")
+}

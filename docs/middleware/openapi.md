@@ -704,7 +704,9 @@ body when only `form` or `xml` tags bind it (a field tagged
   header, cookie or query parameter cannot set a body field such as `IsAdmin`.
   Each source decodes only its own fields, so a key named after another
   source's field, such as `ID` in the JSON body for a `uri:"id"` field, is
-  ignored, not rejected. This holds in nested values too: a nested struct's
+  ignored, not rejected. An embedded struct that is tagged for a parameter and
+  not for the body is that parameter, so the body fills none of its fields.
+  This holds in nested values too: a nested struct's
   parameter-only fields are left out of the type the body decodes into, or,
   where that type is kept (one with its own `UnmarshalJSON`, one a recursive
   type reaches again, or one embedding an unexported struct), cleared after
