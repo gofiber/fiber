@@ -15,7 +15,8 @@ type Config struct {
 	// Optional. Default: nil
 	Next func(c fiber.Ctx) bool
 
-	// ModifyRequest allows you to alter the request
+	// ModifyRequest allows you to alter the request. An error it returns is the answer, and a
+	// request it ends with c.Drop or c.End is not forwarded either.
 	//
 	// Optional. Default: nil
 	ModifyRequest fiber.Handler
