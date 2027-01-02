@@ -22,7 +22,8 @@ type Config struct {
 
 	// ModifyResponse allows you to alter the response. It runs on the upstream's
 	// response with its trailer section already dropped and, unless the policy
-	// keeps them, its hop-by-hop fields stripped.
+	// keeps them, its hop-by-hop fields stripped. Call c.Response().Reset() before
+	// returning an error that refuses the response: its fields go out otherwise.
 	//
 	// Optional. Default: nil
 	ModifyResponse fiber.Handler

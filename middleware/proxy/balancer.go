@@ -248,18 +248,20 @@ func Balancer(config ...Config) fiber.Handler {
 		// Modify response
 		if cfg.ModifyResponse != nil {
 			body, streamed := res.BodyStream().(*upstreamBody)
-			if err := cfg.ModifyResponse(c); err != nil {
-				return err
-			}
+			err := cfg.ModifyResponse(c)
 			// A hook whose read of the stream failed, past the bound or because the upstream broke off, fails
 			// the request, unless it set a response of its own since: the stream would end the response early,
 			// and fasthttp's Body replaces a body whose read failed with the error's text.
 			if streamed && body.failureStands(res) {
 				// As in adoptUpstreamResponse: the failed response's fields are not the error's.
+				fieldname.DetachResponse(&res.Header) // the hook's error may quote a field
 				resetUpstreamResponse(res)
 				res.StreamBody, res.StreamBodyIf = streamBody, streamBodyIf
-				return body.err
+				if err == nil {
+					err = body.err
+				}
 			}
+			return err
 		}
 
 		// Return nil to end proxying if no error

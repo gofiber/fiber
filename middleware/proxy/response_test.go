@@ -839,16 +839,39 @@ func Test_Proxy_Balancer_FailedStreamLeavesNoHeaders(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	app := fiber.New()
-	app.Get("/", Balancer(Config{
-		Servers: []string{upstream.URL}, SecurityPolicy: &policy, MaxResponseBodySize: bound,
-		ModifyRequest:  func(c fiber.Ctx) error { c.Response().StreamBody = true; return nil },
-		ModifyResponse: func(c fiber.Ctx) error { c.Response().Body(); return nil },
-	}))
+	for name, tc := range map[string]struct {
+		answer func(c fiber.Ctx) error
+		body   string
+		status int
+	}{
+		"no error returned": {
+			answer: func(fiber.Ctx) error { return nil },
+			status: fiber.StatusInternalServerError, body: fasthttp.ErrBodyTooLarge.Error(),
+		},
+		"error returned": {
+			answer: func(c fiber.Ctx) error {
+				return fiber.NewError(fiber.StatusBadGateway, c.GetRespHeader(fiber.HeaderCacheControl))
+			},
+			status: fiber.StatusBadGateway, body: "public, max-age=60",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, err error) error {
+				c.Set("X-First", "the first line written")
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Get("/", Balancer(Config{
+				Servers: []string{upstream.URL}, SecurityPolicy: &policy, MaxResponseBodySize: bound,
+				ModifyRequest:  func(c fiber.Ctx) error { c.Response().StreamBody = true; return nil },
+				ModifyResponse: func(c fiber.Ctx) error { c.Response().Body(); return tc.answer(c) },
+			}))
 
-	resp := apptest.ExpectBody(t, app, "/", fiber.StatusInternalServerError, fasthttp.ErrBodyTooLarge.Error())
-	for _, field := range []string{fiber.HeaderSetCookie, fiber.HeaderCacheControl} {
-		require.Empty(t, resp.Header.Values(field), field)
+			resp := apptest.ExpectBody(t, app, "/", tc.status, tc.body)
+			for _, field := range []string{fiber.HeaderSetCookie, fiber.HeaderCacheControl} {
+				require.Empty(t, resp.Header.Values(field), field)
+			}
+		})
 	}
 }
 
