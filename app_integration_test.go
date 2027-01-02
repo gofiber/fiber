@@ -1229,6 +1229,29 @@ func Test_Integration_ReplacedUploadIsReadToItsEnd(t *testing.T) {
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, "in front of "+upload)
 }
 
+// A handler can call another app on its request, and read the upload once that app has returned.
+func Test_Integration_UploadReadAfterInnerApp(t *testing.T) {
+	t.Parallel()
+	inner := fiber.New()
+	inner.Post("/", func(c fiber.Ctx) error {
+		_, err := io.CopyN(io.Discard, c.BodyStream(), 1)
+		return err //nolint:wrapcheck // the test needs none
+	})
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Post("/", func(c fiber.Ctx) error {
+		upload := c.BodyStream()
+		inner.Handler()(c.RequestCtx())
+		rest, err := io.ReadAll(upload)
+		if err != nil {
+			return err //nolint:wrapcheck // the test needs none
+		}
+		return c.Send(rest)
+	})
+	req := apptest.Req(fiber.MethodPost, "/")
+	req.Body, req.ContentLength = io.NopCloser(strings.NewReader("hello")), -1
+	apptest.ExpectBody(t, app, req, fiber.StatusOK, "ello")
+}
+
 // The handler of an sse stream runs once those in front have returned, those of an app that called its app on the
 // RequestCtx among them. A parameter that one of them left in a local stays as it was.
 func Test_Integration_SSEBehindAHandler_KeepsParamsInLocals(t *testing.T) {
