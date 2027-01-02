@@ -2035,8 +2035,14 @@ func (app *App) init() *App {
 
 	// Register the Services shutdown handler once the app is initialized and unlocked.
 	app.Hooks().OnPostShutdown(func(_ error) error {
-		if err := app.shutdownServices(app.servicesShutdownCtx()); err != nil {
-			log.Errorf("failed to shutdown services: %v", err)
+		for _, target := range app.appsInnermostFirst() {
+			owner := target
+			if target.configured.ServicesShutdownContextProvider == nil {
+				owner = app
+			}
+			if err := target.shutdownServices(owner.servicesShutdownCtx()); err != nil {
+				log.Errorf("failed to shutdown services: %v", err)
+			}
 		}
 		if app.sharedState != nil && app.sharedState.storage != nil {
 			if err := app.sharedState.Close(); err != nil {

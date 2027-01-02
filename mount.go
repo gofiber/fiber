@@ -532,6 +532,25 @@ func (app *App) mountedApps() []*App {
 	return apps
 }
 
+// appsInnermostFirst returns this app and every app mounted below it, each one behind the apps that are mounted on it.
+func (app *App) appsInnermostFirst() []*App {
+	var apps []*App
+	seen := make(map[*App]bool)
+	var visit func(*App)
+	visit = func(a *App) {
+		if seen[a] {
+			return
+		}
+		seen[a] = true
+		for _, mounted := range slices.Backward(a.mountedAppsSnapshot()) {
+			visit(mounted)
+		}
+		apps = append(apps, a)
+	}
+	visit(app)
+	return apps
+}
+
 // mountedAppRef is an app reachable from another one: the path it is reachable
 // at, and the domain patterns a request has to satisfy to get there.
 type mountedAppRef struct {
