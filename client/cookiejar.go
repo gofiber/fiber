@@ -671,8 +671,9 @@ func (cj *CookieJar) readRedirect(req *fasthttp.Request, resp *fasthttp.Response
 // The cookies req was given before the first hop are left as they are under every other name:
 // a chain does not pick its cookies anew for each hop. A hop carries at most maxCookiesPerRequest
 // cookies of the jar all the same, as the first one does (limitRedirectCookies): caller tells the
-// cookies the caller gave the request, which it keeps, from the jar's.
-func (cj *CookieJar) writeRedirectCookies(req *fasthttp.Request, caller cookieCaller) {
+// cookies the caller gave the request, which it keeps, from the jar's. cookies are those
+// the jar sends to the URI of req, the most specific first; they are released.
+func writeRedirectCookies(req *fasthttp.Request, cookies []*fasthttp.Cookie, caller cookieCaller) {
 	names, noted := req.UserValue(redirectCookiesKey{}).(*cookieNames)
 	if !noted {
 		return
@@ -682,8 +683,6 @@ func (cj *CookieJar) writeRedirectCookies(req *fasthttp.Request, caller cookieCa
 	defer fasthttp.ReleaseRequest(own)
 	complete := caller != nil && caller.callerCookies(own)
 
-	uri := req.URI()
-	cookies := cj.getByHostAndPath(uri.Host(), uri.Path(), bytes.Equal(uri.Scheme(), httpsScheme))
 	// As in dumpCookiesToReq: the most specific cookie of a name, and no cookie past maxCookiesPerRequest.
 	sent := cookies[:min(len(cookies), maxCookiesPerRequest)]
 	for _, name := range *names {

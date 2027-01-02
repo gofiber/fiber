@@ -48,16 +48,37 @@ type redirectOptions struct {
 	call *cancelContext
 	// caller tells the cookies the caller gave the request from the jar's, of which a hop carries at
 	// most maxCookiesPerRequest, as the first one does. nil: they cannot be told apart, and none is dropped.
-	caller           cookieCaller
+	caller cookieCaller
+	// ownHost and ownHTTPS are the origin the call was made for, set with ownAddr.
+	ownHost          string
 	sensitiveHeaders crosshost.HeaderNames
 	maxRedirects     int
-	// fixedAddr marks a transport that dials addresses of its own, not the host a URL names.
-	fixedAddr bool
+	// ownAddr marks a transport that dials addresses of its own, not the host a URL names.
+	ownAddr  bool
+	ownHTTPS bool
+}
+
+// dialsOwnAddr marks the transport as one that dials its own address for uri, whatever a redirect names.
+// A retry can start on the hop the attempt before it reached, so only the first one sets the origin.
+func (o *redirectOptions) dialsOwnAddr(uri *fasthttp.URI) {
+	if o.ownAddr || o.jar == nil {
+		return
+	}
+	o.ownAddr = true
+	o.ownHost = normalizeCookieHost(string(uri.Host()))
+	o.ownHTTPS = utils.EqualFold(uri.Scheme(), httpsScheme)
+}
+
+// jarSitsOut reports whether the jar takes no part in the exchange for uri: it goes by the URL, and the
+// server at a fixed address would get, and could set, the cookies of any origin it redirects to.
+func (o *redirectOptions) jarSitsOut(uri *fasthttp.URI) bool {
+	return o.ownAddr && (normalizeCookieHost(string(uri.Host())) != o.ownHost ||
+		utils.EqualFold(uri.Scheme(), httpsScheme) != o.ownHTTPS)
 }
 
 // readCookies hands resp, a redirect that answered req and that the chain will not return, to the jar.
 func (o *redirectOptions) readCookies(req *fasthttp.Request, resp *fasthttp.Response) {
-	if o.jar == nil || !o.call.hold() {
+	if o.jar == nil || o.jarSitsOut(req.URI()) || !o.call.hold() {
 		return
 	}
 	o.jar.readRedirect(req, resp)
@@ -74,7 +95,11 @@ func (o *redirectOptions) writeCookies(req *fasthttp.Request) bool {
 	if !o.call.hold() {
 		return false
 	}
-	o.jar.writeRedirectCookies(req, o.caller)
+	var cookies []*fasthttp.Cookie
+	if uri := req.URI(); !o.jarSitsOut(uri) {
+		cookies = o.jar.getByHostAndPath(uri.Host(), uri.Path(), utils.EqualFold(uri.Scheme(), httpsScheme))
+	}
+	writeRedirectCookies(req, cookies, o.caller)
 	o.call.release()
 	return true
 }
@@ -370,7 +395,7 @@ func (h *hostClientTransport) DoRedirects(req *fasthttp.Request, resp *fasthttp.
 	if h.client.DisablePathNormalizing {
 		req.URI().DisablePathNormalizing = true
 	}
-	opts.fixedAddr = true
+	opts.dialsOwnAddr(req.URI())
 	return doRedirectsWithClient(req, resp, opts, h.client)
 }
 
@@ -455,7 +480,7 @@ func (l *lbClientTransport) DoRedirects(req *fasthttp.Request, resp *fasthttp.Re
 	if l.DisablePathNormalizing() {
 		req.URI().DisablePathNormalizing = true
 	}
-	opts.fixedAddr = true
+	opts.dialsOwnAddr(req.URI())
 	return doRedirectsWithClient(req, resp, opts, l.client)
 }
 
@@ -715,8 +740,7 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 	asBuilt := req.URI().DisablePathNormalizing
 	initialHost := string(req.URI().Host())
 	initialHostname := hostnameWithoutPort(initialHost)
-	initialHTTPS := utils.EqualFold(req.URI().Scheme(), httpsScheme)
-	initialAddr := fasthttp.AddMissingPort(initialHost, initialHTTPS)
+	initialAddr := fasthttp.AddMissingPort(initialHost, utils.EqualFold(req.URI().Scheme(), httpsScheme))
 	// Asked before the first hop: sending the request reads its body stream, and fasthttp drops it then.
 	streamed := req.IsBodyStream()
 	redirects := 0
@@ -792,18 +816,6 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 		if err != nil {
 			return err
 		}
-		// nextURL is absolute, and fasthttp writes its scheme in lowercase.
-		nextHTTPS := strings.HasPrefix(nextURL, "https:")
-		// The jar goes by the URL, but the hop returns to the server that redirected, which would get and
-		// could set the cookies of any host it names, or the Secure ones over a connection that stays plain.
-		if opts.fixedAddr && opts.jar != nil {
-			if normalizeCookieHost(nextHost) != normalizeCookieHost(initialHost) {
-				return ErrRedirectFixedAddr
-			}
-			if nextHTTPS != initialHTTPS {
-				return fasthttp.ErrHostClientRedirectToDifferentScheme
-			}
-		}
 		currentURL = nextURL
 
 		// 301, 302 and 303 retry as a GET without the body: net/http's
@@ -837,8 +849,8 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 		}
 		// A Host header of the caller's belongs to the initial URL: a hop whose URL names another
 		// host or port takes its own, subdomains included. A port the URL leaves out is the default
-		// of its scheme.
-		nextAddr := fasthttp.AddMissingPort(nextHost, nextHTTPS)
+		// of its scheme. nextURL is absolute, and fasthttp writes its scheme in lowercase.
+		nextAddr := fasthttp.AddMissingPort(nextHost, strings.HasPrefix(nextURL, "https:"))
 		if !utils.EqualFold(nextAddr, initialAddr) {
 			req.UseHostHeader = false
 		}

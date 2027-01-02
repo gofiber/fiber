@@ -1728,103 +1728,144 @@ func Test_Transport_DoRedirects_RefusesUnparsableTarget(t *testing.T) {
 	}
 }
 
-// A HostClient or LBClient delivers each hop to its own address, so a Location's origin must not choose the cookies.
+// clientTestCFixedAddr names the clients that dial an address of their own, whatever host a URL names.
+var clientTestCFixedAddr = map[string]func(dial fasthttp.DialFunc) *Client{
+	"host client": func(dial fasthttp.DialFunc) *Client {
+		return NewWithHostClient(&fasthttp.HostClient{Addr: "partner.example:80", Dial: dial})
+	},
+	"balancer": func(dial fasthttp.DialFunc) *Client {
+		return NewWithLBClient(&fasthttp.LBClient{Timeout: 5 * time.Second, Clients: []fasthttp.BalancingClient{
+			&fasthttp.HostClient{Addr: "partner.example:80", Dial: dial},
+		}})
+	},
+	"balancer of pipeline clients": func(dial fasthttp.DialFunc) *Client {
+		return NewWithLBClient(&fasthttp.LBClient{Timeout: 5 * time.Second, Clients: []fasthttp.BalancingClient{
+			&fasthttp.PipelineClient{Addr: "partner.example:80", Dial: dial},
+		}})
+	},
+}
+
+// The server at the fixed address answers every hop, so the origin a Location names must not choose the cookies.
 func Test_Transport_FixedAddr_RedirectKeepsOtherOriginsCookies(t *testing.T) {
 	t.Parallel()
-	const addr = "partner.example:80"
-	balance := func(c fasthttp.BalancingClient) *Client {
-		return NewWithLBClient(&fasthttp.LBClient{Timeout: 5 * time.Second, Clients: []fasthttp.BalancingClient{c}})
-	}
-	for _, tr := range []struct {
-		build func(dial fasthttp.DialFunc) *Client
-		name  string
-	}{
-		{name: "host client", build: func(dial fasthttp.DialFunc) *Client {
-			return NewWithHostClient(&fasthttp.HostClient{Addr: addr, Dial: dial})
-		}},
-		{name: "balancer", build: func(dial fasthttp.DialFunc) *Client {
-			return balance(&fasthttp.HostClient{Addr: addr, Dial: dial})
-		}},
-		{name: "balancer of pipeline clients", build: func(dial fasthttp.DialFunc) *Client {
-			return balance(&fasthttp.PipelineClient{Addr: addr, Dial: dial})
-		}},
-	} {
-		for _, tc := range []struct {
-			wantErr      error
-			name, origin string // origin is where the redirect points
-			held         string // the Set-Cookie already in the jar for origin
-			noJar        bool
-		}{
-			{name: "another host", origin: "http://billing.example", held: "sid=secret", wantErr: ErrRedirectFixedAddr},
-			{name: "subdomain", origin: "http://a.partner.example", held: "sid=secret", wantErr: ErrRedirectFixedAddr},
-			{
-				name: "https", origin: "https://partner.example", held: "sid=secret; Secure",
-				wantErr: fasthttp.ErrHostClientRedirectToDifferentScheme,
-			},
-			{name: "same host on another port", origin: "http://PARTNER.example:8080"},
-			{name: "another host without a jar", origin: "http://billing.example", noJar: true},
+	for name, build := range clientTestCFixedAddr {
+		for _, origin := range []string{
+			"http://billing.example", "http://www.partner.example", "http://partner.example.", "https://partner.example",
 		} {
-			t.Run(tr.name+"/"+tc.name, func(t *testing.T) {
+			if name != "balancer of pipeline clients" && strings.HasPrefix(origin, "https:") {
+				continue // a HostClient refuses the scheme itself
+			}
+			t.Run(name+"/"+origin, func(t *testing.T) {
 				t.Parallel()
-				var hops atomic.Int32
+				hops := make(chan string, 4)
 				dial := clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
-					if hops.Add(1) == 1 {
-						ctx.Response.Header.Set(fiber.HeaderSetCookie, "sid=partner; Path=/")
-						ctx.Response.Header.Set(fiber.HeaderLocation, tc.origin+"/app/next")
+					hops <- string(ctx.Path()) + " " + string(ctx.Request.Header.Peek("Cookie"))
+					switch string(ctx.Path()) {
+					case "/feed":
+						// The names of the cookies the jar holds for the other origin.
+						ctx.Response.Header.Add(fiber.HeaderSetCookie, "sid=partner; Path=/")
+						ctx.Response.Header.Add(fiber.HeaderSetCookie, "tok=partner; Path=/")
+						ctx.Response.Header.Set(fiber.HeaderLocation, origin+"/app/step")
 						ctx.SetStatusCode(fasthttp.StatusFound)
-						return
+					case "/app/step":
+						ctx.Response.Header.Set(fiber.HeaderSetCookie, "sid=planted; Path=/")
+						ctx.Response.Header.Set(fiber.HeaderLocation, "/app/end")
+						ctx.SetStatusCode(fasthttp.StatusFound)
+					default:
+						ctx.Response.Header.Set(fiber.HeaderSetCookie, "tok=planted; Path=/")
 					}
-					ctx.Response.Header.Set(fiber.HeaderSetCookie, "sid=planted; Path=/app")
 				})
 
 				jar := clientTestCJar(t)
-				c := tr.build(dial)
-				if !tc.noJar {
-					c.SetCookieJar(jar)
+				secure := ""
+				if strings.HasPrefix(origin, "https:") {
+					secure = "; Secure"
 				}
-				if tc.held != "" {
-					clientTestCReceiveURL(t, jar, tc.origin+"/app/login", tc.held)
-				}
-
-				resp, err := c.Get("http://partner.example/feed", Config{MaxRedirects: 3})
-				if tc.wantErr != nil {
-					require.ErrorIs(t, err, tc.wantErr)
-					require.Equal(t, int32(1), hops.Load(), "the hop must not be sent")
-					require.Equal(t, "sid=secret", cookieHeaderFor(jar, tc.origin+"/app/x"))
-					return
-				}
+				clientTestCReceiveURL(t, jar, origin+"/app/login", "sid=secret; Path=/"+secure, "tok=secret; Path=/"+secure)
+				resp, err := build(dial).SetCookieJar(jar).Get("http://partner.example/feed", Config{MaxRedirects: 3})
 				require.NoError(t, err)
 				defer resp.Close()
-				require.Equal(t, int32(2), hops.Load())
+
+				require.Equal(t, "/feed ", <-hops)
+				require.Equal(t, "/app/step ", <-hops)
+				require.Equal(t, "/app/end ", <-hops)
+				require.Len(t, resp.Cookies(), 1, "the response still reports its cookies")
+				require.Equal(t, "sid=secret; tok=secret", cookieHeaderFor(jar, origin+"/"))
+				if secure == "" { // else the two share a host, and http cannot replace a Secure cookie
+					require.Equal(t, "sid=partner; tok=partner", cookieHeaderFor(jar, "http://partner.example/"))
+				}
 			})
 		}
 	}
 }
 
-// A streamed request is retried from wherever its chain left it, and that must never be the hop that was refused.
-func Test_Transport_FixedAddr_RetryStaysOnInitialHost(t *testing.T) {
+func Test_Transport_FixedAddr_RedirectBackUsesJar(t *testing.T) {
 	t.Parallel()
-	var strayed atomic.Bool
+	for name, build := range clientTestCFixedAddr {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hops := make(chan string, 4)
+			dial := clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
+				hops <- string(ctx.Host()) + " " + string(ctx.Request.Header.Peek("Cookie"))
+				switch string(ctx.Path()) {
+				case "/feed":
+					ctx.Response.Header.Set(fiber.HeaderSetCookie, "sid=partner; Path=/")
+					ctx.Redirect("http://a.partner.example/step", fasthttp.StatusFound)
+				case "/step":
+					ctx.Redirect("http://PARTNER.example:8080/end", fasthttp.StatusFound)
+				default:
+					ctx.Response.Header.Set(fiber.HeaderSetCookie, "last=1; Path=/")
+				}
+			})
+
+			jar := clientTestCJar(t)
+			resp, err := build(dial).SetCookieJar(jar).
+				Get("http://partner.example/feed", Config{MaxRedirects: 3, Cookie: map[string]string{"own": "caller"}})
+			require.NoError(t, err)
+			defer resp.Close()
+
+			require.Equal(t, "partner.example own=caller", <-hops)
+			require.Equal(t, "a.partner.example own=caller", <-hops, "a subdomain keeps the cookies of the caller")
+			require.Equal(t, "partner.example:8080 own=caller; sid=partner", <-hops)
+			require.Equal(t, "sid=partner; last=1", cookieHeaderFor(jar, "http://partner.example/"))
+		})
+	}
+}
+
+// A streamed request is retried from the hop its chain reached, which must not pass for the origin of the call.
+func Test_Transport_FixedAddr_RetryKeepsOtherOriginsCookies(t *testing.T) {
+	t.Parallel()
+	var broken atomic.Bool
+	hops := make(chan string, 8)
 	dial := clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
+		hops <- string(ctx.Path()) + " " + string(ctx.Request.Header.Peek("Cookie"))
 		switch {
-		case string(ctx.Host()) != "partner.example":
-			strayed.Store(true)
 		case string(ctx.Path()) == "/feed":
-			ctx.Redirect("/step", fasthttp.StatusSeeOther)
+			ctx.Response.Header.Set(fiber.HeaderSetCookie, "sid=partner; Path=/")
+			ctx.Redirect("http://billing.example/next", fasthttp.StatusSeeOther)
+		case broken.CompareAndSwap(false, true):
+			ctx.HijackSetNoResponse(true)
+			ctx.Hijack(func(net.Conn) {})
 		default:
-			ctx.Redirect("http://billing.example/next", fasthttp.StatusFound)
+			ctx.Response.Header.Set(fiber.HeaderSetCookie, "sid=planted; Path=/")
 		}
 	})
 
-	c := NewWithHostClient(&fasthttp.HostClient{Addr: "partner.example:80", Dial: dial}).
-		SetCookieJar(clientTestCJar(t)).
+	jar := clientTestCJar(t)
+	clientTestCReceiveURL(t, jar, "http://billing.example/", "sid=secret; Path=/")
+	c := NewWithHostClient(&fasthttp.HostClient{Addr: "partner.example:80", Dial: dial, MaxIdemponentCallAttempts: 1}).
+		SetCookieJar(jar).
 		SetRetryConfig(&RetryConfig{InitialInterval: time.Millisecond, MaxBackoffTime: 2 * time.Millisecond, MaxRetryCount: 3})
 	req := clientTestBRequest(t).SetClient(c).SetMaxRedirects(3)
 	req.RawRequest.SetBodyStream(strings.NewReader("q"), 1)
 
-	_, err := req.Query("http://partner.example/feed")
-	require.ErrorIs(t, err, ErrRedirectFixedAddr)
-	require.False(t, strayed.Load(), "no attempt may name the other host")
+	resp, err := req.Query("http://partner.example/feed")
+	require.NoError(t, err)
+	defer resp.Close()
+	require.Equal(t, "/feed ", <-hops)
+	require.Equal(t, "/next ", <-hops)
+	require.Equal(t, "/next ", <-hops)
+	require.Equal(t, "sid=secret", cookieHeaderFor(jar, "http://billing.example/"))
 }
 
 func Test_DoRedirects_LowercaseLocationWithoutNormalizing(t *testing.T) {

@@ -754,7 +754,7 @@ func parserResponseCookie(c *Client, resp *Response, req *Request) error {
 	// Store cookies in the jar if available, keyed by the responding URI rather
 	// than the requested one — otherwise a redirect's last hop could plant cookies
 	// for an unrelated origin. Only the final response reaches this hook.
-	if c.cookieJar != nil {
+	if c.cookieJar != nil && !resp.jarSitsOut {
 		host, path, secure := resp.respondedOrigin(req.RawRequest.URI())
 		c.cookieJar.parseCookiesFromResp(host, path, secure, resp.RawResponse)
 	}

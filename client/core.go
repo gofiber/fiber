@@ -186,6 +186,7 @@ func (c *core) execFunc() (*Response, error) {
 		// will read it, since the copy is otherwise pure cost on every request.
 		if c.client != nil && c.client.cookieJar != nil {
 			resp.setRespondedURI(reqv.URI())
+			resp.jarSitsOut = redirects != nil && redirects.jarSitsOut(reqv.URI())
 		}
 
 		// Swap the fasthttp response with the Fiber response's RawResponse field.
