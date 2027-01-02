@@ -15,6 +15,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
+	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
@@ -151,6 +152,12 @@ func cachedHeadersSetCookie(headers []cachedHeader) bool {
 	}
 	_, ok := lookupCachedHeader(headers, fiber.HeaderSetCookie2)
 	return ok
+}
+
+// personalizedInFront reports whether middleware in front of the cache wrote this client's cookie or header on a hit.
+func personalizedInFront(c fiber.Ctx, normalized bool) bool {
+	return responseSetsCookie(&c.Response().Header, normalized) ||
+		personalheader.ResponseMarked(c.RequestCtx()) || personalheader.Marked(c.RequestCtx()) != nil
 }
 
 // responseSetsCookie reports whether the response hands a cookie to the client

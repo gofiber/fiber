@@ -190,6 +190,16 @@ func appendMissingFields(dst, list []byte, names []string) ([]byte, bool) {
 	return dst, added
 }
 
+// extendVary sets the Vary of h to list and the names it lacks, and reports whether it lacked any.
+func extendVary(h *fasthttp.ResponseHeader, list []byte, names []string, normalized bool) bool { //nolint:revive // flag-parameter: normalized is a property of the header store
+	var buf [256]byte
+	merged, added := appendMissingFields(buf[:0], list, names)
+	if added {
+		setFieldLine(h, fiber.HeaderVary, merged, normalized)
+	}
+	return added
+}
+
 // lookupHeaders pools the copies of the request headers a miss keeps while the handler runs.
 var lookupHeaders = sync.Pool{New: func() any { return new(fasthttp.RequestHeader) }}
 

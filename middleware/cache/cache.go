@@ -1010,7 +1010,13 @@ func New(config ...Config) fiber.Handler {
 					// cache that selected by it has to say so (RFC 9111 §4.1), or the
 					// next cache downstream keys the hit on the URL alone.
 					if len(e.vary) > 0 {
-						setFieldLine(&c.Response().Header, fiber.HeaderVary, e.vary, canonical)
+						// With what middleware in front of this one has the response to this request vary on.
+						var namesBuf [8]string
+						inFront := joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical)
+						names := headerlist.Append(namesBuf[:0], utils.UnsafeString(inFront))
+						if !extendVary(&c.Response().Header, e.vary, names, canonical) {
+							setFieldLine(&c.Response().Header, fiber.HeaderVary, e.vary, canonical)
+						}
 					}
 					clampedDate := clampDateSeconds(e.date, ts)
 					// Formatted into a local array rather than a fresh slice: the value
@@ -1070,7 +1076,8 @@ func New(config ...Config) fiber.Handler {
 						// private for an entry that holds one user's response: public, or
 						// a bare max-age, lets a shared cache downstream store this hit
 						// and serve it to whoever asks for the URL next.
-						// So does one for a request with a body, a QUERY's aside (RFC 10008): the key may hold it.
+						// So does one for a request with a body, a QUERY's aside (RFC 10008): the key may hold it. And one
+						// that middleware in front of this one made this client's, as by a cookie.
 						bodyKeyed := false
 						length := c.Request().Header.ContentLength() // -1 is chunked, -2 no body framing at all
 						carriesBody := length > 0 || length == -1
@@ -1080,7 +1087,8 @@ func New(config ...Config) fiber.Handler {
 							carriesBody = len(body) > 0
 						}
 						directive := publicMaxAge
-						if holdsCredential() || (carriesBody && requestMethod != fiber.MethodQuery) {
+						if holdsCredential() || (carriesBody && requestMethod != fiber.MethodQuery) ||
+							personalizedInFront(c, canonical) {
 							directive = privateMaxAge
 						}
 						// Built in a local array: FormatUint and the join were two
@@ -1099,11 +1107,7 @@ func New(config ...Config) fiber.Handler {
 						case len(fieldname.First(&c.Response().Header, fiber.HeaderVary, canonical)) == 0:
 							setFieldLine(&c.Response().Header, fiber.HeaderVary, varyValue, canonical)
 						default:
-							var varyBuf [256]byte
-							current := joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical)
-							if merged, added := appendMissingFields(varyBuf[:0], current, vary); added {
-								setFieldLine(&c.Response().Header, fiber.HeaderVary, merged, canonical)
-							}
+							extendVary(&c.Response().Header, joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical), vary, canonical)
 						}
 					}
 

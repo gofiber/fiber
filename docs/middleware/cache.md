@@ -389,7 +389,8 @@ While the `Storage` fails, every request reaches the handler, so the app carries
 
 A hit is sent with the stored response's `Vary`, whether or not
 `StoreResponseHeaders` is set, so a cache in front of the app that honors `Vary`
-keys the hit the way this middleware did.
+keys the hit the way this middleware did. Names that middleware in front of this
+one put in the `Vary` of the hit follow it.
 
 When the entry carries no `Cache-Control` of its own and `DisableCacheControl`
 is `false`, a hit is sent with `Cache-Control: public, max-age=<remaining>`. An
@@ -397,7 +398,8 @@ entry keyed by a cookie or credential holds one user's response, so such a hit
 is sent with `Cache-Control: private, max-age=<remaining>` instead: a shared
 cache in front of the app does not store it, while the user's own browser still
 may. So is a hit for a request that carries a body, `QUERY` aside, as described
-below. The entry counts as keyed by a credential when the response's `Vary` lists
+below, and one that middleware in front of this one set a cookie on or otherwise
+marked as this client's, as the session middleware does. The entry counts as keyed by a credential when the response's `Vary` lists
 `Authorization`, `Cookie`, `Proxy-Authorization`, `X-API-Key`, `X-Auth-Token`,
 `X-Access-Token` or a header named in `KeyCredentialHeaders`, when `KeyCookies` or
 `KeyCredentialHeaders` is set, or when `KeyHeaders` names one of those headers.
@@ -481,7 +483,7 @@ default key above.
 | Next                 | `func(fiber.Ctx) bool`                         | Next defines a function to skip this middleware when it returns `true`. It is asked twice: before an entry is looked up, where `true` passes the request on without the cache, so it is not served a stored response, and again before the response is stored, where `true` leaves it unstored. Only the second time has the handler run: the first time the response is the empty one a request starts with, and `c.Route()` is the route the cache is registered on, so a `Next` that decides by the response or the route has to return `false` for that, or no request reaches the cache. It is asked of a request that is not safe as well, which ends the stored responses of its path once it succeeds unless `Next` returns `true` for it. | `nil`                                                            |
 | Expiration           | `time.Duration`                                | Expiration is the time that a cached response will live when neither the response nor `ExpirationGenerator` sets a lifetime. A value shorter than one second in magnitude, zero included, selects the default, and `-1 * time.Second` or lower turns the middleware into a pass-through. | `5 * time.Minute`                                                |
 | CacheHeader          | `string`                                       | CacheHeader is the header on the response header that indicates the cache status, with the possible return values "hit," "miss," or "unreachable."                                                                                                                                                             | `X-Cache`                                                        |
-| DisableCacheControl  | `bool`                                          | DisableCacheControl omits the `Cache-Control` header when set to `true`. When `false`, a hit whose entry has no `Cache-Control` of its own is sent with `public, max-age=<remaining>`, or `private, max-age=<remaining>` when the entry is keyed by a cookie or credential, or by the body of a request other than `QUERY`, which with a custom `KeyGenerator` is taken to be any request other than `QUERY` that carries a body. | `false`                                                         |
+| DisableCacheControl  | `bool`                                          | DisableCacheControl omits the `Cache-Control` header when set to `true`. When `false`, a hit whose entry has no `Cache-Control` of its own is sent with `public, max-age=<remaining>`, or `private, max-age=<remaining>` when the entry is keyed by a cookie or credential, or by the body of a request other than `QUERY`, which with a custom `KeyGenerator` is taken to be any request other than `QUERY` that carries a body, or when middleware in front of this one set a cookie on the hit. | `false`                                                         |
 | AllowStaleCredentialResponses | `bool` | Lets `Cache-Control: max-stale` reach an expired entry that holds one client's response: one keyed or varied by a cookie or credential header, or looked up with `Authorization`. By default such an entry is never served stale, since the storage keeps it past its lifetime and the client could read what a credential the app has since ended once got. An invalidated entry is never served stale, whatever this says. | `false` |
 | CacheInvalidator     | `func(fiber.Ctx) bool`                         | CacheInvalidator defines a function that is executed before checking the cache entry. It can be used to invalidate the existing cache manually by returning true. | `nil`                                                            |
 | DisableValueRedaction | `bool`                                        | Turns off cache key redaction in logs and error messages when set to `true`. | `false`                                             |
