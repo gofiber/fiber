@@ -82,14 +82,14 @@ func (e *item) decodable() bool {
 	return true
 }
 
-// cachedHeaderSize is what a cachedHeader takes besides its bytes: two slice headers of three words.
+// cachedHeaderSize is what a cachedHeader takes in memory besides its bytes: two slice headers of three words.
 const cachedHeaderSize = 2 * 3 * strconv.IntSize / 8
 
 // metaSize is what e stores besides its body and key.
 func (e *item) metaSize() uint {
 	n := len(e.ctype) + len(e.cencoding) + len(e.cacheControl) + len(e.expires) + len(e.etag) + len(e.vary)
 	for i := range e.headers {
-		n += cachedHeaderSize + len(e.headers[i].key) + len(e.headers[i].value)
+		n += len(e.headers[i].key) + len(e.headers[i].value)
 	}
 	return uint(n)
 }

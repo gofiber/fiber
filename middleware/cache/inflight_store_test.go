@@ -175,57 +175,67 @@ func cacheTestISized(c fiber.Ctx) error {
 	return c.Send(make([]byte, fiber.GetReqHeader[int](c, "X-Size")))
 }
 
-// An entry is counted at the size of what its Storage holds: a response for a key still being written is not stored.
-func Test_Cache_MaxBytes_KeyBeingStoredIsNotStoredAgain(t *testing.T) {
+// A request that came once the response being written was made may have a newer one, which that entry must not outlive.
+func Test_Cache_EntryOutdatedWhileStoredIsRemoved(t *testing.T) {
 	t.Parallel()
 	key := cacheKeyVersion + "|GET|/entry"
-	for name, parkedAt := range map[string]string{"body": bodyKey(key), "metadata": key} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			app, probe := fiber.New(), &accountingProbe{}
-			var entered atomic.Bool
-			var overlapping string
-			storage := &hookedStorage{Memory: storagetest.New(), onSet: func(k string, _ time.Duration) error {
-				if k == parkedAt && entered.CompareAndSwap(false, true) {
-					overlapping = cacheTestXCache(cacheTestServe(app.Handler(), "/entry", "X-Size", "10"))
+	for _, limit := range []bool{false, true} {
+		for name, parkedAt := range map[string]string{"body": bodyKey(key), "metadata": key} {
+			t.Run(name+"/MaxBytes="+strconv.FormatBool(limit), func(t *testing.T) {
+				t.Parallel()
+				app, probe := fiber.New(), &accountingProbe{}
+				var size atomic.Int32
+				size.Store(1000)
+				var overlapping string
+				storage := &hookedStorage{Memory: storagetest.New(), onSet: func(k string, _ time.Duration) error {
+					if k == parkedAt && size.CompareAndSwap(1000, 10) {
+						overlapping = cacheTestXCache(cacheTestServe(app.Handler(), "/entry", fiber.HeaderCacheControl, "no-cache"))
+					}
+					return nil
+				}}
+				app.Use(New(Config{KeyGenerator: pathKey, MaxBytes: 2000, DisableMaxBytes: !limit, Storage: storage, accounting: probe.record}))
+				app.Get("/entry", func(c fiber.Ctx) error { return c.Send(make([]byte, size.Load())) })
+
+				require.Equal(t, cacheUnreachable, cacheTestCGet(t, app, "/entry").cache)
+				require.Equal(t, cacheUnreachable, overlapping)
+				require.Zero(t, bodiesOfSize(storage.Memory, 1000))
+				require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/entry").cache)
+				require.Equal(t, cacheHit, cacheTestCGet(t, app, "/entry").cache)
+				require.Equal(t, 1, bodiesOfSize(storage.Memory, 10))
+				if limit {
+					cacheTestBRequireAccounting(t, probe, charged(key, 10, textPlain), 1)
 				}
-				return nil
-			}}
-			app.Use(New(Config{KeyGenerator: pathKey, MaxBytes: 2000, Storage: storage, accounting: probe.record}))
-			app.Get("/entry", cacheTestISized)
-
-			require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/entry", "X-Size", "1000").cache)
-			require.Equal(t, cacheUnreachable, overlapping)
-			require.Equal(t, 1, bodiesOfSize(storage.Memory, 1000))
-			cacheTestBRequireAccounting(t, probe, charged(key, 1000, textPlain), 1)
-			require.Equal(t, cacheHit, cacheTestCGet(t, app, "/entry").cache)
-
-			refreshed := cacheTestCGet(t, app, "/entry", "X-Size", "10", fiber.HeaderCacheControl, "no-cache")
-			require.Equal(t, cacheMiss, refreshed.cache)
-			cacheTestBRequireAccounting(t, probe, charged(key, 10, textPlain), 1)
-		})
+			})
+		}
 	}
 }
 
-// Without a limit overlapping stores must not mix either: a hit reads metadata and body of one response or none.
-func Test_Cache_DisableMaxBytes_KeyBeingStoredIsNotStoredAgain(t *testing.T) {
+// Misses that ran side by side are as good as each other: one is kept.
+func Test_storingKeys(t *testing.T) {
 	t.Parallel()
-	key := cacheKeyVersion + "|GET|/entry"
-	app := fiber.New()
-	var entered atomic.Bool
-	var overlapping string
-	storage := &hookedStorage{Memory: storagetest.New(), onSet: func(k string, _ time.Duration) error {
-		if k == key && entered.CompareAndSwap(false, true) {
-			overlapping = cacheTestXCache(cacheTestServe(app.Handler(), "/entry", "X-Size", "10"))
-		}
-		return nil
-	}}
-	app.Use(New(Config{KeyGenerator: pathKey, DisableMaxBytes: true, Storage: storage}))
-	app.Get("/entry", cacheTestISized)
-
-	require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/entry", "X-Size", "1000").cache)
-	require.Equal(t, cacheUnreachable, overlapping)
-	require.Equal(t, cacheHit, cacheTestCGet(t, app, "/entry").cache)
+	for name, tc := range map[string]struct {
+		began    uint64
+		finished bool
+	}{
+		"side by side":     {began: 4, finished: true},
+		"at the same time": {began: 5},
+		"later":            {began: 6},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var storing storingKeys
+			require.True(t, storing.begin("a", 1, 5))
+			require.True(t, storing.begin("b", 9, 10), "another key")
+			require.False(t, storing.begin("a", tc.began, 9))
+			require.False(t, storing.begin("a", 2, 9), "one side by side keeps what a later one said")
+			require.Equal(t, tc.finished, storing.finished("a"))
+			if !tc.finished {
+				require.False(t, storing.begin("a", 20, 21), "its entry is being removed")
+				storing.end("a")
+			}
+			require.True(t, storing.begin("a", 22, 23))
+		})
+	}
 }
 
 // A failed eviction puts its node back when the key has an entry again, which a store whose own node was evicted

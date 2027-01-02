@@ -415,7 +415,7 @@ func New(config ...Config) fiber.Handler {
 	evictingKeys := make(map[string]evictingKey)
 
 	// storing holds the keys being written to an external Storage, outside the lock.
-	var storing sync.Map
+	var storing storingKeys
 
 	// trackEvicting and untrackEvicting record and forget an eviction's popped nodes. The caller holds mux.
 	trackEvicting := func(candidates []evictionCandidate) {
@@ -1374,6 +1374,11 @@ func New(config ...Config) fiber.Handler {
 			return err
 		}
 
+		var answered uint64
+		if cfg.Storage != nil {
+			answered = purges.stamp()
+		}
+
 		// A handler timeout.New gave up on may still write the response, also when a middleware in between answered its
 		// error.
 		after := before.After(c.IsAbandoned())
@@ -1690,6 +1695,9 @@ func New(config ...Config) fiber.Handler {
 
 		// A short body can sit under a key or stored headers many times its size, so all three are charged.
 		entrySize := bodySize + uint(len(key)) + e.metaSize()
+		if cfg.Storage == nil {
+			entrySize += uint(len(e.headers)) * cachedHeaderSize
+		}
 		if cfg.MaxBytes > 0 && entrySize > cfg.MaxBytes {
 			markUnreachable()
 			return nil
@@ -1786,11 +1794,18 @@ func New(config ...Config) fiber.Handler {
 		// Two overlapping writes of a key could leave the metadata of one with the body of the other, or the entry of one
 		// counted at the size of the other. Freed after the cleanup below, which may put the replaced node back.
 		if cfg.Storage != nil {
-			if _, busy := storing.LoadOrStore(key, struct{}{}); busy {
+			if !storing.begin(key, began, answered) {
 				markUnreachable()
 				return nil
 			}
-			defer storing.Delete(key)
+			defer func() {
+				if storing.finished(key) {
+					return
+				}
+				defer storing.end(key)
+				dropReplacement()
+				c.Set(cfg.CacheHeader, cacheUnreachable)
+			}()
 		}
 
 		// Eviction loop: atomically reserve space for the new entry and evict old entries.

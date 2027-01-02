@@ -3668,18 +3668,28 @@ func Test_CacheStorage_UncacheableRevalidationDeletionErrors(t *testing.T) {
 func Test_Cache_MaxBytes_CountsTheRecordOfEachHeaderLine(t *testing.T) {
 	t.Parallel()
 	const lines = 500
-	probe := &accountingProbe{}
-	app := fiber.New()
-	app.Use(New(Config{KeyGenerator: pathKey, StoreResponseHeaders: true, accounting: probe.record}))
-	app.Get("/", func(c fiber.Ctx) error {
-		for range lines {
-			c.Response().Header.Add("A", "")
-		}
-		return c.SendString("ok")
-	})
-	require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/").cache)
-	record := uint(unsafe.Sizeof(cachedHeader{}))
-	cacheTestBRequireAccounting(t, probe, charged(cacheKeyVersion+"|GET|/", 2, textPlain)+lines*(1+record), 1)
+	for name, tc := range map[string]struct {
+		storage fiber.Storage
+		record  uint
+	}{
+		"in memory": {record: uint(unsafe.Sizeof(cachedHeader{}))},
+		"external":  {storage: storagetest.New()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			probe := &accountingProbe{}
+			app := fiber.New()
+			app.Use(New(Config{KeyGenerator: pathKey, StoreResponseHeaders: true, Storage: tc.storage, accounting: probe.record}))
+			app.Get("/", func(c fiber.Ctx) error {
+				for range lines {
+					c.Response().Header.Add("A", "")
+				}
+				return c.SendString("ok")
+			})
+			require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/").cache)
+			cacheTestBRequireAccounting(t, probe, charged(cacheKeyVersion+"|GET|/", 2, textPlain)+lines*(1+tc.record), 1)
+		})
+	}
 }
 
 // cacheTestBRequireAccounting requires the MaxBytes bookkeeping the probe saw
