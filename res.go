@@ -2156,7 +2156,7 @@ func (r *DefaultRes) End() error {
 	// The response is sent before it is back at the middleware in front: encryptcookie encrypts its cookies for that now.
 	takeOff := cookielayer.Keep(ctx)
 	defer takeOff()
-	if err := cookielayer.PutOn(ctx); err != nil {
+	if err := cookielayer.Send(ctx); err != nil {
 		return err
 	}
 	end := wiretarget.BeginEnd(ctx)

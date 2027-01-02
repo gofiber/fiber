@@ -275,12 +275,47 @@ func (s *State) Encrypt(header *fasthttp.ResponseHeader) error {
 	if s == nil {
 		return nil
 	}
+	return s.putOnOpen(header, func(int, []cookie) {})
+}
+
+// putOnOpen puts the open layers on. It calls done after each, with the number of those left and the cookies then.
+func (s *State) putOnOpen(header *fasthttp.ResponseHeader, done func(left int, cookies []cookie)) error {
 	var err error
 	after := *s
-	for _, l := range slices.Backward(after.open) {
+	for left, l := range slices.Backward(after.open) {
 		err = errors.Join(err, after.putOn(l, header, cookiesIn(header)))
+		done(left, after.cookies)
 	}
 	return err
+}
+
+type sentKey struct{}
+
+// CombineKeeps makes middleware/combine leave the cookies on record, as it does with the response that was sent.
+func (sentKey) CombineKeeps() {}
+
+// sentCookies are those of a response that Send was called for.
+type sentCookies struct {
+	open   []*Layer   // at that time
+	behind [][]cookie // those that have yet to get the first n of open
+}
+
+// Send is PutOn for a response that Ctx.End sends, and keeps its cookies for PutBack. As the response still comes back to the
+// middleware in front, call Keep before.
+func Send(ctx *fasthttp.RequestCtx) error {
+	s := Of(ctx)
+	if s == nil || len(s.open) == 0 {
+		return nil
+	}
+	header := &ctx.Response.Header
+	cookies := cookiesIn(header)
+	for i := range cookies {
+		s.know(&cookies[i])
+	}
+	sent := &sentCookies{open: s.open, behind: make([][]cookie, len(s.open)+1)}
+	sent.behind[len(s.open)] = cookies
+	wiretarget.SetBeforeAnswer(ctx, sentKey{}, sent)
+	return s.putOnOpen(header, func(left int, cookies []cookie) { sent.behind[left] = cookies })
 }
 
 // Keep returns a function that gives the response of ctx the cookies back that it has now.
@@ -293,12 +328,21 @@ func Keep(ctx *fasthttp.RequestCtx) func() {
 	return func() { setCookiesIn(header, cookies) }
 }
 
-// PutBack gives ctx a response back that was sent before it was back at the middleware in front, as Ctx.End does. If one of them has
-// still to put a layer on the cookies, they stay as they are.
-func PutBack(ctx *fasthttp.RequestCtx, sent *fasthttp.Response) {
-	putBack := Keep(ctx)
-	sent.CopyTo(&ctx.Response)
-	putBack()
+// PutBack gives ctx a response back that Ctx.End has sent, before it was back at the middleware in front. Its cookies are
+// without the layers that these have still to put on.
+func PutBack(ctx *fasthttp.RequestCtx, response *fasthttp.Response) {
+	response.CopyTo(&ctx.Response)
+	sent, ok := ctx.UserValue(sentKey{}).(*sentCookies)
+	if !ok || Of(ctx) == nil {
+		return
+	}
+	s, left := copyOf(ctx), 0
+	for left < min(len(s.open), len(sent.open)) && s.open[left] == sent.open[left] {
+		left++
+	}
+	s.cookies = sent.behind[left]
+	s.store(ctx)
+	setCookiesIn(&ctx.Response.Header, s.cookies)
 }
 
 // PutOnAgain is for a middleware that has put the header of the response back to what it was with the State since. It repeats the

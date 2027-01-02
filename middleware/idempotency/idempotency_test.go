@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cors"
+	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
@@ -2497,6 +2498,35 @@ func Test_Idempotency_EndedResponse(t *testing.T) {
 			apptest.Recv(t, stored, 5*time.Second)
 			apptest.ExpectBody(t, app, req, fiber.StatusOK, "paid")
 			require.EqualValues(t, 1, calls.Load())
+		})
+	}
+}
+
+// Test_Idempotency_EndedCookie pins that a retry is given the cookie that c.End has sent, encrypted once, whatever the handler did
+// to it after that.
+func Test_Idempotency_EndedCookie(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]fiber.Handler{
+		"removed": func(c fiber.Ctx) error { c.Response().Header.DelAllCookies(); return nil },
+		"changed": func(c fiber.Ctx) error { c.Cookie(&fiber.Cookie{Name: "order", Value: "late"}); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			key := encryptcookie.GenerateKey(32)
+			app := fiber.New()
+			app.Use(encryptcookie.New(encryptcookie.Config{Key: key}), New(Config{KeepResponseHeaders: []string{fiber.HeaderSetCookie}}))
+			app.Post("/", func(c fiber.Ctx) error {
+				c.Cookie(&fiber.Cookie{Name: "order", Value: "1"})
+				return errors.Join(c.SendString("paid"), c.End(), change(c))
+			})
+			for range 2 {
+				req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+				cookies := apptest.ExpectBody(t, app, req, fiber.StatusOK, "paid").Cookies()
+				require.Len(t, cookies, 1)
+				value, err := encryptcookie.DecryptCookie("order", cookies[0].Value, key)
+				require.NoError(t, err)
+				require.Equal(t, "1", value)
+			}
 		})
 	}
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/assert"
@@ -3394,6 +3395,23 @@ func Test_Cache_StoresWhatEndSent(t *testing.T) {
 			apptest.Recv(t, judged, 5*time.Second)
 			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/"), tc.want, "page")
 		})
+	}
+}
+
+// Test_Cache_EndSentCookie pins that a response which c.End has sent with a cookie is not stored, also if the handler removes the
+// cookie after that and an encryptcookie in front has still to encrypt those of the response.
+func Test_Cache_EndSentCookie(t *testing.T) {
+	t.Parallel()
+	app, user := fiber.New(), ""
+	app.Use(encryptcookie.New(encryptcookie.Config{Key: encryptcookie.GenerateKey(32)}), New())
+	app.Get("/", func(c fiber.Ctx) error {
+		c.Cookie(&fiber.Cookie{Name: "user", Value: user})
+		err := errors.Join(c.SendString("page of "+user), c.End())
+		c.Response().Header.DelAllCookies()
+		return err
+	})
+	for _, user = range []string{"a", "b"} {
+		require.Len(t, apptest.ExpectBody(t, app, "/", fiber.StatusOK, "page of "+user).Cookies(), 1)
 	}
 }
 
