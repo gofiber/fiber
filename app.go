@@ -1129,6 +1129,17 @@ func (app *App) SetTLSHandler(tlsHandler *TLSHandler) {
 }
 
 // Name Assign name to specific route.
+// listenTLSHandler returns the handler of the app, set up if there is none. The listeners of an app share it: the
+// records of one that another replaced would be found by no request and dropped at no close.
+func (app *App) listenTLSHandler() *TLSHandler {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+	if app.tlsHandler == nil {
+		app.tlsHandler = &TLSHandler{}
+	}
+	return app.tlsHandler
+}
+
 func (app *App) Name(name string) Router {
 	app.mutex.Lock()
 	named := app.nameRegistrationLocked(app.latestRegID, name)

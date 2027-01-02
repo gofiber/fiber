@@ -283,7 +283,7 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 
 	// Configure TLS
 	var tlsConfig *tls.Config
-	var tlsHandler *TLSHandler
+	recordsHello := false
 	if cfg.TLSConfig != nil {
 		tlsConfig = cfg.TLSConfig.Clone()
 		warnSupersededTLSFields(&cfg)
@@ -299,13 +299,12 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 				return fmt.Errorf("tls: cannot load TLS key pair from certFile=%q and keyFile=%q: %w", cfg.CertFile, cfg.CertKeyFile, err)
 			}
 
-			tlsHandler = &TLSHandler{}
+			recordsHello = true
 			tlsConfig = &tls.Config{
 				MinVersion: cfg.TLSMinVersion,
 				Certificates: []tls.Certificate{
 					cert,
 				},
-				GetCertificate: tlsHandler.GetClientInfo,
 				// The one protocol the server speaks. Named, it is selected for a client that offers it, and a client
 				// that offers only others is refused with no_application_protocol (RFC 7301 Section 3.2) instead of
 				// having its bytes read as HTTP, which is how one protocol is turned against another on a shared
@@ -331,9 +330,8 @@ func (app *App) Listen(addr string, config ...ListenConfig) error {
 				return err
 			}
 
-			if tlsHandler != nil {
-				// Attach the tlsHandler to the config
-				app.SetTLSHandler(tlsHandler)
+			if recordsHello {
+				tlsConfig.GetCertificate = app.listenTLSHandler().GetClientInfo
 			}
 		}
 
