@@ -135,16 +135,8 @@ type App struct {
 	sendfiles []*sendFileStore
 	// custom binders
 	customBinders []CustomBinder
-	// Route stack divided by HTTP methods and route prefixes. Build-time only:
-	// requests go through treeIndex. Each build replaces it with freshly
-	// allocated buckets rather than refilling the previous ones, so a published
-	// tree stays immutable; it is retained as a field because buildLookahead
-	// reads it to index the same buckets next() will scan.
-	treeStack []map[int][]*Route
-	// Request-time view of treeStack: one flat, open-addressed index per HTTP
-	// method, rebuilt with the tree (see routeTree in router.go). Held by
-	// pointer so a rebuild publishes each method's tree in one store.
-	treeIndex []*routeTree
+	// tree is the stack as requests look it up, replaced as a whole by each build
+	tree *routeTree
 	// routeNames is the first route of each name in the stack the tree was built
 	// from, which is the one GetRoute answers with, or nil since the stack or a
 	// name changed: GetRoute then reads the stack. See indexRouteNames.
@@ -184,9 +176,6 @@ type App struct {
 	hasRoutesRefreshed bool
 	// hasCustomCtx tracks whether app uses a custom context implementation
 	hasCustomCtx bool
-	// hasParamRoutes tracks whether any route consults the per-request slash
-	// count (rebuilt with the tree); when false the count is skipped entirely
-	hasParamRoutes bool
 	// shutdownPending is set by a shutdown that found no run to drain, and taken by
 	// the next run, which then returns without serving. Guarded by mutex.
 	shutdownPending bool
@@ -458,7 +447,7 @@ type Config struct { // betteralign:ignore - see above
 	DisableKeepalive bool `json:"disable_keepalive"`
 
 	// When set to true, causes the default date header to be excluded from the response.
-	// A Date that a handler sets is sent then; the default one replaces it otherwise.
+	// A Date that a handler sets is sent then, and over HTTP/2 always; otherwise the default one replaces it.
 	//
 	// Default: false
 	DisableDefaultDate bool `json:"disable_default_date"`
@@ -750,6 +739,9 @@ const (
 	DefaultConcurrency     = 256 * 1024
 	DefaultReadBufferSize  = 8192
 	DefaultWriteBufferSize = 8192
+
+	// DefaultMaxConcurrentStreams is the lowest limit that RFC 9113 Section 6.5.2 recommends.
+	DefaultMaxConcurrentStreams = 100
 )
 
 const (
@@ -982,12 +974,7 @@ func New(config ...Config) *App {
 
 	// Create router stack
 	app.stack = make([][]*Route, len(app.config.RequestMethods))
-	app.treeStack = make([]map[int][]*Route, len(app.config.RequestMethods))
-	app.treeIndex = make([]*routeTree, len(app.config.RequestMethods))
-	for i := range app.treeIndex {
-		// Never nil: next() may run before the tree is first built.
-		app.treeIndex[i] = &routeTree{}
-	}
+	app.tree = buildRouteTree(app.stack) // never nil: next() may run before the tree is first built
 
 	// Override colors
 	app.config.ColorScheme = defaultColors(&app.config.ColorScheme)
@@ -2161,8 +2148,9 @@ const (
 // user for the fasthttp server configuration. It maps a set of fasthttp errors to fiber
 // errors before calling the application's error handler method.
 func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
-	// fasthttp reports a failed TLS handshake as the read error of a request that never arrived.
-	if state := fctx.TLSConnectionState(); state != nil && !state.HandshakeComplete {
+	// fasthttp reports a failed TLS handshake as the read error of a request that never arrived. One that net/http's server
+	// has read did: that of HTTP/3 hands over a request before the handshake is complete.
+	if state := fctx.TLSConnectionState(); state != nil && !state.HandshakeComplete && !requesthold.Bridged(fctx) {
 		return
 	}
 	// Only user code can keep or time out the context, so where none can run fctx is answered in place.
@@ -2185,6 +2173,11 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	app.answerRefusedRequest(rctx, err)
 
 	if timeoutResp := rctx.LastTimeoutErrorResponse(); timeoutResp != nil {
+		if requesthold.Bridged(fctx) {
+			// This keeps the connection, which the handler may still use, from another request. fasthttp's server closes its own.
+			fctx.TimeoutErrorWithResponse(timeoutResp)
+			return
+		}
 		timeoutResp.CopyTo(&fctx.Response)
 		return
 	}
@@ -2197,6 +2190,7 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	}
 	// Only fctx is reset, which closes the request's io.Closer values and waits for a flushed handler.
 	rctx.VisitUserValuesAll(fctx.SetUserValue)
+	requesthold.Follow(fctx)
 }
 
 // refusedStream is the body stream of a refused request's answer, moved off the RequestCtx the chain ran on. An adapted
@@ -2306,6 +2300,9 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	if fiberErr, matched := asFiberError(err); matched && fiberErr != nil {
 		c.Status(fiberErr.Code)
 	}
+	// What the chain and the ErrorHandler leave is no response for the URL. The mark stays until the reset, which
+	// waits for a flushed net/http handler that still reads the user values.
+	errorreplay.Mark(fctx, err)
 
 	// Route handlers never run for a refused request, also not when the ErrorHandler restarts routing.
 	c.setSkipNonUseRoutes(true)
@@ -2313,24 +2310,21 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	methodRefused := app.getOnlyRefuses(fctx)
 	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names.
 	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
-		// What the chain leaves is no response for the URL. The mark stays until the reset, which waits
-		// for a flushed net/http handler that still reads the user values.
-		errorreplay.Mark(fctx)
-
-		var nextErr error
-		if d, isDefault := c.(*DefaultCtx); isDefault {
-			_, nextErr = app.next(d)
-		} else {
-			_, nextErr = app.nextCustom(c)
-		}
-
+		_, nextErr := app.next(c.defaultCtx())
 		if nextErr != nil && !errors.Is(nextErr, ErrNotFound) && !errors.Is(nextErr, ErrMethodNotAllowed) {
 			log.Errorf("serverErrorHandler: middleware traversal failed: %v", nextErr)
 		}
 		if fctx.LastTimeoutErrorResponse() != nil {
 			return // the handler that timed out may still write the response
 		}
-		// Route guards were skipped too: drop the chain's body, which an ErrorHandler calling SendStatus would send.
+		if protocol := c.Protocol(); fctx.Response.StatusCode() == StatusMisdirectedRequest && (protocol == "HTTP/2" || protocol == "HTTP/3") {
+			return // the client asks another server, whatever this one has against the request
+		}
+		// Route guards were skipped too: drop the chain's body, which an ErrorHandler calling SendStatus would send, and with
+		// it the type, which is that of the body.
+		if fctx.Response.IsBodyStream() || len(fctx.Response.Body()) > 0 {
+			fctx.Response.Header.SetContentType("")
+		}
 		fctx.Response.ResetBody()
 	}
 

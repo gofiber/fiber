@@ -128,6 +128,25 @@ func Test_RequestID_FromContext(t *testing.T) {
 	require.Equal(t, reqID, ctxVal)
 }
 
+// A request keeps its ID when it comes to the middleware again, after c.RestartRouting or in a mounted app. An instance
+// with another header has IDs of its own.
+func Test_RequestID_Again(t *testing.T) {
+	t.Parallel()
+	ids := 0
+	generator := func() string { ids++; return "id-" + strconv.Itoa(ids) }
+	sub := fiber.New()
+	sub.Use(New(Config{Generator: generator}))
+	sub.Get("/", func(c fiber.Ctx) error { return c.SendString(FromContext(c)) })
+	app := fiber.New()
+	app.Use(New(Config{Generator: generator, Header: "X-Trace"}), New(Config{Generator: generator}))
+	app.Get("/", func(c fiber.Ctx) error { c.Path("/sub"); return c.RestartRouting() })
+	app.Use("/sub", sub)
+
+	resp := apptest.ExpectBody(t, app, "/", fiber.StatusOK, "id-2")
+	require.Equal(t, "id-2", resp.Header.Get(fiber.HeaderXRequestID))
+	require.Equal(t, "id-1", resp.Header.Get("X-Trace"))
+}
+
 func Test_RequestID_LoggerMiddlewareTag(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer

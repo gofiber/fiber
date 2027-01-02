@@ -1,10 +1,12 @@
 package apptest_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -108,6 +110,30 @@ func Test_Serve(t *testing.T) {
 			require.Contains(t, failure(t, func(tb *fakeTB) { apptest.Serve(tb, tc.srv) }), tc.want)
 		})
 	}
+}
+
+// httpServer is a Server that speaks HTTP/2 where its listener offers it.
+type httpServer struct{ http.Server }
+
+func (s *httpServer) Listener(ln net.Listener, _ ...testConfig) error {
+	return errors.Join(s.Serve(ln), net.ErrClosed)
+}
+
+func (s *httpServer) Shutdown() error { return s.Server.Shutdown(context.Background()) } //nolint:wrapcheck // the test notices
+
+func Test_ServeHTTP2(t *testing.T) {
+	t.Parallel()
+	srv := new(httpServer)
+	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, r.Proto) })
+	fake := &fakeTB{}
+	fake.run(func(tb *fakeTB) {
+		url, client := apptest.ServeHTTP2(tb, srv, testConfig{})
+		resp, err := client.Get(url) //nolint:noctx // the client has a timeout
+		require.NoError(tb, err)
+		require.Equal(tb, "HTTP/2.0", apptest.Body(tb, resp))
+	})
+	require.False(t, fake.failed, fake.output())
+	require.ErrorIs(t, srv.ListenAndServe(), http.ErrServerClosed, "shut down by the cleanup")
 }
 
 func Test_Dial_ClosedListener(t *testing.T) {

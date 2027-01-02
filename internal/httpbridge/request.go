@@ -11,10 +11,12 @@ import (
 	"sync"
 
 	"github.com/gofiber/utils/v2"
+	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
 const (
@@ -115,6 +117,13 @@ func growBody(buf []byte, declared, limit int64) []byte {
 	return grown
 }
 
+// HasTwoTypes reports whether r has Content-Type lines that differ, which HTTP/1.1 refuses on Fiber's own server: net/http
+// reads the first of them, and fasthttp the last.
+func HasTwoTypes(r *http.Request) bool {
+	types := r.Header[fasthttp.HeaderContentType]
+	return slices.ContainsFunc(types, func(other string) bool { return other != types[0] })
+}
+
 // ReadBody reads the body of r into the request, up to limit, and returns its length.
 func (x *Exchange) ReadBody(r *http.Request, limit int64) (int64, error) {
 	var n int64
@@ -168,10 +177,13 @@ func announcesTooMany(vals []string) bool {
 // read, or -1. It reports false for a request that is to be refused with a 431.
 func (x *Exchange) SetHeader(r *http.Request, target string, bodyLength int64) bool {
 	req := &x.Ctx.Request
+	if x.Ctx.IsTLS() {
+		wiretarget.SetTLS(req)
+	}
 	// net/http reads no fragment in a request line, where fasthttp would end the path or the query.
 	req.SetRequestURI(strings.ReplaceAll(target, "#", "%23"))
+	req.Header.SetHost(r.Host) // first: without one, fasthttp takes the host out of a target with two slashes
 	req.SetHost(r.Host)
-	req.Header.SetHost(r.Host)
 	// Propagate the real protocol version so protocol-dependent behavior
 	// (e.g. skipping interim 1xx responses for non-HTTP/1.1 requests,
 	// RFC 9110 Section 15.2) sees the truth instead of fasthttp's
@@ -216,27 +228,39 @@ func (x *Exchange) SetHeader(r *http.Request, target string, bodyLength int64) b
 		// "x-a" and "X-A", or "content-type" and "Content-Type". Set replaces what that key added,
 		// so it goes after every Add, whatever the order of the map.
 		if !fieldname.IsCanonical(key) {
-			aliased = append(aliased, key)
-			continue
+			if !utils.EqualFold(key, fasthttp.HeaderCookie) {
+				aliased = append(aliased, key)
+				continue
+			}
+			key = fasthttp.HeaderCookie // which Set would take apart as well
 		}
 		// Add keeps the last Connection line alone, and a proxy behind the app has to remove what each of them
 		// names (RFC 9110 Section 7.6.1).
 		if len(vals) > 1 && key == fasthttp.HeaderConnection {
 			vals = []string{strings.Join(vals, ", ")}
 		}
+		if key == fasthttp.HeaderCookie {
+			// fasthttp's parser stores a Cookie line as it is. Add would take it apart, which loses quotes, and every cookie
+			// fasthttp does not read, such as one with JSON in it, for c.Get and for a proxy.
+			req.Header.DisableSpecialHeader()
+		} else if req.Header.NormalizingDisabled() {
+			key = utilsstrings.ToLower(key) // as the client has sent it (RFC 9113 Section 8.2), but net/http has not kept it
+		}
 		// A canonical name is new to the request, so Add appends it without Set's scan of the
 		// stored lines. The names fasthttp derives or stores specially (Content-Type, User-Agent,
-		// Cookie, ...) reach the same special handling through Add as through Set, and fasthttp's
+		// ...) reach the same special handling through Add as through Set, and fasthttp's
 		// Add keeps its own singleton semantics for them, which can only hold one value by design.
 		// Repeated values of the other names survive instead of collapsing to the last value.
 		for _, v := range vals {
 			req.Header.Add(key, textproto.TrimString(v)) // as every HTTP/1.1 parser does, and net/http's for HTTP/2 does not
 		}
+		req.Header.EnableSpecialHeader()
 		// A single line as well: only this block tells it from one a handler adds.
 		received = appendReceived(received, key, vals)
 	}
-	// Two non-canonical spellings of one name resolve alike whatever the order of the map.
-	slices.Sort(aliased)
+	if len(aliased) > 1 { // two non-canonical spellings of one name resolve alike whatever the order of the map
+		slices.Sort(aliased)
+	}
 	for _, key := range aliased {
 		vals := r.Header[key]
 		req.Header.Set(key, vals[0])
@@ -245,7 +269,13 @@ func (x *Exchange) SetHeader(r *http.Request, target string, bodyLength int64) b
 		}
 		received = appendReceived(received, key, vals)
 	}
-	if bodyLength >= 0 {
+	switch {
+	case bodyLength < 0: // unknown, which the stream of the body notes
+	case bodyLength == 0 && (r.Method == http.MethodGet || r.Method == http.MethodHead) && len(req.Header.PeekCanonical(contentLengthKey)) == 0:
+		// As fasthttp's parser notes a length that a request without content does not declare. Setting it adds the field.
+		req.Header.SetContentLength(-2)
+		req.Header.Del(fasthttp.HeaderTransferEncoding)
+	default:
 		// After the fields of the request, which hold a Content-Length: that of the body net/http read, which a
 		// handler in front may have replaced without it, as one that decompresses does.
 		req.Header.SetContentLength(int(bodyLength))
@@ -256,6 +286,20 @@ func (x *Exchange) SetHeader(r *http.Request, target string, bodyLength int64) b
 		fieldname.SetReceived(req, &x.received)
 	}
 	return true
+}
+
+// DropHeader takes the fields of r off the request again, for one that is refused because they are too large: over HTTP/1.1,
+// the middleware sees none of them.
+func (x *Exchange) DropHeader(r *http.Request, target string, bodyLength int64) {
+	header := &x.Ctx.Request.Header
+	isRaw := header.NormalizingDisabled()
+	header.Reset()
+	if isRaw {
+		header.DisableNormalizing()
+	}
+	header.SetMethod(r.Method)
+	r.Header = nil
+	x.SetHeader(r, target, bodyLength)
 }
 
 // SetContext has c.Context() hold the values of the context of r.

@@ -8,9 +8,9 @@ import (
 // client to. The values captured in asterisk can be retrieved by index e.g.
 // $1, $2 and so on.
 type Rule struct {
-	// From is the path pattern, where "*" matches a run of any length. The key
-	// reaches the compiled pattern as a regular expression, so the other regexp
-	// metacharacters keep their meaning: "/a.b" also matches "/aXb".
+	// From is the path pattern, where "*" matches a run of any bytes but a newline.
+	// The key reaches the compiled pattern as a regular expression, so the other
+	// regexp metacharacters keep their meaning: "/a.b" also matches "/aXb".
 	From string
 
 	// To is the redirect target, where "$1", "$2" and so on stand for what the

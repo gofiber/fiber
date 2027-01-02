@@ -68,7 +68,8 @@ type Config struct {
 	// For requests that use the Origin header, the origin must match the
 	// Host header or one of the TrustedOrigins.
 	// For secure requests that do not include the Origin header, the Referer
-	// header must match the Host header or one of the TrustedOrigins.
+	// header must match the Host header or one of the TrustedOrigins. It may be
+	// missing only if Sec-Fetch-Site is same-origin.
 	//
 	// This supports matching subdomains at any level. This means you can use a value like
 	// "https://*.example.com" to allow any subdomain of example.com to submit requests,
@@ -96,10 +97,10 @@ type Config struct {
 	Extractor extractors.Extractor
 
 	// IdleTimeout is the duration of time the CSRF token is valid, counted from its
-	// last use. In session mode behind the session middleware, a token is renewed only
-	// when less than half of it is left, so there it stays valid for at least half of
-	// IdleTimeout and at most IdleTimeout after its last use; the cookie expires with
-	// it. Set twice the idle window you want.
+	// last use. In session mode, a token is renewed only when less than half of it is
+	// left, so there it stays valid for at least half of IdleTimeout and at most
+	// IdleTimeout after its last use; the cookie expires with it. Set twice the idle
+	// window you want.
 	//
 	// Optional. Default: 30 * time.Minute
 	IdleTimeout time.Duration

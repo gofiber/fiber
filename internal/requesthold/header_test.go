@@ -20,10 +20,11 @@ import (
 // steppedWriter stands in for fasthttpadaptor's writer, to stop a flush or a hijack where another goroutine meets it.
 type steppedWriter struct {
 	http.ResponseWriter
-	header http.Header
-	onRead func() // called by Header
-	flush  func()
-	hijack func()
+	header    http.Header
+	onRead    func() // called by Header
+	flush     func()
+	hijack    func()
+	hijackErr error
 }
 
 func (w *steppedWriter) Header() http.Header {
@@ -40,7 +41,7 @@ func (w *steppedWriter) FlushError() error {
 
 func (w *steppedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.hijack()
-	return nil, nil, nil
+	return nil, nil, w.hijackErr
 }
 
 // steppedContext returns the context of a handler that writes to w and replaced the X-Front set in front of it.
@@ -49,7 +50,7 @@ func steppedContext(w *steppedWriter) (*Context, *fasthttp.ResponseHeader) {
 	resp.Set("X-Front", "a")
 	w.header = http.Header{}
 	hc := &Context{}
-	hc.writer.ResponseWriter = w
+	hc.writer.ResponseWriter, hc.writer.ctx = w, new(fasthttp.RequestCtx)
 	hc.writer.carried.carry(resp)
 	hc.writer.Header().Set("X-Front", "b")
 	return hc, resp
@@ -112,6 +113,20 @@ func Test_WatchedWriter_FlushMeetsHijack(t *testing.T) {
 		apptest.Recv(t, flushed, wait, "the flush did not return once the hijack had")
 		require.Equal(t, "a", string(resp.Peek("X-Front")))
 	})
+}
+
+// Test_WatchedWriter_HijackIsNotedAhead pins that a hijack is noted before fasthttpadaptor lets the adaptor return, which it does from
+// within, as that ends the context of a handler that did not take the connection over. One that fails is not noted.
+func Test_WatchedWriter_HijackIsNotedAhead(t *testing.T) {
+	t.Parallel()
+	for _, want := range []error{nil, http.ErrHandlerTimeout} {
+		w := &steppedWriter{hijackErr: want}
+		hc, _ := steppedContext(w)
+		w.hijack = func() { require.True(t, hc.writer.tookOver()) }
+		_, _, err := hc.writer.Hijack()
+		require.Equal(t, want, err)
+		require.Equal(t, want == nil, hc.writer.tookOver())
+	}
 }
 
 // Test_WatchedWriter_FlushMeetsPanic pins that a flush under way as the handler panics is not handed to

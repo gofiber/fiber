@@ -9,6 +9,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/bodyhold"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
 // upstreamResponse returns the response the client fills with the upstream's: res, the client's own, or one
@@ -92,7 +93,11 @@ func adoptUpstreamResponse(ctx *fasthttp.RequestCtx, upstream *fasthttp.Response
 	}
 	body := &upstreamBody{Reader: upstream.BodyStream(), upstream: upstream, limit: int64(limit)}
 	body.endAfter(bound)
-	res.SetBodyStream(body, upstream.Header.ContentLength())
+	length := upstream.Header.ContentLength()
+	if length < 0 || !requesthold.GoesOn(ctx) { // no middleware stores a stream without a length
+		body.endWithClient(ctx)
+	}
+	res.SetBodyStream(body, length)
 	return nil
 }
 
@@ -130,8 +135,9 @@ func moveBody(res, upstream *fasthttp.Response) {
 type upstreamBody struct {
 	io.Reader
 	upstream *fasthttp.Response
-	timer    *time.Timer // see endAfter
-	err      error       // the failure of a read, a body past its limit included, which the reads after it return too
+	timer    *time.Timer   // see endAfter
+	closed   chan struct{} // see endWithClient
+	err      error         // the failure of a read, a body past its limit included, which the reads after it return too
 	limit    int64
 	read     int64
 	timedOut atomic.Bool // timer went off
@@ -149,6 +155,23 @@ func (b *upstreamBody) endAfter(bound time.Duration) {
 			b.timedOut.Store(true)
 			_ = stream.CloseWithError(fasthttp.ErrTimeout) //nolint:errcheck // always nil
 		})
+	}
+}
+
+// endWithClient closes the connection to the upstream once the client of ctx has left over HTTP/2, where the request counts
+// until then for those that the client can run at once, and an event stream can be quiet for long. Over HTTP/1.x, net/http's
+// server takes a client that has closed its own side of the connection for one that has left, though it may still read.
+func (b *upstreamBody) endWithClient(ctx *fasthttp.RequestCtx) {
+	left := requesthold.ClientLeft(ctx)
+	if stream, ok := b.Reader.(fasthttp.ReadCloserWithError); ok && requesthold.IsShared(ctx) {
+		b.closed = make(chan struct{})
+		go func() {
+			select {
+			case <-left:
+				_ = stream.CloseWithError(io.ErrClosedPipe) //nolint:errcheck // always nil
+			case <-b.closed:
+			}
+		}()
 	}
 }
 
@@ -181,6 +204,9 @@ func (b *upstreamBody) Read(p []byte) (int, error) {
 func (b *upstreamBody) Close() error {
 	if b.timer != nil {
 		b.timer.Stop()
+	}
+	if b.closed != nil {
+		close(b.closed)
 	}
 	fasthttp.ReleaseResponse(b.upstream)
 	return nil

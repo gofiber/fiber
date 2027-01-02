@@ -37,8 +37,6 @@ type Req interface {
 	// Returned value is only valid within the handler. Do not store any references.
 	// Make copies or use the Immutable setting instead.
 	BodyRaw() []byte
-	// tryDecodeBodyInOrder undoes the codings last-applied first and never replaces the request body.
-	tryDecodeBodyInOrder(encodings []string) ([]byte, error)
 	// decodeContentCoding undoes one content coding of src's body within DecompressedBodyLimit.
 	decodeContentCoding(src *fasthttp.Request, encoding string) ([]byte, error)
 	// Body contains the raw body submitted in a POST request.
@@ -47,7 +45,7 @@ type Req interface {
 	// Don't store direct references to the returned data.
 	// If you need to keep the body's data later, make a copy or use the Immutable option.
 	Body() []byte
-	// decodeBody returns the body with the codings its Content-Encoding names undone, as Body returns it, or the error
+	// decodeBody returns the body with the coding its Content-Encoding names undone, as Body returns it, or the error
 	// that kept it from being read or decoded. It answers nothing.
 	decodeBody() ([]byte, error)
 	// bodyOrError returns the request body as Body does, and the error itself where Body returns the text of one. It

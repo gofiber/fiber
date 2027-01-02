@@ -107,7 +107,8 @@ func (s *fileServer) prefixEnd(c fiber.Ctx, p string) int {
 	if !s.strictRouting && len(matched) > 1 {
 		matched = utils.TrimRight(matched, '/')
 	}
-	end := len(matched) - len(c.Params(s.wildcard))
+	value := c.Params(s.wildcard)
+	end := len(matched) - len(value)
 	if end > 0 && p[end-1] == '/' {
 		end--
 	}
@@ -116,10 +117,53 @@ func (s *fileServer) prefixEnd(c fiber.Ctx, p string) int {
 	req := c.Request()
 	sent, current := req.Header.RequestURI(), req.URI().PathOriginal()
 	moved := !bytes.HasPrefix(sent, current) || (len(sent) > len(current) && sent[len(current)] != '?')
+	if !strings.HasSuffix(matched, value) {
+		// the value is stale, or OverrideParam set it and its length does not say where the name begins
+		if !moved {
+			return -1
+		}
+		if at := s.overriddenEnd(req, value); at < 0 {
+			// a file root needs no name, only a path that is still on the route
+			if s.rootIsFile && fiber.RoutePatternMatch(p, c.Route().Path, *s.config) {
+				return -1
+			}
+			return at
+		}
+	}
 	if moved && (end < 0 || !fiber.RoutePatternMatch(p[:end], s.prefixPattern, *s.config)) {
 		return movedPrefix
 	}
 	return end
+}
+
+// overriddenEnd returns the prefixEnd of a request whose wildcard value, which does not end the routed
+// path, was overridden, or 0 if value ends the path as sent: then it is stale, as the path moved since.
+func (s *fileServer) overriddenEnd(req *fasthttp.Request, value string) int {
+	uri := fasthttp.AcquireURI()
+	defer fasthttp.ReleaseURI(uri)
+	err := uri.Parse(req.Header.Host(), req.Header.RequestURI())
+	// an absolute-form target holds the path behind its host, so this one did not move
+	if bytes.Equal(uri.PathOriginal(), req.URI().PathOriginal()) {
+		return -1
+	}
+	// fasthttp decodes and cleans a path more than the router does, so compare both as it reads them
+	sent := string(uri.Path())
+	if !s.strictRouting {
+		sent = utils.TrimRight(sent, '/')
+	}
+	if !s.decodeEscapes {
+		value = strings.ReplaceAll(value, "%", "%25")
+	}
+	uri.SetPath("/" + value)
+	if name := utils.UnsafeString(uri.Path())[1:]; name != "" {
+		value = name
+	} else if strings.Trim(value, "/") == "" {
+		value = "/" // the slashes that end the path are one slash in sent
+	}
+	if err != nil || !strings.HasSuffix(sent, value) {
+		return movedPrefix
+	}
+	return 0
 }
 
 // isPrefix reports whether head is the route prefix, as the router compares it.
@@ -188,13 +232,9 @@ func (s *fileServer) requestPath(dst []byte, p string, end int) ([]byte, bool) {
 	return dst, true
 }
 
-// serve runs the file server; a caller's fs.FS runs its code while the response is written.
+// serve runs the file server.
 func (s *fileServer) serve(fctx *fasthttp.RequestCtx) {
-	if s.fsys == nil {
-		filestream.Serve(fctx, s.handler)
-		return
-	}
-	s.handler(fctx)
+	filestream.Serve(fctx, s.handler, s.fsys == nil)
 }
 
 // plainPrefix reports whether prefix, the routed path before the name on a parameter
@@ -243,7 +283,7 @@ func New(root string, cfg ...Config) fiber.Handler {
 
 	// adjustments for io/fs compatibility: io/fs paths are always relative and
 	// slash-separated, so a leading slash (e.g. "/" or "/dist") is never a valid
-	// fs path and makes isFile's fs.FS.Open fail, which sends every request to
+	// fs path and makes isFile fail, which sends every request to
 	// the PathNotFound handler. Strip it and treat an empty result as the fs root ".".
 	if config.FS != nil {
 		root = strings.TrimLeft(root, "/")
@@ -609,30 +649,16 @@ func pathEnd(target string) int {
 	return len(target)
 }
 
-// isFile checks if the root is a file.
+// isFile checks if the root is a file. The answer is kept, so the root is not opened: that fails while the process has
+// no file descriptor left.
 func isFile(root string, filesystem fs.FS) (bool, error) {
-	var file fs.File
+	var stat fs.FileInfo
 	var err error
-
 	if filesystem != nil {
-		file, err = filesystem.Open(root)
-		if err != nil {
-			return false, fmt.Errorf("static: %w", err)
-		}
-		defer func() {
-			_ = file.Close() //nolint:errcheck // not needed
-		}()
+		stat, err = fs.Stat(filesystem, root)
 	} else {
-		file, err = os.Open(filepath.Clean(root))
-		if err != nil {
-			return false, fmt.Errorf("static: %w", err)
-		}
-		defer func() {
-			_ = file.Close() //nolint:errcheck // not needed
-		}()
+		stat, err = os.Stat(filepath.Clean(root))
 	}
-
-	stat, err := file.Stat()
 	if err != nil {
 		return false, fmt.Errorf("static: %w", err)
 	}

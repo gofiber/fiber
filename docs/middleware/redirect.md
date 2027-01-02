@@ -66,7 +66,7 @@ A `Rule` is a pattern and a target:
 
 ```go
 type Rule struct {
-    From string // the path pattern, where "*" matches a run of any length
+    From string // the path pattern, where "*" matches a run of any bytes but a newline
     To   string // the target, where "$1", "$2" stand for what the asterisks captured
 }
 ```

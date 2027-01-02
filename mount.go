@@ -170,7 +170,7 @@ func (m *domainMountedApp) covers(detectionPath, path string) bool {
 	if m.parser != nil {
 		var params [maxParams]string
 
-		return m.parser.getMatch(detectionPath, path, &params, true)
+		return m.parser.getMatch(detectionPath, path, &params, pathSlashes{}, true)
 	}
 
 	return strings.HasPrefix(utils.AddTrailingSlashString(detectionPath), utils.AddTrailingSlashString(m.path))

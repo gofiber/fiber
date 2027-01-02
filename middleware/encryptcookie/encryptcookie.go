@@ -2,15 +2,13 @@ package encryptcookie
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer"
-	"github.com/gofiber/fiber/v3/internal/ctxlocal"
+	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
-	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
 // New creates a new middleware handler
@@ -18,27 +16,34 @@ func New(config ...Config) fiber.Handler {
 	// Set default config
 	cfg := configDefault(config...)
 
-	encrypt := func(header *fasthttp.ResponseHeader) error { return encryptResponseCookies(header, &cfg) }
-	first := &wiretarget.TimeoutHeaderPass{Run: encrypt}
+	codec := cookielayer.New(
+		func(header *fasthttp.RequestHeader) bool { return decryptRequestCookies(header, &cfg) },
+		func(line string) (string, error) {
+			name, value, attributes := splitSetCookie(line)
+			if isDisabled(name, cfg.Except) {
+				return line, nil
+			}
+			encrypted, err := cfg.Encryptor(name, value, cfg.Key)
+			return name + "=" + encrypted + attributes, err
+		},
+		func(line string) bool {
+			name, _, _ := splitSetCookie(line)
+			return isDisabled(name, cfg.Except)
+		},
+	)
 
 	// Return new handler
-	return func(c fiber.Ctx) (err error) { //nolint:nonamedreturns // the deferred pass joins its error
+	return func(c fiber.Ctx) (err error) { //nolint:nonamedreturns // the deferred encryption joins its error
 		// Don't execute middleware if Next returns true
 		if cfg.Next != nil && cfg.Next(c) {
 			return c.Next()
 		}
 
+		ctx := c.RequestCtx()
 		// Decrypt request cookies
-		decryptRequestCookies(c, &cfg)
+		layer := codec.Enter(ctx)
 
-		// For a response header timeout.New writes; an inner instance encrypts first, as on the way back.
-		pass := first
-		if outer, ok := c.Locals(wiretarget.TimeoutHeaderKey).(*wiretarget.TimeoutHeaderPass); ok {
-			pass = &wiretarget.TimeoutHeaderPass{Run: encrypt, Outer: outer}
-		}
-		ctxlocal.Set(c, wiretarget.TimeoutHeaderKey, pass)
-
-		before := answer.Before(c.RequestCtx())
+		before := answer.Before(ctx)
 
 		// Deferred, so the response a recover in front sends after a panic is encrypted too.
 		defer func() {
@@ -47,7 +52,7 @@ func New(config ...Config) fiber.Handler {
 			if before.After(c.IsAbandoned()).Unfinished() {
 				return
 			}
-			if encErr := encrypt(&c.Response().Header); encErr != nil {
+			if encErr := layer.Leave(ctx); encErr != nil {
 				err = errors.Join(err, encErr)
 			}
 		}()
@@ -55,41 +60,6 @@ func New(config ...Config) fiber.Handler {
 		// Continue stack
 		return c.Next()
 	}
-}
-
-// encryptResponseCookies rewrites each Set-Cookie line on its own: a lookup by name
-// misses a repeated name, and a re-serialize drops what fasthttp cannot parse.
-func encryptResponseCookies(header *fasthttp.ResponseHeader, cfg *Config) error {
-	lines := make([]string, 0, 4)
-	for _, line := range header.Cookies() {
-		lines = append(lines, string(line))
-	}
-
-	var encErr error
-	for i, line := range lines {
-		name, value, attributes := splitSetCookie(line)
-		if isDisabled(name, cfg.Except) {
-			continue
-		}
-
-		var encrypted string
-		if encrypted, encErr = cfg.Encryptor(name, value, cfg.Key); encErr != nil {
-			lines = slices.DeleteFunc(lines, func(l string) bool {
-				n, _, _ := splitSetCookie(l)
-				return !isDisabled(n, cfg.Except)
-			})
-			break
-		}
-
-		lines[i] = name + "=" + encrypted + attributes
-	}
-
-	header.DelAllCookies()
-	for _, line := range lines {
-		header.Add(fiber.HeaderSetCookie, line)
-	}
-
-	return encErr
 }
 
 // requestCookie is one entry of the Cookie header as the decrypt pass read it.
@@ -105,7 +75,8 @@ type requestCookie struct {
 }
 
 // decryptRequestCookies replaces each request cookie with its decrypted value
-// and drops the ones the Decryptor rejects.
+// and drops the ones the Decryptor rejects. It reports whether there were any to
+// decrypt.
 //
 // A Cookie header may carry the same name more than once (RFC 6265 Section
 // 5.4, e.g. set under two Paths or Domains), and fasthttp's cookie API works by
@@ -117,8 +88,7 @@ type requestCookie struct {
 // survivors re-added in their original order, which keeps at most one entry
 // per name: the first value that decrypts, as c.Cookies returns the first
 // plaintext cookie of a name. Names in Except keep every entry as it arrived.
-func decryptRequestCookies(c fiber.Ctx, cfg *Config) {
-	header := &c.Request().Header
+func decryptRequestCookies(header *fasthttp.RequestHeader, cfg *Config) bool {
 	cookies := make([]requestCookie, 0, 8)
 	// A scan of cookies per entry would be quadratic in what the client sends
 	seen := make(map[string]struct{})
@@ -152,7 +122,7 @@ func decryptRequestCookies(c fiber.Ctx, cfg *Config) {
 		// fasthttp reads no cookie whose value holds a quote or a backslash, but keeps the line it came on, which
 		// c.Get and an upstream read. The changes below leave only the cookies it read, and so does this.
 		fieldname.CollectCookies(header)
-		return
+		return false
 	}
 	// Rewritten in buffers of its own: a cookie read before, by keyauth say, keeps the value it was read with.
 	fieldname.Detach(header)
@@ -163,7 +133,7 @@ func decryptRequestCookies(c fiber.Ctx, cfg *Config) {
 				header.SetCookie(cookies[i].name, cookies[i].value)
 			}
 		}
-		return
+		return true
 	}
 
 	header.DelAllCookies()
@@ -181,7 +151,9 @@ func decryptRequestCookies(c fiber.Ctx, cfg *Config) {
 		}
 		seen[ck.name] = struct{}{}
 		// The name is absent after DelAllCookies, so SetCookie appends the
-		// entry in order and stores the value verbatim.
+		// entry in order. It stores the value as it is, but for a semicolon or
+		// a line break, which becomes a space.
 		header.SetCookie(ck.name, ck.value)
 	}
+	return true
 }

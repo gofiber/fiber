@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -82,6 +83,33 @@ func Test_NewFastHTTPHandler_HoldsWhileTheHandlerRuns(t *testing.T) {
 		requireResetWaits(t, ctx, release)
 		require.False(t, Pending(ctx))
 	})
+}
+
+// Test_NewFastHTTPHandler_Whole pins that a response is held in memory for a middleware that asked for all of it, but one
+// that declares to be longer than that middleware can use is streamed as without it.
+func Test_NewFastHTTPHandler_Whole(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		whole      Whole
+		declares   int
+		isStreamed bool
+	}{
+		"not asked for": {declares: 100 << 10, isStreamed: true},
+		"asked for":     {whole: 1 << 20, declares: 100 << 10},
+		"too long":      {whole: 1 << 20, declares: 2 << 20, isStreamed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newCtx()
+			tc.whole.Ask(ctx)
+			NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set(fasthttp.HeaderContentLength, strconv.Itoa(tc.declares))
+				_, _ = w.Write(make([]byte, 100<<10)) //nolint:errcheck // nothing to do with a failing write here
+			}))(ctx)
+			require.Equal(t, tc.isStreamed, ctx.Response.IsBodyStream())
+			ctx.ResetUserValues() // ends the handler
+		})
+	}
 }
 
 // Test_NewFastHTTPHandler_SecondAdapterLeavesTheHold pins that an adapter that finds the hold of an earlier

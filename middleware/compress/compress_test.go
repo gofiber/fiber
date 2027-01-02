@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/static"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -263,6 +265,27 @@ func Test_Compress_Vary(t *testing.T) {
 			} else {
 				require.Equal(t, tc.wantVary, resp.Header.Get(fiber.HeaderVary))
 			}
+		})
+	}
+}
+
+// Test_Compress_Vary_AnySpelling pins that a Vary stays which the handler wrote in lower case under
+// DisableHeaderNormalizing: without it, a shared cache hands the response of one tenant to all of them.
+func Test_Compress_Vary_AnySpelling(t *testing.T) {
+	t.Parallel()
+	for name, send := range map[string]fiber.Handler{
+		"compressed": compressTestSendReadme,
+		"too short":  func(c fiber.Ctx) error { return c.SendString("short") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+			app.Use(New())
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set("vary", "x-tenant")
+				return send(c)
+			})
+			require.Equal(t, []string{"x-tenant, Accept-Encoding"}, compressTestGet(t, app, "gzip").Header.Values(fiber.HeaderVary))
 		})
 	}
 }
@@ -1317,6 +1340,93 @@ func Test_Compress_Streaming_With_Compression(t *testing.T) {
 	compressTestExpectEncoding(t, resp, "gzip")
 }
 
+// goneConn is the connection of a request whose client has left, see requesthold.ClientLeft.
+type goneConn struct{ net.Conn }
+
+func (goneConn) ServerDone() <-chan struct{} { return nil }
+func (goneConn) ClientLeft() <-chan struct{} {
+	left := make(chan struct{})
+	close(left)
+	return left
+}
+
+// Test_Compress_EncodesShortFilesAtOnce pins that a file keeps no encoder, of megabytes, until the client has read it: over
+// HTTP/2 a browser asks for all files of a page at the same time. For the middleware in front it stays a stream. Any other
+// stream goes on to the client as it comes.
+func Test_Compress_EncodesShortFilesAtOnce(t *testing.T) {
+	t.Parallel()
+	payload, large := strings.Repeat("streamed content ", 500), strings.Repeat("a", 1<<20+1)
+	sendsFile := func(c fiber.Ctx) error { return c.SendFile("compress.go") }
+	files := fiber.SendFile{FS: fstest.MapFS{"short.txt": {Data: []byte(payload)}, "large.txt": {Data: []byte(large)}}}
+	passedOn := make(chan struct{})
+	for name, tc := range map[string]struct {
+		handler                         fiber.Handler
+		passedOn                        chan struct{}
+		atOnce, isWhole, isHead, isGone bool
+	}{
+		"file":                 {handler: sendsFile, atOnce: true},
+		"file of an fs.FS":     {handler: func(c fiber.Ctx) error { return c.SendFile("short.txt", files) }, atOnce: true},
+		"large file":           {handler: func(c fiber.Ctx) error { return c.SendFile("large.txt", files) }},
+		"HEAD of a file":       {handler: sendsFile, isHead: true}, // of which nothing is read
+		"file for nobody":      {handler: sendsFile, isGone: true}, // which costs as much as for a client
+		"stream with a length": {handler: func(c fiber.Ctx) error { return c.Type("txt").SendStream(strings.NewReader(payload), len(payload)) }},
+		"net/http": {isWhole: true, handler: adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(fiber.HeaderContentLength, strconv.Itoa(len(large)-1))
+			w.Header().Set(fiber.HeaderContentType, fiber.MIMETextPlain)
+			_, _ = io.WriteString(w, large[1:]) //nolint:errcheck // the test notices
+		})},
+		"flushed": {handler: adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(fiber.HeaderContentLength, strconv.Itoa(len(payload)))
+			w.Header().Set(fiber.HeaderContentType, fiber.MIMETextPlain)
+			_ = http.NewResponseController(w).Flush() //nolint:errcheck // the test notices
+			_, _ = io.WriteString(w, payload)         //nolint:errcheck // the test notices
+		})},
+		"flushed after a part": {passedOn: passedOn, handler: adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set(fiber.HeaderContentLength, strconv.Itoa(len(payload)))
+			w.Header().Set(fiber.HeaderContentType, fiber.MIMETextPlain)
+			_, _ = io.WriteString(w, payload[:100])   //nolint:errcheck // the test notices
+			_ = http.NewResponseController(w).Flush() //nolint:errcheck // the test notices
+			<-passedOn                                // as for a client that answers to what it has read
+			_, _ = io.WriteString(w, payload[100:])   //nolint:errcheck // the test notices
+		})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fctx := benchRequest("gzip")
+			if tc.isHead {
+				fctx.Request.Header.SetMethod(fiber.MethodHead)
+			}
+			if tc.isGone {
+				fctx.Init2(goneConn{}, nil, true)
+			}
+			apptest.Bounded(t, 5*time.Second, "the app", func() { compressTestApp(tc.handler).Handler()(fctx) })
+			if tc.passedOn != nil {
+				close(tc.passedOn)
+			}
+			require.Equal(t, "gzip", string(fctx.Response.Header.ContentEncoding()))
+			require.Equal(t, tc.isWhole, !fctx.Response.IsBodyStream())
+			if !tc.isWhole {
+				require.Equal(t, -1, fctx.Response.Header.ContentLength())
+			}
+			_, atOnce := fctx.Response.BodyStream().(*bytes.Reader)
+			require.Equal(t, tc.atOnce, atOnce)
+			require.NoError(t, fctx.Response.Write(bufio.NewWriter(io.Discard)))
+		})
+	}
+}
+
+// Test_Compress_NothingToEncode pins that a net/http handler answers as without the middleware if the request names no
+// coding: from 64 KB on it streams what it has declared, and the client notices when that breaks off.
+func Test_Compress_NothingToEncode(t *testing.T) {
+	t.Parallel()
+	fctx, part := benchRequest(""), make([]byte, 100<<10)
+	compressTestApp(adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set(fiber.HeaderContentLength, strconv.Itoa(2*len(part)))
+		_, _ = w.Write(part) //nolint:errcheck // the test notices
+	})).Handler()(fctx)
+	require.Error(t, fctx.Response.Write(bufio.NewWriter(io.Discard)))
+}
+
 // etag, cache and idempotency read a stream of known length into memory. A client has to notice that such a stream broke
 // off, although the encoded body has no length that would tell.
 func Test_Compress_BrokenStream(t *testing.T) {
@@ -1360,6 +1470,22 @@ func Test_Compress_BrokenStream(t *testing.T) {
 				require.ErrorIs(t, resp.Body.Close(), io.ErrUnexpectedEOF)
 			})
 		}
+	}
+}
+
+// A long response of a net/http handler is streamed to a GET and encoded part by part, so the length that it has encoded at
+// once is not the one the GET gets (RFC 9110 Section 8.6).
+func Test_Compress_HeadOfAStreamNamesNoLength(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.All("/", New(), adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, err := w.Write(bytes.Repeat(filedata, 1+2<<20/len(filedata)))
+		assert.NoError(t, err)
+	}))
+	for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
+		resp := apptest.Do(t, app, apptest.Req(method, "/", acceptGzip), testConfig)
+		require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding), method)
+		require.Equal(t, int64(-1), resp.ContentLength, method)
 	}
 }
 
