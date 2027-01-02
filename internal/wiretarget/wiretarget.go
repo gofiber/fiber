@@ -15,6 +15,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/appconfig"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/ipv6host"
 	"github.com/gofiber/utils/v2"
 	"github.com/gofiber/utils/v2/simd"
@@ -713,7 +714,8 @@ func restoreNative[App any](c Ctx[App], inFront *TimeoutAnswer, original string,
 // path makes fasthttp take the host from the Host header again, while an
 // absolute-form request line names its own, which RFC 9112 Section 3.2.2 says
 // the server uses and which c.Hostname() reported. Kept, the adapted handler
-// sees in r.Host the host Fiber saw.
+// sees in r.Host the host Fiber saw. What was read of the old line and its URI
+// keeps its bytes.
 func SetTarget[App any](c Ctx[App], target string) {
 	if target == c.OriginalURL() {
 		return
@@ -721,6 +723,8 @@ func SetTarget[App any](c Ctx[App], target string) {
 	req := c.Request()
 	var buf [64]byte
 	host := append(buf[:0], req.URI().Host()...)
+	fieldname.Detach(&req.Header)
+	*req.URI() = fasthttp.URI{}
 	req.SetRequestURI(target)
 	req.URI().SetHostBytes(host)
 }
@@ -799,8 +803,9 @@ func RestoreURI(fctx *fasthttp.RequestCtx, original string, saved *fasthttp.URI)
 
 // RestoreTarget sets original, a request line, as fctx's request target. fasthttp parses it
 // again, and takes the authority out of a "//" target again, so the origin-form reading Reset gave it is applied
-// again. The Host header has to be back in place by then.
+// again. The Host header has to be back in place by then. What was read of the URI keeps its bytes.
 func RestoreTarget(fctx *fasthttp.RequestCtx, original string) {
+	*fctx.Request.URI() = fasthttp.URI{}
 	fctx.Request.SetRequestURI(original)
 	if len(original) > 1 && original[0] == '/' && original[1] == '/' {
 		ReadAsOriginForm(fctx, utils.UnsafeBytes(original))
