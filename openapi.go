@@ -260,7 +260,7 @@ func (app *App) copyRoute(route *Route) *Route {
 }
 
 // copyRouteInto copies route into dst; Handlers, Params and annotations are shared. The handler slices are
-// clipped, so a handler insertRoute merges into one copy is never written to an array another one uses.
+// clipped, so a handler insertRouteLocked merges into one copy is never written to an array another one uses.
 func (*App) copyRouteInto(dst, route *Route) {
 	*dst = *route
 	dst.Handlers = slices.Clip(route.Handlers)
