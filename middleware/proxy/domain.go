@@ -29,7 +29,15 @@ func canonicalHost(host string) string {
 	if addr, ok := ipv6host.Parse(literal); ok {
 		return ipv6host.String(addr.Unmap(), literal)
 	}
-	return utils.TrimRight(host, '.')
+	return hostnamepkg.ToASCII(utilsstrings.ToLower(utils.TrimRight(host, '.')))
+}
+
+// canonicalPort returns port without its leading zeros, and "" for none.
+func canonicalPort(port string) string {
+	if digits := utils.TrimLeft(port, '0'); digits != "" || port == "" {
+		return digits
+	}
+	return "0"
 }
 
 // DomainForward performs an http request based on the given domain and populates the given http response.
@@ -61,14 +69,14 @@ func DomainForward(hostname, addr string, clients ...*fasthttp.Client) fiber.Han
 	// every request, is what makes the two sides comparable at all.
 	hostname = foldHostnameLabel(hostname)
 	name, port := hostnamepkg.SplitPort(hostname)
-	name, port = canonicalHost(name), utils.TrimLeft(port, '0')
+	name, port = canonicalHost(name), canonicalPort(port)
 	return func(c fiber.Ctx) error {
 		// Host names are case-insensitive (RFC 9110 §4.2.3), so compare with EqualFold.
 		// Match the host with or without its port; another host is passed on to the next handler.
 		host := utils.UnsafeString(c.Request().Host())
 		bare, hostPort := hostnamepkg.SplitPort(host)
 		spelled := utils.EqualFold(host, hostname) || utils.EqualFold(bare, hostname)
-		if !spelled && (!utils.EqualFold(canonicalHost(bare), name) || port != "" && utils.TrimLeft(hostPort, '0') != port) {
+		if !spelled && (!utils.EqualFold(canonicalHost(bare), name) || port != "" && canonicalPort(hostPort) != port) {
 			return c.Next()
 		}
 		// See Balancer: a refused request is not forwarded.

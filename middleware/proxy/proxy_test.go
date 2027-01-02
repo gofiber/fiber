@@ -2594,6 +2594,7 @@ func Test_Proxy_DomainForward_HostMatch(t *testing.T) {
 			requests: []request{
 				{host: "xn--mnchen-3ya.example.com.", status: fiber.StatusMisdirectedRequest},
 				{host: "XN--mnchen-3ya.Example.com.:8080", status: fiber.StatusMisdirectedRequest},
+				{host: "m%C3%BCnchen.example.com", status: fiber.StatusMisdirectedRequest},
 
 				{host: "www.example.com.", status: fiber.StatusOK, body: "local"},
 			},
@@ -2607,6 +2608,16 @@ func Test_Proxy_DomainForward_HostMatch(t *testing.T) {
 				{host: "api.example.com.:8080", status: fiber.StatusMisdirectedRequest},
 				{host: "api.example.com.:9090", status: fiber.StatusOK, body: "local"},
 				{host: "api.example.com.", status: fiber.StatusOK, body: "local"},
+			},
+		},
+		{
+			name:     "port zero is a port",
+			domain:   "api.example.com:0",
+			fallback: "local",
+			requests: []request{
+				{host: "api.example.com:00", status: fiber.StatusMisdirectedRequest},
+				{host: "api.example.com:8080", status: fiber.StatusOK, body: "local"},
+				{host: "api.example.com", status: fiber.StatusOK, body: "local"},
 			},
 		},
 		{
