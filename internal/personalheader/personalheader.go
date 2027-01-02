@@ -140,3 +140,6 @@ func Cached(rctx *fasthttp.RequestCtx) bool {
 func IsCached(rctx *fasthttp.RequestCtx) bool {
 	return rctx != nil && rctx.UserValue(cacheKey{}) != nil
 }
+
+// Uncached takes back what Cached recorded.
+func Uncached(rctx *fasthttp.RequestCtx) { rctx.RemoveUserValue(cacheKey{}) }

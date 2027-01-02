@@ -256,8 +256,10 @@ func expired(value []byte) bool {
 // header that only this client may see. One that says "no-store" or "private" already, or hands the response to shared
 // caches with "public" or "s-maxage", stays as it is.
 func Private(h *fasthttp.ResponseHeader) {
-	value := []byte("private")
-	for _, line := range fieldname.Lines(h, fasthttp.HeaderCacheControl, false) {
+	canonical := fieldname.Canonical(h)
+	var buf [128]byte
+	value := append(buf[:0], "private"...)
+	for _, line := range fieldname.Lines(h, fasthttp.HeaderCacheControl, canonical) {
 		value = append(append(value, ", "...), line...)
 	}
 	for start := len("private"); start <= len(value); {
@@ -274,6 +276,6 @@ func Private(h *fasthttp.ResponseHeader) {
 		default:
 		}
 	}
-	fieldname.Del(h, fasthttp.HeaderCacheControl, false)
+	fieldname.Del(h, fasthttp.HeaderCacheControl, canonical)
 	h.SetBytesV(fasthttp.HeaderCacheControl, value)
 }

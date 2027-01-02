@@ -72,4 +72,6 @@ func Test_Cached(t *testing.T) {
 	require.True(t, Cached(rctx))
 	require.True(t, IsCached(rctx))
 	require.False(t, Cached(rctx))
+	Uncached(rctx)
+	require.False(t, IsCached(rctx))
 }

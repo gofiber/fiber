@@ -177,3 +177,21 @@ func Test_Private(t *testing.T) {
 		})
 	}
 }
+
+func Benchmark_Private(b *testing.B) {
+	for _, sent := range []string{"", "max-age=60", "no-store"} {
+		b.Run(sent, func(b *testing.B) {
+			var h fasthttp.ResponseHeader
+			b.ReportAllocs()
+			for b.Loop() {
+				h.Reset()
+				h.SetContentType("text/plain")
+				h.Set("X-Session-Id", "id")
+				if sent != "" {
+					h.Set(fasthttp.HeaderCacheControl, sent)
+				}
+				Private(&h)
+			}
+		})
+	}
+}

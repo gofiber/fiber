@@ -1745,6 +1745,52 @@ func Test_Session_Middleware_HeaderIDIsPrivate(t *testing.T) {
 	}
 }
 
+// A session in front of the cache writes its ID to what the cache answers, a miss or a hit. The "public" the cache adds to
+// a hit gives way to "private", one of the app does not.
+func Test_Session_HeaderIDIsPrivateInFrontOfTheCache(t *testing.T) {
+	t.Parallel()
+	config := Config{Extractor: extractors.FromHeader("X-Session-ID")}
+	store := NewStore(config)
+	for name, front := range map[string]fiber.Handler{
+		"middleware": New(config),
+		"store": func(c fiber.Ctx) error {
+			sess, err := store.Get(c)
+			if err != nil {
+				return err
+			}
+			defer sess.Release()
+			if err := c.Next(); err != nil {
+				return err
+			}
+			return sess.Save()
+		},
+	} {
+		for sent, want := range map[string][2]string{
+			"":                   {"private", "private, max-age=300"},
+			"max-age=60":         {"private, max-age=60", "private, max-age=60"},
+			"public, max-age=60": {"public, max-age=60", "public, max-age=60"},
+		} {
+			t.Run(name+" "+sent, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Use(front, cache.New())
+				app.Get("/", func(c fiber.Ctx) error {
+					if sent != "" {
+						c.Set(fiber.HeaderCacheControl, sent)
+					}
+					return c.SendString("page")
+				})
+				for i, answered := range []string{"miss", "hit"} {
+					resp := apptest.Do(t, app, "/")
+					require.Equal(t, answered, resp.Header.Get("X-Cache"))
+					require.NotEmpty(t, resp.Header.Get("X-Session-ID"))
+					require.Equal(t, want[i], resp.Header.Get(fiber.HeaderCacheControl), answered)
+				}
+			})
+		}
+	}
+}
+
 // A save that stores nothing sends no cookie either, but the page may still show the session: the cache in
 // front must not hand it to other clients.
 func Test_Session_Middleware_UnsavedSessionIsNotCached(t *testing.T) {
