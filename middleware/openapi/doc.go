@@ -783,6 +783,8 @@ type Operation struct {
 	negotiates bool
 	// strictBody is set by Typed with WithStrictBody: the route's JSON body rejects unknown fields.
 	strictBody bool
+	// formBody is set by Typed for a form with a required field: the route takes no other body.
+	formBody bool
 	// strictQuery is set by Typed with WithStrict: the route rejects query parameters it does not declare.
 	strictQuery bool
 }
