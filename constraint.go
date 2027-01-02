@@ -181,7 +181,8 @@ type ConstraintHandler interface {
 type ConstraintAnalyzer interface {
 	// Analyze preprocesses constraint data at route registration time.
 	// Returns pre-typed values that will be stored in Constraint.Data.
-	// It must not wait for a request to a route whose constraint is still being analyzed: that request waits for it.
+	// It may run for several routes at the same time, so it has to guard what these share. It must not wait for a request
+	// to a route whose constraint is still being analyzed: that request waits for it.
 	Analyze(args []string) ([]any, error)
 }
 

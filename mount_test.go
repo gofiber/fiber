@@ -2497,15 +2497,29 @@ func (p *prefixConstraint) Execute(value string, args ...string) bool {
 	return known && strings.HasPrefix(value, args[0])
 }
 
+// reachedConstraint matches every value and tells the test that a request got to it.
+type reachedConstraint struct{ reached chan struct{} }
+
+func (*reachedConstraint) Name() string { return "reached" }
+
+func (r *reachedConstraint) Execute(string, ...string) bool {
+	select {
+	case r.reached <- struct{}{}:
+	default:
+	}
+	return true
+}
+
 // Test_Mount_ConstraintSettlesBeforeItsFirstUse pins that an app which serves by itself while the app it is mounted on
 // starts does not pass over middleware whose custom constraint the other one has yet to analyze.
 func Test_Mount_ConstraintSettlesBeforeItsFirstUse(t *testing.T) {
 	t.Parallel()
-	setup := func(analyze func(api *App)) (site, api *App) { //nolint:nonamedreturns // two apps of one type
+	setup := func(analyze func(api *App), reached chan struct{}) (site, api *App) { //nolint:nonamedreturns // two apps of one type
 		records := New()
-		records.Use("/:id<prefixed(staff)>", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
+		records.Use("/:id<reached;prefixed(staff)>", func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
 		records.Get("/:id", func(c Ctx) error { return c.SendString("record") })
 		api = New()
+		api.RegisterCustomConstraint(&reachedConstraint{reached: reached})
 		constraint := &prefixConstraint{analyze: func() { analyze(api) }}
 		constraint.armed.Store(true)
 		api.RegisterCustomConstraint(constraint)
@@ -2522,11 +2536,11 @@ func Test_Mount_ConstraintSettlesBeforeItsFirstUse(t *testing.T) {
 
 	t.Run("a request waits", func(t *testing.T) {
 		t.Parallel()
-		analyzing, goOn := make(chan struct{}), make(chan struct{})
+		analyzing, goOn, reached := make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)
 		site, api := setup(func(*App) {
 			close(analyzing)
 			<-goOn
-		})
+		}, reached)
 		var wg sync.WaitGroup
 		wg.Go(func() { site.Handler() })
 		<-analyzing
@@ -2537,6 +2551,7 @@ func Test_Mount_ConstraintSettlesBeforeItsFirstUse(t *testing.T) {
 			handler(fctx)
 			answered <- fctx.Response.StatusCode()
 		})
+		apptest.Recv(t, reached, boundedTimeout)
 		select {
 		case got := <-answered:
 			answered <- got
@@ -2551,7 +2566,7 @@ func Test_Mount_ConstraintSettlesBeforeItsFirstUse(t *testing.T) {
 
 	t.Run("Analyze may start the mounted app", func(t *testing.T) {
 		t.Parallel()
-		site, api := setup(func(api *App) { api.Handler() })
+		site, api := setup(func(api *App) { api.Handler() }, nil)
 		apptest.Bounded(t, boundedTimeout, "the start", func() { site.Handler() })
 		require.Equal(t, StatusUnauthorized, status(api, "/records/staff-1"))
 	})
