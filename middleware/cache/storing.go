@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -33,8 +34,31 @@ func (k *storingKey) follows(earlier *storingKey) bool { return k.began >= earli
 // begin reports whether a request may write key, which end has to follow. While another one writes, the newest of those
 // that ask for a fresh response waits for its turn. Any other could have been served the entry being written, and gives up:
 // a page asked for all the time would be written over and over otherwise. The same goes for an entry written since.
-func (s *storingKeys) begin(key string, request *storingKey) bool {
-	return s.claim(key, request) && (request.turn == nil || <-request.turn)
+func (s *storingKeys) begin(ctx context.Context, key string, request *storingKey) bool {
+	if !s.claim(key, request) {
+		return false
+	}
+	if request.turn == nil {
+		return true
+	}
+	select {
+	case mayWrite := <-request.turn:
+		return mayWrite
+	case <-ctx.Done():
+		return !s.withdraw(key, request) && <-request.turn
+	}
+}
+
+// withdraw reports whether request was still waiting for key, and ends that. Otherwise it has been told already.
+func (s *storingKeys) withdraw(key string, request *storingKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.writing[key]
+	if current == nil || current.next != request {
+		return false
+	}
+	current.next = nil
+	return true
 }
 
 // claim reports whether request may write key, now or, when it has a turn, once told.

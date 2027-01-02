@@ -327,10 +327,10 @@ func Test_storingKeys(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		storing := newStoringKeys(time.Now)
 		plain := func(key string, began, answered uint64) bool {
-			return storing.begin(key, &storingKey{began: began, answered: answered})
+			return storing.begin(t.Context(), key, &storingKey{began: began, answered: answered})
 		}
 		refresh := func(began, answered uint64) bool {
-			return storing.begin("a", &storingKey{began: began, answered: answered, refresh: true})
+			return storing.begin(t.Context(), "a", &storingKey{began: began, answered: answered, refresh: true})
 		}
 		wait := func(began, answered uint64) <-chan bool {
 			told := make(chan bool, 1)
@@ -361,6 +361,32 @@ func Test_storingKeys(t *testing.T) {
 		require.True(t, refresh(1, 31))
 		storing.end("a", 50)
 		require.True(t, plain("a", 50, 51))
+	})
+}
+
+func Test_storingKeys_ContextDone(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		storing := newStoringKeys(time.Now)
+		require.True(t, storing.begin(t.Context(), "a", &storingKey{began: 1, answered: 5}))
+		ctx, cancel := context.WithCancel(t.Context())
+		told := make(chan bool, 1)
+		go func() { told <- storing.begin(ctx, "a", &storingKey{began: 6, answered: 10, refresh: true}) }()
+		synctest.Wait()
+		require.Empty(t, told)
+		cancel()
+		require.False(t, <-told)
+
+		// Its turn came just before its context ended: it writes, and frees the key.
+		promoted := &storingKey{began: 7, answered: 11, refresh: true}
+		require.True(t, storing.claim("a", promoted))
+		storing.end("a", 12)
+		require.True(t, storing.begin(ctx, "b", &storingKey{began: 7, answered: 11}), "nothing to wait for")
+		require.False(t, storing.withdraw("a", promoted))
+		require.True(t, <-promoted.turn)
+		storing.end("a", 13)
+		require.False(t, storing.withdraw("a", promoted))
+		require.NotContains(t, storing.writing, "a")
 	})
 }
 

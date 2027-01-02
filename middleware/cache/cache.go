@@ -1825,7 +1825,7 @@ func New(config ...Config) fiber.Handler {
 		// counted at the size of the other. Freed after the cleanup below, which may put the replaced node back.
 		if cfg.Storage != nil {
 			refresh := invalidated || reqDirectives.noCache || (reqDirectives.maxAgeSet && reqDirectives.maxAge == 0)
-			if !storing.begin(key, &storingKey{began: began, answered: answered, refresh: refresh}) {
+			if !storing.begin(reqCtx, key, &storingKey{began: began, answered: answered, refresh: refresh}) {
 				markUnreachable()
 				return nil
 			}
