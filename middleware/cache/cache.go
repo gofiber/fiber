@@ -848,10 +848,11 @@ func New(config ...Config) fiber.Handler {
 				e = nil
 			}
 			// A write that runs is told first: it then drops its entry, unless that is complete and dropped here.
+			// Under the lock, so that no response is found still good and then set in memory after it was ended.
 			now := purges.stamp()
-			if cfg.Storage != nil {
-				storing.invalidate(key, now)
-			}
+			mux.Lock()
+			storing.invalidate(key, now)
+			mux.Unlock()
 			if !dropStored() {
 				storing.keep(key, now)
 			}
@@ -1862,6 +1863,16 @@ func New(config ...Config) fiber.Handler {
 			remainingExpiration = 0
 		}
 
+		// The in-memory store takes an entry in one step, so it only has to refuse what the app has ended: here, before
+		// room is made for it, and again under the lock it is set with.
+		endedInMemory := func() bool {
+			return cfg.Storage == nil && cfg.CacheInvalidator != nil && storing.invalidatedSince(key, began)
+		}
+		if endedInMemory() {
+			markUnreachable()
+			return nil
+		}
+
 		// Two overlapping writes of a key could leave the metadata of one with the body of the other, or the entry of one
 		// counted at the size of the other. Freed after the cleanup below, which may put the replaced node back.
 		if cfg.Storage != nil {
@@ -2082,6 +2093,11 @@ func New(config ...Config) fiber.Handler {
 		var heapGen uint64
 		if cfg.MaxBytes > 0 {
 			mux.Lock()
+			if endedInMemory() {
+				mux.Unlock()
+				markUnreachable()
+				return nil
+			}
 			// A concurrent store can complete after the reservation above.
 			// Supersede its node atomically with this insertion.
 			if currentIdx, ok := heap.findKey(key); ok {
@@ -2209,6 +2225,14 @@ func New(config ...Config) fiber.Handler {
 			}
 		} else if !stored {
 			// Store entry in memory
+			if cfg.CacheInvalidator != nil {
+				mux.Lock()
+				defer mux.Unlock()
+				if endedInMemory() {
+					markUnreachable()
+					return nil
+				}
+			}
 			if err := manager.set(reqCtx, key, e, storageExpiration); err != nil {
 				return notStored(err, cleanupOnStoreError(reqCtx, true, false))
 			}

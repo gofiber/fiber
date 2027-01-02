@@ -515,39 +515,189 @@ func Test_Cache_InvalidatedEntryIsNotServedWhenItsDeleteFails(t *testing.T) {
 	})
 }
 
-// A request that began before the app ended the entry may have read the old data, whenever its handler returns.
+// A request that began before the app ended the entry may have read the old data, whenever its handler returns and
+// whatever becomes of the request that ended it.
 func Test_Cache_ResponseFromBeforeAnInvalidationIsNotStored(t *testing.T) {
 	t.Parallel()
-	for _, cacheControl := range []string{"", "no-cache"} {
-		t.Run("Cache-Control="+cacheControl, func(t *testing.T) {
+	key := cacheKeyVersion + "|GET|/entry"
+	for _, external := range []bool{false, true} {
+		for _, limit := range []bool{false, true} {
+			for _, cacheControl := range []string{"", "no-cache"} {
+				for _, newer := range []string{"stores", "fails", "is not storable"} {
+					name := fmt.Sprintf("external=%t/MaxBytes=%t/Cache-Control=%s/the newer one %s", external, limit, cacheControl, newer)
+					t.Run(name, func(t *testing.T) {
+						t.Parallel()
+						probe := &accountingProbe{}
+						clock := cacheTestCClock() // stands still unless moved, as a coarse one does
+						cfg := Config{
+							KeyGenerator: pathKey, MaxBytes: 2000, DisableMaxBytes: !limit, accounting: probe.record, clock: clock.Now,
+							CacheInvalidator: func(c fiber.Ctx) bool { return c.Get("X-Newer") != "" },
+						}
+						if external {
+							cfg.Storage = storagetest.New()
+						}
+						app := fiber.New()
+						app.Use(New(cfg))
+						started, answer := make(chan struct{}), make(chan struct{})
+						app.Get("/entry", func(c fiber.Ctx) error {
+							if c.Get("X-Slow") != "" {
+								close(started)
+								<-answer
+							}
+							switch c.Get("X-Newer") {
+							case "fails":
+								return fiber.ErrInternalServerError
+							case "is not storable":
+								c.Set(fiber.HeaderCacheControl, noStore)
+							default:
+							}
+							return c.SendString(c.Get("X-Version"))
+						})
+						handler := app.Handler()
+						get := func(headers ...string) (string, string) {
+							fctx := cacheTestServe(handler, "/entry", headers...)
+							return cacheTestXCache(fctx), string(fctx.Response.Body())
+						}
+						older := make(chan string, 1)
+						go func() {
+							state, _ := get("X-Version", "old", "X-Slow", "1", fiber.HeaderCacheControl, cacheControl)
+							older <- state
+						}()
+						apptest.Recv(t, started, 5*time.Second, "the older handler did not run")
+						clock.Add(time.Millisecond)
+						state, _ := get("X-Version", "1")
+						require.Equal(t, cacheMiss, state)
+						state, _ = get("X-Version", "2", "X-Newer", newer)
+						if newer == "stores" {
+							require.Equal(t, cacheMiss, state)
+						}
+						close(answer)
+						require.Equal(t, cacheUnreachable, apptest.Recv(t, older, 5*time.Second, "the older request did not finish"))
+
+						if newer != "stores" {
+							if limit {
+								cacheTestBRequireAccounting(t, probe, 0, 0)
+							}
+							state, _ = get("X-Version", "2")
+							require.Equal(t, cacheMiss, state)
+						}
+						state, body := get()
+						require.Equal(t, cacheHit, state)
+						require.Equal(t, "2", body)
+						if limit {
+							cacheTestBRequireAccounting(t, probe, charged(key, 1, textPlain), 1)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// Nor does such a response make room for itself.
+func Test_Cache_Memory_ResponseFromBeforeAnInvalidationEvictsNothing(t *testing.T) {
+	t.Parallel()
+	clock := cacheTestCClock()
+	started, answer := make(chan struct{}), make(chan struct{})
+	app := fiber.New()
+	app.Use(New(Config{
+		KeyGenerator: pathKey, clock: clock.Now, MaxBytes: 2 * charged(cacheKeyVersion+"|GET|/first", 1, textPlain),
+		CacheInvalidator: func(c fiber.Ctx) bool { return c.Get("X-Invalidate") != "" },
+	}))
+	app.Get("/*", func(c fiber.Ctx) error {
+		if c.Get("X-Slow") != "" {
+			close(started)
+			<-answer
+		}
+		if c.Get("X-Invalidate") != "" {
+			return fiber.ErrInternalServerError
+		}
+		return c.SendString("x")
+	})
+	older := make(chan string, 1)
+	go func() { older <- cacheTestXCache(cacheTestServe(app.Handler(), "/entry", "X-Slow", "1")) }()
+	apptest.Recv(t, started, 5*time.Second, "the older handler did not run")
+	clock.Add(time.Millisecond)
+	require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/entry").cache)
+	cacheTestCGet(t, app, "/entry", "X-Invalidate", "1")
+	require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/first").cache)
+	require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/other").cache)
+	close(answer)
+	require.Equal(t, cacheUnreachable, apptest.Recv(t, older, 5*time.Second, "the older request did not finish"))
+	require.Equal(t, cacheHit, cacheTestCGet(t, app, "/first").cache)
+	require.Equal(t, cacheHit, cacheTestCGet(t, app, "/other").cache)
+}
+
+// The app ends the entry between the last look at the older response and its store: another request holds the lock
+// meanwhile, for which the one that ends the entry waits first.
+func Test_Cache_Memory_ResponseEndedRightBeforeItIsSetIsNotStored(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []bool{false, true} {
+		t.Run("MaxBytes="+strconv.FormatBool(limit), func(t *testing.T) {
 			t.Parallel()
-			utils.StartTimeStampUpdater() // never ends, so not in the bubble
-			synctest.Test(t, func(t *testing.T) {
-				app := fiber.New()
-				app.Use(New(Config{Storage: storagetest.New(), CacheInvalidator: func(c fiber.Ctx) bool { return c.Get("X-Invalidate") != "" }}))
-				answer := make(chan struct{})
-				app.Get("/", func(c fiber.Ctx) error {
-					if c.Get("X-Slow") != "" {
-						<-answer
+			gate := newCacheTestGate(true)
+			var holds atomic.Bool
+			probe := &accountingProbe{}
+			asked, checked, answer := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			app := fiber.New()
+			app.Use(New(Config{
+				KeyGenerator: pathKey, MaxBytes: 2000, DisableMaxBytes: !limit,
+				accounting: func(storedBytes uint, nodes int) {
+					probe.record(storedBytes, nodes)
+					if holds.CompareAndSwap(true, false) {
+						gate.park()
 					}
-					return c.SendString(c.Get("X-Version"))
-				})
-				handler := app.Handler()
-				older := make(chan string, 1)
-				go func() {
-					older <- cacheTestXCache(cacheTestServe(handler, "/", "X-Version", "1", "X-Slow", "1", fiber.HeaderCacheControl, cacheControl))
-				}()
-				synctest.Wait()
-				// The clock stands still from here on, as a coarse one does.
-				time.Sleep(time.Millisecond)
-				require.Equal(t, cacheMiss, cacheTestXCache(cacheTestServe(handler, "/", "X-Version", "1")))
-				require.Equal(t, cacheMiss, cacheTestXCache(cacheTestServe(handler, "/", "X-Version", "2", "X-Invalidate", "1")))
-				close(answer)
-				require.Equal(t, cacheUnreachable, <-older)
-				later := cacheTestServe(handler, "/")
-				require.Equal(t, cacheHit, cacheTestXCache(later))
-				require.Equal(t, "2", string(later.Response.Body()))
+				},
+				CacheInvalidator: func(c fiber.Ctx) bool {
+					if c.Get("X-Version") != "2" {
+						return false
+					}
+					close(asked)
+					return true
+				},
+				ExpirationGenerator: func(c fiber.Ctx, _ *Config) time.Duration {
+					if c.Get("X-Version") == "old" {
+						close(checked)
+					}
+					return time.Hour
+				},
+			}))
+			started := make(chan struct{})
+			app.Get("/*", func(c fiber.Ctx) error {
+				switch c.Get("X-Version") {
+				case "old":
+					close(started)
+					<-answer
+				case "2":
+					return fiber.ErrInternalServerError
+				default:
+				}
+				return c.SendString(c.Get("X-Version"))
 			})
+			handler := app.Handler()
+			var requests sync.WaitGroup
+			send := func(target, version string) {
+				requests.Go(func() { cacheTestServe(handler, target, "X-Version", version) })
+			}
+			send("/entry", "old")
+			apptest.Recv(t, started, 5*time.Second, "the older handler did not run")
+			cacheTestServe(handler, "/entry", "X-Version", "1")
+			holds.Store(true)
+			send("/other", "1")
+			apptest.Recv(t, gate.entered, 5*time.Second, "no request holds the lock")
+			send("/entry", "2")
+			apptest.Recv(t, asked, 5*time.Second, "the app was not asked")
+			time.Sleep(10 * time.Millisecond) // for it to wait for the lock; the outcome does not depend on it
+			close(answer)
+			apptest.Recv(t, checked, 5*time.Second, "the older response was not made")
+			time.Sleep(10 * time.Millisecond)
+			close(gate.release)
+			requests.Wait()
+			cacheTestCRequireReply(t, cacheTestCGet(t, app, "/entry", "X-Version", "3"), cacheMiss, "3")
+			if limit {
+				entry, other := cacheKeyVersion+"|GET|/entry", cacheKeyVersion+"|GET|/other"
+				cacheTestBRequireAccounting(t, probe, charged(entry, 1, textPlain)+charged(other, 1, textPlain), 2)
+			}
 		})
 	}
 }

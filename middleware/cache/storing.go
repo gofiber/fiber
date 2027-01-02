@@ -93,7 +93,7 @@ func (s *storingKeys) claim(key string, request *storingKey) bool {
 // superseded reports whether the app ended the entry since request began, or key was written meanwhile, for a refresh by a
 // request that began after its handler returned. The stamp is one later than asked about, as one taken at the same time settles nothing.
 func (s *storingKeys) superseded(key string, request *storingKey) bool {
-	if s.invalidated.ends(s.invalidated.slot("", key), request.began+1) {
+	if s.invalidatedSince(key, request.began) {
 		return true
 	}
 	if request.refresh {
@@ -140,6 +140,11 @@ func (s *storingKeys) keep(key string, at uint64) { s.kept.mark(s.kept.slot("", 
 // keeps reports whether the entry of key stored by a request that began at stored is one that keep recorded.
 func (s *storingKeys) keeps(key string, stored uint64) bool {
 	return s.kept.slots.Load() != nil && s.kept.ends(s.kept.slot("", key), stored+1)
+}
+
+// invalidatedSince reports whether the app ended the entry of key after a request that began at began.
+func (s *storingKeys) invalidatedSince(key string, began uint64) bool {
+	return s.invalidated.ends(s.invalidated.slot("", key), began+1)
 }
 
 func (s *storingKeys) end(key string, now uint64) {
