@@ -2120,11 +2120,9 @@ func Test_Static_Download_DirectoryReplacedWhileListed(t *testing.T) {
 		CacheDuration: -1,
 	}))
 
-	req := httptest.NewRequest(fiber.MethodGet, "/files/docs/", http.NoBody)
-	req.Header.Set(fiber.HeaderAcceptEncoding, "gzip")
-	resp, err := app.Test(req)
-	require.NoError(t, err)
-	require.Equal(t, fiber.StatusNotFound, resp.StatusCode)
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/files/docs/",
+		apptest.WithHeader(fiber.HeaderAcceptEncoding, "gzip"),
+	), fiber.StatusNotFound)
 }
 
 func Test_Static_Download_KeepsDetectedContentType(t *testing.T) {
