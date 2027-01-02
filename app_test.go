@@ -1202,10 +1202,10 @@ func Test_App_RefusedRequest_AnotherAppSkipsRoutes(t *testing.T) {
 				app.Use(handler(other))
 				ln := startRawServer(t, app)
 				rawExpectStatus(t, ln, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99999\r\n\r\n", StatusRequestEntityTooLarge)
-				require.Equal(t, "use", <-ran)
+				require.Equal(t, "use", apptest.Recv(t, ran, 10*time.Second))
 				require.Empty(t, ran)
 				rawExpectStatus(t, ln, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n", StatusOK)
-				require.Equal(t, []string{"use", "route"}, []string{<-ran, <-ran})
+				require.Equal(t, []string{"use", "route"}, []string{apptest.Recv(t, ran, 10*time.Second), apptest.Recv(t, ran, 10*time.Second)})
 			})
 		}
 	}
@@ -1314,7 +1314,7 @@ func Test_App_ErrorHandler_FailsAfterItTimedOut(t *testing.T) {
 				for _, request := range []string{"POST / HTTP/1.1\r\nContent-Length: 0", "POST /none HTTP/1.1\r\nContent-Length: 0", "POST / HTTP/1.1\r\nContent-Length: 99999"} {
 					resp := rawExpectStatus(t, ln, request+"\r\nHost: example.com\r\n\r\n", StatusRequestTimeout)
 					require.Equal(t, "late", resp.body)
-					require.True(t, (<-contexts).IsAbandoned())
+					require.True(t, apptest.Recv(t, contexts, 10*time.Second).IsAbandoned())
 				}
 				close(done)
 				handlers.Wait()

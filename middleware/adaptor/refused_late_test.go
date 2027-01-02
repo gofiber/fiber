@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -36,7 +37,7 @@ func Test_FiberApp_RefusedRequest_HandedOnLate(t *testing.T) {
 	req.Body, req.ContentLength = io.NopCloser(strings.NewReader(strings.Repeat("x", 64))), 64
 	_, err := app.Test(req)
 	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
-	<-done
-	require.Equal(t, "use", <-ran)
+	apptest.Recv(t, done, 10*time.Second)
+	require.Equal(t, "use", apptest.Recv(t, ran, 10*time.Second))
 	require.Empty(t, ran)
 }
