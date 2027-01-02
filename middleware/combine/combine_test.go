@@ -934,3 +934,18 @@ func Test_Allocations(t *testing.T) {
 		require.InDelta(t, want, apptest.FewestAllocs(200, 1, serve), 0, name)
 	})
 }
+
+// The streamed answer of a failure is kept for a request with a streamed upload as for any other.
+func Test_Any_KeepsStreamedFailureWithStreamedUpload(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Post("/", combine.Any(
+		func(c fiber.Ctx) error {
+			return c.Status(fiber.StatusBadGateway).SendStream(strings.NewReader("no key server"), 13)
+		},
+		func(fiber.Ctx) error { return fiber.ErrUnauthorized },
+	))
+	req := apptest.Req(fiber.MethodPost, "/")
+	req.Body = io.NopCloser(strings.NewReader("upload"))
+	apptest.ExpectBody(t, app, req, fiber.StatusBadGateway, "no key server")
+}

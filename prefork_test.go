@@ -137,6 +137,44 @@ func Test_App_Prefork_Master_Process(t *testing.T) {
 	require.NoError(t, app.newPreforkMaster(&cfg, nil).wait(ctx))
 }
 
+// The master serves no requests, but it reports the same routes and handlers as an app without prefork.
+// conventions:ignore parallel: sets the package-level testPreforkMaster flag and swaps os.Stdout
+func Test_App_Prefork_Master_Prints_All_Routes(t *testing.T) {
+	enableTestPreforkMaster(t)
+
+	app, sub := New(), New()
+	sub.Get("/users", emptyHandler).Name("users")
+	sub.Post("/users", emptyHandler).Name("create")
+	app.Get("/ping", emptyHandler).Name("ping")
+	app.Use("/api", sub)
+
+	var handlers int
+	app.Hooks().OnListen(func(data ListenData) error {
+		handlers = data.HandlerCount
+		return app.Shutdown() // returns once the dummy children are gone, and the master still prints
+	})
+	out := captureOutput(func() {
+		require.NoError(t, app.Listen("127.0.0.1:0", ListenConfig{EnablePrefork: true, EnablePrintRoutes: true}))
+	})
+
+	require.Equal(t, 5, handlers)
+	require.Regexp(t, `Total handlers:\s+5\n`, out)
+	var rows []string
+	for line := range strings.Lines(out) {
+		if strings.Contains(line, "| /") {
+			rows = append(rows, strings.Join(strings.Fields(line), " "))
+		}
+	}
+	const handler = " | github.com/gofiber/fiber/v3.emptyHandler"
+	require.ElementsMatch(t, []string{
+		"GET | /api/users | users" + handler,
+		"HEAD | /api/users | users" + handler,
+		"POST | /api/users | create" + handler,
+		"GET | /ping | ping" + handler,
+		"HEAD | /ping | ping" + handler,
+	}, rows)
+}
+
 // conventions:ignore parallel: calls t.Setenv and swaps os.Stdout and os.Stderr
 func Test_App_Prefork_Child_Process_Never_Show_Startup_Message(t *testing.T) {
 	setupIsChild(t)

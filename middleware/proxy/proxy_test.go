@@ -550,6 +550,28 @@ func Test_Proxy_ModifyResponseSetsTheNextRequestBody(t *testing.T) {
 	apptest.ExpectBody(t, app, httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(strings.Repeat("a", 50_000))), fiber.StatusOK, "3")
 }
 
+// A small streamed upload is still the body of the request for the middleware in front once it was forwarded.
+func Test_Proxy_KeepsSmallStreamedBody(t *testing.T) {
+	t.Parallel()
+	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString("forwarded") })
+	for name, handler := range map[string]fiber.Handler{
+		"Forward": Forward("http://" + addr), "Balancer": Balancer(Config{Servers: []string{addr}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StreamRequestBody: true})
+			app.Post("/", func(c fiber.Ctx) error {
+				if err := c.Next(); err != nil {
+					return err
+				}
+				return c.Status(fiber.StatusOK).Send(c.Request().Body())
+			}, handler)
+			req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("payload"))
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "payload")
+		})
+	}
+}
+
 func Test_Proxy_Forward(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []realIPHandler{

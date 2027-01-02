@@ -510,14 +510,23 @@ func init() {
 				pathTestMatch("/a-preview-preview/x/internal", "a-preview", "x"), pathTestMatch("/a-preview/x/internal", "a", "x"),
 				pathTestMiss("/a-previewx/x/internal"),
 			),
-			// other shapes keep the first match
-			pathTestRoute("/files/:name<minLen(2)>.json", pathTestPartialMiss("/files/ab.json.json/raw")),
-			pathTestRoute("/files/:name?.json", pathTestPartialMiss("/files/a.json.json/raw")),
-			pathTestRoute("/files/:a-:b.json", pathTestPartialMiss("/files/x-a.json.json/raw")),
-			pathTestRoute("/files/*/:name.json", pathTestPartialMiss("/files/x/a.json.json")),
-			pathTestRoute("/files/:name<minLen(2)>.json/*", pathTestMiss("/files/ab.json.json/raw")),
-			pathTestRoute("/files/:name?.json/*", pathTestMiss("/files/a.json.json/raw")),
-			pathTestRoute("/files/:a-:b.json/*", pathTestMiss("/files/x-a.json.json/raw")),
+			// also with a constraint or '?', or behind another parameter of the segment
+			pathTestRoute("/files/:name<minLen(2)>.json",
+				pathTestPartialMatch("/files/ab.json.json/raw", "ab.json"), pathTestPartialMiss("/files/a.json/raw"),
+				pathTestMiss("/files/ab.json.json"),
+			),
+			pathTestRoute("/files/:name?.json",
+				pathTestPartialMatch("/files/a.json.json/raw", "a.json"), pathTestPartialMatch("/files/.json/raw", ""),
+			),
+			pathTestRoute("/files/:a-:b.json", pathTestPartialMatch("/files/x-a.json.json/raw", "x", "a.json")),
+			pathTestRoute("/files/:a?:b.json", pathTestPartialMatch("/files/xa.json.json/raw", "x", "a.json")),
+			pathTestRoute("/files/:name<minLen(2)>.json/*", pathTestMatch("/files/ab.json.json/raw", "ab.json", "raw")),
+			pathTestRoute("/files/:name?.json/*", pathTestMatch("/files/a.json.json/raw", "a.json", "raw")),
+			pathTestRoute("/files/:a-:b.json/*", pathTestMatch("/files/x-a.json.json/raw", "x", "a.json", "raw")),
+			// also behind a wildcard, in a prefix only
+			pathTestRoute("/files/*/:name.json", pathTestPartialMatch("/files/x/a.json.json", "x", "a.json")),
+			// a route with a wildcard before its last segment, and one that ends in the text, keep the first match
+			pathTestRoute("/files/*/:name?.json/:part", pathTestMiss("/files/x/a.json.json/raw")),
 			pathTestRoute("/files/:name.json", pathTestMiss("/files/a.json.json")),
 		}...,
 	)

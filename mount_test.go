@@ -662,8 +662,7 @@ func Test_App_Mount_SiblingConstraintOverride(t *testing.T) {
 }
 
 // A mount prefix whose parameter is followed by text matches what middleware on that prefix matches, with or
-// without a constraint the mounted app also names: a plain parameter ends where the text ends its segment, a
-// constrained one at the first copy of the text.
+// without a constraint the mounted app also names: the parameter ends where the text ends its segment.
 func Test_App_Mount_PrefixParamBeforeText(t *testing.T) {
 	t.Parallel()
 	const host = "api.example.com"

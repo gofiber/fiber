@@ -1385,6 +1385,8 @@ Returns the request body as a stream. It is only non-`nil` when [`StreamRequestB
 Reading from the returned reader consumes the body, so a later [`Body`](#body) call will not see it.
 :::
 
+The reader works for as long as the request does. Once the request is over, for example because the client has left, a read by the callback of [`SendStreamWriter`](#sendstreamwriter) or by a goroutine that the handler started returns an error that wraps `io.ErrUnexpectedEOF`, or `io.EOF` if the body was read to its end before. If a goroutine is still reading when the handler returns without a streamed response, its read is interrupted, and the connection is closed after the response.
+
 ```go title="Signature"
 func (c fiber.Ctx) BodyStream() io.Reader
 func (r fiber.Req) BodyStream() io.Reader
@@ -4244,6 +4246,10 @@ The response is chunked, even for a request older than HTTP/1.1, for the reasons
 
 :::note
 `w.Flush()` will return an error if the client disconnects before `streamWriter` finishes writing a response.
+:::
+
+:::note
+`streamWriter` can read the upload from a [`BodyStream`](#bodystream) that the handler got before the call. Once the client has disconnected, such a read returns an error. Do not call `c.Body()` or a binder inside `streamWriter`: they use `c`.
 :::
 
 ```go title="Example"

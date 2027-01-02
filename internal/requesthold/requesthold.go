@@ -270,7 +270,7 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 				_ = ctx.Response.CloseBodyStream() //nolint:errcheck // the connection is the handler's
 				return
 			}
-			if offered && ctx.Response.IsBodyStream() && sendsNoBody(ctx) {
+			if offered && ctx.Response.IsBodyStream() && SendsNoBody(ctx) {
 				hc.writer.bodiless.Store(true)
 				hc.end()
 			}
@@ -298,9 +298,9 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 	}
 }
 
-// sendsNoBody reports whether the server sends the response on ctx without its body, as fasthttpadaptor asks when a
+// SendsNoBody reports whether the server sends the response on ctx without its body, as fasthttpadaptor asks when a
 // handler flushes it.
-func sendsNoBody(ctx *fasthttp.RequestCtx) bool {
+func SendsNoBody(ctx *fasthttp.RequestCtx) bool {
 	status := ctx.Response.StatusCode()
 	return ctx.IsHead() || ctx.Response.SkipBody || status < fasthttp.StatusOK ||
 		status == fasthttp.StatusNoContent || status == fasthttp.StatusNotModified
@@ -353,7 +353,7 @@ func (w *watchedWriter) frame(ctx *fasthttp.RequestCtx) {
 			// A GET is streamed this. As a stream it has its length here too, unless a middleware encodes it.
 			resp.SetBodyStream(bytes.NewReader(bytes.Clone(body)), len(body))
 		}
-	case len(resp.Body()) < length && !sendsNoBody(ctx):
+	case len(resp.Body()) < length && !SendsNoBody(ctx):
 		// The server would correct the length, and the client, or a middleware that stores the response, take the part
 		// for the whole.
 		resp.SetBodyStream(io.MultiReader(bytes.NewReader(bytes.Clone(resp.Body())), cutOff{}), length)

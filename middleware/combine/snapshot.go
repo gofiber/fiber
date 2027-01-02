@@ -11,6 +11,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/contextvalue"
 	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/ctxsettings"
@@ -212,7 +213,7 @@ func newFailure(err error, c fiber.Ctx, before *snapshot) *failure {
 // buffer reads the body stream of the answer into memory, since fasthttp cannot set one aside. The answer is left
 // without a body if the stream is too long, does not declare its length, or could make the next handler wait.
 func (f *failure) buffer(stream io.Reader, length int) {
-	if length >= 0 && length <= maxFailureBody && atHand(stream) {
+	if length >= 0 && length <= maxFailureBody && atHand(bodystream.Sent(stream)) {
 		body := make([]byte, length)
 		if _, err := io.ReadFull(stream, body); err == nil {
 			f.resp.SetBodyRaw(body)
