@@ -27,6 +27,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"unsafe"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/answer/answertest"
@@ -3660,6 +3661,33 @@ func Test_CacheStorage_UncacheableRevalidationDeletionErrors(t *testing.T) {
 			cacheTestAExpect(t, app, "/next", cacheMiss)
 			require.False(t, storage.Holds(key), key)
 			require.False(t, storage.Holds(bodySlot), bodySlot)
+		})
+	}
+}
+
+func Test_Cache_MaxBytes_CountsTheRecordOfEachHeaderLine(t *testing.T) {
+	t.Parallel()
+	const lines = 500
+	for name, tc := range map[string]struct {
+		storage fiber.Storage
+		record  uint
+	}{
+		"in memory": {record: uint(unsafe.Sizeof(cachedHeader{}))},
+		"external":  {storage: storagetest.New()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			probe := &accountingProbe{}
+			app := fiber.New()
+			app.Use(New(Config{KeyGenerator: pathKey, StoreResponseHeaders: true, Storage: tc.storage, accounting: probe.record}))
+			app.Get("/", func(c fiber.Ctx) error {
+				for range lines {
+					c.Response().Header.Add("A", "")
+				}
+				return c.SendString("ok")
+			})
+			require.Equal(t, cacheMiss, cacheTestCGet(t, app, "/").cache)
+			cacheTestBRequireAccounting(t, probe, charged(cacheKeyVersion+"|GET|/", 2, textPlain)+lines*(1+tc.record), 1)
 		})
 	}
 }

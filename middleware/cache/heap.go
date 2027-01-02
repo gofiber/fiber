@@ -87,6 +87,8 @@ type indexedHeap struct {
 	links   []slotLink
 	// Max index handed out
 	maxidx int
+	// The size of the live entries.
+	bytes uint
 }
 
 // nextGeneration is safe to call without the cache lock, including when
@@ -151,6 +153,7 @@ func (h *indexedHeap) popInternal() heapEntry {
 			h.orphans[entry.manifest] = struct{}{}
 		}
 	}
+	h.bytes -= entry.bytes
 	h.expiryRemove(entry.idx)
 	h.unlink(entry.idx, entry.tag.slot)
 	// Keep only the index putWithGeneration reuses: the freed key and manifest are no longer counted.
@@ -174,6 +177,7 @@ func (h *indexedHeap) pushInternal(entry *heapEntry) {
 	}
 	h.indices[entry.idx] = len(h.entries)
 	h.entries = append(h.entries, *entry)
+	h.bytes += entry.bytes
 	h.expiryPush(entry.idx, entry.expires)
 	h.link(entry.idx, entry.tag)
 }
@@ -342,7 +346,7 @@ func (h *indexedHeap) takeOrphans() []string {
 	for manifest := range h.orphans {
 		orphans = append(orphans, manifest)
 	}
-	clear(h.orphans)
+	h.orphans = nil // not cleared: a map keeps the size it grew to, and ranging over it walks all of that
 	return orphans
 }
 

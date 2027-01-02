@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -80,6 +81,9 @@ func (e *item) decodable() bool {
 	}
 	return true
 }
+
+// cachedHeaderSize is what a cachedHeader takes in memory besides its bytes: two slice headers of three words.
+const cachedHeaderSize = 2 * 3 * strconv.IntSize / 8
 
 // metaSize is what e stores besides its body and key.
 func (e *item) metaSize() uint {
