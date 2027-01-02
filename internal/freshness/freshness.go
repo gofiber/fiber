@@ -147,6 +147,17 @@ func Retain(dst, src *fasthttp.ResponseHeader) {
 	}
 }
 
+// IsTargeted reports whether name is a field that a cache it is written for reads in place of Cache-Control (RFC 9213
+// Section 2.2): a Cache-Control for one class of caches, Surrogate-Control or X-Accel-Expires.
+func IsTargeted(name string) bool {
+	return utils.EqualFold(name, accelExpires) || (isDirectives(name) && !utils.EqualFold(name, targetedSuffix[1:]))
+}
+
+// IsZeroAccelExpires reports whether value, of the field name, keeps nginx from storing the response.
+func IsZeroAccelExpires(name, value string) bool {
+	return utils.EqualFold(name, accelExpires) && isZero(utils.UnsafeBytes(value))
+}
+
 // isDirectives reports whether name is a field whose value is a list of cache directives: Cache-Control, a
 // Cache-Control written for one class of caches, or Surrogate-Control.
 func isDirectives(name string) bool {
