@@ -85,6 +85,9 @@ func New(config ...Config) fiber.Handler {
 		requesthold.RunsOn(c.RequestCtx()) // for the contexts in front, if an app called this one's on the request
 
 		var serverShutdown, clientLeft <-chan struct{}
+		// Taken before the client gets a byte: behind FiberApp a shutdown of the app is over at once, and the next call
+		// returns a new channel.
+		appShutdown := c.App().ShutdownSignal()
 		body := &streamBody{
 			stream: stream, c: c, ctx: given, isTimed: answer.RunOf(c.RequestCtx()) != nil,
 			onDiscard: cfg.OnDiscard, done: make(chan struct{}),
@@ -139,7 +142,7 @@ func New(config ...Config) fiber.Handler {
 			// Only now, so that a client that connects while the app shuts down still gets the
 			// bytes above, the retry delay among them, before its stream ends.
 			if !cfg.KeepOpenOnShutdown {
-				stream.watchShutdown(c.App().ShutdownSignal(), serverShutdown)
+				stream.watchShutdown(appShutdown, serverShutdown)
 			}
 			if clientLeft != nil {
 				go body.endWithRequest(clientLeft)

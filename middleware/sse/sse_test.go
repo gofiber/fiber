@@ -1095,6 +1095,28 @@ func Test_SSE_FiberApp(t *testing.T) {
 	}
 }
 
+// A shutdown behind a net/http server is over at once, here before the stream has started.
+func Test_SSE_FiberApp_ShutdownBeforeTheStreamStarts(t *testing.T) {
+	t.Parallel()
+	app, closeErr := fiber.New(), make(chan error, 1)
+	app.Get("/", func(c fiber.Ctx) error {
+		return errors.Join(c.Next(), app.Shutdown())
+	}, New(Config{
+		DisableHeartbeat: true,
+		Handler: func(_ fiber.Ctx, stream *Stream) error {
+			<-stream.Done()
+			return nil
+		},
+		OnClose: func(_ fiber.Ctx, err error) { closeErr <- err },
+	}))
+	srv := httptest.NewServer(adaptor.FiberApp(app))
+	t.Cleanup(srv.Close)
+	resp, err := srv.Client().Get(srv.URL) //nolint:noctx // the server is local
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, resp.Body.Close()) })
+	require.ErrorIs(t, apptest.Recv(t, closeErr, 5*time.Second, "the stream went on"), ErrShutdown)
+}
+
 // Test_SSE_HTTP2_ClientLeft_WriteTimeout pins that a stream says so when its client did not take a write, also if it learns
 // first that the server has given up the request for that.
 func Test_SSE_HTTP2_ClientLeft_WriteTimeout(t *testing.T) {
