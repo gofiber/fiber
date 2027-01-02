@@ -1038,7 +1038,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.underway.Clear()
 	// Reset matched flag
 	c.isMatched = false
-	c.shouldSkipNonUseRoutes = errorreplay.Active(fctx) // by an app in front that hands it on
+	c.shouldSkipNonUseRoutes = errorreplay.InChain(fctx) // of an app in front that hands it on
 	c.refusedRestarts = 0
 	c.isNextDone, c.isNextOK, c.isChainOver = false, false, false
 	c.sentHead = false

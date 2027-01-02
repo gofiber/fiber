@@ -81,6 +81,39 @@ func performOversizedRequest(t *testing.T, app *fiber.App, configure func(req *f
 	return resp
 }
 
+// The ErrorHandler gets the page for a refused request from a route of another app. The middleware in front does not.
+func Test_RefusedRequest_ErrorPageOfAnotherApp(t *testing.T) {
+	t.Parallel()
+	pages := fiber.New()
+	pages.All("/*", func(c fiber.Ctx) error { return c.Status(fiber.StatusRequestEntityTooLarge).SendString("page") })
+	for name, page := range map[string]fiber.Handler{
+		"Handler":  func(c fiber.Ctx) error { pages.Handler()(c.RequestCtx()); return nil },
+		"FiberApp": adaptor.HTTPHandler(adaptor.FiberApp(pages)),
+	} {
+		for _, chain := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, chain %t", name, chain), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{BodyLimit: 16, ErrorHandler: func(c fiber.Ctx, _ error) error { return page(c) }})
+				inChain := make(chan string, 1)
+				if chain {
+					app.Use(func(c fiber.Ctx) error {
+						err := page(c)
+						inChain <- string(c.Response().Body())
+						return err
+					})
+				}
+				app.Post("/", func(c fiber.Ctx) error { return c.SendString("route") })
+				resp := performOversizedRequest(t, app, nil)
+				require.Equal(t, fiber.StatusRequestEntityTooLarge, resp.StatusCode())
+				require.Equal(t, "page", string(resp.Body()))
+				if chain {
+					require.NotEqual(t, "page", <-inChain)
+				}
+			})
+		}
+	}
+}
+
 var integrationEncryptCookieKey = encryptcookie.GenerateKey(32)
 
 // middlewareCombinationTestCase describes a middleware stack that should keep its

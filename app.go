@@ -30,8 +30,10 @@ import (
 
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/finish"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/iprange"
 	"github.com/gofiber/fiber/v3/internal/logtemplate"
 	"github.com/gofiber/fiber/v3/internal/memconn"
@@ -2143,8 +2145,11 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	return runErrorHandler(app.config.ErrorHandler, ctx, err)
 }
 
-// runErrorHandler runs handler for err. If it fails, the caller answers with a bare 500: the body that is dropped for it may be one that
-// err has refused the client.
+// droppedFields describe a body that runErrorHandler drops, next to those of filestream.DropBodyFields.
+var droppedFields = []string{HeaderETag, HeaderContentDisposition}
+
+// runErrorHandler runs handler for err. If it fails, the caller answers with a bare 500: the body that is dropped for it
+// may be one that err has refused the client.
 func runErrorHandler(handler ErrorHandler, ctx Ctx, err error) error {
 	failure := handler(ctx, err)
 	resp := &ctx.RequestCtx().Response
@@ -2157,6 +2162,8 @@ func runErrorHandler(handler ErrorHandler, ctx Ctx, err error) error {
 		resp.ResetBody()
 		resp.Header.SetContentType("")
 		filestream.DropBodyFields(&resp.Header)
+		fieldname.DelSet(&resp.Header, droppedFields)
+		freshness.Withhold(&resp.Header)
 	default:
 	}
 	return failure
@@ -2332,7 +2339,7 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	}
 	// What the chain and the ErrorHandler leave is no response for the URL. The mark stays until the reset, which
 	// waits for a flushed net/http handler that still reads the user values.
-	errorreplay.Mark(fctx, err)
+	refusal := errorreplay.Mark(fctx, err)
 
 	// Route handlers never run for a refused request, also not when the ErrorHandler restarts routing.
 	c.setSkipNonUseRoutes(true)
@@ -2340,7 +2347,9 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	methodRefused := app.getOnlyRefuses(fctx)
 	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names.
 	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
+		refusal.SetInChain(true)
 		_, nextErr := app.next(c.defaultCtx())
+		refusal.SetInChain(false)
 		if nextErr != nil && !errors.Is(nextErr, ErrNotFound) && !errors.Is(nextErr, ErrMethodNotAllowed) {
 			log.Errorf("serverErrorHandler: middleware traversal failed: %s", scrubbed(nextErr))
 		}

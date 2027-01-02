@@ -1226,16 +1226,45 @@ func Test_App_ErrorHandler_FailureDropsTheBody(t *testing.T) {
 			t.Parallel()
 			app.Get("/buffered", func(c Ctx) error {
 				c.Set(HeaderContentEncoding, "gzip")
+				c.Set(HeaderETag, `"secret"`)
+				c.Set(HeaderContentDisposition, `attachment; filename="secret.json"`)
+				c.Set(HeaderCacheControl, "public, max-age=3600")
 				return errors.Join(c.JSON("TOP-SECRET"), ErrForbidden)
 			})
 			app.Get("/streamed", func(c Ctx) error {
 				return errors.Join(c.SendStream(strings.NewReader("TOP-SECRET")), ErrForbidden)
 			})
+			app.Get("/guarded", func(c Ctx) error {
+				c.Set(HeaderCacheControl, "private, no-store")
+				return ErrForbidden
+			})
+			resp := apptest.ExpectBody(t, app, "/guarded", StatusInternalServerError, "Internal Server Error")
+			require.Equal(t, "private, no-store", resp.Header.Get(HeaderCacheControl))
 			for _, path := range []string{"/buffered", "/streamed"} {
 				resp := apptest.ExpectBody(t, app, path, StatusInternalServerError, "Internal Server Error")
-				require.Empty(t, resp.Header.Get(HeaderContentEncoding))
+				for _, field := range []string{HeaderContentEncoding, HeaderETag, HeaderContentDisposition, HeaderCacheControl} {
+					require.Empty(t, resp.Header.Get(field), field)
+				}
 				require.Equal(t, MIMETextPlainCharsetUTF8, resp.Header.Get(HeaderContentType))
 			}
+		})
+	}
+}
+
+// An error page that is missing leaves nothing of what the handler answered before it failed.
+func Test_App_ErrorHandler_MissingFileDropsTheBody(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "directory"), 0o750))
+	for _, name := range []string{"404.html", "directory"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{ErrorHandler: func(c Ctx, _ error) error {
+				return c.Status(StatusNotFound).SendFile(filepath.Join(dir, name))
+			}})
+			app.Get("/", func(c Ctx) error { return errors.Join(c.JSON("TOP-SECRET"), ErrForbidden) })
+			resp := apptest.ExpectBody(t, app, "/", StatusNotFound, "")
+			require.NotEqual(t, MIMEApplicationJSONCharsetUTF8, resp.Header.Get(HeaderContentType))
 		})
 	}
 }
