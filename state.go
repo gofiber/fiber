@@ -318,7 +318,7 @@ func (s *State) restoreStartedServices(services []Service) {
 	s.servicesMu.Lock()
 	defer s.servicesMu.Unlock()
 
-	s.services = append(services, s.services...)
+	s.services = slices.Concat(services, s.services)
 }
 
 // rangeServices iterates over all valid Service entries stored in the State.
