@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/gob"
 	"errors"
+	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -2444,6 +2446,347 @@ func Test_Session_RegenerateDropsKeyAnotherRequestDeleted(t *testing.T) {
 	require.Nil(t, stored.Get("gone"))
 	require.Equal(t, "user", stored.Get("role"))
 	require.Equal(t, "y", stored.Get("note"))
+}
+
+// Test_Session_RegenerateKeepsWhatWasRead: what a handler sets after Regenerate may rest on values it read before, so these are not
+// exchanged for those of another request. If it sets nothing, the other request's change stands.
+func Test_Session_RegenerateKeepsWhatWasRead(t *testing.T) {
+	t.Parallel()
+	for read, fn := range map[string]func(s *Session){
+		"Get":                                 func(s *Session) { require.Equal(t, "first", s.Get("user")) },
+		"Get of a key the other request adds": func(s *Session) { require.Nil(t, s.Get("added")) },
+		"GetAs": func(s *Session) {
+			user, ok := GetAs[string](s, "user")
+			require.True(t, ok)
+			require.Equal(t, "first", user)
+		},
+	} {
+		for name, codec := range map[string]Codec{"gob": nil, "codec": JSONCodec{}} {
+			for _, twice := range []bool{false, true} {
+				for _, sets := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s, %s, twice %t, sets %t", read, name, twice, sets), func(t *testing.T) {
+						t.Parallel()
+						app := fiber.New()
+						store := NewStore(Config{Storage: memory.New(), Codec: codec})
+						id := seedSession(t, app, store, func(s *Session) { s.Set("user", "first"); s.Set("code", "1") })
+
+						inFlight := loadSession(t, app, store, id)
+						fn(inFlight)
+						other := loadSession(t, app, store, id)
+						other.Set("user", "second")
+						other.Set("code", "2")
+						other.Set("added", "yes")
+						require.NoError(t, other.Save())
+
+						require.NoError(t, inFlight.Regenerate())
+						if twice {
+							require.NoError(t, inFlight.Regenerate())
+						}
+						require.Equal(t, "first", inFlight.Get("user"))
+						want, code := "second", "2"
+						if sets {
+							inFlight.Set("verified", true)
+							want, code = "first", "1"
+						}
+						require.NoError(t, inFlight.Save())
+
+						stored := sessionTestStored(t, store, inFlight.ID())
+						require.Equal(t, want, stored.Get("user"))
+						require.Equal(t, code, stored.Get("code"))
+						sessionTestRequireGone(t, store, id)
+					})
+				}
+			}
+		}
+	}
+}
+
+// Test_Session_RegenerateCarriesWhatWasNotRead: the change of another request stands when the values the handler has read are the same
+// there, also if the handler sets something afterwards.
+func Test_Session_RegenerateCarriesWhatWasNotRead(t *testing.T) {
+	t.Parallel()
+	for read, fn := range map[string]func(s *Session){
+		"nothing": func(*Session) {},
+		"Get":     func(s *Session) { require.Equal(t, "en", s.Get("lang")) },
+		"GetAs": func(s *Session) {
+			lang, ok := GetAs[string](s, "lang")
+			require.True(t, ok)
+			require.Equal(t, "en", lang)
+		},
+		"Get of no value": func(s *Session) { require.Nil(t, s.Get("user")) },
+		"Get of a slice":  func(s *Session) { require.NotEmpty(t, s.Get("tags")) },
+		"Keys":            func(s *Session) { require.Len(t, s.Keys(), 3) },
+	} {
+		for name, codec := range map[string]Codec{"gob": nil, "codec": JSONCodec{}} {
+			t.Run(read+", "+name, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				store := NewStore(Config{Storage: memory.New(), Codec: codec})
+				store.RegisterType([]string{})
+				id := seedSession(t, app, store, func(s *Session) {
+					s.Set("role", "admin")
+					s.Set("lang", "en")
+					s.Set("tags", []string{"x"})
+				})
+
+				inFlight := loadSession(t, app, store, id)
+				fn(inFlight)
+				other := loadSession(t, app, store, id)
+				other.Delete("role")
+				other.Set("cart", "full")
+				require.NoError(t, other.Save())
+
+				require.NoError(t, inFlight.Regenerate())
+				inFlight.Set("user", "alice")
+				require.NoError(t, inFlight.Save())
+
+				stored := sessionTestStored(t, store, inFlight.ID())
+				require.Nil(t, stored.Get("role"))
+				require.Equal(t, "full", stored.Get("cart"))
+				require.Equal(t, "alice", stored.Get("user"))
+			})
+		}
+	}
+}
+
+// Test_Session_RegenerateDropsWhatWasDeleted: a key that another request deleted stays away, whatever the handler has read and does next.
+func Test_Session_RegenerateDropsWhatWasDeleted(t *testing.T) {
+	t.Parallel()
+	get := func(keys ...string) func(s *Session) {
+		return func(s *Session) {
+			for _, key := range keys {
+				require.NotNil(t, s.Get(key))
+			}
+		}
+	}
+	for _, tc := range []struct {
+		read func(s *Session)
+		name string
+		own  bool // the handler has read the deleted key, so it keeps the values it loaded
+	}{
+		{name: "nothing read", read: get()},
+		{name: "another key read", read: get("lang")},
+		{name: "the key read", read: get("role"), own: true},
+		{name: "all keys read", read: get("role", "lang", "cart", "tags"), own: true},
+		{name: "only Keys", read: func(s *Session) { require.Len(t, s.Keys(), 4) }},
+	} {
+		for name, codec := range map[string]Codec{"gob": nil, "codec": JSONCodec{}} {
+			for _, changes := range []bool{false, true} {
+				for _, sets := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s, %s, changes %t, sets %t", tc.name, name, changes, sets), func(t *testing.T) {
+						t.Parallel()
+						app := fiber.New()
+						store := NewStore(Config{Storage: memory.New(), Codec: codec})
+						store.RegisterType([]string{})
+						id := seedSession(t, app, store, func(s *Session) {
+							s.Set("role", "admin")
+							s.Set("lang", "en")
+							s.Set("cart", "empty")
+							s.Set("tags", []string{"x"})
+						})
+
+						inFlight := loadSession(t, app, store, id)
+						tc.read(inFlight)
+						other := loadSession(t, app, store, id)
+						other.Delete("role")
+						cart := "empty"
+						if changes {
+							other.Set("cart", "full")
+							if !tc.own || !sets {
+								cart = "full"
+							}
+						}
+						require.NoError(t, other.Save())
+
+						require.NoError(t, inFlight.Regenerate())
+						require.Nil(t, inFlight.Get("role"))
+						if sets {
+							inFlight.Set("user", "alice")
+						}
+						require.NoError(t, inFlight.Save())
+
+						stored := sessionTestStored(t, store, inFlight.ID())
+						require.Nil(t, stored.Get("role"))
+						require.Equal(t, cart, stored.Get("cart"))
+						require.Equal(t, sets, stored.Get("user") != nil)
+					})
+				}
+			}
+		}
+	}
+}
+
+// Test_Session_TakingARightAway: only the end of the session holds against a request that changes it, as its save stores what it loaded.
+func Test_Session_TakingARightAway(t *testing.T) {
+	t.Parallel()
+	set := func(t *testing.T, s *Session) { t.Helper(); s.Set("user", "alice") }
+	regenerate := func(t *testing.T, s *Session) { t.Helper(); require.NoError(t, s.Regenerate()) }
+	for _, tc := range []struct {
+		name  string
+		role  any // what is stored once another request deleted the key
+		steps []func(t *testing.T, s *Session)
+	}{
+		{name: "Set", role: "admin", steps: []func(*testing.T, *Session){set}},
+		{name: "Set, Regenerate", role: "admin", steps: []func(*testing.T, *Session){set, regenerate}},
+		{name: "Regenerate, Set", steps: []func(*testing.T, *Session){regenerate, set}},
+	} {
+		for _, ends := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, ends %t", tc.name, ends), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				store := NewStore(Config{Storage: memory.New()})
+				id := seedSession(t, app, store, func(s *Session) { s.Set("role", "admin") })
+
+				inFlight := loadSession(t, app, store, id)
+				require.Equal(t, "admin", inFlight.Get("role"))
+				if ends {
+					require.NoError(t, store.Delete(t.Context(), id))
+				} else {
+					other := loadSession(t, app, store, id)
+					other.Delete("role")
+					require.NoError(t, other.Save())
+				}
+				for _, step := range tc.steps {
+					step(t, inFlight)
+				}
+				require.NoError(t, inFlight.Save())
+
+				if ends {
+					sessionTestRequireGone(t, store, id)
+					sessionTestRequireGone(t, store, inFlight.ID())
+					return
+				}
+				stored := sessionTestStored(t, store, inFlight.ID())
+				require.Equal(t, tc.role, stored.Get("role"))
+				require.Equal(t, "alice", stored.Get("user"))
+			})
+		}
+	}
+}
+
+// Test_Session_RegenerateComparesEncodings: with a codec, a value that was read counts as changed when its encoding differs.
+func Test_Session_RegenerateComparesEncodings(t *testing.T) {
+	t.Parallel()
+	type user struct {
+		Name string `json:"name"`
+		ID   int    `json:"id"`
+	}
+	asStruct, asMap := user{Name: "alice", ID: 1}, map[string]any{"name": "alice", "id": 1}
+	for _, tc := range []struct {
+		codec         Codec
+		before, after any
+		name, role    string
+	}{
+		{name: "gob, same value", before: asMap, after: maps.Clone(asMap), role: "user"},
+		{name: "codec, same encoding", codec: JSONCodec{}, before: asStruct, after: asStruct, role: "user"},
+		{name: "codec, other encoding", codec: JSONCodec{}, before: asStruct, after: asMap, role: "admin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			store := NewStore(Config{Storage: memory.New(), Codec: tc.codec})
+			store.RegisterType(map[string]any{})
+			id := seedSession(t, app, store, func(s *Session) { s.Set("user", tc.before); s.Set("role", "admin") })
+
+			inFlight := loadSession(t, app, store, id)
+			require.NotNil(t, inFlight.Get("user"))
+			other := loadSession(t, app, store, id)
+			other.Set("user", tc.after)
+			other.Set("role", "user")
+			require.NoError(t, other.Save())
+
+			require.NoError(t, inFlight.Regenerate())
+			inFlight.Set("verified", true)
+			require.NoError(t, inFlight.Save())
+			require.Equal(t, tc.role, sessionTestStored(t, store, inFlight.ID()).Get("role"))
+		})
+	}
+}
+
+// Test_Session_RegenerateKeepsEdits: a value that was read before Regenerate and changed in place after it is stored.
+func Test_Session_RegenerateKeepsEdits(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ tag, user string }{
+		"changed": {tag: "y", user: "first"},
+		"read":    {tag: "x", user: "second"}, // so the change of the other request stands
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			store := NewStore(Config{Storage: memory.New()})
+			store.RegisterType([]string{})
+			id := seedSession(t, app, store, func(s *Session) { s.Set("user", "first"); s.Set("tags", []string{"x"}) })
+			inFlight := loadSession(t, app, store, id)
+			require.Equal(t, "first", inFlight.Get("user"))
+			tags, ok := inFlight.Get("tags").([]string)
+			require.True(t, ok)
+			other := loadSession(t, app, store, id)
+			other.Set("user", "second")
+			require.NoError(t, other.Save())
+
+			require.NoError(t, inFlight.Regenerate())
+			tags[0] = tc.tag
+			require.NoError(t, inFlight.Save())
+			stored := sessionTestStored(t, store, inFlight.ID())
+			require.Equal(t, tc.user, stored.Get("user"))
+			require.Equal(t, []string{tc.tag}, stored.Get("tags"))
+		})
+	}
+}
+
+// Test_Session_RegenerateKeepsNothing: that a stored session holds no value is something a handler can have read too.
+func Test_Session_RegenerateKeepsNothing(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	store := NewStore(Config{Storage: memory.New()})
+	id := seedSession(t, app, store, func(*Session) {})
+	inFlight := loadSession(t, app, store, id)
+	require.Nil(t, inFlight.Get("user"))
+	other := loadSession(t, app, store, id)
+	other.Set("user", "second")
+	require.NoError(t, other.Save())
+
+	require.NoError(t, inFlight.Regenerate())
+	require.Nil(t, inFlight.Get("user"))
+	inFlight.Set("verified", true)
+	require.NoError(t, inFlight.Save())
+	require.Nil(t, sessionTestStored(t, store, inFlight.ID()).Get("user"))
+}
+
+func Test_Session_ReadIsForgotten(t *testing.T) {
+	t.Parallel()
+	for range 10 {
+		s := acquireSession()
+		require.Empty(t, s.data.reads)
+		for i := range 3 * maxListedReads {
+			s.Get(i)
+			s.Get(i / 2)
+		}
+		require.Len(t, s.data.reads, 3*maxListedReads)
+		releaseSession(s)
+	}
+}
+
+// Test_Session_RegenerateStoresNoOldSnapshot: when the other request's change cannot be stored under the new ID, a save must not undo it.
+func Test_Session_RegenerateStoresNoOldSnapshot(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	storage := storagetest.New()
+	store := NewStore(Config{Storage: storage})
+	id := seedSession(t, app, store, func(s *Session) { s.Set("role", "admin") })
+	inFlight := loadSession(t, app, store, id)
+	require.Equal(t, "admin", inFlight.Get("role"))
+	other := loadSession(t, app, store, id)
+	other.Set("role", "user")
+	require.NoError(t, other.Save())
+
+	errSet := errors.New("set failed")
+	storage.SetErr(storagetest.OpSet, "*", errSet)
+	require.ErrorIs(t, inFlight.Regenerate(), errSet)
+	storage.ClearErrs()
+	require.NoError(t, inFlight.Save())
+	sessionTestRequireGone(t, store, inFlight.ID())
+	sessionTestRequireGone(t, store, id)
 }
 
 // Test_Session_RegenerateReportsStorageError checks that Regenerate reports the storage failing to read

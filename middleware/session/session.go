@@ -299,9 +299,10 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 
 	// Delete old id from storage
 	var (
-		stored []byte
-		ended  bool
-		err    error
+		stored    []byte
+		overtaken []byte // stored, when whether the session yields to it is left to the save
+		ended     bool
+		err       error
 	)
 	loaded := s.loaded
 	if loaded {
@@ -328,7 +329,10 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 			// Rotated even when the decode fails: the old key is already gone, so the save
 			// stores this request's snapshot, which a failed decode leaves as it was, under
 			// the new ID rather than nothing.
-			err = s.decodeSessionData(stored)
+			var yielded bool
+			if yielded, err = s.yieldTo(stored); !yielded {
+				overtaken = stored
+			}
 		} else {
 			s.takeKept(stored)
 		}
@@ -337,10 +341,54 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 	// Generate a new session, and set session.isFresh to true
 	s.refresh()
 
-	if loaded && !s.dropped {
+	switch {
+	case s.dropped:
+	case overtaken != nil:
+		if err = s.storeOvertaken(ctx, overtaken); err != nil {
+			s.dropped = true // a save would undo the change of the other request
+		}
+	case loaded:
 		_ = s.storeRotated(ctx) //nolint:errcheck // the rotation stands; the save stores the session again
 	}
 	return err
+}
+
+// yieldTo takes over raw, which another request changed, and reports whether it did. It does not if a value that the
+// handler has read is another one there, as what the handler sets next may rest on it, but then drops what the other
+// request deleted. The caller holds s.mu.
+func (s *Session) yieldTo(raw []byte) (bool, error) {
+	own, snapshot := s.data.hold(), s.rawData
+	if err := s.decodeSessionData(raw); err != nil || s.data.sameReads(own.values) {
+		return true, err
+	}
+	dropped := s.data.dropMissing(own.values)
+	s.data.putBack(own)
+	s.rawData = snapshot
+	if !dropped {
+		return false, nil
+	}
+	// Or the save takes the dropped keys for an edit of this request.
+	s.data.RLock()
+	defer s.data.RUnlock()
+	if encoded, err := s.data.encode(); err == nil { // the save reports the error
+		s.rawData = encoded
+	}
+	return false, nil
+}
+
+// storeOvertaken stores raw, which another request changed, under the new ID and keeps the snapshot of this one: the save
+// finds raw there, and yields to it unless the session was changed by then. The caller holds s.mu.
+func (s *Session) storeOvertaken(ctx context.Context, raw []byte) error {
+	if s.idleTimeout <= 0 {
+		s.idleTimeout = s.config.IdleTimeout
+	}
+	snapshot := s.rawData
+	if err := s.store(ctx, s.storageKey(), raw, s.lifetime()); err != nil {
+		return err
+	}
+	s.rawData = snapshot
+	s.loadGen-- // so that the save looks
+	return nil
 }
 
 // storeRotated stores the session Regenerate rotated under its new ID and marks it loaded there, so its save
@@ -1051,7 +1099,9 @@ func (s *Session) Get(key any) any {
 	if s.data == nil {
 		return nil
 	}
-	return s.data.Get(key)
+	value := s.data.Get(key)
+	s.data.noteRead(key)
+	return value
 }
 
 // fetch returns what is stored under key, as it is held, and whether there is a value.
@@ -1060,7 +1110,9 @@ func (s *Session) fetch(key any) (any, bool) {
 	if s.data == nil {
 		return nil, false
 	}
-	return s.data.fetch(key)
+	value, ok := s.data.fetch(key)
+	s.data.noteRead(key)
+	return value, ok
 }
 
 // GetAs returns the value stored under key as a V, and whether it is one: ok is
