@@ -246,7 +246,7 @@ A prefix with a wildcard elsewhere, such as `/api/*/admin/:id`, `/*/:name.json` 
 
 - The wildcard spans path segments: `app.Use("/*/:id<int>", auth)` covers `/blog/2024/comments` and `/blog/posts/2024/comments`. For a wildcard of one segment use a named parameter, as in `/:name/:id<int>`, which does not cover the second path.
 - Do not authorize on the value of a wildcard that is not last in the prefix, or of a parameter behind it. The wildcard may end elsewhere in the route, which then reads other values. Use named parameters in the prefix and in the routes below it, as in `/api/:tenant/admin/:id`.
-- Refuse an empty parameter. If the router has asked the constraints of the prefix about 64 values of a long path without a match, it runs the middleware with all parameters of the prefix empty, also those that are required or have a constraint.
+- Refuse an empty parameter. If the router has asked the constraints of the prefix about 64 values of a path without a match, it runs the middleware with all parameters of the prefix empty, also those that are required or have a constraint. A parameter directly behind the wildcard, as in `/*:id<int>`, is asked at every byte, so a path of about 70 bytes is enough. Put a `/` between them.
 
 <Tabs>
 <TabItem value="named" label="Named, optional, greedy">

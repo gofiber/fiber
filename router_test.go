@@ -875,6 +875,7 @@ func Test_Route_Match_Middleware_WildcardLongPath(t *testing.T) {
 	for _, tc := range []struct{ name, prefix, covered, value, open, path string }{
 		{name: "regex", prefix: `/*-:id<regex(^[a-z\-]+x$)>`, covered: "/a-bx/s", value: "bx", open: "/a-b/s", path: "/" + long},
 		{name: "int", prefix: "/*-:id<int>", covered: "/a-1/s", value: "1", open: "/a-b/s", path: "/" + long},
+		{name: "int at every byte", prefix: "/*:id<int>", covered: "/a1/s", value: "1", open: "/a/s", path: "/" + long[:70]},
 		{name: "int per segment", prefix: "/*/:id<int>", covered: "/a/1/s", value: "1", open: "/a/b/s", path: strings.Repeat("/a", 1500)},
 		{
 			name: "datetime", prefix: `/*/:id<datetime(2006\-01\-02)>`, covered: "/a/2024-05-01/s", value: "2024-05-01",
