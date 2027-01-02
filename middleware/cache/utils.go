@@ -15,6 +15,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
+	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
 	"github.com/valyala/fasthttp"
@@ -153,6 +154,14 @@ func cachedHeadersSetCookie(headers []cachedHeader) bool {
 	return ok
 }
 
+// personalizedInFront reports whether middleware in front of the cache wrote this client's cookie or header on a hit, or
+// may still do so.
+func personalizedInFront(c fiber.Ctx, normalized bool) bool {
+	return responseSetsCookie(&c.Response().Header, normalized) ||
+		personalheader.ResponseMarked(c.RequestCtx()) || personalheader.Marked(c.RequestCtx()) != nil ||
+		personalheader.Expected(c.RequestCtx())
+}
+
 // responseSetsCookie reports whether the response hands a cookie to the client
 // that caused this miss.
 func responseSetsCookie(h *fasthttp.ResponseHeader, normalized bool) bool { //nolint:revive // flag-parameter: normalized is a property of the header store
@@ -193,7 +202,7 @@ func collectKeyField(h *fasthttp.RequestHeader, name string) bool {
 
 // droppedReceivedCookie reports whether the request was received with a cookie fasthttp's collection
 // leaves out, one whose value holds a quote or a backslash: code reading the Cookie field still sees it,
-// a key read off the collected cookies does not.
+// a key read off the collected cookies does not. A folded Cookie field counts, as a value may go on across its lines.
 func droppedReceivedCookie(req *fasthttp.Request) bool {
 	cookie := false
 	for line := range bytes.Lines(fieldname.Received(req)) {
@@ -203,6 +212,8 @@ func droppedReceivedCookie(req *fasthttp.Request) bool {
 			name, value, ok := bytes.Cut(line, []byte(":"))
 			cookie = ok && utils.EqualFold(utils.UnsafeString(name), fiber.HeaderCookie)
 			line = value
+		} else if cookie {
+			return true
 		}
 		if !cookie {
 			continue
@@ -222,6 +233,22 @@ func droppedReceivedCookie(req *fasthttp.Request) bool {
 		}
 	}
 	return false
+}
+
+// maxReadCookies is how many cookies net/http reads from a request; of more it reads none.
+const maxReadCookies = 3000
+
+// cookiesReadAlike reports whether any parser finds the same cookies in the request as fasthttp, which KeyCookies goes
+// by: a cookie without "=" has the empty name here and its text as the name elsewhere, and some parsers end a cookie at a space.
+func cookiesReadAlike(h *fasthttp.RequestHeader) bool {
+	count := 0
+	for name, value := range h.Cookies() {
+		count++
+		if count > maxReadCookies || (len(name) == 0 && len(value) > 0) || bytes.ContainsAny(name, " \t") || bytes.ContainsAny(value, " \t") {
+			return false
+		}
+	}
+	return true
 }
 
 // hopByHopNames are what a request may list in Connection without withholding a header the key can

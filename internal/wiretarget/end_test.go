@@ -41,3 +41,18 @@ func Test_TimeoutAnswer_Begin_StateChanged(t *testing.T) {
 		})
 	}
 }
+
+// A timeout.New and the app in front of a fasthttp.TimeoutHandler can both replace its response. The one that comes second
+// gets the response that the request holds, or it takes that for one of a handler nothing tells the end of.
+func Test_CloseAfterTimeout_ReplacedMeanwhile(t *testing.T) {
+	t.Parallel()
+	ctx := new(fasthttp.RequestCtx)
+	ctx.TimeoutError("late")
+	late := ctx.LastTimeoutErrorResponse()
+
+	closing := CloseAfterTimeout(ctx, late)
+	require.NotSame(t, late, closing)
+	require.True(t, closing.ConnectionClose())
+	require.Same(t, closing, CloseAfterTimeout(ctx, late))
+	require.Same(t, closing, ctx.LastTimeoutErrorResponse())
+}

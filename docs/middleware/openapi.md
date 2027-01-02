@@ -704,11 +704,14 @@ body when only `form` or `xml` tags bind it (a field tagged
   header, cookie or query parameter cannot set a body field such as `IsAdmin`.
   Each source decodes only its own fields, so a key named after another
   source's field, such as `ID` in the JSON body for a `uri:"id"` field, is
-  ignored, not rejected. This holds in nested values too: a nested struct's
+  ignored, not rejected. An embedded struct that is tagged for a parameter and
+  not for the body is that parameter, so the body fills none of its fields.
+  This holds in nested values too: a nested struct's
   parameter-only fields are left out of the type the body decodes into, or,
-  where that type is kept (one with its own `UnmarshalJSON`, one a recursive
-  type reaches again, or one embedding an unexported struct), cleared after
-  decoding, promoted fields included. A request that does not bind or validate
+  where that type is kept (one with its own `UnmarshalJSON`, or
+  `UnmarshalJSONFrom` with Go 1.27, one a recursive type reaches again, or one
+  embedding an unexported struct), cleared after decoding, promoted fields
+  included. A request that does not bind or validate
   gets a `400`, unless the binder returns its own `*fiber.Error`, such as the
   `422` for a body whose `Content-Type` it cannot decode. A route that binds a
   body or parameters documents that `400` with or without a `StructValidator`,
@@ -724,7 +727,23 @@ body when only `form` or `xml` tags bind it (a field tagged
   `c.Params`. On a route without the parameter, the first of the body, the query,
   the headers and the cookies that gives a value other than zero fills the field.
   When two fields name one parameter, the path fills the first, as `c.Bind` does,
-  and the other one is a field of the body.
+  and the other one is a field of the body. That goes for the fields of two
+  embedded structs too, in the order of the embeds.
+- Forms: only the form binder reads the `required` option of a `form` tag. A route
+  documented as a form with such a field therefore takes forms only: it answers
+  `415` to a JSON, XML, CBOR or MessagePack body, also if the field has a tag for
+  that format, and `400` to a request without a body. The `415` is documented. To
+  take other formats too, check the field with a `StructValidator` instead. A
+  route with a `json` tag on a body field is documented as JSON, so it takes both,
+  and only a form has to have the field. A field behind a pointer is not required,
+  unless the pointer is.
+- Files: a `*multipart.FileHeader` field, or a slice of them, is filled from the
+  file parts of a form only. A JSON, XML, CBOR or MessagePack body leaves it
+  empty, and a strict JSON body that names it answers `400`, except in a type that
+  is kept (see above), where the field is cleared.
+- Custom binders: the two rules above hold for the built-in formats. A binder
+  registered with `RegisterCustomBinder` has to check for itself that a required
+  form field is there and that a file was uploaded.
 - Shared Go names: two embedded structs can each declare a field of the same Go
   name under different tags, such as `query:"page_by"` and `query:"sort_by"`.
   Both are filled.
@@ -909,6 +928,11 @@ func (u *User) TransformResponse(c fiber.Ctx) error {
     return nil
 }
 ```
+
+A type can also get its transform from an embedded pointer. If that pointer is
+`nil`, as when a request leaves out all of its fields, the transform has no value
+to run on and the route answers `500`. Declare the transform on the outer type
+and check the pointer there when the fields are optional.
 
 `WithRequestTransform` and `WithResponseTransform` add a transform for one route,
 which runs after the type's own:
@@ -2021,6 +2045,8 @@ on a prefix that covers its path, documents itself:
   clients revalidate and refetch only after a change. An `If-Match` that does not
   name that `ETag` is answered with `412 Precondition Failed`
   ([RFC 9110, Section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-13.1.1)).
+  Directives an earlier middleware has set in `Cache-Control`, such as
+  `private`, stay in front of `no-cache`.
 - Generating the document while routes are being registered is safe.
 - `New` validates its config at startup and panics on:
   - an `OpenAPIVersion` that is not a 3.0.x, 3.1.x or 3.2.x release;
@@ -2115,8 +2141,14 @@ Fields marked 3.1+ or 3.2 are left out of older documents, as are `Server.Name`
 `app.Group("/v1").Use(openapi.New())` serves `/v1/openapi.json` and `/v1/swagger`,
 while a global `app.Use(openapi.New())` answers only `/openapi.json` and
 `/swagger`. A prefix may have parameters: `app.Use("/:tenant?", openapi.New())`
-serves `/acme/openapi.json` and `/openapi.json`. A trailing slash (`/swagger/`)
-also matches, except under `StrictRouting`.
+serves `/acme/openapi.json` and `/openapi.json`. The pages are where the router
+matches the prefix followed by their path, so a value sent for a required
+parameter is never one: `app.Use("/tenants/:tenant", openapi.New())` answers
+`/tenants/acme/openapi.json` and not `/tenants/openapi.json`. For this match,
+[`RoutePatternMatch`](../guide/utils.md#routepatternmatch) reads the built-in
+constraints of the prefix, but not those of `RegisterCustomConstraint`, which
+only the router checks. A trailing slash (`/swagger/`) also matches, except under
+`StrictRouting`.
 
 Pinned to one route, such as `app.Get("/openapi.json", openapi.New())`, the
 middleware serves only the document, so the UI page needs its own registration.
