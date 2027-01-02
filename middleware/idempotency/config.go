@@ -106,9 +106,10 @@ type Config struct {
 	// handler left it, without the line earlier middleware sets again.
 	// A response is replayed to every request that carries its key, so Set-Cookie and the
 	// obsolete Set-Cookie2 are kept only when named here: a stored cookie would hand the
-	// session of the first client to the others. Every other header is kept by default, so
-	// a session or token carried in one, such as the session ID the session middleware
-	// writes to the header it reads it from, needs a list that leaves it out, or KeyScope.
+	// session of the first client to the others. Trailer never is, since the trailer fields
+	// are not stored. Every other header is kept by default, so a session or token carried
+	// in one, such as the session ID the session middleware writes to the header it reads it
+	// from, needs a list that leaves it out, or KeyScope.
 	//
 	// Optional. Default: nil (to keep all headers but the cookies)
 	KeepResponseHeaders []string

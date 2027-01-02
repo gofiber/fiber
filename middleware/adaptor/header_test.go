@@ -7,12 +7,16 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/middleware/cache"
+	"github.com/gofiber/fiber/v3/middleware/idempotency"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -231,6 +235,34 @@ func Test_HTTPHandler_ResponseHeaderSetInFront_Trailer(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// Test_HTTPHandler_TrailersOfAStoredResponse pins that a middleware that stores responses gets the body of a handler that sends
+// trailer fields as well, which it cannot take from a stream without a length. The first client still gets the fields.
+func Test_HTTPHandler_TrailersOfAStoredResponse(t *testing.T) {
+	t.Parallel()
+	for name, storing := range map[string]fiber.Handler{
+		"cache": cache.New(cache.Config{Methods: []string{fiber.MethodPost}}), "idempotency": idempotency.New(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var runs atomic.Int32
+			app := fiber.New()
+			app.Post("/", storing, HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set(fiber.HeaderTrailer, "X-Run")
+				_, err := io.WriteString(w, "body")
+				assert.NoError(t, err)
+				w.Header().Set("X-Run", strconv.Itoa(int(runs.Add(1))))
+			}))
+			post := func() *http.Response {
+				req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader("X-Idempotency-Key", "00000000-0000-0000-0000-000000000000"))
+				return apptest.ExpectBody(t, app, req, fiber.StatusOK, "body")
+			}
+			require.Equal(t, "1", post().Trailer.Get("X-Run"))
+			post()
+			require.EqualValues(t, 1, runs.Load())
+		})
 	}
 }
 

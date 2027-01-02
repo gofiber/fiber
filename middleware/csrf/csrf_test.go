@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -347,8 +349,8 @@ func Test_CSRF_StorageErrors(t *testing.T) {
 	}
 }
 
-// Test_CSRF_SessionStorageErrors: without a session middleware, a failing session storage reaches the ErrorHandler
-// too, instead of a request that passes without a stored token or, for an unsafe one, a lost cookie.
+// Test_CSRF_SessionStorageErrors: a failing session storage reaches the ErrorHandler too, instead of a request that
+// passes without a stored token or, for an unsafe one, a lost cookie.
 func Test_CSRF_SessionStorageErrors(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -358,20 +360,26 @@ func Test_CSRF_SessionStorageErrors(t *testing.T) {
 		want      string
 		visited   bool // the request carries the cookies and the token of an earlier one
 		singleUse bool
+		behind    bool // the session middleware runs in front
 	}{
 		{name: "store a new token", failing: storagetest.OpSet, method: fiber.MethodGet, want: "csrf: failed to store token in storage"},
 		{name: "fetch on a safe method", failing: storagetest.OpGet, method: fiber.MethodGet, visited: true, want: "csrf: failed to fetch token from storage"},
 		{name: "fetch on an unsafe method", failing: storagetest.OpGet, method: fiber.MethodPost, visited: true, want: "csrf: failed to fetch token from storage"},
 		{name: "delete a single-use token", failing: storagetest.OpSet, method: fiber.MethodPost, visited: true, singleUse: true, want: "csrf: failed to delete token from storage"},
+		{name: "delete a single-use token behind the session middleware", failing: storagetest.OpSet, method: fiber.MethodPost, visited: true, singleUse: true, behind: true, want: "csrf: failed to delete token from storage"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			errBoom := errors.New("boom")
 			var captured error
 			storage := storagetest.New()
+			store := session.NewStore(session.Config{Storage: storage})
 			app := fiber.New()
+			if tc.behind {
+				app.Use(session.New(session.Config{Store: store, ErrorHandler: func(fiber.Ctx, error) {}}))
+			}
 			app.Use(New(Config{
-				Session:        session.NewStore(session.Config{Storage: storage}),
+				Session:        store,
 				SingleUseToken: tc.singleUse,
 				ErrorHandler: func(_ fiber.Ctx, err error) error {
 					captured = err
@@ -643,6 +651,8 @@ func Test_CSRF_SecFetchSite(t *testing.T) {
 			status: 403,
 		},
 		{name: "same-site with null origin blocked", site: "same-site", origin: "null", status: 403, https: true},
+		// A form of a page whose Referrer-Policy is no-referrer, as helmet sets it: there is no Referer either.
+		{name: "same-origin with null origin allowed", site: "same-origin", origin: "null", status: 200, https: true},
 		{name: "invalid header blocked", site: "weird", origin: "http://example.com", status: 403, invalid: true},
 		{name: "no header with no origin", status: 200},
 		{name: "no header with matching origin", origin: "http://example.com", status: 200},
@@ -799,6 +809,8 @@ func Test_CSRF_TrustedOrigins(t *testing.T) {
 		// A default port is not folded on the trusted-origin fallback: the entry has none.
 		{name: "Trusted Referer with default port is not folded", scheme: "https", host: "example.com", referer: "https://safe.example.com:443/a", headers: viaHTTPS, status: fiber.StatusForbidden},
 		{name: "Trusted Referer Invalid", scheme: "https", host: "api.domain-1.com", referer: "https://evildomain-1.com", headers: viaHTTPS, status: fiber.StatusForbidden},
+		// Sec-Fetch-Site makes up for a Referer that is missing, not for a wrong one.
+		{name: "Referer of another site with same-origin", scheme: "https", host: "example.com", referer: "https://attacker.example/a", headers: map[string]string{fiber.HeaderXForwardedProto: "https", fiber.HeaderSecFetchSite: "same-origin"}, status: fiber.StatusForbidden},
 		// The referer URL includes a path component, which must not prevent
 		// matching against the trusted origin.
 		{name: "Trusted Referer with path", scheme: "https", host: "example.com", referer: "https://safe.example.com/some/path?q=1", headers: viaHTTPS, status: fiber.StatusOK},
@@ -1223,13 +1235,14 @@ func Test_deleteTokenFromStorage(t *testing.T) {
 	sm := newSessionManager(store)
 	stm := newStorageManager(nil, true)
 
-	_, err := sm.setRaw(ctx, token, dummy, time.Minute)
+	cfg := Config{Session: store, IdleTimeout: time.Minute, KeyGenerator: func() string { return token }}
+	held, _, err := sm.hold(ctx, "", &cfg, nil)
 	require.NoError(t, err)
-	cfg := Config{Session: store}
+	require.Equal(t, token, held)
 	require.NoError(t, deleteTokenFromStorage(ctx, token, &cfg, sm, stm))
-	raw, err := sm.getRaw(ctx, token, dummy)
+	held, _, err = sm.hold(ctx, token, &cfg, nil)
 	require.NoError(t, err)
-	require.Nil(t, raw)
+	require.Empty(t, held)
 
 	sm2 := newSessionManager(nil)
 	stm2 := newStorageManager(nil, true)
@@ -1237,7 +1250,7 @@ func Test_deleteTokenFromStorage(t *testing.T) {
 	require.NoError(t, stm2.setRaw(context.Background(), token, dummy, time.Minute))
 	cfg = Config{}
 	require.NoError(t, deleteTokenFromStorage(ctx, token, &cfg, sm2, stm2))
-	raw, err = stm2.getRaw(context.Background(), token)
+	raw, err := stm2.getRaw(context.Background(), token)
 	require.NoError(t, err)
 	require.Nil(t, raw)
 }
@@ -1807,9 +1820,8 @@ func newSessionCtx(t *testing.T, sessionID string) fiber.Ctx {
 // Test_SessionManager_StorageErrors covers what each operation returns when loading or saving the session fails.
 func Test_SessionManager_StorageErrors(t *testing.T) {
 	t.Parallel()
-	get := func(m *sessionManager, c fiber.Ctx) error { _, err := m.getRaw(c, "key", dummyValue); return err }
-	set := func(m *sessionManager, c fiber.Ctx) error {
-		_, err := m.setRaw(c, "key", dummyValue, time.Minute)
+	hold := func(m *sessionManager, c fiber.Ctx) error {
+		_, _, err := m.hold(c, "", &ConfigDefault, nil)
 		return err
 	}
 	del := func(m *sessionManager, c fiber.Ctx) error { return m.delRaw(c) }
@@ -1819,9 +1831,8 @@ func Test_SessionManager_StorageErrors(t *testing.T) {
 		failing string
 		want    string
 	}{
-		{name: "GetRaw load", op: get, failing: storagetest.OpGet, want: "csrf: failed to load session"},
-		{name: "SetRaw load", op: set, failing: storagetest.OpGet, want: "csrf: failed to load session"},
-		{name: "SetRaw save", op: set, failing: storagetest.OpSet, want: "csrf: failed to save session"},
+		{name: "hold load", op: hold, failing: storagetest.OpGet, want: "csrf: failed to load session"},
+		{name: "hold save", op: hold, failing: storagetest.OpSet, want: "csrf: failed to save session"},
 		{name: "DelRaw load", op: del, failing: storagetest.OpGet, want: "csrf: failed to load session"},
 		{name: "DelRaw save", op: del, failing: storagetest.OpSet, want: "csrf: failed to save session"},
 	} {
@@ -2413,6 +2424,174 @@ func Test_CSRF_SessionModeKeepsConcurrentSessionChange(t *testing.T) {
 	close(proceed)
 	require.NoError(t, apptest.Recv(t, done, 10*time.Second))
 	apptest.ExpectBody(t, app, withCookies("/role"), fiber.StatusOK, "user")
+}
+
+// contendedStorage has another request change the session after each of the next reads.
+type contendedStorage struct {
+	*storagetest.Memory
+	other   func()
+	changes sync.WaitGroup
+	reads   atomic.Int32
+}
+
+func (s *contendedStorage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
+	val, err := s.Memory.GetWithContext(ctx, key)
+	if reads := s.reads.Swap(0); reads > 0 { // 0 for those of the other request
+		changed := make(chan struct{})
+		s.changes.Go(func() { defer close(changed); s.other() })
+		select {
+		case <-changed:
+			s.reads.Store(reads - 1)
+		case <-time.After(50 * time.Millisecond): // it waits for the lock of the session, under which this read is done
+		}
+	}
+	return val, err
+}
+
+// Test_CSRF_SessionModeParallelRequests: a request that leaves the session alone does not take back what other requests
+// store in it meanwhile, and they are all given the same token, whether the session had a fresh one, an old one that has
+// to be renewed, or none.
+func Test_CSRF_SessionModeParallelRequests(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []struct {
+		name   string
+		behind bool // the session middleware runs in front
+		reads  int32
+	}{
+		{name: "session middleware", behind: true, reads: 1},
+		{name: "session store", reads: 2},
+	} {
+		for name, left := range map[string]time.Duration{"fresh token": 20 * time.Minute, "old token": 10 * time.Minute, "no token": 0} {
+			t.Run(mode.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				storage := &contendedStorage{Memory: storagetest.New()}
+				store := session.NewStore(session.Config{Storage: storage})
+				store.RegisterType([]string{})
+				app := fiber.New()
+				if mode.behind {
+					app.Use(session.New(session.Config{Store: store}))
+				}
+				app.Use(New(Config{Session: store}))
+				// use runs f on the session of the request, and saves it.
+				use := func(c fiber.Ctx, f func(sess sessionValues)) error {
+					if sess := session.FromContext(c); sess != nil {
+						f(sess)
+						return nil
+					}
+					sess, err := store.Get(c)
+					if err != nil {
+						return err
+					}
+					defer sess.Release()
+					f(sess)
+					return sess.Save()
+				}
+				app.All("/", func(c fiber.Ctx) error { return use(c, func(sess sessionValues) { _ = sess.Get("tags") }) })
+				app.Get("/add/:item", func(c fiber.Ctx) error {
+					return use(c, func(sess sessionValues) { sess.Set(utils.CopyString(c.Params("item")), true) })
+				})
+
+				resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+				sessionID, token := responseCookie(t, resp, "session_id").Value, responseCookie(t, resp, ConfigDefault.CookieName).Value
+				sess, err := store.GetByID(t.Context(), sessionID)
+				require.NoError(t, err)
+				sess.Set("tags", []string{"a value that a request can change in place"})
+				sess.Delete(sessionKey)
+				if left > 0 {
+					sess.Set(sessionKey, Token{Key: token, Raw: dummyValue, Expiration: time.Now().Add(left)})
+				}
+				require.NoError(t, sess.Save())
+				sess.Release()
+
+				request := func(method, path, token string) *http.Request {
+					return apptest.Req(method, path, apptest.WithHeader(HeaderName, token),
+						apptest.WithHeader(fiber.HeaderCookie, "session_id="+sessionID+"; "+ConfigDefault.CookieName+"="+token))
+				}
+				answers := make(chan *http.Response, 10)
+				send := func(path string) {
+					res, testErr := app.Test(request(fiber.MethodGet, path, token), fiber.TestConfig{Timeout: 0})
+					if testErr != nil {
+						t.Error(testErr)
+						return
+					}
+					answers <- res
+				}
+				added := 0
+				storage.other = func() { added++; send(fmt.Sprintf("/add/%d", added)) }
+				storage.reads.Store(mode.reads)
+				send("/")
+				storage.changes.Wait()
+
+				close(answers)
+				for res := range answers {
+					apptest.Expect(t, app, request(fiber.MethodPost, "/", responseCookie(t, res, ConfigDefault.CookieName).Value), fiber.StatusOK)
+				}
+				sess, err = store.GetByID(t.Context(), sessionID)
+				require.NoError(t, err)
+				defer sess.Release()
+				require.NotZero(t, added)
+				for item := range added {
+					require.Equal(t, true, sess.Get(strconv.Itoa(item+1)), "change %d of %d", item+1, added)
+				}
+			})
+		}
+	}
+}
+
+// sessionValues is a session.Session or a session.Middleware.
+type sessionValues interface {
+	Get(key any) any
+	Set(key, value any)
+}
+
+// Test_CSRF_SessionModeWriterLeavesTheToken: a request that changes the session stores the whole of it, also under a new ID,
+// but for the token, which other requests have replaced meanwhile.
+func Test_CSRF_SessionModeWriterLeavesTheToken(t *testing.T) {
+	t.Parallel()
+	for name, finish := range map[string]func(sess *session.Middleware) error{
+		"save":       func(*session.Middleware) error { return nil },
+		"regenerate": (*session.Middleware).Regenerate,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			entered, proceed := make(chan struct{}), make(chan struct{})
+			handler, store := session.NewWithStore()
+			app := fiber.New()
+			app.Use(handler, New(Config{Session: store}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+			app.Post("/", func(c fiber.Ctx) error { return HandlerFromContext(c).DeleteToken(c) })
+			app.Get("/note", func(c fiber.Ctx) error {
+				close(entered)
+				<-proceed
+				sess := session.FromContext(c)
+				sess.Set("note", "taken")
+				return finish(sess)
+			})
+
+			resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+			request, token := requestsAfter(resp), responseCookie(t, resp, ConfigDefault.CookieName).Value
+			noted := make(chan *http.Response, 1)
+			go func() {
+				res, err := app.Test(request(fiber.MethodGet, "/note", token), fiber.TestConfig{Timeout: 0})
+				if err != nil {
+					t.Error(err)
+				}
+				noted <- res
+			}()
+			apptest.Recv(t, entered, 5*time.Second)
+			apptest.Expect(t, app, request(fiber.MethodPost, "/", token), fiber.StatusOK)
+			token = responseCookie(t, apptest.Expect(t, app, request(fiber.MethodGet, "/", ""), fiber.StatusOK), ConfigDefault.CookieName).Value
+			close(proceed)
+			resp = apptest.Recv(t, noted, 5*time.Second)
+			require.NotNil(t, resp)
+
+			apptest.Expect(t, app, requestsAfter(resp)(fiber.MethodPost, "/", token), fiber.StatusOK)
+			sess, err := store.GetByID(t.Context(), responseCookie(t, resp, "session_id").Value)
+			require.NoError(t, err)
+			defer sess.Release()
+			require.Equal(t, "taken", sess.Get("note"))
+		})
+	}
 }
 
 // Test_CSRF_OriginCheckGoesByTheHostHeaderForAPathTarget pins that a request target beginning with "/" is a

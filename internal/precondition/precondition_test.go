@@ -111,6 +111,7 @@ func Test_Wrap_IfNoneMatchJudgesTagSetAhead(t *testing.T) {
 		{name: "another tag, range past the end", ahead: `"a"`, lines: []string{`"b"`}, span: "bytes=5-", want: fasthttp.StatusRequestedRangeNotSatisfiable},
 		{name: "another tag", ahead: `"a"`, lines: []string{`"b"`}, want: fasthttp.StatusOK},
 		{name: "no tag set ahead", lines: []string{`"a"`}, want: fasthttp.StatusOK},
+		{name: "wildcard, no tag set ahead", lines: []string{"*"}, want: fasthttp.StatusNotModified},
 		{name: "missing file", ahead: `"a"`, lines: []string{`"a"`}, missing: true, want: fasthttp.StatusNotFound},
 		{name: "HEAD", ahead: `"a"`, lines: []string{`"a"`}, method: fasthttp.MethodHead, want: fasthttp.StatusNotModified},
 		// A 304 answers a GET or a HEAD only (§13.1.2): another method has acted by the time its file is sent.

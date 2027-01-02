@@ -72,7 +72,7 @@ func newAEAD(key string) (cipher.AEAD, error) {
 }
 
 func sealCookie(gcm cipher.AEAD, name, value string) string {
-	ciphertext := gcm.Seal(nil, nil, []byte(value), []byte(name)) //nolint:gosec // G407: the nil nonce is mandated by NewGCMWithRandomNonce, which picks a random nonce itself
+	ciphertext := gcm.Seal(nil, nil, utils.UnsafeBytes(value), utils.UnsafeBytes(name)) //nolint:gosec // G407: the nil nonce is mandated by NewGCMWithRandomNonce, which picks a random nonce itself
 	return base64.StdEncoding.EncodeToString(ciphertext)
 }
 

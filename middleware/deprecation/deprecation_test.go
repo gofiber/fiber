@@ -134,6 +134,10 @@ func Test_Deprecation_ExistingLinks(t *testing.T) {
 			name: "lower-case name without normalizing", want: next + "," + d + "," + s,
 			appConfig: fiber.Config{DisableHeaderNormalizing: true}, existing: func(c fiber.Ctx) { c.Set("link", next) },
 		},
+		{
+			name: "held under a lower-case name without normalizing", want: d + "," + s,
+			appConfig: fiber.Config{DisableHeaderNormalizing: true}, existing: func(c fiber.Ctx) { c.Set("link", d) },
+		},
 		{name: "deprecation link held", want: d + "," + s, existing: func(c fiber.Ctx) { c.Set(fiber.HeaderLink, d) }},
 		{name: "sunset link held", want: s + "," + d, existing: func(c fiber.Ctx) { c.Set(fiber.HeaderLink, s) }},
 		{name: "both held", want: d + "," + s, existing: func(c fiber.Ctx) { c.Set(fiber.HeaderLink, d+","+s) }},
@@ -378,6 +382,7 @@ func Test_Deprecation_InvalidConfig(t *testing.T) {
 		{name: "brackets in the path", msg: badLink, cfg: []Config{{Link: "https://[::1]/a[::1]"}}},
 		{name: "brackets in the query", msg: badLink, cfg: []Config{{Link: "/docs?filter[version]=1"}}},
 		{name: "brackets in an opaque part", msg: badLink, cfg: []Config{{Link: "mailto:a[b]"}}},
+		{name: "stray bracket in the host", msg: badLink, cfg: []Config{{Link: "https://example.com]/docs"}}},
 		{name: "IPv6 zone identifier", msg: badLink, cfg: []Config{{Link: "https://[fe80::1%25en0]/docs"}}},
 		{name: "second number sign", msg: badLink, cfg: []Config{{Link: "/docs#a#b"}}},
 		{

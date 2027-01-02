@@ -106,6 +106,18 @@ app := fiber.New(fiber.Config{
 })
 ```
 
+### Panics outside the handlers
+
+A panic on another goroutine than the handler's ends the process, with this middleware or without. Recover it yourself in:
+
+- the callback of [`SendStreamWriter`](../api/ctx.md#sendstreamwriter)
+- the handler of [`c.Hijack`](../api/ctx.md#hijack)
+- `OnClose` of the [sse](./sse.md) middleware
+- a handler wrapped with `fasthttp.TimeoutHandler`
+- a goroutine that you start
+
+[`timeout.New`](./timeout.md) recovers a panic of its handler itself. It logs the panic and answers `500 Internal Server Error`, so `PanicHandler` and `StackTraceHandler` never see it.
+
 ## Config
 
 | Property          | Type                         | Description                                           | Default                    |

@@ -16,6 +16,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
 // bodyFields are the fields the file server writes with the body it sends, the coding among them when it sends
@@ -99,21 +100,22 @@ func WriterStarted(ctx *fasthttp.RequestCtx) bool {
 // request, and the response closes the stream already.
 type served struct {
 	stream io.Reader
+	isOS   bool // of the OS file system, and not of a caller's fs.FS
 }
 
 // Watch asks Serve to record the streams it sets on ctx. Without it Serve records nothing and costs the
 // request no allocation.
 func Watch(ctx *fasthttp.RequestCtx) {
-	ctx.SetUserValue(watchKey{}, struct{}{})
+	wiretarget.SetBeforeAnswer(ctx, watchKey{}, struct{}{})
 }
 
 // Serve runs the file server handler on ctx and, once Watch was called, records the body stream it set.
+// Nothing is recorded when a stream other than a recorded one was on the response before: fasthttp already
+// started the writer callback of SendStreamWriter, and replacing its stream does not stop it.
 //
-// Callers run a handler that reads a caller's fs.FS directly: that file system runs code of the caller
-// while the response is written. Nothing is recorded either when a stream other than a recorded one was
-// on the response before: fasthttp already started the writer callback of SendStreamWriter, and
-// replacing its stream does not stop it.
-func Serve(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler) {
+// isOS tells that handler reads the OS file system. A caller's fs.FS runs code of the caller while the
+// response is written.
+func Serve(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler, isOS bool) { //nolint:revive // flag-parameter: what handler reads
 	if ctx.UserValue(watchKey{}) == nil {
 		handler(ctx)
 		return
@@ -123,21 +125,28 @@ func Serve(ctx *fasthttp.RequestCtx, handler fasthttp.RequestHandler) {
 	switch stream := ctx.Response.BodyStream(); {
 	case !fresh:
 		// fasthttp pools its file readers: the next file can come in the reader recorded before.
-		ctx.RemoveUserValue(key{})
+		wiretarget.SetBeforeAnswer(ctx, key{}, nil)
 	case stream != nil:
-		ctx.SetUserValue(key{}, served{stream: stream})
+		wiretarget.SetBeforeAnswer(ctx, key{}, served{stream: stream, isOS: isOS})
 	}
 }
 
-// Marked reports whether the response on ctx is streamed from a file the file server opened, as Serve
-// recorded it. A stream that replaced that one, or wraps it, is not.
+// Marked reports whether the response on ctx is streamed from a file the file server opened from the OS file
+// system, as Serve recorded it. A stream that replaced that one, or wraps it, is not.
 func Marked(ctx *fasthttp.RequestCtx) bool {
-	stream := ctx.Response.BodyStream()
-	if stream == nil {
-		return false
-	}
+	s := recorded(ctx)
+	return s.stream != nil && s.isOS
+}
+
+// IsFile is Marked for a file of a caller's fs.FS as well.
+func IsFile(ctx *fasthttp.RequestCtx) bool { return recorded(ctx).stream != nil }
+
+// recorded returns what Serve has recorded of the stream that is on the response of ctx, if anything.
+func recorded(ctx *fasthttp.RequestCtx) served {
 	// Only fasthttp's file readers and those of compressed copies are recorded, all pointers, so this compares
 	// without a panic.
-	s, ok := ctx.UserValue(key{}).(served)
-	return ok && s.stream == stream
+	if s, ok := ctx.UserValue(key{}).(served); ok && s.stream == ctx.Response.BodyStream() {
+		return s
+	}
+	return served{}
 }

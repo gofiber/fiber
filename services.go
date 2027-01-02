@@ -177,7 +177,7 @@ func (app *App) logServices(ctx context.Context, out io.Writer, colors *Colors) 
 		scheme = &DefaultColors
 	}
 
-	services := app.state.Services()
+	services := app.state.startedServices()
 	fmt.Fprintf(out,
 		"%sINFO%s Services: \t%s%d%s\n",
 		scheme.Green, scheme.Reset, scheme.Blue, len(services), scheme.Reset)

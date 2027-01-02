@@ -5,7 +5,6 @@ package wiretarget
 
 import (
 	"bytes"
-	"errors"
 	"math"
 	"reflect"
 	"strings"
@@ -43,6 +42,7 @@ var TimeoutAnswerKey any = timeoutAnswerKey{}
 // TimeoutAnswer is what timeout.New answered a request with that timed out.
 type TimeoutAnswer struct {
 	response *fasthttp.Response // the timeout response Set left on the RequestCtx, under set
+	end      *End               // what c.End is sending, under Mu
 	Mu       sync.Mutex         // held by timeout.New while it answers, also while OnTimeout runs
 	set      sync.Mutex         // held only while Set and Foreign run, so neither waits for OnTimeout
 }
@@ -96,12 +96,12 @@ func (a *TimeoutAnswer) Adopt(ctx *fasthttp.RequestCtx, resp *fasthttp.Response)
 var (
 	// timeoutHandlers is the number of handlers that a fasthttp.TimeoutHandler runs, less one once fasthttp's server has
 	// let go of the request.
-	timeoutHandlers = timeoutField[atomic.Int32]("timeoutHandlers")
+	timeoutHandlers = field[fasthttp.RequestCtx, atomic.Int32]("timeoutHandlers")
 	// timeoutRetained is set by ctx.TimeoutError, whose caller may go on using the request for any time.
-	timeoutRetained = timeoutField[atomic.Bool]("timeoutRetained")
+	timeoutRetained = field[fasthttp.RequestCtx, atomic.Bool]("timeoutRetained")
 	// requestServer is the server of the request. A custom one, which sets the RequestCtx up itself, never lets go of the
 	// request in that count, whatever ConnRequestNum says.
-	requestServer = timeoutField[*fasthttp.Server]("s")
+	requestServer = field[fasthttp.RequestCtx, *fasthttp.Server]("s")
 	customServer  = sync.OnceValue(func() *fasthttp.Server {
 		ctx := new(fasthttp.RequestCtx)
 		ctx.Init2(nil, nil, false)
@@ -109,15 +109,26 @@ var (
 	})
 )
 
-// timeoutField returns the function that finds the unexported field name of a RequestCtx. It returns nil if there is no
-// such field of type T.
-func timeoutField[T any](name string) func(ctx *fasthttp.RequestCtx) *T {
-	field, ok := reflect.TypeFor[fasthttp.RequestCtx]().FieldByName(name)
-	if !ok || field.Type != reflect.TypeFor[T]() {
-		return func(*fasthttp.RequestCtx) *T { return nil }
+// requestIsTLS is set by fasthttp's server on a request that arrived over TLS. Bridge until it has an accessor.
+var requestIsTLS = field[fasthttp.Request, bool]("isTLS")
+
+// field returns the function that finds the unexported field name of an S. It returns nil if there is no such field of
+// type T.
+func field[S, T any](name string) func(*S) *T {
+	f, ok := reflect.TypeFor[S]().FieldByName(name)
+	if !ok || f.Type != reflect.TypeFor[T]() {
+		return func(*S) *T { return nil }
 	}
-	return func(ctx *fasthttp.RequestCtx) *T {
-		return (*T)(unsafe.Add(unsafe.Pointer(ctx), field.Offset)) //nolint:gosec // G103: the field has this type
+	return func(s *S) *T {
+		return (*T)(unsafe.Add(unsafe.Pointer(s), f.Offset)) //nolint:gosec // G103: the field has this type
+	}
+}
+
+// SetTLS marks req as one that arrived over TLS, as fasthttp's server does: its URI has the scheme https then, also once a
+// handler gave req another target. A client that sends it on goes by that scheme.
+func SetTLS(req *fasthttp.Request) {
+	if isTLS := requestIsTLS(req); isTLS != nil {
+		*isTLS = true
 	}
 }
 
@@ -164,19 +175,47 @@ func timeoutHandlersDone(ctx *fasthttp.RequestCtx, limit time.Duration) bool {
 	return true
 }
 
+// CloseTimedOut closes what the request on ctx, which has timed out, holds: its values, temporary files and body streams. It
+// waits until every handler that a fasthttp.TimeoutHandler gave up on is done, as fasthttp's server does with a request of
+// its own, unless something calls ctx.TimeoutError until then: such a request is left to its caller.
+func CloseTimedOut(ctx *fasthttp.RequestCtx) {
+	retained := timeoutRetained(ctx)
+	if retained == nil || retained.Load() {
+		return
+	}
+	awaitTimeoutHandlers(ctx)
+	if retained.Load() {
+		return
+	}
+	ctx.Request.ResetUserValues()
+	ctx.Request.RemoveMultipartFormFiles()
+	_ = ctx.Request.CloseBodyStream()  //nolint:errcheck // nobody reads it any more
+	_ = ctx.Response.CloseBodyStream() //nolint:errcheck // it is never sent
+}
+
 // SetBeforeAnswer sets a user value of ctx, unless timeout.New has answered the request: it does so on another goroutine
 // than the handlers behind it run on, and the middleware in front may then read the user values.
 func SetBeforeAnswer(ctx *fasthttp.RequestCtx, key, value any) {
-	if inFront, ok := ctx.Value(TimeoutAnswerKey).(*TimeoutAnswer); ok { // UserValue would read without a lock
-		if !inFront.Mu.TryLock() {
-			return
-		}
-		defer inFront.Mu.Unlock()
-		if ctx.LastTimeoutErrorResponse() != nil {
-			return
-		}
+	beforeAnswer(ctx, func(*TimeoutAnswer) { ctx.SetUserValue(key, value) })
+}
+
+// beforeAnswer calls fn, which no timeout.New answers during, unless one has. It reports whether it did. fn is given the answer of
+// the one in front, or nil.
+func beforeAnswer(ctx *fasthttp.RequestCtx, fn func(inFront *TimeoutAnswer)) bool {
+	inFront, ok := ctx.Value(TimeoutAnswerKey).(*TimeoutAnswer) // UserValue would read without a lock
+	if !ok {
+		fn(nil)
+		return true
 	}
-	ctx.SetUserValue(key, value)
+	if !inFront.Mu.TryLock() {
+		return false
+	}
+	defer inFront.Mu.Unlock()
+	if ctx.LastTimeoutErrorResponse() != nil {
+		return false
+	}
+	fn(inFront)
+	return true
 }
 
 // CtxCopyOmits keeps the answer out of a CtxCopy, whose own timeout.New answers for it.
@@ -235,6 +274,10 @@ var usesTimeouts atomic.Bool
 
 // UseTimeouts has WatchTimeouts watch. timeout.New calls it, and ScheduleReclaim, for a timeout of the caller's own.
 func UseTimeouts() { usesTimeouts.Store(true) }
+
+// UsesTimeouts reports whether UseTimeouts was called. A handler can go on beside the middleware in front of its timeout.New then,
+// and one of them store a user value while the other reads one: that takes RequestCtx.Value, which locks them, not UserValue.
+func UsesTimeouts() bool { return usesTimeouts.Load() }
 
 // WatchTimeouts returns a watch for a context that starts to serve ctx, or nil in a process without timeouts. It is
 // last, the one the context has kept of a request before (see Leave), if that is not nil.
@@ -372,25 +415,26 @@ func (w *TimeoutWatch) first() *TimeoutWatch {
 // Status returns the status of the timeout response of a handler that was given up on, or 0.
 func (w *TimeoutWatch) Status() int { return int(w.status.Load()) }
 
-type timeoutHeaderKey struct{}
+type standsForKey struct{}
 
-// TimeoutHeaderKey is the request local under which a middleware leaves a *TimeoutHeaderPass that timeout.New
-// runs on a response header that does not come back through that middleware.
-var TimeoutHeaderKey any = timeoutHeaderKey{}
-
-// TimeoutHeaderPass is what one middleware does to the response header on the way back.
-type TimeoutHeaderPass struct {
-	Run   func(*fasthttp.ResponseHeader) error
-	Outer *TimeoutHeaderPass // the pass of the middleware in front, nil for the first
+// StandFor records that ctx, which a middleware has made, stands for request: Ctx.ID and Ctx.StartTime are of that one then.
+func StandFor(ctx *fasthttp.RequestCtx, request Request) {
+	ctx.SetUserValue(standsForKey{}, request)
 }
 
-// RunUntil runs p and the passes in front of it, innermost first, and stops before end.
-func (p *TimeoutHeaderPass) RunUntil(end *TimeoutHeaderPass, header *fasthttp.ResponseHeader) error {
-	var err error
-	for ; p != nil && p != end; p = p.Outer {
-		err = errors.Join(err, p.Run(header))
+// Request is what fasthttp's server gives a request, and no one else can.
+type Request struct {
+	Start time.Time
+	ID    uint64
+}
+
+// RequestOf returns that of the request ctx is or stands for.
+func RequestOf(ctx *fasthttp.RequestCtx) Request {
+	// Unlike UserValue, Value may run while the handler that a timeout gave up on stores a local.
+	if request, ok := ctx.Value(standsForKey{}).(Request); ok {
+		return request
 	}
-	return err
+	return Request{ID: ctx.ID(), Start: ctx.Time()}
 }
 
 // Outcome is what Serve did with a request, and so the answer its caller gives when the handler did not run.

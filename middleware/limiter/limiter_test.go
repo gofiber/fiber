@@ -29,6 +29,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
 )
@@ -420,65 +421,50 @@ func Test_Limiter_StorageErrorMessages(t *testing.T) {
 	}
 }
 
-func requireContextRecords(t *testing.T, records []storagetest.Call, key, wantValue string, wantCanceled bool) {
-	t.Helper()
-
-	var matched []storagetest.Call
-	for _, rec := range records {
-		if rec.Key == key {
-			matched = append(matched, rec)
-		}
-	}
-	require.Len(t, matched, 2)
-	for _, rec := range matched {
-		require.Equal(t, wantValue, rec.Marker)
-		require.Equal(t, wantCanceled, rec.Canceled)
-	}
-}
-
+// Counting a hit is the work of its request, which ends with the request's context. Giving it back is not: that goes on
+// after a timeout in front of the limiter, with the values of the context.
 func Test_Limiter_PropagatesRequestContextToStorage(t *testing.T) {
 	t.Parallel()
 	for _, strategy := range windowStrategies {
-		t.Run(strategy.name, func(t *testing.T) {
-			t.Parallel()
-			storage := storagetest.New()
+		for _, tc := range []struct {
+			ctx    context.Context //nolint:containedctx // what the test sets
+			name   string
+			limit  int
+			status int
+		}{
+			{name: "normal", ctx: storagetest.Marked("request"), limit: 1, status: fiber.StatusOK},
+			{name: "canceled", ctx: storagetest.MarkedCanceled("request"), limit: 1, status: fiber.StatusOK},
+			{name: "canceled refusal", ctx: storagetest.MarkedCanceled("request"), limit: -1, status: fiber.StatusTooManyRequests},
+		} {
+			t.Run(strategy.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				storage := storagetest.New()
+				app := fiber.New()
+				app.Use(func(c fiber.Ctx) error {
+					c.SetContext(tc.ctx)
+					return c.Next()
+				})
+				app.Use(New(Config{
+					Storage:                storage,
+					MaxFunc:                func(fiber.Ctx) int { return tc.limit },
+					SkipSuccessfulRequests: true,
+					LimitReached:           func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusTooManyRequests) },
+					LimiterMiddleware:      strategy.handler,
+				}))
+				app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
 
-			app := fiber.New()
+				apptest.Expect(t, app, "/", tc.status)
 
-			app.Use(func(c fiber.Ctx) error {
-				path := c.Path()
-				if path == "/normal" {
-					c.SetContext(storagetest.Marked(strategy.name + "-normal"))
+				for _, op := range []string{storagetest.OpGet, storagetest.OpSet} {
+					calls := storage.Calls(op)
+					require.Len(t, calls, 2)
+					for i, call := range calls {
+						require.Equal(t, "request", call.Marker)
+						require.Equal(t, tc.ctx.Err() != nil && i == 0, call.Canceled, "%s %d", op, i)
+					}
 				}
-				if path == "/rollback" {
-					c.SetContext(storagetest.MarkedCanceled(strategy.name + "-rollback"))
-				}
-				return c.Next()
 			})
-
-			app.Use(New(Config{
-				Storage:                storage,
-				Max:                    1,
-				Expiration:             time.Minute,
-				SkipSuccessfulRequests: true,
-				KeyGenerator:           func(c fiber.Ctx) string { return c.Path() },
-				LimiterMiddleware:      strategy.handler,
-			}))
-
-			app.Get("/:mode", func(c fiber.Ctx) error { return c.SendString("ok") })
-
-			for _, path := range []string{"/normal", "/rollback"} {
-				apptest.Expect(t, app, path, fiber.StatusOK)
-			}
-
-			gets, sets := storage.Calls(storagetest.OpGet), storage.Calls(storagetest.OpSet)
-			require.Len(t, gets, 4)
-			require.Len(t, sets, 4)
-			requireContextRecords(t, gets, storagePrefix+"/normal", strategy.name+"-normal", false)
-			requireContextRecords(t, gets, storagePrefix+"/rollback", strategy.name+"-rollback", true)
-			requireContextRecords(t, sets, storagePrefix+"/normal", strategy.name+"-normal", false)
-			requireContextRecords(t, sets, storagePrefix+"/rollback", strategy.name+"-rollback", true)
-		})
+		}
 	}
 }
 
@@ -511,7 +497,25 @@ func limiterTestFailingSecondSet() fiber.Storage {
 	return newCountingFailStorage(1, errors.New("second set failed"))
 }
 
-// Every storage error path must release the key's shard, or the next request
+// panickingStorage panics where the Storage in it fails, as a driver with a bug does.
+type panickingStorage struct{ fiber.Storage }
+
+func (s panickingStorage) GetWithContext(ctx context.Context, key string) ([]byte, error) {
+	val, err := s.Storage.GetWithContext(ctx, key)
+	if err != nil {
+		panic(err)
+	}
+	return val, nil
+}
+
+func (s panickingStorage) SetWithContext(ctx context.Context, key string, val []byte, exp time.Duration) error {
+	if err := s.Storage.SetWithContext(ctx, key, val, exp); err != nil {
+		panic(err)
+	}
+	return nil
+}
+
+// Every storage error path must release the key's shard, also one that panics, or the next request
 // for that key hangs.
 func Test_Limiter_StorageErrorsReleaseShard(t *testing.T) {
 	t.Parallel()
@@ -550,24 +554,34 @@ func Test_Limiter_StorageErrorsReleaseShard(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			var captured limiterTestCapture
-			app := limiterTestApp(&Config{
-				Storage:                tc.newStorage(),
-				LimiterMiddleware:      tc.middleware,
-				Max:                    10,
-				Expiration:             time.Second,
-				SkipSuccessfulRequests: tc.skipSuccessful,
-				KeyGenerator:           func(fiber.Ctx) string { return testLimiterClientKey },
-			}, captured.config())
+		for _, panics := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/panics=%t", tc.name, panics), func(t *testing.T) {
+				t.Parallel()
+				storage := tc.newStorage()
+				if panics {
+					storage = panickingStorage{storage}
+				}
+				var captured limiterTestCapture
+				app := fiber.New(captured.config())
+				app.Use(recoverer.New(), New(Config{
+					Storage:                storage,
+					LimiterMiddleware:      tc.middleware,
+					Max:                    10,
+					Expiration:             time.Second,
+					SkipSuccessfulRequests: tc.skipSuccessful,
+					KeyGenerator:           func(fiber.Ctx) string { return testLimiterClientKey },
+				}))
+				app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
 
-			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
-			require.ErrorContains(t, captured.err, tc.wantErr)
+				apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+				if !panics {
+					require.ErrorContains(t, captured.err, tc.wantErr)
+				}
 
-			// A shard left locked by the error path would hang this same-key request.
-			apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
-		})
+				// A shard left locked by the error path would hang this same-key request.
+				apptest.Expect(t, app, "/", fiber.StatusInternalServerError)
+			})
+		}
 	}
 }
 
@@ -643,6 +657,56 @@ func Test_Limiter_Skip_Choices(t *testing.T) {
 					apptest.Expect(t, app, scenario.after.path, scenario.after.want)
 				})
 			}
+		}
+	}
+}
+
+// A request that c.RestartRouting sends to the limiter again counts once, and another limiter counts it too. With another
+// key or a lower limit it counts again, or a route that restarts to another one would lead past the limit of that one.
+func Test_Limiter_RestartRouting(t *testing.T) {
+	t.Parallel()
+	byPath := func(c fiber.Ctx) string { return c.Path() }
+	lowerForNew := func(c fiber.Ctx) int {
+		if c.Path() == "/new" {
+			return 4
+		}
+		return 100
+	}
+	for _, strategy := range lifecycleStrategies {
+		for _, tc := range []struct {
+			name   string
+			cfg    Config
+			passes int
+		}{
+			{name: "same key", cfg: Config{Max: 4}, passes: 4},
+			{name: "other key", cfg: Config{Max: 4, KeyGenerator: byPath}, passes: 4},
+			{name: "lower limit", cfg: Config{MaxFunc: lowerForNew}, passes: 2},
+		} {
+			t.Run(strategy.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				restart := func(path string) fiber.Handler {
+					return func(c fiber.Ctx) error {
+						if c.Path() == path {
+							return fiber.ErrLoopDetected // it would restart for ever
+						}
+						c.Path(path)
+						return c.RestartRouting()
+					}
+				}
+				tc.cfg.LimitReached = restart("/busy")
+				app := fiber.New()
+				app.Use(New(Config{Max: 100}), New(limiterTestStrategy(t, strategy.handler, &tc.cfg)))
+				app.Get("/", restart("/new"))
+				app.Get("/new", func(c fiber.Ctx) error { return c.SendString("new") })
+				app.Get("/busy", func(c fiber.Ctx) error { return c.SendString("busy") })
+
+				for i := range tc.passes {
+					resp := apptest.ExpectBody(t, app, "/", fiber.StatusOK, "new")
+					require.Equal(t, strconv.Itoa(99-i), resp.Header.Get(xRateLimitRemaining))
+				}
+				apptest.ExpectBody(t, app, "/", fiber.StatusTooManyRequests, "busy")
+				apptest.ExpectBody(t, app, "/new", fiber.StatusTooManyRequests, "busy")
+			})
 		}
 	}
 }
@@ -887,11 +951,11 @@ func (s *stallingStorage) GetWithContext(ctx context.Context, key string) ([]byt
 	return s.Storage.GetWithContext(ctx, key)
 }
 
-// A key stuck in a storage round-trip must not hold up requests for other keys.
+// A key stuck in a storage round-trip must not hold up requests for other keys, not even for those of its shard.
 func Test_Limiter_Concurrency_UnrelatedKeys(t *testing.T) {
 	t.Parallel()
 	fast := "fast"
-	for i := 0; shardIndex(storagePrefix+fast) == shardIndex(storagePrefix+"slow"); i++ {
+	for i := 0; shardIndex(storagePrefix+fast) != shardIndex(storagePrefix+"slow"); i++ {
 		fast = "fast" + strconv.Itoa(i)
 	}
 
@@ -924,6 +988,30 @@ func Test_Limiter_Concurrency_UnrelatedKeys(t *testing.T) {
 		require.Equal(t, fiber.StatusOK, resp.StatusCode)
 		require.NoError(t, <-done)
 	}
+}
+
+// The requests of one key take turns, and its lock goes with the last of them, so fresh keys do not pile up.
+func Test_lockShard(t *testing.T) {
+	t.Parallel()
+	shard := lockShard{keys: make(map[string]*keyLock)}
+	var hits [3]int
+	var wg sync.WaitGroup
+	for g := range 10 {
+		wg.Go(func() {
+			for i := range 300 {
+				key := (g + i) % len(hits)
+				lock := shard.lock(strconv.Itoa(key))
+				held := hits[key]
+				runtime.Gosched()
+				hits[key] = held + 1
+				lock.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+
+	require.Equal(t, [3]int{1000, 1000, 1000}, hits)
+	require.Empty(t, shard.keys)
 }
 
 func Test_Limiter_Sliding_Window_RecalculatesAfterHandlerDelay(t *testing.T) {
@@ -1396,6 +1484,27 @@ func Test_Limiter_SkipFailedRequests_RefusalsDoNotCount(t *testing.T) {
 				apptest.Expect(t, app, "/", want)
 			})
 		}
+	}
+}
+
+// Test_Limiter_SkipAfterEnd pins that the Skip options go by the response that c.End has sent, although the handler failed after it.
+func Test_Limiter_SkipAfterEnd(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		cfg    Config
+		second int
+	}{
+		"failed":     {cfg: Config{Max: 1, SkipFailedRequests: true}, second: fiber.StatusTooManyRequests},
+		"successful": {cfg: Config{Max: 1, SkipSuccessfulRequests: true}, second: fiber.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New(tc.cfg))
+			app.Get("/", func(c fiber.Ctx) error { return errors.Join(c.SendString("ok"), c.End(), errors.New("late")) })
+			apptest.Expect(t, app, "/", fiber.StatusOK)
+			apptest.Expect(t, app, "/", tc.second)
+		})
 	}
 }
 
@@ -1989,20 +2098,24 @@ func Test_Limiter_RemainingHeaderIsNeverNegative(t *testing.T) {
 	}
 }
 
-// Skip* counts an error as the 500 it is answered with, a *fiber.Error whatever status the response still carries.
+// Skip* counts an error as the 500 it is answered with, a *fiber.Error whatever status the response still carries, and
+// so a panic, which the recover middleware in front answers.
 func Test_Limiter_ErrorCountsAsFailed(t *testing.T) {
 	t.Parallel()
 	plain, typed := errors.New("boom"), fiber.NewErrorf(fiber.StatusInternalServerError, "Error")
 	skipFailed, skipSuccessful := Config{SkipFailedRequests: true}, Config{SkipSuccessfulRequests: true}
 	tests := []struct {
-		err  error
-		name string
-		want []int // statuses of the requests, Max being 1
-		cfg  Config
+		err    error
+		name   string
+		want   []int // statuses of the requests, Max being 1
+		cfg    Config
+		panics bool
 	}{
 		{name: "plain_skip_failed", err: plain, cfg: skipFailed, want: []int{500, 500, 500}},
 		{name: "plain_skip_successful", err: plain, cfg: skipSuccessful, want: []int{500, 429, 429}},
 		{name: "fiber_error_skip_successful", err: typed, cfg: skipSuccessful, want: []int{500, 429}},
+		{name: "panic_skip_failed", err: plain, panics: true, cfg: skipFailed, want: []int{500, 500, 500}},
+		{name: "panic_skip_successful", err: plain, panics: true, cfg: skipSuccessful, want: []int{500, 429, 429}},
 	}
 
 	for _, strategy := range lifecycleStrategies {
@@ -2015,8 +2128,13 @@ func Test_Limiter_ErrorCountsAsFailed(t *testing.T) {
 				cfg.DisableHeaders = true
 
 				app := fiber.New()
-				app.Use(New(limiterTestStrategy(t, strategy.handler, &cfg)))
-				app.Get("/", func(fiber.Ctx) error { return tc.err })
+				app.Use(recoverer.New(), New(limiterTestStrategy(t, strategy.handler, &cfg)))
+				app.Get("/", func(fiber.Ctx) error {
+					if tc.panics {
+						panic(tc.err)
+					}
+					return tc.err
+				})
 
 				got := make([]int, 0, len(tc.want))
 				for range tc.want {
