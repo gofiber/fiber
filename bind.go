@@ -219,8 +219,9 @@ func (b *Bind) MergesNested() bool {
 // DecoderMediaType returns the media type of the request body as Body reads it to pick a decoder: lower-cased,
 // without parameters, and with a structured syntax suffix read from its last "+", so "application/vnd.api+json"
 // and "application/did+ld+json" are "application/json". Ctx.MediaType returns the type as sent instead.
+// Returned value is only valid within the handler. Make copies or use the Immutable setting instead.
 func (b *Bind) DecoderMediaType() string {
-	return bindMediaType(&b.ctx.RequestCtx().Request.Header)
+	return b.ctx.App().GetString(bindMediaType(&b.ctx.RequestCtx().Request.Header))
 }
 
 // BodyBytes returns the request body as the body binders read it: its content codings undone, and a streamed

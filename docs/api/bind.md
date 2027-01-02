@@ -1215,7 +1215,7 @@ func (b *Bind) BodyBytes() ([]byte, error)
 
 ### DecoderMediaType
 
-`DecoderMediaType` returns the media type [`Body`](#body) picks its decoder by: lower-cased, without parameters, and with a structured syntax suffix read from its last `+`, so `application/vnd.api+json` and `application/did+ld+json` are `application/json`. It is the binder's decoder key, not the type as sent: for those requests [`c.MediaType()`](./ctx.md#mediatype) returns `application/vnd.api+json` and `application/did+ld+json`.
+`DecoderMediaType` returns the media type [`Body`](#body) picks its decoder by: lower-cased, without parameters, and with a structured syntax suffix read from its last `+`, so `application/vnd.api+json` and `application/did+ld+json` are `application/json`. It is the binder's decoder key, not the type as sent: for those requests [`c.MediaType()`](./ctx.md#mediatype) returns `application/vnd.api+json` and `application/did+ld+json`. Like other values read from the context, the returned string is only valid within the handler unless [`Immutable`](./fiber.md#immutable) is on.
 
 ```go title="Signature"
 func (b *Bind) DecoderMediaType() string
