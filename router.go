@@ -1508,37 +1508,6 @@ func (app *App) autoHeadTwinLocked(headIndex int, get *Route) *Route {
 	return nil
 }
 
-// explicitHeadPositionLocked returns where route goes in the stack of method index m; an explicit HEAD
-// goes before the first generated twin of the same pattern left by another domain of its own app; the twin
-// of another app's GET route keeps its place, as pruneAutoHeadRouteLocked keeps it. It never goes ahead of a
-// route registered explicitly after that twin, such as a later Use: it would then run before middleware that
-// was registered before it. The caller must hold app.mutex.
-func (app *App) explicitHeadPositionLocked(m int, route *Route) int {
-	stack := app.stack[m]
-	// Without an automatic HEAD route in the stack there is none to go ahead of (see holdsAutoHead).
-	if !app.holdsAutoHead || route.Method != MethodHead || route.mount || route.use {
-		return len(stack)
-	}
-	key := app.autoHeadKey(route)
-	owner := app.routeOwner(route)
-	for i, head := range stack {
-		if !head.autoHead || head.path != key.path || head.routeParser.patternKey() != key.pattern {
-			continue
-		}
-		if app.routeOwner(head) != owner {
-			continue
-		}
-		// Only generated routes may be overtaken: an explicit route behind the twin was registered before route.
-		for j := len(stack) - 1; j > i; j-- {
-			if !stack[j].autoHead {
-				return j + 1
-			}
-		}
-		return i
-	}
-	return len(stack)
-}
-
 // routeIDs hands out the ids shared by the per-method copies of a registration.
 var routeIDs atomic.Uint64
 
@@ -1770,7 +1739,7 @@ func (app *App) insertRouteLocked(m int, route *Route, merge bool) *Route { //no
 		preRoute.captureGroupLocked()
 		liveRoute = preRoute
 	} else {
-		app.stack[m] = slices.Insert(app.stack[m], app.explicitHeadPositionLocked(m, route), route)
+		app.stack[m] = append(app.stack[m], route)
 		app.routesChanged()
 		if route.mount {
 			// A mount for the next start to take in, also if the app was started before.
