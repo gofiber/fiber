@@ -143,12 +143,10 @@ func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
 	} else if origin != k.credentialsFor {
 		k.credentialsFor = ""
 	}
-	for field, line := range h.All() {
-		if f := utils.UnsafeString(field); !utils.EqualFold(f, fiber.HeaderCacheControl) && !freshness.IsTargeted(f) {
-			continue
-		}
+	for _, field := range append(targetedNames(h), fiber.HeaderCacheControl) {
+		value := utils.UnsafeString(headerlist.Join(fieldname.Lines(h, field, canonical)))
 		for _, name := range restrictiveDirectives {
-			if holdsDirective(utils.UnsafeString(line), name) && !slices.Contains(k.directives, name) {
+			if holdsDirective(value, name) && !slices.Contains(k.directives, name) {
 				k.directives = append(k.directives, name)
 			}
 		}
@@ -211,16 +209,21 @@ func credentialsFor(h *fasthttp.ResponseHeader, canonical bool) string { //nolin
 	return string(headerlist.Join(fieldname.Lines(h, fiber.HeaderAccessControlAllowOrigin, canonical)))
 }
 
-// dropTargeted removes the fields that caches read in place of Cache-Control, and so of the directives carried there,
-// except one that keeps its caches from storing the response.
-func dropTargeted(h *fasthttp.ResponseHeader, canonical bool) { //nolint:revive // flag-parameter: canonical is a property of the header store
+// targetedNames returns the names of the fields of h that caches read in place of Cache-Control, each once.
+func targetedNames(h *fasthttp.ResponseHeader) []string {
 	var names []string
 	for field := range h.All() {
 		if name := utils.UnsafeString(field); freshness.IsTargeted(name) && !fieldname.ContainsFold(names, name) {
 			names = append(names, strings.Clone(name))
 		}
 	}
-	for _, name := range names {
+	return names
+}
+
+// dropTargeted removes the fields that caches read in place of Cache-Control, and so of the directives carried there,
+// except one that keeps its caches from storing the response.
+func dropTargeted(h *fasthttp.ResponseHeader, canonical bool) { //nolint:revive // flag-parameter: canonical is a property of the header store
+	for _, name := range targetedNames(h) {
 		value := utils.UnsafeString(headerlist.Join(fieldname.Lines(h, name, canonical)))
 		if !holdsDirective(value, "no-store") && !holdsDirective(value, "private") && !freshness.IsZeroAccelExpires(name, value) {
 			fieldname.Del(h, name, canonical)
