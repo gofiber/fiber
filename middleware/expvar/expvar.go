@@ -11,6 +11,12 @@ import (
 	"github.com/valyala/fasthttp/expvarhandler"
 )
 
+const (
+	hAllow = fiber.MethodGet + ", " + fiber.MethodHead
+	// hNoStore keeps the variables, which change all the time, out of caches.
+	hNoStore = "no-store"
+)
+
 // New creates a new middleware handler
 func New(config ...Config) fiber.Handler {
 	// Set default config
@@ -25,8 +31,25 @@ func New(config ...Config) fiber.Handler {
 
 		const prefix = "/debug/vars"
 
+		// Only /debug/vars and paths beneath it belong to this middleware.
+		// Matching on the bare prefix would also swallow sibling routes that
+		// merely start with the same characters, e.g. /debug/varsdump.
 		path := c.Path()
+		if path != prefix && !strings.HasPrefix(path, prefix+"/") {
+			return c.Next()
+		}
+		// A refused request's error handler keeps the headers set here, and its client gets no variables.
+		if c.Refusal() != nil {
+			return c.Next()
+		}
+		// Mounted with app.Use, this runs for every method.
+		if method := c.Method(); method != fiber.MethodGet && method != fiber.MethodHead {
+			c.Set(fiber.HeaderCacheControl, hNoStore)
+			c.Set(fiber.HeaderAllow, hAllow)
+			return fiber.ErrMethodNotAllowed
+		}
 		if path == prefix {
+			c.Set(fiber.HeaderCacheControl, hNoStore)
 			// Any client may send r, and beyond this a few bytes of it can take seconds and all of the memory: a '{'
 			// repeats a part up to 1000 times, and (?i) looks at each letter of a range, which is short only in ASCII.
 			r := c.RequestCtx().QueryArgs().Peek("r")
@@ -43,13 +66,6 @@ func New(config ...Config) fiber.Handler {
 			header.SetStatusCode(front.StatusCode())
 			header.SetContentTypeBytes(front.ContentType())
 			return nil
-		}
-
-		// Only /debug/vars and paths beneath it belong to this middleware.
-		// Matching on the bare prefix would also swallow sibling routes that
-		// merely start with the same characters, e.g. /debug/varsdump.
-		if !strings.HasPrefix(path, prefix+"/") {
-			return c.Next()
 		}
 
 		// The query carries the r filter, so it goes on as the redirect

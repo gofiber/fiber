@@ -33,6 +33,11 @@ func Test_Notation_FormAndQuery(t *testing.T) {
 			want:  notationTarget{Colors: []string{"red", "blue"}},
 		},
 		{
+			name:  "empty brackets match only at the end",
+			input: "col[]ors=red&[]colors=red&colors[][]=red&in[]ner[name]=bob&inner[][name]=bob&inner[na[]me]=bob",
+			want:  notationTarget{},
+		},
+		{
 			// An index addresses a struct field, so it never reaches a []string
 			// element. The value is dropped, and without an error.
 			name:  "index on a scalar slice is dropped",

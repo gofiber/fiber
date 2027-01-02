@@ -252,6 +252,46 @@ func Test_Pprof_Sibling_Prefix_Path(t *testing.T) {
 	apptest.ExpectBody(t, app, "/debug/pprofiler", fiber.StatusOK, "app route")
 }
 
+// Mounted with Use, the middleware gets requests with every method. go tool pprof posts addresses to symbol.
+func Test_Pprof_Methods(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		method, path, allow string
+		status              int
+	}{
+		{method: fiber.MethodGet, path: "/heap", status: fiber.StatusOK},
+		{method: fiber.MethodHead, path: "/heap", status: fiber.StatusOK},
+		{method: fiber.MethodPost, path: "/heap", status: fiber.StatusMethodNotAllowed, allow: "GET, HEAD"},
+		{method: fiber.MethodPost, path: "/nope", status: fiber.StatusMethodNotAllowed, allow: "GET, HEAD"},
+		{method: fiber.MethodPost, path: "/symbol", status: fiber.StatusOK},
+		{method: fiber.MethodDelete, path: "/symbol", status: fiber.StatusMethodNotAllowed, allow: "GET, HEAD, POST"},
+	} {
+		for _, m := range pprofTestMounts {
+			t.Run(tc.method+" "+tc.path+" "+m.name, func(t *testing.T) {
+				t.Parallel()
+				resp := apptest.Expect(t, m.app(Config{}), apptest.Req(tc.method, m.prefix+"/debug/pprof"+tc.path), tc.status)
+				require.Equal(t, tc.allow, resp.Header.Get(fiber.HeaderAllow))
+				require.Equal(t, "no-store", resp.Header.Get(fiber.HeaderCacheControl))
+			})
+		}
+	}
+}
+
+// Fiber runs the middleware for a request the server refused, and sends the headers it sets with the refusal.
+func Test_Pprof_RefusedRequest(t *testing.T) {
+	t.Parallel()
+	var headers string
+	app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+		headers = fmt.Sprint(c.GetRespHeaders())
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	app.Use(New())
+
+	_, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/debug/pprof/heap", strings.NewReader("too large")))
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	require.Equal(t, "map[Content-Type:[text/plain; charset=utf-8]]", headers)
+}
+
 // fasthttpadaptor buffers the body for the http.Request, and with StreamRequestBody the server passes on a body of any size.
 func Test_Pprof_StreamedBodyLimit(t *testing.T) {
 	t.Parallel()
@@ -259,10 +299,12 @@ func Test_Pprof_StreamedBodyLimit(t *testing.T) {
 	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: limit})
 	app.Use(New())
 
-	for _, target := range []string{"/debug/pprof/", "/debug/pprof/cmdline", "/debug/pprof/symbol", "/debug/pprof/heap"} {
+	for target, method := range map[string]string{
+		"/debug/pprof/": fiber.MethodGet, "/debug/pprof/cmdline": fiber.MethodGet, "/debug/pprof/symbol": fiber.MethodPost, "/debug/pprof/heap": fiber.MethodGet,
+	} {
 		for _, chunked := range []bool{false, true} {
 			for size, status := range map[int]int{limit: fiber.StatusOK, limit + 1: fiber.StatusRequestEntityTooLarge} {
-				req := httptest.NewRequest(fiber.MethodPost, target, strings.NewReader(strings.Repeat("a", size)))
+				req := httptest.NewRequest(method, target, strings.NewReader(strings.Repeat("a", size)))
 				if chunked {
 					req.TransferEncoding = []string{"chunked"}
 				}
@@ -278,7 +320,7 @@ func Test_Pprof_StreamedBodyLimit(t *testing.T) {
 	} {
 		fctx := new(fasthttp.RequestCtx)
 		fctx.Request.Header.SetMethod(fiber.MethodPost)
-		fctx.Request.SetRequestURI("/debug/pprof/cmdline")
+		fctx.Request.SetRequestURI("/debug/pprof/symbol")
 		fctx.Request.SetBodyStream(iotest.ErrReader(err), -1)
 		app.Handler()(fctx)
 		require.Equal(t, status, fctx.Response.StatusCode(), "%v", err)

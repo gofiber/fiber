@@ -610,17 +610,23 @@ func parseToMap(target reflect.Value, data map[string][]string) error {
 	return nil
 }
 
+// parseParamSquareBrackets rewrites the brackets of a name to dots: foo[bar] is foo.bar. An empty pair marks a list at
+// the end of the name and is dropped there. Anywhere else it stays, so that the name matches no field.
 func parseParamSquareBrackets(k string) (string, error) {
+	k = strings.TrimSuffix(k, "[]")
 	out := make([]byte, 0, 64) // stays on the stack unless the key is longer
 	openBracketsCount := 0
 
-	for i := range len(k) {
+	for i := 0; i < len(k); i++ {
 		b := k[i]
 		if b == '[' {
-			openBracketsCount++
-			if i+1 < len(k) && k[i+1] != ']' {
-				out = append(out, '.')
+			if i+1 < len(k) && k[i+1] == ']' {
+				out = append(out, "[]"...)
+				i++
+				continue
 			}
+			openBracketsCount++
+			out = append(out, '.')
 			continue
 		}
 
