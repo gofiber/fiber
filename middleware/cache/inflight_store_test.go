@@ -18,6 +18,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
+	"github.com/gofiber/utils/v2"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -399,57 +400,156 @@ func Test_Cache_EntryEndedWhileStoredIsNotServed(t *testing.T) {
 	}
 }
 
-// An entry the app ended while it was written is complete for a moment before its writer takes it out.
-func Test_Cache_EntryEndedWhileStoredIsNotServedBeforeItIsGone(t *testing.T) {
-	t.Parallel()
-	key := cacheKeyVersion + "|GET|/entry"
-	write, drop := newCacheTestGate(true), newCacheTestGate(true)
-	var writing, dropping atomic.Bool
-	writing.Store(true)
-	storage := &hookedStorage{
-		Memory: storagetest.New(),
-		onSet: func(k string, _ time.Duration) error {
-			if k == key && writing.CompareAndSwap(true, false) {
-				write.park()
-			}
-			return nil
-		},
-		onDelete: func(k string) error {
-			if k == key && dropping.CompareAndSwap(true, false) {
-				drop.park()
-			}
-			return nil
-		},
+// stalledStorage deletes nothing while stalled, which ends a call only with its context.
+type stalledStorage struct {
+	*hookedStorage
+	stalled atomic.Bool
+}
+
+func (s *stalledStorage) DeleteWithContext(ctx context.Context, key string) error {
+	if s.stalled.Load() {
+		<-ctx.Done()
+		return errors.New("storage delete stalled")
 	}
-	app := fiber.New()
-	app.Use(New(Config{KeyGenerator: pathKey, Storage: storage, CacheInvalidator: func(c fiber.Ctx) bool {
-		return c.Get("X-Version") == "2"
-	}}))
-	ran := make(chan string, 4)
-	app.Get("/entry", func(c fiber.Ctx) error {
-		version := strings.Clone(c.Get("X-Version"))
-		ran <- version
-		if version == "2" {
-			return fiber.ErrInternalServerError
+	return s.hookedStorage.DeleteWithContext(ctx, key)
+}
+
+// An entry the app ended while it was written is complete before its writer takes it out, for as long as the Storage takes,
+// and stays when that fails.
+func Test_Cache_EntryEndedWhileStoredIsNotServedWhenItsDeleteStalls(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []bool{false, true} {
+		t.Run("MaxBytes="+strconv.FormatBool(limit), func(t *testing.T) {
+			t.Parallel()
+			utils.StartTimeStampUpdater() // never ends, so not in the bubble
+			synctest.Test(t, func(t *testing.T) {
+				key := cacheKeyVersion + "|GET|/entry"
+				written := make(chan struct{})
+				var writing atomic.Bool
+				writing.Store(true)
+				storage := &stalledStorage{hookedStorage: &hookedStorage{Memory: storagetest.New(), onSet: func(k string, _ time.Duration) error {
+					if k == key && writing.CompareAndSwap(true, false) {
+						<-written
+					}
+					return nil
+				}}}
+				app := fiber.New()
+				app.Use(New(Config{
+					KeyGenerator: pathKey, Storage: storage, MaxBytes: 2000, DisableMaxBytes: !limit,
+					CacheInvalidator: func(c fiber.Ctx) bool { return c.Get("X-Version") == "2" },
+				}))
+				app.Get("/entry", func(c fiber.Ctx) error {
+					if c.Get("X-Version") == "2" {
+						return fiber.ErrInternalServerError
+					}
+					return c.SendString(c.Get("X-Version"))
+				})
+				handler := app.Handler()
+				get := func(version string) (string, string) {
+					fctx := cacheTestServe(handler, "/entry", "X-Version", version)
+					return cacheTestXCache(fctx), string(fctx.Response.Body())
+				}
+				older := make(chan string, 1)
+				go func() {
+					state, _ := get("1")
+					older <- state
+				}()
+				synctest.Wait()
+				time.Sleep(time.Millisecond)
+				get("2")
+				storage.stalled.Store(true)
+				close(written)
+				synctest.Wait()
+				require.True(t, storage.Holds(key))
+
+				start := time.Now()
+				state, body := get("3")
+				require.Equal(t, cacheUnreachable, state)
+				require.Equal(t, "3", body)
+				require.Zero(t, time.Since(start), "it waited for the delete")
+				require.Empty(t, older)
+				require.Equal(t, cacheMiss, <-older, "its entry is still there")
+				require.Equal(t, dropTimeout, time.Since(start))
+
+				storage.stalled.Store(false)
+				state, body = get("4")
+				require.Equal(t, cacheMiss, state)
+				require.Equal(t, "4", body)
+				state, body = get("5")
+				require.Equal(t, cacheHit, state)
+				require.Equal(t, "4", body)
+			})
+		})
+	}
+}
+
+// The app ends an entry for good, also when the Storage fails to delete it and the request that ended it stores nothing.
+func Test_Cache_InvalidatedEntryIsNotServedWhenItsDeleteFails(t *testing.T) {
+	t.Parallel()
+	utils.StartTimeStampUpdater() // never ends, so not in the bubble
+	synctest.Test(t, func(t *testing.T) {
+		var fails atomic.Bool
+		storage := &hookedStorage{Memory: storagetest.New(), onDelete: func(string) error {
+			if fails.Load() {
+				return errors.New("storage delete failed")
+			}
+			return nil
+		}}
+		app := fiber.New()
+		app.Use(New(Config{Storage: storage, CacheInvalidator: func(c fiber.Ctx) bool { return c.Get("X-Version") == "2" }}))
+		app.Get("/", func(c fiber.Ctx) error {
+			if c.Get("X-Version") == "2" {
+				return fiber.ErrInternalServerError
+			}
+			return c.SendString(c.Get("X-Version"))
+		})
+		get := func(version string) string {
+			return string(cacheTestServe(app.Handler(), "/", "X-Version", version).Response.Body())
 		}
-		return c.SendString(version)
+		require.Equal(t, "1", get("1"))
+		time.Sleep(time.Millisecond)
+		fails.Store(true)
+		get("2")
+		require.Equal(t, "3", get("3"))
+		require.Equal(t, "3", get("4"), "stored at the time the older one was ended")
 	})
-	handler := app.Handler()
-	older, later := make(chan string, 1), make(chan string, 1)
-	go func() { older <- cacheTestXCache(cacheTestServe(handler, "/entry", "X-Version", "1")) }()
-	apptest.Recv(t, write.entered, 5*time.Second, "the older response was not written")
-	cacheTestServe(handler, "/entry", "X-Version", "2")
-	dropping.Store(true)
-	close(write.release)
-	apptest.Recv(t, drop.entered, 5*time.Second, "the entry was not taken out")
-	go func() { later <- string(cacheTestServe(handler, "/entry", "X-Version", "3").Response.Body()) }()
-	require.Equal(t, "1", <-ran)
-	require.Equal(t, "2", <-ran)
-	require.Equal(t, "3", apptest.Recv(t, ran, 5*time.Second, "the entry was served"))
-	close(drop.release)
-	require.Equal(t, cacheUnreachable, apptest.Recv(t, older, 5*time.Second, "the older request did not finish"))
-	require.Equal(t, "3", apptest.Recv(t, later, 5*time.Second, "the later request did not finish"))
-	cacheTestCRequireReply(t, cacheTestCGet(t, app, "/entry"), cacheHit, "3")
+}
+
+// A request that began before the app ended the entry may have read the old data, whenever its handler returns.
+func Test_Cache_ResponseFromBeforeAnInvalidationIsNotStored(t *testing.T) {
+	t.Parallel()
+	for _, cacheControl := range []string{"", "no-cache"} {
+		t.Run("Cache-Control="+cacheControl, func(t *testing.T) {
+			t.Parallel()
+			utils.StartTimeStampUpdater() // never ends, so not in the bubble
+			synctest.Test(t, func(t *testing.T) {
+				app := fiber.New()
+				app.Use(New(Config{Storage: storagetest.New(), CacheInvalidator: func(c fiber.Ctx) bool { return c.Get("X-Invalidate") != "" }}))
+				answer := make(chan struct{})
+				app.Get("/", func(c fiber.Ctx) error {
+					if c.Get("X-Slow") != "" {
+						<-answer
+					}
+					return c.SendString(c.Get("X-Version"))
+				})
+				handler := app.Handler()
+				older := make(chan string, 1)
+				go func() {
+					older <- cacheTestXCache(cacheTestServe(handler, "/", "X-Version", "1", "X-Slow", "1", fiber.HeaderCacheControl, cacheControl))
+				}()
+				synctest.Wait()
+				// The clock stands still from here on, as a coarse one does.
+				time.Sleep(time.Millisecond)
+				require.Equal(t, cacheMiss, cacheTestXCache(cacheTestServe(handler, "/", "X-Version", "1")))
+				require.Equal(t, cacheMiss, cacheTestXCache(cacheTestServe(handler, "/", "X-Version", "2", "X-Invalidate", "1")))
+				close(answer)
+				require.Equal(t, cacheUnreachable, <-older)
+				later := cacheTestServe(handler, "/")
+				require.Equal(t, cacheHit, cacheTestXCache(later))
+				require.Equal(t, "2", string(later.Response.Body()))
+			})
+		})
+	}
 }
 
 // A response that is held up before it is written, here by the expiration, is older than one stored meanwhile.

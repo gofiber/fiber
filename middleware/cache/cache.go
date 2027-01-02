@@ -117,6 +117,9 @@ const cacheKeyVersion = "v10"
 // beside the other's metadata.
 const bodyStampLen = 8
 
+// dropTimeout is how long a Storage may take to delete an entry ended while it was written: its key is held until then.
+const dropTimeout = 5 * time.Second
+
 // stampedBody returns the body in raw, and false unless raw was stored for the entry of generation gen.
 func stampedBody(raw []byte, gen uint64) ([]byte, bool) {
 	if len(raw) < bodyStampLen || binary.BigEndian.Uint64(raw) != gen {
@@ -707,6 +710,11 @@ func New(config ...Config) fiber.Handler {
 		default:
 			return unserved(err)
 		}
+		// The request that writes it deletes it.
+		if dropped && e != nil {
+			manager.release(e)
+			e = nil
+		}
 		// Set aside, or deleted as expired or invalidated, the entry is still one the request found.
 		foundAtLookup := e != nil
 		entryAge := uint64(0)
@@ -750,14 +758,15 @@ func New(config ...Config) fiber.Handler {
 			return deleteKey(ctx, key)
 		}
 
-		// dropStored removes what is stored under the key by now, whichever request stored it, and its heap node.
-		dropStored := func() {
+		// dropStored removes what is stored under the key by now, whichever request stored it, and its heap node. It
+		// reports whether nothing is left.
+		dropStored := func() bool {
 			current, err := manager.get(reqCtx, key)
 			if err != nil {
 				if !errors.Is(err, errCacheMiss) {
 					log.Warnf("cache: failed to verify cached response for key %q: %v", maskKey(key), err)
 				}
-				return
+				return errors.Is(err, errCacheMiss)
 			}
 			heapIdx, heapGen := current.heapidx, current.heapgen
 			manager.release(current)
@@ -765,11 +774,12 @@ func New(config ...Config) fiber.Handler {
 				manager.delIf(key, current)
 			} else if err := deleteKey(reqCtx, key); err != nil {
 				log.Warnf("cache: failed to delete cached response for key %q: %v", maskKey(key), err)
-				return
+				return false
 			}
 			mux.Lock()
 			removeDeleted(key, heapIdx, heapGen)
 			mux.Unlock()
+			return true
 		}
 
 		handleMinFresh := func(now uint64) {
@@ -823,7 +833,7 @@ func New(config ...Config) fiber.Handler {
 		// panic leaves the lock free, and freshness is judged as of one instant; the entry is immutable, so
 		// a concurrent replacement is harmless. The app is not asked about an entry already ruled out,
 		// unless another request is writing the next one.
-		invalidated := e != nil && (dropped || purges.supersedes(c.Host(), c.Path(), e))
+		invalidated := e != nil && (purges.supersedes(c.Host(), c.Path(), e) || storing.keeps(key, e.stored))
 		ask := writing
 		if !invalidated && cfg.CacheInvalidator != nil {
 			early := safeUnixSeconds(cfg.now())
@@ -838,10 +848,13 @@ func New(config ...Config) fiber.Handler {
 				e = nil
 			}
 			// A write that runs is told first: it then drops its entry, unless that is complete and dropped here.
+			now := purges.stamp()
 			if cfg.Storage != nil {
-				storing.invalidate(key, purges.stamp())
+				storing.invalidate(key, now)
 			}
-			dropStored()
+			if !dropStored() {
+				storing.keep(key, now)
+			}
 		}
 
 		// Lock entry before reading the current timestamp so freshness decisions
@@ -2163,7 +2176,9 @@ func New(config ...Config) fiber.Handler {
 			}
 			if !tracked || storing.dropped(key) {
 				// The entry is there whether or not the request's context has ended since.
-				delErr := deleteKey(context.WithoutCancel(reqCtx), key)
+				dropCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), dropTimeout)
+				delErr := deleteKey(dropCtx, key)
+				cancel()
 				mux.Lock()
 				if idx, ok := heap.findKey(key); ok && heap.generation(idx) != heapGen {
 					removeHeapEntry(key, idx, heap.generation(idx))
@@ -2183,6 +2198,9 @@ func New(config ...Config) fiber.Handler {
 					key: key, manifest: entryManifest, size: entrySize, exp: evictAt, expires: entryExpires, oldGen: heapGen, tag: tag,
 				}
 				log.Warnf("cache: failed to delete key %q evicted or invalidated while it was stored: %v", maskKey(key), delErr)
+				if storing.dropped(key) {
+					storing.keep(key, began+1)
+				}
 				if cfg.MaxBytes > 0 {
 					if err := restoreHeapEntry(reqCtx, untracked); err != nil {
 						log.Warnf("%v", err)

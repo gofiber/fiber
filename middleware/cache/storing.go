@@ -9,10 +9,12 @@ import (
 // storingKeys lets one request at a time write a key to an external Storage, whose body and metadata are two writes, and
 // keeps an older response from replacing a newer one. Its times are those of the purgeTable clock.
 type storingKeys struct {
-	ended   *purgeTable // when each key was last written
-	began   *purgeTable // when the newest request that wrote it began
-	writing map[string]*storingKey
-	mu      sync.Mutex
+	ended       *purgeTable // when each key was last written
+	began       *purgeTable // when the newest request that wrote it began
+	invalidated *purgeTable // when the app last ended its entry
+	kept        *purgeTable // the same, for an entry the Storage failed to delete
+	writing     map[string]*storingKey
+	mu          sync.Mutex
 }
 
 // storingKey is a request that writes a key, or waits to.
@@ -26,7 +28,10 @@ type storingKey struct {
 }
 
 func newStoringKeys(now func() time.Time) *storingKeys {
-	return &storingKeys{ended: newPurgeTable(now), began: newPurgeTable(now), writing: make(map[string]*storingKey)}
+	return &storingKeys{
+		ended: newPurgeTable(now), began: newPurgeTable(now), invalidated: newPurgeTable(now), kept: newPurgeTable(now),
+		writing: make(map[string]*storingKey),
+	}
 }
 
 // follows reports whether k may have a newer response than earlier. Those that ran side by side are not told apart.
@@ -85,9 +90,12 @@ func (s *storingKeys) claim(key string, request *storingKey) bool {
 	return true
 }
 
-// superseded reports whether key was written meanwhile, for a refresh by a request that began after its handler returned.
-// The stamp is one later than asked about, as one taken at the same time settles nothing.
+// superseded reports whether the app ended the entry since request began, or key was written meanwhile, for a refresh by a
+// request that began after its handler returned. The stamp is one later than asked about, as one taken at the same time settles nothing.
 func (s *storingKeys) superseded(key string, request *storingKey) bool {
+	if s.invalidated.ends(s.invalidated.slot("", key), request.began+1) {
+		return true
+	}
 	if request.refresh {
 		return s.began.ends(s.began.slot("", key), request.answered+1)
 	}
@@ -109,12 +117,11 @@ func (s *storingKeys) dropped(key string) bool {
 	return current != nil && current.dropped
 }
 
-// invalidate ends what was answered for key up to now: the entry being written, and what waits or has yet to be written.
+// invalidate ends what requests that began before now store for key: the entry being written, and what has yet to be.
 func (s *storingKeys) invalidate(key string, now uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ended.mark(s.ended.slot("", key), now)
-	s.began.mark(s.began.slot("", key), now)
+	s.invalidated.mark(s.invalidated.slot("", key), now)
 	current := s.writing[key]
 	if current == nil {
 		return
@@ -124,6 +131,15 @@ func (s *storingKeys) invalidate(key string, now uint64) {
 		current.next.turn <- false
 		current.next = nil
 	}
+}
+
+// keep records that the entry of key is still there, though ended for having been stored by a request that began before at.
+// Apart from invalidated, whose every mark would end the older entries of the keys that share its slot.
+func (s *storingKeys) keep(key string, at uint64) { s.kept.mark(s.kept.slot("", key), at) }
+
+// keeps reports whether the entry of key stored by a request that began at stored is one that keep recorded.
+func (s *storingKeys) keeps(key string, stored uint64) bool {
+	return s.kept.slots.Load() != nil && s.kept.ends(s.kept.slot("", key), stored+1)
 }
 
 func (s *storingKeys) end(key string, now uint64) {
