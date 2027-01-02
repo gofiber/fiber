@@ -2398,6 +2398,20 @@ func Test_OpenAPI_TypedBadRequestDoesNotPrintAStruct(t *testing.T) {
 	}
 	body := apptest.Body(t, apptest.Expect(t, app, strictPost("/orders", fiber.MIMEApplicationJSON, `{"sku":1}`), fiber.StatusBadRequest))
 	require.Contains(t, body, "of type string", "a message that names no view is sent whole")
+	body = apptest.Body(t, apptest.Expect(t, app, strictPost("/orders", fiber.MIMEApplicationCBOR, "\xa1\x63sku\x01"), fiber.StatusBadRequest))
+	require.Contains(t, body, "struct.sku of type string", "what follows the view stays")
+}
+
+func Test_withoutStructFields(t *testing.T) {
+	t.Parallel()
+	for message, want := range map[string]string{
+		"no view":              "no view",
+		"a struct { A int } b": "a struct b",
+		`struct { A struct { B int "json:\"}\"" } }.a of struct { C int }`: "struct.a of struct",
+		"cut off struct { A int": "cut off struct",
+	} {
+		require.Equal(t, want, withoutStructFields(message))
+	}
 }
 
 type callerParameter struct {
