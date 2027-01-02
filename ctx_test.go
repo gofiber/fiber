@@ -2202,6 +2202,20 @@ func Test_Ctx_AutoFormat(t *testing.T) {
 	}
 }
 
+// AutoFormatSelf embeds a pointer to itself, which encoding/xml follows without end.
+type AutoFormatSelf struct {
+	*AutoFormatSelf
+	Name string
+}
+
+func Test_Ctx_AutoFormat_XML_EmbedsItself(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	c.Request().Header.Set(HeaderAccept, MIMEApplicationXML)
+	var unsupported *xml.UnsupportedTypeError
+	require.ErrorAs(t, c.AutoFormat(AutoFormatSelf{Name: "a"}), &unsupported)
+}
+
 func Test_Ctx_AutoFormat_XSS_Prevention(t *testing.T) {
 	t.Parallel()
 	// autoFormatHTML renders body for a client that accepts HTML.

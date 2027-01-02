@@ -4552,7 +4552,7 @@ app.Use(func(c fiber.Ctx) error {
 
 ### XML
 
-Converts any interface or string to XML using the standard `encoding/xml` package.
+Converts any interface or string to XML using the standard `encoding/xml` package. It returns an `*xml.UnsupportedTypeError` for a type that holds a struct which embeds itself, or a slice of itself, which the package follows until the stack overflows.
 
 :::info
 XML also sets the content header to `application/xml; charset=utf-8`.
