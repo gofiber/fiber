@@ -6180,7 +6180,7 @@ func Test_Ctx_Endpoint_DomainRoutes(t *testing.T) {
 			admin.Get("/dashboard", served).Name("admin.dashboard")
 			admin.Get("/users", served).Name("admin.users")
 
-			// Registered back to back, which is where addRoute merges one path
+			// Registered back to back, which is where insertRouteLocked merges one path
 			admin.Get("/reports", served).Name("admin.reports")
 			app.Domain("ops.example.com").Get("/reports", served).Name("ops.reports")
 			app.Get("/reports", served).Name("reports")

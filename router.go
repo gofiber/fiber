@@ -1576,7 +1576,7 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 	// Merge in every stack the registration files a copy in, or in none, so the copies
 	// keep one layout for routeIndexInTree and the automatic HEAD routes.
 	stacks := app.registrationStacks(methods)
-	merge := app.mergesInEveryStack(&Route{Path: pathRaw, use: use, mount: isMount, hosts: hosts}, stacks)
+	routes := make([]*Route, 0, len(stacks)) // the copy for each of stacks
 
 	for _, method := range methods {
 		method = app.routeMethod(method)
@@ -1622,24 +1622,41 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 			for _, m := range app.config.RequestMethods {
 				// Create a route copy to avoid duplicates during compression
 				r := route
-				app.addRoute(m, &r, merge)
+				r.Method = m
+				routes = append(routes, &r)
 			}
 		} else {
 			// Add route to stack; as a copy, so that only what a stack keeps is allocated
 			r := route
-			app.addRoute(method, &r, merge)
+			routes = append(routes, &r)
+		}
+	}
+
+	// The hooks run once the route is in the stack of every method: one that changes the routes, or another goroutine
+	// that registers some, would otherwise get between the copies.
+	for _, hookRoute := range app.insertRoutes(routes, stacks) {
+		if err := app.hooks.executeOnRouteHooks(hookRoute); err != nil {
+			panic(err)
 		}
 	}
 
 	return routeID
 }
 
-func (app *App) addRoute(method string, route *Route, merge bool) { //nolint:revive // flag-parameter: register decides it once for every method of a Use
-	if hookRoute := app.insertRoute(method, route, merge); hookRoute != nil {
-		if err := app.hooks.executeOnRouteHooks(hookRoute); err != nil {
-			panic(err)
+// insertRoutes adds the copies of one registration to their stacks under one router lock, and returns the snapshots the
+// OnRoute hooks receive, if any.
+func (app *App) insertRoutes(routes []*Route, stacks []int) []*Route {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	var hookRoutes []*Route
+	merge := app.mergesInEveryStackLocked(routes, stacks)
+	for i, route := range routes {
+		if hookRoute := app.insertRouteLocked(stacks[i], route, merge); hookRoute != nil {
+			hookRoutes = append(hookRoutes, hookRoute)
 		}
 	}
+	return hookRoutes
 }
 
 // registrationStacks returns the indexes of the method stacks register files a copy in.
@@ -1700,15 +1717,13 @@ func (app *App) headOrderSplitsLocked(m int, last *Route) bool {
 	}
 }
 
-// mergesInEveryStack reports whether a registration filing route in stacks merges
+// mergesInEveryStackLocked reports whether a registration filing routes in stacks merges
 // into the last route of each: the copies of one registration made for as many stacks.
-func (app *App) mergesInEveryStack(route *Route, stacks []int) bool {
-	app.mutex.Lock()
-	defer app.mutex.Unlock()
-
+// The caller holds app.mutex.
+func (app *App) mergesInEveryStackLocked(routes []*Route, stacks []int) bool {
 	var last *Route
-	for _, m := range stacks {
-		if !app.mergesIntoLastLocked(m, route) {
+	for i, m := range stacks {
+		if !app.mergesIntoLastLocked(m, routes[i]) {
 			return false
 		}
 		prev := last
@@ -1721,17 +1736,12 @@ func (app *App) mergesInEveryStack(route *Route, stacks []int) bool {
 	return last != nil && last.copies == len(stacks)
 }
 
-// insertRoute adds the route under the router lock and returns the snapshot the OnRoute hooks receive, if any.
-func (app *App) insertRoute(method string, route *Route, merge bool) *Route { //nolint:revive // flag-parameter: register decides it once for every method of a Use
-	app.mutex.Lock()
-	defer app.mutex.Unlock()
-
+// insertRouteLocked adds the route to stack m and returns the snapshot the OnRoute hooks receive, if any. The caller
+// holds app.mutex.
+func (app *App) insertRouteLocked(m int, route *Route, merge bool) *Route { //nolint:revive // flag-parameter: insertRoutes decides it once for every method of a Use
 	route.captureGroupLocked()
 
-	// Get unique HTTP method identifier
-	m := app.methodInt(method)
-
-	if method == MethodHead && !route.mount && !route.use {
+	if route.Method == MethodHead && !route.mount && !route.use {
 		app.pruneAutoHeadRouteLocked(route)
 	}
 
@@ -1748,7 +1758,6 @@ func (app *App) insertRoute(method string, route *Route, merge bool) *Route { //
 		preRoute.captureGroupLocked()
 		liveRoute = preRoute
 	} else {
-		route.Method = method
 		app.stack[m] = slices.Insert(app.stack[m], app.explicitHeadPositionLocked(m, route), route)
 		app.routesChanged()
 		if route.mount {

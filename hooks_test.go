@@ -7,7 +7,9 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -886,4 +888,60 @@ func Test_Hooks_OutsideRouterLock(t *testing.T) {
 		<-listening
 		apptest.Bounded(t, boundedTimeout, "OnPreShutdown", func() { require.NoError(t, app.Shutdown()) })
 	})
+}
+
+// Test_Hook_OnRoute_RegistersBehindTheRoute pins that a route a hook registers comes behind the one the hook runs for,
+// under every method of that one.
+func Test_Hook_OnRoute_RegistersBehindTheRoute(t *testing.T) {
+	t.Parallel()
+	deny := func(c Ctx) error { return c.SendStatus(StatusUnauthorized) }
+	for name, register := range map[string]func(app *App){
+		"Use":    func(app *App) { app.Use("/admin", deny) },
+		"All":    func(app *App) { app.All("/admin", deny) },
+		"Add":    func(app *App) { app.Add([]string{MethodGet, MethodPost}, "/admin", deny) },
+		"Group":  func(app *App) { app.Group("/admin", deny) },
+		"Domain": func(app *App) { app.Domain("example.com").Use("/admin", deny) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			var seen []string
+			registered := false
+			app.Hooks().OnRoute(func(Route) error {
+				if registered {
+					return nil
+				}
+				registered = true
+				for _, route := range app.GetRoutes() {
+					seen = append(seen, route.Method)
+				}
+				app.Post("/admin", func(c Ctx) error { return c.SendString("open") })
+				return nil
+			})
+			register(app)
+			require.Contains(t, seen, MethodPost, "the hook runs once every copy is filed")
+
+			fctx := routerTestRequestCtx(MethodPost, "http://example.com/admin")
+			app.Handler()(fctx)
+			require.Equal(t, StatusUnauthorized, fctx.Response.StatusCode())
+		})
+	}
+}
+
+// Test_App_Register_Concurrent pins that registrations of several goroutines keep one order under every method.
+func Test_App_Register_Concurrent(t *testing.T) {
+	t.Parallel()
+	for range 50 {
+		app := New()
+		var wg sync.WaitGroup
+		for i := range 4 {
+			wg.Go(func() { app.Use("/"+strconv.Itoa(i), testEmptyHandler) })
+		}
+		wg.Wait()
+		for _, stack := range app.stack[1:] {
+			for i, route := range stack {
+				require.Equal(t, app.stack[0][i].id, route.id)
+			}
+		}
+	}
 }
