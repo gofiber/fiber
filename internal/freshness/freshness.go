@@ -50,10 +50,19 @@ type field struct {
 // refusedKey is the user value under which Mark records that the response on a request was refused here.
 type refusedKey struct{}
 
+// rangeKey is the one under which MarkRange records that the Range of a request was refused.
+type rangeKey struct{}
+
 // Mark records that the response on ctx refuses the request, for Finish to withhold its freshness if it still does
 // once nothing writes it anymore.
 func Mark(ctx *fasthttp.RequestCtx) {
 	ctx.SetUserValue(refusedKey{}, struct{}{})
+}
+
+// MarkRange records that the Range of the request on ctx was refused, for Finish to withhold the freshness of a 416. A
+// handler may answer such a request in another way, as with the whole page, whose freshness stays.
+func MarkRange(ctx *fasthttp.RequestCtx) {
+	ctx.SetUserValue(rangeKey{}, struct{}{})
 }
 
 // Finish withholds the freshness of the response on ctx when Mark was called for it, whatever wrote that freshness:
@@ -64,7 +73,8 @@ func Mark(ctx *fasthttp.RequestCtx) {
 // A response of those statuses that Mark was not called for, one a handler answered itself or one the proxy
 // middleware relays, is left as it is: a proxy passes the cache directives of an upstream on (RFC 9111 Section 5.2).
 func Finish(ctx *fasthttp.RequestCtx) {
-	if ctx.UserValue(refusedKey{}) != nil {
+	if ctx.UserValue(refusedKey{}) != nil ||
+		(ctx.Response.StatusCode() == fasthttp.StatusRequestedRangeNotSatisfiable && ctx.UserValue(rangeKey{}) != nil) {
 		Withhold(&ctx.Response.Header)
 	}
 }

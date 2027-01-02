@@ -1513,10 +1513,13 @@ func Test_Integration_RefusalCarriesNoFreshness(t *testing.T) {
 		}
 		return page(c)
 	})
-	app.Get("/rangeown", func(c fiber.Ctx) error {
+	app.Get("/rangeown/:status", func(c fiber.Ctx) error {
 		_, err := c.Range(10)
 		require.Error(t, err)
-		return c.SendStatus(fiber.StatusBadRequest)
+		if c.Params("status") == "set" {
+			return c.SendString("") // with the status Range has set
+		}
+		return c.SendStatus(fiber.Params[int](c, "status"))
 	})
 	app.Get("/limit503", limiter.New(limiter.Config{
 		Max: 1, KeyGenerator: func(fiber.Ctx) string { return "503" },
@@ -1542,7 +1545,13 @@ func Test_Integration_RefusalCarriesNoFreshness(t *testing.T) {
 		{path: "/range", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusRequestedRangeNotSatisfiable},
 		{path: "/range", name: fiber.HeaderRange, value: "bytes=x-", status: fiber.StatusBadRequest},
 		{path: "/range", name: fiber.HeaderRange, value: "bytes=0-1", status: fiber.StatusOK, fresh: true},
-		{path: "/rangeown", status: fiber.StatusBadRequest, fresh: true},
+		{path: "/range", name: fiber.HeaderRange, value: "bytes=" + strings.Repeat("0-1,", 20), status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/rangeown/set", name: fiber.HeaderRange, value: "bytes=" + strings.Repeat("0-1,", 20), status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/rangeown/416", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/rangeown/416", name: fiber.HeaderRange, value: "bytes=x-", status: fiber.StatusRequestedRangeNotSatisfiable},
+		{path: "/rangeown/400", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusBadRequest, fresh: true},
+		{path: "/rangeown/404", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusNotFound, fresh: true},
+		{path: "/rangeown/200", name: fiber.HeaderRange, value: "bytes=99-", status: fiber.StatusOK, fresh: true},
 		{path: "/limit503", status: fiber.StatusOK, fresh: true},
 		{path: "/limit503", status: fiber.StatusServiceUnavailable},
 		{path: "/own", status: fiber.StatusForbidden, fresh: true},
@@ -1564,4 +1573,67 @@ func Test_Integration_RefusalCarriesNoFreshness(t *testing.T) {
 	resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderXForwardedFor, "unknown")))
 	require.Equal(t, fiber.StatusForbidden, resp.StatusCode)
 	require.Empty(t, resp.Header.Get(fiber.HeaderCacheControl))
+}
+
+// A cache in front keys on the URL alone, so the 416 to one client's Range must not become the page of the others.
+func Test_Integration_RefusedRangeIsNotStoredInFront(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Get("/:own", func(c fiber.Ctx) error {
+		c.Set(fiber.HeaderCacheControl, "public, max-age=3600")
+		if c.HasHeader(fiber.HeaderRange) {
+			if _, err := c.Range(10); err != nil && c.Params("own") == "own" {
+				return c.Status(fiber.StatusRequestedRangeNotSatisfiable).SendString("own")
+			} else if err != nil {
+				return err
+			}
+		}
+		return c.SendString("page")
+	})
+	front := httptest.NewServer(sharedCache(adaptor.FiberApp(app)))
+	defer front.Close()
+
+	for _, path := range []string{"/own", "/returned"} {
+		for _, tc := range []struct {
+			ranges, body string
+			status       int
+		}{
+			{ranges: "bytes=99-", status: fiber.StatusRequestedRangeNotSatisfiable},
+			{status: fiber.StatusOK, body: "page"},
+			{ranges: "bytes=99-", status: fiber.StatusOK, body: "page"}, // stored by the one before
+		} {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, front.URL+path, http.NoBody)
+			require.NoError(t, err)
+			if tc.ranges != "" {
+				req.Header.Set(fiber.HeaderRange, tc.ranges)
+			}
+			resp, err := front.Client().Do(req)
+			require.NoError(t, err)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.Equal(t, tc.status, resp.StatusCode, path)
+			if tc.body != "" {
+				require.Equal(t, tc.body, string(body), path)
+			}
+		}
+	}
+}
+
+// sharedCache keeps by URL every response whose Cache-Control allows it, whatever its status (RFC 9111 Section 3).
+func sharedCache(next http.Handler) http.Handler {
+	var stored sync.Map
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		if kept, ok := stored.Load(r.URL.Path); ok {
+			rec = kept.(*httptest.ResponseRecorder) //nolint:errcheck,forcetypeassert // nothing else is stored
+		} else {
+			next.ServeHTTP(rec, r)
+			if strings.Contains(rec.Header().Get(fiber.HeaderCacheControl), "max-age") {
+				stored.Store(r.URL.Path, rec)
+			}
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes()) //nolint:errcheck // checked by the body the client reads
+	})
 }
