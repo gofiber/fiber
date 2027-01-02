@@ -4188,3 +4188,36 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 		})
 	}
 }
+
+// A fasthttp.TimeoutHandler can give its handler up while a timeout.New in front is answering: the handler keeps its session.
+func Test_Session_Middleware_GivenUpDuringOnTimeout(t *testing.T) {
+	t.Parallel()
+	onTimeout, answer, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	held := make(chan *Middleware, 1)
+	left := make(chan struct{})
+	app := fiber.New()
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		defer close(left)
+		return c.Next()
+	}, timeout.Config{Timeout: time.Millisecond, OnTimeout: func(fiber.Ctx) error {
+		close(onTimeout)
+		<-answer
+		return fiber.ErrRequestTimeout
+	}}), New(), func(c fiber.Ctx) error {
+		<-onTimeout
+		return c.Next()
+	}, fasthttp.TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+		held <- FromContext(ctx)
+		<-release
+	}, 50*time.Millisecond, "late"))
+	go func() {
+		<-left
+		close(answer)
+	}()
+	apptest.Expect(t, app, "/", fiber.StatusRequestTimeout)
+	m := <-held
+	require.NotNil(t, m.Session)
+	m.Set("user", "the handler's own")
+	require.Equal(t, "the handler's own", m.Get("user"))
+	close(release)
+}
