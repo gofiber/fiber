@@ -995,7 +995,7 @@ func (r *DefaultReq) clientAddress() clientip.Address {
 	if r.IsProxyTrusted() && r.c.app.config.ProxyHeader != "" {
 		return r.headerAddress(r.c.app.config.ProxyHeader)
 	}
-	return clientip.FromPeer(clientip.PeerIP(r.c.fasthttp.RemoteAddr()))
+	return clientip.FromPeer(clientip.PeerIP(clientip.RemoteAddr(r.c.fasthttp)))
 }
 
 // askedIP reports whether IP was called for this request. The clientip reader tells by it whether a context's own IP()
@@ -1010,7 +1010,7 @@ func (r *DefaultReq) askedIP() bool {
 func (r *DefaultReq) headerAddress(header string) clientip.Address {
 	config := &r.c.app.config
 	value := proxyHeaderValue(r, header)
-	ip, transport := clientip.PeerIP(r.c.fasthttp.RemoteAddr())
+	ip, transport := clientip.PeerIP(clientip.RemoteAddr(r.c.fasthttp))
 	if !config.EnableIPValidation {
 		return clientip.Raw(value, transport)
 	}
@@ -1895,7 +1895,7 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 		return false
 	}
 
-	ip, transport := clientip.PeerIP(r.c.fasthttp.RemoteAddr())
+	ip, transport := clientip.PeerIP(clientip.RemoteAddr(r.c.fasthttp))
 	switch transport {
 	case clientip.OnIP:
 		// A UDP peer is trusted by its own address, as c.IP() and IsFromLocal read it, and not by

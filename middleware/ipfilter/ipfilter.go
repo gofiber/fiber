@@ -133,7 +133,7 @@ func parseEntries(field string, entries []string) iprange.Set {
 // It reads the peer as core does, not through fasthttp's RemoteIP, which reports
 // every peer that is not on TCP as 0.0.0.0.
 func remoteAddr(c fiber.Ctx) (netip.Addr, cause, bool) {
-	peer := clientip.ReadPeer(c.RequestCtx().RemoteAddr())
+	peer := clientip.ReadPeer(clientip.RemoteAddr(c.RequestCtx()))
 	switch {
 	case peer.Addr.IsValid():
 		return peer.Addr, 0, false

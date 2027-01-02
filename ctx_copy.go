@@ -11,6 +11,7 @@ import (
 
 	"github.com/valyala/fasthttp"
 
+	"github.com/gofiber/fiber/v3/internal/clientip"
 	"github.com/gofiber/fiber/v3/internal/contextvalue"
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
@@ -69,7 +70,7 @@ func CopyCtx(c Ctx) *CtxCopy {
 	}
 	fctx := c.RequestCtx()
 	k.app = c.App()
-	k.remote, k.local, k.tls = fctx.RemoteAddr(), fctx.LocalAddr(), fctx.TLSConnectionState()
+	k.remote, k.local, k.tls = clientip.RemoteAddr(fctx), fctx.LocalAddr(), fctx.TLSConnectionState()
 	fctx.Request.Header.CopyTo(&k.header)
 	fctx.Request.URI().CopyTo(&k.uri)
 	fctx.VisitUserValuesAll(func(key, value any) {
