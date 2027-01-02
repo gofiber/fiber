@@ -191,7 +191,7 @@ Nginx sets `$host` from the `Host` the client sent, so behind this config `c.Hos
 The same trust check guards the other values a proxy forwards. When the connecting peer is trusted:
 
 - `c.Scheme()` follows `X-Forwarded-Proto`, `X-Forwarded-Protocol`, `X-Forwarded-Ssl: on` or `X-Url-Scheme`, in that order of precedence whatever order they arrive in, and accepts only `http` or `https`. A proxy that sets `X-Forwarded-Proto` therefore decides the scheme even when it passes the other three through from the client. Have the proxy set `X-Forwarded-Proto` and drop the other three; a proxy that sets one of the others instead must drop every header ranked above it.
-- `c.Host()` and `c.Hostname()` use the first non-empty value of `X-Forwarded-Host`, and the `Host` header when it has none.
+- `c.Host()` and `c.Hostname()` use the first non-empty value of `X-Forwarded-Host`, and the `Host` header when it has none. A comma separates the values of `X-Forwarded-Host`, so Fiber answers a request that has both this header and a comma in its own host with `400 Bad Request`. Behind a proxy that copies the client's host into `X-Forwarded-Host` and sends another `Host`, Fiber cannot tell such a name from a list: have the proxy refuse a host with a comma.
 - `c.BaseURL()` is built from those two.
 
 For an untrusted peer Fiber ignores these headers and uses the connection itself, and a TLS connection always reports `https`. `c.Protocol()` never comes from a header: it reports the HTTP version spoken between the proxy and Fiber, usually `HTTP/1.1`, not the one the client used.
