@@ -2,6 +2,7 @@
 package fiber
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
@@ -9,20 +10,24 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/schema"
 	"github.com/shamaton/msgpack/v3"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -264,6 +269,131 @@ func Test_BindError_Unwrap(t *testing.T) {
 	require.Equal(t, BindSourceQuery, extracted.Source)
 }
 
+// Test_BindError_OutlivesRequest pins that a bind error names the keys of its own request for as long as it is kept.
+func Test_BindError_OutlivesRequest(t *testing.T) {
+	t.Parallel()
+	type dest struct {
+		Limits map[string]int `form:"limits" query:"limits" cookie:"limits"`
+		Count  int            `form:"count" query:"count" header:"X-Count" cookie:"count" respHeader:"X-Count"`
+	}
+	app := New(Config{Immutable: true})
+	for name, tc := range map[string]struct {
+		fill func(c Ctx, key string)
+		bind func(c Ctx) error
+		keys []string // keys whose value x fails
+	}{
+		"form": {
+			keys: []string{"count", "limits.alice"},
+			fill: func(c Ctx, key string) {
+				c.Request().Header.SetContentType(MIMEApplicationForm)
+				c.Request().SetBodyString(key + "=x")
+			},
+			bind: func(c Ctx) error { return c.Bind().Form(new(dest)) },
+		},
+		"query": {
+			keys: []string{"count", "limits.alice"},
+			fill: func(c Ctx, key string) { c.Request().URI().SetQueryString(key + "=x") },
+			bind: func(c Ctx) error { return c.Bind().Query(new(dest)) },
+		},
+		"cookie": {
+			keys: []string{"count", "limits.alice"},
+			fill: func(c Ctx, key string) { c.Request().Header.Set(HeaderCookie, key+"=x") },
+			bind: func(c Ctx) error { return c.Bind().Cookie(new(dest)) },
+		},
+		"header": {
+			keys: []string{"X-Count"},
+			fill: func(c Ctx, key string) { c.Request().Header.Set(key, "x") },
+			bind: func(c Ctx) error { return c.Bind().Header(new(dest)) },
+		},
+		"response header": {
+			keys: []string{"X-Count"},
+			fill: func(c Ctx, key string) { c.Response().Header.Set(key, "x") },
+			bind: func(c Ctx) error { return c.Bind().RespHeader(new(dest)) },
+		},
+	} {
+		for _, key := range tc.keys {
+			t.Run(name+" "+key, func(t *testing.T) {
+				t.Parallel()
+				c := apptest.Ctx(t, app)
+				tc.fill(c, key)
+				err := tc.bind(c)
+				var bindErr *BindError
+				require.ErrorAs(t, err, &bindErr)
+				field, text := strings.Clone(bindErr.Field), strings.Clone(err.Error())
+				require.Contains(t, text, key)
+
+				c.Request().Reset()
+				c.Response().Reset()
+				tc.fill(c, strings.Repeat("z", len(key)))
+				require.NoError(t, tc.bind(c))
+				require.Equal(t, field, bindErr.Field)
+				require.Equal(t, text, err.Error())
+			})
+		}
+	}
+}
+
+// Test_Bind_LongErrorText pins that the message for a rejected body is short, however much of it the decoder quotes.
+func Test_Bind_LongErrorText(t *testing.T) {
+	t.Parallel()
+	filler := strings.Repeat("\x7f", 1<<16)
+	for name, tc := range map[string]struct {
+		read        func(c Ctx) error
+		contentType string
+		body        string
+	}{
+		"xml": {
+			contentType: MIMEApplicationXML, body: `<?xml version="` + filler + `"?><a/>`,
+			read: func(c Ctx) error { return c.Bind().Body(new(struct{})) },
+		},
+		"xml with auto handling": {
+			contentType: MIMEApplicationXML, body: `<?xml version="` + filler + `"?><a/>`,
+			read: func(c Ctx) error { return c.Bind().WithAutoHandling().Body(new(struct{})) },
+		},
+		"form key": {
+			contentType: MIMEApplicationForm, body: "limits." + strings.Repeat("k", 1<<16) + "=x",
+			read: func(c Ctx) error {
+				return c.Bind().Form(new(struct {
+					Limits map[string]int `form:"limits"`
+				}))
+			},
+		},
+		"MultipartForm": {
+			contentType: MIMEMultipartForm + "; boundary=b", body: "--b\r\n" + filler + "\r\n\r\n\r\n--b--\r\n",
+			read: func(c Ctx) error {
+				_, err := c.MultipartForm()
+				return err
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := apptest.Ctx(t, New())
+			(&RequestConfig{ContentType: tc.contentType, Body: []byte(tc.body)}).ApplyTo(c)
+			err := tc.read(c)
+			require.Error(t, err)
+			require.Len(t, err.Error(), maxErrorText+len("..."))
+		})
+	}
+}
+
+// Test_Bind_LongErrorText_Cut pins that the cut keeps characters whole, and the error that errors.As finds.
+func Test_Bind_LongErrorText_Cut(t *testing.T) {
+	t.Parallel()
+	for _, first := range []string{"", "a", "aa"} {
+		text := (&BindError{Source: BindSourceBody, Err: errors.New(first + strings.Repeat("\u20ac", maxErrorText))}).Error()
+		require.True(t, utf8.ValidString(text))
+		require.LessOrEqual(t, len(text), maxErrorText+len("..."))
+	}
+
+	c := apptest.Ctx(t, New())
+	body := "--b\r\n" + strings.Repeat("x", 2*maxErrorText) + "\r\n\r\n\r\n--b--\r\n"
+	(&RequestConfig{ContentType: MIMEMultipartForm + "; boundary=b", Body: []byte(body)}).ApplyTo(c)
+	_, err := c.MultipartForm()
+	var malformed textproto.ProtocolError
+	require.ErrorAs(t, err, &malformed)
+}
+
 func Test_BindError_ErrorFormat(t *testing.T) {
 	t.Parallel()
 	t.Run("with field", func(t *testing.T) {
@@ -305,6 +435,16 @@ func Test_BindError_ErrorFormat(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("long text", func(t *testing.T) {
+		t.Parallel()
+		long := errors.New(strings.Repeat("é", maxErrorText))
+		be := &BindError{Source: BindSourceBody, Err: long}
+		require.LessOrEqual(t, len(be.Error()), maxErrorText+len("..."))
+		require.True(t, utf8.ValidString(be.Error()), "no character is cut in two")
+		require.True(t, strings.HasSuffix(be.Error(), "é..."))
+		require.Equal(t, long, be.Err)
+	})
 
 	t.Run("field not in the MultiError", func(t *testing.T) {
 		t.Parallel()
@@ -2937,6 +3077,79 @@ func Test_Bind_All_MergeNested(t *testing.T) {
 	})
 }
 
+// mergePerson reaches itself through two pointers, so a value of it can be a tree.
+type mergePerson struct {
+	Mother, Father *mergePerson
+	Name           string
+}
+
+// mergeTree returns a complete tree of the given levels below a chain of links.
+func mergeTree(links, levels int) *mergePerson {
+	if links > 0 {
+		return &mergePerson{Mother: mergeTree(links-1, levels)}
+	}
+	if levels == 0 {
+		return &mergePerson{}
+	}
+	return &mergePerson{Mother: mergeTree(0, levels-1), Father: mergeTree(0, levels-1)}
+}
+
+func Test_Bind_All_MergeNested_DeepValue(t *testing.T) {
+	t.Parallel()
+	const levels = 14
+	// fastest returns the shortest of three merges of one tree into another.
+	fastest := func(links int) time.Duration {
+		sent, out := mergeTree(links, levels), mergeTree(links, levels)
+		leaf, sentLeaf := out, sent
+		for leaf.Mother != nil {
+			leaf, sentLeaf = leaf.Mother, sentLeaf.Mother
+		}
+		sentLeaf.Name = "leaf"
+		c := apptest.Ctx(t, New(Config{JSONDecoder: func(_ []byte, v any) error {
+			person, ok := v.(*mergePerson)
+			require.True(t, ok)
+			*person = *sent
+			return nil
+		}}))
+		(&RequestConfig{ContentType: MIMEApplicationJSON, Body: []byte(`{}`)}).ApplyTo(c)
+
+		best := time.Hour
+		for range 3 {
+			start := time.Now()
+			require.NoError(t, c.Bind().MergeNested(true).All(out))
+			best = min(best, time.Since(start))
+		}
+		t.Logf("%d links: %s", links, best)
+		require.Equal(t, "leaf", leaf.Name, "the merge reaches the leaves")
+		return best
+	}
+	require.Less(t, fastest(9000), 10*fastest(0), "the depth of a pointer must not add to the cost of following it")
+}
+
+// MergeClock is mergeClock under an exported name, which an embedded field needs to be set as a whole.
+type MergeClock = mergeClock
+
+func Test_Bind_All_EmbeddedTextUnmarshalerStaysWhole(t *testing.T) {
+	t.Parallel()
+	c := apptest.Ctx(t, New())
+	(&RequestConfig{Query: "mergeclock=09:00:00", Cookies: map[string]string{"MergeClock": "10:30:15"}}).ApplyTo(c)
+
+	value := new(struct{ MergeClock })
+	require.NoError(t, c.Bind().All(value))
+	require.Equal(t, MergeClock{Hour: 9}, value.MergeClock, "no source sent 09:30:15")
+	pointer := new(struct{ *MergeClock })
+	require.NoError(t, c.Bind().All(pointer))
+	require.Equal(t, &MergeClock{Hour: 9}, pointer.MergeClock)
+
+	for _, merge := range []bool{false, true} {
+		body := apptest.Ctx(t, New())
+		(&RequestConfig{ContentType: MIMEApplicationJSON, Body: []byte(`"10:30:15"`)}).ApplyTo(body)
+		unexported := new(struct{ mergeClock })
+		require.NoError(t, body.Bind().MergeNested(merge).All(unexported))
+		require.Equal(t, mergeClock{Hour: 10, Minute: 30, Second: 15}, unexported.mergeClock, "still filled from the body")
+	}
+}
+
 func Test_isReachable(t *testing.T) {
 	t.Parallel()
 	type Embedded struct{ Name string }
@@ -3211,6 +3424,48 @@ func Test_Bind_StreamedBodyReadError(t *testing.T) {
 				require.ErrorIs(t, bind(c.Bind(), out), reset, "declared=%d", declared)
 				require.Empty(t, out.Name, "declared=%d", declared)
 			}
+		})
+	}
+}
+
+// Test_Bind_StreamedBodyConnError pins that automatic handling answers a body whose connection failed without the
+// addresses of the connection, which the error names.
+func Test_Bind_StreamedBodyConnError(t *testing.T) {
+	t.Parallel()
+	app := New(Config{StreamRequestBody: true, ReadTimeout: 200 * time.Millisecond})
+	app.Use(func(c Ctx) error {
+		var out struct {
+			Name string `json:"name" form:"name"`
+		}
+		if c.Path() == "/all" {
+			return c.Bind().WithAutoHandling().All(&out)
+		}
+		return c.Bind().WithAutoHandling().Body(&out)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0") //nolint:noctx // no context to pass
+	require.NoError(t, err)
+	go func() { assert.NoError(t, app.Listener(ln, ListenConfig{DisableStartupMessage: true})) }()
+	t.Cleanup(func() { assert.NoError(t, app.Shutdown()) })
+
+	for name, tc := range map[string]struct{ path, contentType, body string }{
+		"json":                       {path: "/", contentType: MIMEApplicationJSON},
+		"json, all":                  {path: "/all", contentType: MIMEApplicationJSON},
+		"urlencoded":                 {path: "/", contentType: MIMEApplicationForm},
+		"multipart":                  {path: "/", contentType: MIMEMultipartForm + "; boundary=b"},
+		"stops after a chunk size":   {path: "/", contentType: MIMEApplicationJSON, body: "5\r"},
+		"stops in a multipart chunk": {path: "/", contentType: MIMEMultipartForm + "; boundary=b", body: "50\r\n--b\r\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conn, err := net.Dial("tcp", ln.Addr().String()) //nolint:noctx // no context to pass
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, conn.Close()) }()
+			_, err = fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\n\r\n%s", tc.path, tc.contentType, tc.body)
+			require.NoError(t, err)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err)
+			require.Equal(t, StatusBadRequest, resp.StatusCode)
+			require.Equal(t, "Bad request: the body could not be read", apptest.Body(t, resp))
 		})
 	}
 }
@@ -3605,7 +3860,8 @@ func Test_Bind_Body_UnreadableBody(t *testing.T) {
 	}{
 		{name: "unsupported coding", encoding: "snappy", body: []byte(`{"name":"john"}`), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
 		{name: "unsupported coding behind a supported one", encoding: "snappy, gzip", body: gzipLayers(t, []byte("x"), 1), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
-		{name: "more codings than Body undoes", encoding: strings.Repeat("gzip,", 6), body: []byte("x"), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
+		{name: "more codings than Body undoes", encoding: "gzip, gzip", body: gzipLayers(t, []byte(`{"name":"john"}`), 2), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
+		{name: "coding that is not implemented in front of another one", encoding: "compress, gzip", body: []byte("not gzip"), want: ErrUnsupportedMediaType, accepted: acceptedContentCodings},
 		{name: "coding that is not implemented", encoding: StrCompress, body: []byte(`{"name":"john"}`), want: ErrNotImplemented, accepted: acceptedContentCodings},
 		{name: "body that inflates past BodyLimit", encoding: StrGzip, body: large, want: ErrRequestEntityTooLarge},
 	}
@@ -3848,6 +4104,35 @@ func Test_Bind_BodyBytes(t *testing.T) {
 
 		_, _, err = read(t, "compress", []byte(`{"a":1}`), written)
 		require.ErrorIs(t, err, ErrNotImplemented, "written=%v", written)
+	}
+}
+
+// Test_Bind_BodyBytes_ParsedForm pins that BodyBytes fails for a multipart form fasthttp has parsed and cannot write back,
+// whose fields the form readers still return.
+func Test_Bind_BodyBytes_ParsedForm(t *testing.T) {
+	t.Parallel()
+	const form = "--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n%s\r\n--B--\r\n"
+	for name, config := range map[string]Config{"parsed by the server": {}, "parsed from the stream": {StreamRequestBody: true}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New(config)
+			app.Post("/", func(c Ctx) error {
+				note := c.FormValue("note")
+				body, err := c.Bind().BodyBytes()
+				if err != nil {
+					require.Nil(t, body)
+					require.Error(t, c.Bind().JSON(new(any)))
+					return c.Status(StatusBadRequest).SendString(note)
+				}
+				require.Equal(t, fmt.Sprintf(form, note), string(body))
+				return c.SendString(note)
+			})
+			for note, status := range map[string]int{"hello": StatusOK, "--Bx": StatusBadRequest} {
+				req := httptest.NewRequest(MethodPost, "/", strings.NewReader(fmt.Sprintf(form, note)))
+				req.Header.Set(HeaderContentType, MIMEMultipartForm+"; boundary=B")
+				apptest.ExpectBody(t, app, req, status, note)
+			}
+		})
 	}
 }
 

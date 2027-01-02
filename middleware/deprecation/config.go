@@ -119,7 +119,11 @@ func isURIReference(s string) bool {
 	// url.Parse also accepts '[' and ']' outside an IP literal, a zone identifier
 	// inside one, which u.Host holds decoded, and a '#' within the fragment
 	// (RFC 3986 Sections 3.2.2 and 3.5).
-	if strings.ContainsAny(strings.Replace(s, u.Host, "", 1), "[]") || strings.Count(s, "#") > 1 {
+	rest := s
+	if strings.HasPrefix(u.Host, "[") {
+		rest = strings.Replace(s, u.Host, "", 1)
+	}
+	if strings.ContainsAny(rest, "[]") || strings.Count(s, "#") > 1 {
 		return false
 	}
 	if u.Scheme != "http" && u.Scheme != "https" && !strings.HasPrefix(s, "//") {

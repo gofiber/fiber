@@ -91,6 +91,13 @@ func Test_ParseParamSquareBrackets(t *testing.T) {
 		{err: nil, input: "", expected: ""},
 		{err: nil, input: "[]", expected: ""},
 		{err: nil, input: "foo[]", expected: "foo"},
+		{err: nil, input: "foo[bar][]", expected: "foo.bar"},
+		{err: nil, input: "fo[]o", expected: "fo[]o"},
+		{err: nil, input: "[]foo", expected: "[]foo"},
+		{err: nil, input: "foo[][]", expected: "foo[]"},
+		{err: nil, input: "foo[][bar]", expected: "foo[].bar"},
+		{err: nil, input: "foo[bar[]]", expected: "foo.bar[]"},
+		{err: ErrUnmatchedBrackets, input: "foo[]]", expected: ""},
 		{err: nil, input: strings.Repeat("long[key]", 20), expected: strings.Repeat("long.key", 20)}, // outgrows the stack
 	}
 

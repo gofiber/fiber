@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cors"
+	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
@@ -362,6 +364,42 @@ func Test_New_ReplayManyHeaders(t *testing.T) {
 			require.Equal(t, 1, calls)
 		})
 	}
+}
+
+func Test_takeLine(t *testing.T) {
+	t.Parallel()
+	var lines []headerLine
+	for _, line := range [][2]string{
+		{"X-A", "1"},
+		{"X-B", "2"},
+		{"X-Tag", "same"},
+		{"X-Tag", "same"},
+		{"X-Gone", "3"},
+		{"X-Gone", "4"},
+		{fiber.HeaderVary, "Origin"},
+		{fiber.HeaderSetCookie, "a=b"},
+		{fiber.HeaderContentType, "text/plain"},
+	} {
+		lines = append(lines, headerLine{name: []byte(line[0]), value: []byte(line[1])})
+	}
+	for _, step := range []struct {
+		name, value string
+		want        bool
+	}{
+		{name: "X-A", value: "2", want: false}, // the name of one line and the value of another
+		{name: "X-B", value: "1", want: false},
+		{name: "X-Tag", value: "same", want: true},
+		{name: "X-Tag", value: "same", want: true},
+		{name: "X-Tag", value: "same", want: false}, // the handler added a third
+		{name: "X-B", value: "2", want: true},       // in front of the lines taken before it
+		{name: "X-B", value: "2", want: false},
+		{name: "X-A", value: "1", want: true},
+	} {
+		var found bool
+		lines, found = takeLine(lines, []byte(step.name), []byte(step.value))
+		require.Equal(t, step.want, found, "%s: %s", step.name, step.value)
+	}
+	require.Equal(t, []string{"X-Gone"}, replacedHeaders(lines))
 }
 
 func Benchmark_Idempotency_UpstreamHeaders(b *testing.B) {
@@ -1683,20 +1721,57 @@ func Test_New_Fingerprint_StreamedBodyFails(t *testing.T) {
 }
 
 // Test_New_Fingerprint_StreamFailsWithAStatus pins that a body stream that fails with a *fiber.Error, as one a
-// middleware in front sets may, is refused with that error's status rather than 400.
+// middleware in front sets may, is refused with that error's status rather than 400, and one that stalls with 408.
 func Test_New_Fingerprint_StreamFailsWithAStatus(t *testing.T) {
 	t.Parallel()
-	app := fiber.New()
-	app.Use(func(c fiber.Ctx) error {
-		c.Request().SetBodyStream(iotest.ErrReader(fiber.ErrRequestHeaderFieldsTooLarge), -1)
-		return c.Next()
-	})
-	app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
-	calls := 0
-	app.Post("/", func(c fiber.Ctx) error { calls++; return c.SendString("handler ran") })
+	for status, fails := range map[int]error{
+		fiber.StatusRequestHeaderFieldsTooLarge: fiber.ErrRequestHeaderFieldsTooLarge, fiber.StatusRequestTimeout: os.ErrDeadlineExceeded,
+	} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Request().SetBodyStream(iotest.ErrReader(fails), -1)
+				return c.Next()
+			})
+			app.Use(New(Config{Storage: &storagetest.Memory{}, Lock: &stubLock{}, Fingerprint: fingerprintBody}))
+			calls := 0
+			app.Post("/", func(c fiber.Ctx) error { calls++; return c.SendString("handler ran") })
 
-	apptest.Expect(t, app, keyedRequest(fiber.MethodPost, "/", "body"), fiber.StatusRequestHeaderFieldsTooLarge)
-	require.Zero(t, calls)
+			apptest.Expect(t, app, keyedRequest(fiber.MethodPost, "/", "body"), status)
+			require.Zero(t, calls)
+		})
+	}
+}
+
+// Test_Idempotency_RetryAfterNothingWasDone pins that no response is stored of a request that was not processed: the retry has to be.
+func Test_Idempotency_RetryAfterNothingWasDone(t *testing.T) {
+	t.Parallel()
+	send := func(status int) fiber.Handler { return func(c fiber.Ctx) error { return c.SendStatus(status) } }
+	for name, first := range map[string]fiber.Handler{
+		"early data":          send(fiber.StatusTooEarly),
+		"misdirected request": send(fiber.StatusMisdirectedRequest),
+		// c.Body returns the error of the read as the body, so the handler goes on with it.
+		"broken upload": func(c fiber.Ctx) error {
+			c.Request().SetBodyStream(iotest.ErrReader(io.ErrUnexpectedEOF), 100)
+			return c.SendString(fmt.Sprint("read ", len(c.Body())))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			app := fiber.New()
+			app.Use(New())
+			app.Post("/", func(c fiber.Ctx) error {
+				if calls.Add(1) == 1 {
+					return first(c)
+				}
+				return c.SendString("done")
+			})
+			apptest.Do(t, app, keyedRequest(fiber.MethodPost, "/", "body"))
+			apptest.ExpectBody(t, app, keyedRequest(fiber.MethodPost, "/", "body"), fiber.StatusOK, "done")
+		})
+	}
 }
 
 // Test_New_Fingerprint_StoredEntries pins how a fingerprint meets an entry stored without one, by an earlier
@@ -2056,6 +2131,77 @@ func Test_New_PanicUnlocksKey(t *testing.T) {
 	require.Equal(t, "ok", body)
 }
 
+// The lookup before the handler passes the request context cancellation, so a canceled request reaches storage as canceled.
+func Test_Idempotency_GetUsesRequestContext(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(storagetest.MarkedCanceled("idempotency"))
+		return c.Next()
+	})
+	app.Use(New(Config{Storage: storage}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	resp, body := idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "ok", body)
+
+	gets := storage.Calls(storagetest.OpGet)
+	require.NotEmpty(t, gets)
+	for _, call := range gets {
+		require.True(t, call.Canceled)
+	}
+}
+
+// The lookup and the post-handler write use the same Fiber values, so storage
+// that partitions keys by a context value reads the response it stored.
+func Test_Idempotency_StorageNamespaceMatchesBetweenReadAndWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		local  bool
+	}{
+		{name: "context value only", prefix: "|"},
+		{name: "Fiber local and context value", local: true, prefix: "local-tenant|"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			key := new(int)
+			storage := &storagetest.Namespaced{Memory: storagetest.New(), NamespaceKey: key}
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(context.WithValue(c.Context(), key, "context-tenant"))
+				if tc.local {
+					c.Locals(key, "local-tenant")
+				}
+				return c.Next()
+			})
+			app.Use(New(Config{Storage: storage}))
+			var calls atomic.Int32
+			app.Post("/", func(c fiber.Ctx) error {
+				calls.Add(1)
+				return c.SendString("ok")
+			})
+
+			for range 2 {
+				resp, body := idempotencyTestPost(t, app, "/", validKey)
+				require.Equal(t, fiber.StatusOK, resp.StatusCode)
+				require.Equal(t, "ok", body)
+			}
+			require.Equal(t, int32(1), calls.Load(), "retry was not served from the stored response")
+
+			keys := storage.Keys()
+			require.NotEmpty(t, keys)
+			for _, stored := range keys {
+				require.NotContains(t, stored, "context-tenant")
+				require.True(t, strings.HasPrefix(stored, tc.prefix), "stored key %q does not start with %q", stored, tc.prefix)
+			}
+		})
+	}
+}
+
 // The response is stored after the handler returns, so a handler's own deferred
 // cancel must not reach storage through Ctx.Err().
 func Test_Idempotency_Store_After_Handler_Cancel(t *testing.T) {
@@ -2264,25 +2410,146 @@ func Test_Idempotency_DroppedRequestIsNotStored(t *testing.T) {
 }
 
 // What a hijack handler writes after the response is not in it, so a hijack fasthttp did answer is not stored
-// either: the retry runs the handler again.
-func Test_Idempotency_HijackAfterResponseIsNotStored(t *testing.T) {
+// either, and nothing is left of a stream that c.End sent: the retry runs the handler again.
+func Test_Idempotency_SentResponseIsNotStored(t *testing.T) {
+	t.Parallel()
+	for name, send := range map[string]fiber.Handler{
+		"hijack": func(c fiber.Ctx) error {
+			c.Hijack(func(net.Conn) {})
+			return c.SendString("sent")
+		},
+		"ended stream": func(c fiber.Ctx) error { return errors.Join(c.SendStream(strings.NewReader("sent"), 4), c.End()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app, s := fiber.New(), storagetest.New()
+			app.Use(New(Config{Storage: s, Lock: &stubLock{}}))
+			var calls atomic.Int32
+			app.Post("/", func(c fiber.Ctx) error {
+				calls.Add(1)
+				return send(c)
+			})
+
+			for range 2 {
+				apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)),
+					fiber.StatusOK, "sent")
+			}
+			require.Empty(t, s.Calls(storagetest.OpSet))
+			require.Equal(t, int32(2), calls.Load())
+		})
+	}
+}
+
+// Test_Idempotency_EndedResponse pins that a retry is given the response that c.End has sent, whatever the handler did after it, and
+// also the one that c.End could not send, as the client had left or a timeout had answered. The operation is done either way.
+func Test_Idempotency_EndedResponse(t *testing.T) {
+	t.Parallel()
+	next := func(c fiber.Ctx) error { return c.Next() }
+	wait := func(c fiber.Ctx) fiber.Ctx {
+		for !c.IsAbandoned() { // the timeout has answered then
+			time.Sleep(time.Millisecond)
+		}
+		return c
+	}
+	timesOut := timeout.New(next, timeout.Config{Timeout: 100 * time.Millisecond})
+	for name, tc := range map[string]struct {
+		inFront, handler fiber.Handler
+		first            int // the status of the first response, 0 if its client has left
+	}{
+		"changed after it": {inFront: next, first: fiber.StatusOK, handler: func(c fiber.Ctx) error {
+			return errors.Join(c.SendString("paid"), c.End(), c.Status(fiber.StatusTeapot).SendString("late"))
+		}},
+		"failed after it": {inFront: next, first: fiber.StatusOK, handler: func(c fiber.Ctx) error {
+			return errors.Join(c.SendString("paid"), c.End(), errors.New("late"))
+		}},
+		"changed after a timeout": {inFront: timesOut, first: fiber.StatusOK, handler: func(c fiber.Ctx) error {
+			return errors.Join(c.SendString("paid"), c.End(), wait(c).Status(fiber.StatusTeapot).SendString("late"))
+		}},
+		"failed after a timeout": {inFront: timesOut, first: fiber.StatusOK, handler: func(c fiber.Ctx) error {
+			defer wait(c)
+			return errors.Join(c.SendString("paid"), c.End(), errors.New("late"))
+		}},
+		"client has left": {inFront: next, handler: func(c fiber.Ctx) error { return errors.Join(c.SendString("paid"), c.End()) }},
+		"timed out": {inFront: timesOut, first: fiber.StatusServiceUnavailable, handler: func(c fiber.Ctx) error {
+			return errors.Join(wait(c).SendString("paid"), c.End())
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			stored := make(chan struct{}, 2)
+			app := fiber.New()
+			app.Use(tc.inFront, func(c fiber.Ctx) error { defer func() { stored <- struct{}{} }(); return c.Next() }, New())
+			app.Post("/", func(c fiber.Ctx) error { calls.Add(1); return tc.handler(c) })
+			req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+			if tc.first == 0 {
+				server, client := net.Pipe()
+				require.NoError(t, client.Close())
+				fctx := new(fasthttp.RequestCtx)
+				fctx.Init2(server, nil, false)
+				fctx.Request.Header.SetMethod(fiber.MethodPost)
+				fctx.Request.Header.SetHost(req.Host)
+				fctx.Request.SetRequestURI("/")
+				fctx.Request.Header.Set(ConfigDefault.KeyHeader, validKey)
+				app.Handler()(fctx)
+			} else {
+				apptest.Expect(t, app, req, tc.first)
+			}
+			apptest.Recv(t, stored, 5*time.Second)
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "paid")
+			require.EqualValues(t, 1, calls.Load())
+		})
+	}
+}
+
+// Test_Idempotency_EndedCookie pins that a retry is given the cookie that c.End has sent, encrypted once, whatever the handler did
+// to it after that.
+func Test_Idempotency_EndedCookie(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]fiber.Handler{
+		"removed": func(c fiber.Ctx) error { c.Response().Header.DelAllCookies(); return nil },
+		"changed": func(c fiber.Ctx) error { c.Cookie(&fiber.Cookie{Name: "order", Value: "late"}); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			key := encryptcookie.GenerateKey(32)
+			app := fiber.New()
+			app.Use(encryptcookie.New(encryptcookie.Config{Key: key}), New(Config{KeepResponseHeaders: []string{fiber.HeaderSetCookie}}))
+			app.Post("/", func(c fiber.Ctx) error {
+				c.Cookie(&fiber.Cookie{Name: "order", Value: "1"})
+				return errors.Join(c.SendString("paid"), c.End(), change(c))
+			})
+			for range 2 {
+				req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+				cookies := apptest.ExpectBody(t, app, req, fiber.StatusOK, "paid").Cookies()
+				require.Len(t, cookies, 1)
+				value, err := encryptcookie.DecryptCookie("order", cookies[0].Value, key)
+				require.NoError(t, err)
+				require.Equal(t, "1", value)
+			}
+		})
+	}
+}
+
+// Test_Idempotency_ReplaysWhatIsStored pins that a replay does not add what the stored response did not say, a Content-Type,
+// and does not announce the trailer fields, which are not stored.
+func Test_Idempotency_ReplaysWhatIsStored(t *testing.T) {
 	t.Parallel()
 	app := fiber.New()
-	s := storagetest.New()
-	app.Use(New(Config{Storage: s, Lock: &stubLock{}}))
-	var calls atomic.Int32
+	app.Use(New())
 	app.Post("/", func(c fiber.Ctx) error {
-		calls.Add(1)
-		c.Hijack(func(net.Conn) {})
-		return c.SendString("sent")
+		header := &c.Response().Header
+		header.SetNoDefaultContentType(true)
+		c.Response().SetBodyString("body")
+		return header.SetTrailer("X-Sum")
 	})
-
-	for range 2 {
-		apptest.ExpectBody(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)),
-			fiber.StatusOK, "sent")
+	req := func() *http.Request {
+		return apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
 	}
-	require.Empty(t, s.Calls(storagetest.OpSet))
-	require.Equal(t, int32(2), calls.Load())
+	require.Contains(t, apptest.ExpectBody(t, app, req(), fiber.StatusOK, "body").Trailer, "X-Sum")
+	replayed := apptest.ExpectBody(t, app, req(), fiber.StatusOK, "body")
+	require.Empty(t, replayed.Trailer)
+	require.Empty(t, replayed.Header.Values(fiber.HeaderContentType))
 }
 
 // A handler that timeout.New gave up on may still read the list of the locks its request holds, so the list must not go
@@ -2328,7 +2595,7 @@ func Test_Idempotency_TimedOutRequest(t *testing.T) {
 	apptest.Recv(t, entered, 10*time.Second)
 	close(resume)
 	require.NotNil(t, apptest.Recv(t, held, 10*time.Second))
-	require.ErrorIs(t, apptest.Recv(t, resumed, 10*time.Second), ErrRequestInProgress)
+	require.ErrorIs(t, apptest.Recv(t, resumed, 10*time.Second), context.DeadlineExceeded)
 	close(leave)
 	require.Equal(t, fiber.StatusCreated, apptest.Recv(t, status, 10*time.Second))
 }
@@ -2351,12 +2618,17 @@ func Test_Idempotency_CopyCtx(t *testing.T) {
 	apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)), fiber.StatusOK)
 }
 
+// ignoresDeadline returns a config whose lookup succeeds after the deadline too, so that the handler runs on a slow machine.
+func ignoresDeadline() Config {
+	return Config{Storage: storagetest.New()}
+}
+
 // The unfinished response of a handler that was given up on is not stored, also when a middleware in between answers
 // its error: the retry runs the handler.
 func Test_Idempotency_TimedOutResponseIsNotStored(t *testing.T) {
 	t.Parallel()
 	answertest.Run(t, &answertest.Case{
-		New:    func() fiber.Handler { return New() },
+		New:    func() fiber.Handler { return New(ignoresDeadline()) },
 		Method: fiber.MethodPost,
 		Header: []string{ConfigDefault.KeyHeader, validKey},
 	})
@@ -2395,7 +2667,7 @@ func Test_Idempotency_TimedOutResponseIsNotStored(t *testing.T) {
 			release := make(chan struct{})
 			defer close(release)
 			app := fiber.New()
-			app.Use(limit(next, time.Minute), New(), swallow(next))
+			app.Use(limit(next, time.Minute), New(ignoresDeadline()), swallow(next))
 			handlers := tc.inner(func(c fiber.Ctx) error {
 				if calls.Add(1) > 1 {
 					return c.SendString("done")
@@ -2425,7 +2697,7 @@ func Test_Idempotency_FastHTTPTimeoutBehindTimeoutIsNotStored(t *testing.T) {
 	answer := sync.OnceFunc(func() { close(answered) })
 	defer answer()
 	var calls atomic.Int32
-	inner := New()
+	inner := New(ignoresDeadline())
 	app := fiber.New()
 	app.Post("/", timeout.New(func(c fiber.Ctx) error {
 		defer finish()
@@ -2461,7 +2733,7 @@ func Test_Idempotency_FastHTTPHandlerDoneWhileTimeoutAnswers(t *testing.T) {
 	t.Parallel()
 	answering, returned := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
-	inner := New()
+	inner := New(ignoresDeadline())
 	app := fiber.New()
 	app.Post("/", timeout.New(func(c fiber.Ctx) error {
 		if calls.Load() == 0 {
@@ -2499,7 +2771,7 @@ func Test_Idempotency_BehindTimeoutStoresTheResponse(t *testing.T) {
 	finish := sync.OnceFunc(func() { close(release) })
 	defer finish()
 	var calls atomic.Int32
-	inner := New()
+	inner := New(ignoresDeadline())
 	app.Post("/", timeout.New(func(c fiber.Ctx) error {
 		if calls.Load() == 0 {
 			defer close(stored)

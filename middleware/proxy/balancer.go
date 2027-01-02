@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -16,6 +17,13 @@ import (
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
 )
+
+// readsAs reports whether host is what fasthttp reads the Host field as in a URI, in lower case and percent-decoded.
+func readsAs(host, field []byte) bool {
+	uri := fasthttp.AcquireURI()
+	defer fasthttp.ReleaseURI(uri)
+	return uri.Parse(field, nil) == nil && bytes.Equal(uri.Host(), host)
+}
 
 // Balancer creates a load balancer among multiple upstream servers.
 // Servers (or a Client with Clients) is required: without one Balancer panics at startup.
@@ -123,6 +131,9 @@ func Balancer(config ...Config) fiber.Handler {
 		if restoreRange := dropDatedRange(c, req, normalized); restoreRange != nil {
 			defer restoreRange()
 		}
+		if restoreEarly := markEarly(c, req, normalized); restoreEarly != nil {
+			defer restoreEarly()
+		}
 		if !policy.KeepHopByHopHeaders && !stripHopByHopRequestHeaders(req, normalized, keepHeaders...) {
 			return fiber.ErrRequestHeaderFieldsTooLarge
 		}
@@ -183,10 +194,21 @@ func Balancer(config ...Config) fiber.Handler {
 		// stays one for the answer even if the hook sends the upstream another method.
 		connect := req.Header.IsConnect()
 		if cfg.ModifyRequest != nil {
+			before := answer.Of(false, c.RequestCtx()) // what the hook did counts, even if a timeout has answered since
+			dropped, ended := before.Dropped(), before.Ended()
 			if err := cfg.ModifyRequest(c); err != nil {
 				return err
 			}
+			// A hook that dropped the request, or ended it with an answer of its own, has refused it.
+			if after := answer.Of(false, c.RequestCtx()); after.Dropped() != dropped || after.Ended() != ended {
+				return nil
+			}
+			// fasthttp sends the host of a parsed URI, which is still the client's if the hook read the URI before it set the field.
+			if host := req.Header.Host(); len(host) > 0 && !bytes.Equal(host, originalHost) && readsAs(req.URI().Host(), originalHost) {
+				req.URI().SetHostBytes(host[bytes.LastIndexByte(host, '@')+1:])
+			}
 		}
+		escapeTarget(req.URI())
 		// Last: a Del in ModifyRequest can move a forwarding line as the strip's can.
 		if !keepForwardingOrder(req) {
 			return fiber.ErrRequestHeaderFieldsTooLarge
@@ -232,9 +254,9 @@ func Balancer(config ...Config) fiber.Handler {
 		}
 		hold := holdUpload(c.RequestCtx(), timeout)
 		defer hold.end()
-		sent := lbc.Do(req, upstream)
+		sent := sendUpload(req, func() error { return lbc.Do(req, upstream) })
 		hold.release()
-		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, streamLimit, timeout, keepHeaders...); err != nil {
+		if err := adoptUpstreamResponse(c.RequestCtx(), upstream, hideAddresses(sent), connect, policy, streamLimit, timeout, keepHeaders...); err != nil {
 			return err
 		}
 

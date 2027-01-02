@@ -481,6 +481,97 @@ func Test_Proxy_DoRedirects_StreamedRequestBody(t *testing.T) {
 	}
 }
 
+// Test_Proxy_StreamedRequestBodyIsSentWholeOrNot pins what a handler that tries another upstream sends of a body which the
+// server streams (StreamRequestBody): all of it if the server had read it ahead, or nothing, and not the part of it that
+// the first upstream left behind.
+func Test_Proxy_StreamedRequestBodyIsSentWholeOrNot(t *testing.T) {
+	t.Parallel()
+	failing := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) //nolint:errcheck // it fails in any case
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(failing.Close)
+	upstream := fiber.New()
+	upstream.Use(func(c fiber.Ctx) error { return c.SendString(strconv.Itoa(len(c.Body()))) })
+	working := listenUpstream(t, upstream)
+	small, large := strings.Repeat("a", 100), strings.Repeat("a", 50_000)
+	for name, tc := range map[string]struct {
+		change func(c fiber.Ctx)
+		body   string
+		want   string
+		status int
+		chunks bool
+	}{
+		"small":    {body: small, want: "100", status: fiber.StatusOK},
+		"large":    {body: large, want: errUploadSent.Error(), status: fiber.StatusInternalServerError},
+		"chunked":  {body: small, chunks: true, want: errUploadSent.Error(), status: fiber.StatusInternalServerError},
+		"replaced": {body: large, want: "3", status: fiber.StatusOK, change: func(c fiber.Ctx) { c.Request().SetBodyString("new") }},
+	} {
+		for helper, send := range map[string]func(addr string) fiber.Handler{
+			"Do":       func(addr string) fiber.Handler { return func(c fiber.Ctx) error { return Do(c, "http://"+addr) } },
+			"Balancer": func(addr string) fiber.Handler { return Balancer(Config{Servers: []string{addr}}) },
+		} {
+			t.Run(name+"/"+helper, func(t *testing.T) {
+				t.Parallel()
+				first, second := send(failing.Listener.Addr().String()), send(working)
+				app := fiber.New(fiber.Config{StreamRequestBody: true})
+				app.Post("/", func(c fiber.Ctx) error {
+					require.Error(t, first(c))
+					if tc.change != nil {
+						tc.change(c)
+					}
+					return second(c)
+				})
+				req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(tc.body))
+				if tc.chunks {
+					req.ContentLength, req.TransferEncoding = -1, []string{"chunked"}
+				}
+				resp := apptest.Do(t, app, req, fiber.TestConfig{Timeout: 5 * time.Second, FailOnTimeout: true})
+				require.Equal(t, tc.want, apptest.Body(t, resp))
+				require.Equal(t, tc.status, resp.StatusCode)
+			})
+		}
+	}
+}
+
+// Test_Proxy_ModifyResponseSetsTheNextRequestBody pins that another exchange sends the body that ModifyResponse has set on
+// the request, although the first one has read the streamed body.
+func Test_Proxy_ModifyResponseSetsTheNextRequestBody(t *testing.T) {
+	t.Parallel()
+	upstream := fiber.New()
+	upstream.Use(func(c fiber.Ctx) error { return c.SendString(strconv.Itoa(len(c.Body()))) })
+	addr := listenUpstream(t, upstream)
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	first := Balancer(Config{Servers: []string{addr}, ModifyResponse: func(c fiber.Ctx) error {
+		c.Request().SetBodyString("new")
+		return nil
+	}})
+	app.Post("/", func(c fiber.Ctx) error { return errors.Join(first(c), Do(c, "http://"+addr)) })
+	apptest.ExpectBody(t, app, httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(strings.Repeat("a", 50_000))), fiber.StatusOK, "3")
+}
+
+// A small streamed upload is still the body of the request for the middleware in front once it was forwarded.
+func Test_Proxy_KeepsSmallStreamedBody(t *testing.T) {
+	t.Parallel()
+	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString("forwarded") })
+	for name, handler := range map[string]fiber.Handler{
+		"Forward": Forward("http://" + addr), "Balancer": Balancer(Config{Servers: []string{addr}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StreamRequestBody: true})
+			app.Post("/", func(c fiber.Ctx) error {
+				if err := c.Next(); err != nil {
+					return err
+				}
+				return c.Status(fiber.StatusOK).Send(c.Request().Body())
+			}, handler)
+			req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("payload"))
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "payload")
+		})
+	}
+}
+
 func Test_Proxy_Forward(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []realIPHandler{
@@ -550,6 +641,57 @@ func Test_Proxy_RefusedRequestIsNotForwarded(t *testing.T) {
 			require.Equal(t, int32(1), executed.Load())
 		})
 	}
+}
+
+// A helper that an ErrorHandler calls, or that runs on a copy of a request, is in no chain it could pass the request on in.
+func Test_Proxy_RefusedRequestOutsideAChain(t *testing.T) {
+	t.Parallel()
+	for _, tc := range realIPHandlers() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var executed atomic.Int32
+			upstream := fiber.New()
+			upstream.Use(func(c fiber.Ctx) error {
+				executed.Add(1)
+				return c.SendString("forwarded")
+			})
+			forward := tc.build(listenUpstream(t, upstream))
+
+			app := fiber.New(fiber.Config{
+				BodyLimit:    8,
+				ErrorHandler: func(c fiber.Ctx, _ error) error { return forward(c) },
+			})
+			raw := "POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 64\r\n\r\n"
+			require.NotContains(t, sendRefused(t, app, raw), "forwarded")
+
+			app = fiber.New(fiber.Config{BodyLimit: 8})
+			results := make(chan error, 1)
+			app.Use(func(c fiber.Ctx) error {
+				kept := fiber.CopyCtx(c)
+				defer kept.Release()
+				cc, done := kept.Ctx()
+				defer done()
+				results <- forward(cc)
+				return c.Next()
+			})
+			require.NotContains(t, sendRefused(t, app, raw), "forwarded")
+			require.ErrorIs(t, apptest.Recv(t, results, 5*time.Second), fiber.ErrNotFound)
+			require.Zero(t, executed.Load())
+		})
+	}
+}
+
+// sendRefused sends raw over a connection to app and returns what the client reads until the server closes it.
+func sendRefused(t *testing.T, app *fiber.App, raw string) string {
+	t.Helper()
+	conn, err := net.Dial("tcp", listenUpstream(t, app))
+	require.NoError(t, err)
+	defer conn.Close() //nolint:errcheck // best-effort close
+	_, err = io.WriteString(conn, raw)
+	require.NoError(t, err)
+	answer, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	return string(answer)
 }
 
 // Test_Proxy_RealIPOverwritesClientClaims checks that every helper that writes
@@ -712,6 +854,28 @@ func Test_Proxy_ConnectionCannotRemoveForwardingHeaders(t *testing.T) {
 				"X-Forwarded-Proto=https",
 				"Forwarded=" + forwarded,
 			}, <-seen, "the forwarding fields reach the upstream; X-Gateway-Policy, which the listing may remove, does not")
+		})
+	}
+}
+
+// Test_Proxy_MarksEarlyData pins that the upstream is told of a request which an HTTP/3 server in front of FiberApp has got as
+// early data, so that it can refuse one that may be replayed (RFC 8470 Section 5.1), and that the request stays as it came.
+func Test_Proxy_MarksEarlyData(t *testing.T) {
+	t.Parallel()
+	for _, tc := range trailerHandlers() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			addr, seen := proxyTestFieldLinesUpstream(t, "OK", fiber.HeaderEarlyData)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				require.Empty(t, c.Get(fiber.HeaderEarlyData))
+				return err
+			}, tc.build(addr))
+			r := apptest.Req(fiber.MethodGet, "https://example.com/")
+			r.ProtoMajor, r.TLS = 3, new(tls.ConnectionState)
+			adaptor.FiberApp(app)(httptest.NewRecorder(), r)
+			require.Equal(t, []string{"Early-Data=1"}, apptest.Recv(t, seen, 5*time.Second, "nothing was forwarded"))
 		})
 	}
 }
@@ -1595,9 +1759,8 @@ func Test_Proxy_StreamedBodyTrailerSection(t *testing.T) {
 
 // Test_Proxy_ForwardingLinesKeepReceivedOrder checks that a client's forwarding line and the one a front
 // proxy appended reach the upstream in the order received: after fasthttp removed a line in front of them,
-// after the application added a forwarding line before the proxy, or removed a line in ModifyRequest
-// (fasthttp moves the last line into a removed one's slot). A request with more forwarding lines than the
-// order is kept for is refused rather than forwarded with them in whatever order fasthttp left.
+// after the application added a forwarding line before the proxy, or removed a line in ModifyRequest. A
+// request with more forwarding lines than the order is kept for is refused.
 func Test_Proxy_ForwardingLinesKeepReceivedOrder(t *testing.T) {
 	t.Parallel()
 	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString(forwardingLinesByName(c)) })
@@ -1635,6 +1798,18 @@ func Test_Proxy_ForwardingLinesKeepReceivedOrder(t *testing.T) {
 			for _, h := range heads[:2] {
 				require.Equal(t, added, sendRaw(t, app, rawGet+h.head), h.name)
 			}
+		})
+
+		t.Run("rewritten before "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Request().Header.Set(fiber.HeaderXForwardedFor, "127.0.0.9, 6.6.6.6")
+				c.Request().Header.Add(fiber.HeaderXForwardedFor, "127.0.0.9")
+				return c.Next()
+			}, tc.build(addr))
+			require.Equal(t, "X-Forwarded-For=127.0.0.9, 6.6.6.6,X-Forwarded-For=127.0.0.9",
+				sendRaw(t, app, rawGet+"X-Forwarded-For: 127.0.0.9\r\nX-Forwarded-For: 6.6.6.6\r\n\r\n"))
 		})
 
 		t.Run("too many lines "+tc.name, func(t *testing.T) {
@@ -2404,7 +2579,7 @@ func Test_Proxy_ConnectionHeader(t *testing.T) {
 }
 
 // Test_Proxy_DomainForward_HostMatch pins which Host headers a DomainForward
-// proxies and which it leaves to the handlers behind it. The upstream answers
+// proxies, which it refuses and which it leaves to the handlers behind it. The upstream answers
 // "proxied"; the route behind, when a row has one, answers its fallback.
 func Test_Proxy_DomainForward_HostMatch(t *testing.T) {
 	t.Parallel()
@@ -2464,6 +2639,58 @@ func Test_Proxy_DomainForward_HostMatch(t *testing.T) {
 			requests: []request{{host: "[::1]:8080", status: fiber.StatusOK, body: "proxied"}},
 		},
 		{
+			name:     "another spelling of a name is refused",
+			domain:   "münchen.example.com",
+			fallback: "local",
+			requests: []request{
+				{host: "xn--mnchen-3ya.example.com.", status: fiber.StatusMisdirectedRequest},
+				{host: "XN--mnchen-3ya.Example.com.:8080", status: fiber.StatusMisdirectedRequest},
+				{host: "m%C3%BCnchen.example.com", status: fiber.StatusMisdirectedRequest},
+
+				{host: "www.example.com.", status: fiber.StatusOK, body: "local"},
+			},
+		},
+		{
+			name:     "another spelling of a name with a port is refused on that port",
+			domain:   "api.example.com:8080",
+			fallback: "local",
+			requests: []request{
+				{host: "api.example.com:08080", status: fiber.StatusMisdirectedRequest},
+				{host: "api.example.com.:8080", status: fiber.StatusMisdirectedRequest},
+				{host: "api.example.com.:9090", status: fiber.StatusOK, body: "local"},
+				{host: "api.example.com.", status: fiber.StatusOK, body: "local"},
+			},
+		},
+		{
+			name:     "port zero is a port",
+			domain:   "api.example.com:0",
+			fallback: "local",
+			requests: []request{
+				{host: "api.example.com:00", status: fiber.StatusMisdirectedRequest},
+				{host: "api.example.com:8080", status: fiber.StatusOK, body: "local"},
+				{host: "api.example.com", status: fiber.StatusOK, body: "local"},
+			},
+		},
+		{
+			name:     "another spelling of an IPv6 literal is refused",
+			domain:   "[2001:DB8::1:0:0:10]",
+			fallback: "local",
+			requests: []request{
+				{host: "[2001:db8::1:0:0:10]:8080", status: fiber.StatusOK, body: "proxied"},
+				{host: "[2001:db8:0:0:1::10]:8080", status: fiber.StatusMisdirectedRequest},
+				{host: "[2001:db8::1:0:0:11]", status: fiber.StatusOK, body: "local"},
+			},
+		},
+		{
+			name:     "an IPv4-mapped spelling of an IPv4 host is refused",
+			domain:   "10.0.0.5",
+			fallback: "local",
+			requests: []request{
+				{host: "[::ffff:10.0.0.5]", status: fiber.StatusMisdirectedRequest},
+				{host: "[::ffff:10.0.0.6]", status: fiber.StatusOK, body: "local"},
+			},
+		},
+		{
 			name:     "a Host that does not match continues to the next handler",
 			domain:   "api.example.com",
 			fallback: "local",
@@ -2493,6 +2720,24 @@ func Test_Proxy_DomainForward_HostMatch(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The way out the docs give for clients that send a final dot.
+func Test_Proxy_DomainForward_FinalDotTrimmedInFront(t *testing.T) {
+	t.Parallel()
+	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString("proxied") })
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		name, port, hasPort := strings.Cut(string(c.Request().Host()), ".:")
+		if hasPort {
+			name += ":" + port
+		}
+		c.Request().SetHost(strings.TrimSuffix(name, "."))
+		return c.Next()
+	}, DomainForward("example.com", "http://"+addr))
+	for _, host := range []string{"example.com", "example.com.", "example.com:8080", "Example.com.:8080"} {
+		apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHost(host)), fiber.StatusOK, "proxied")
 	}
 }
 
@@ -3433,11 +3678,13 @@ func Test_Proxy_UnparsedFormGoesAsReceived(t *testing.T) {
 		cfg     fiber.Config
 		chunked bool
 		gzip    bool // under a name in lower case
+		behind  bool // net/http's server, which parses none
 	}{
 		"a coded body":                 {gzip: true, cfg: fiber.Config{DisableHeaderNormalizing: true}},
 		"DisablePreParseMultipartForm": {cfg: fiber.Config{DisablePreParseMultipartForm: true}},
 		"StreamRequestBody":            {cfg: fiber.Config{StreamRequestBody: true}},
 		"a body of no declared length": {chunked: true},
+		"FiberApp":                     {behind: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -3455,6 +3702,12 @@ func Test_Proxy_UnparsedFormGoesAsReceived(t *testing.T) {
 				}
 				if tc.chunked {
 					req.ContentLength, req.TransferEncoding = -1, []string{"chunked"}
+				}
+				if tc.behind {
+					rec := httptest.NewRecorder()
+					adaptor.FiberApp(app)(rec, req)
+					require.Equal(t, "v", rec.Body.String(), handler)
+					continue
 				}
 				require.Equal(t, "v", apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)), handler)
 			}
@@ -3488,9 +3741,15 @@ func Test_Proxy_RetryConnectionErrors(t *testing.T) {
 	require.NotNil(t, newHostClient(mustParseTestURL(t, "http://upstream.example:8080"), &cfg, DefaultSecurityPolicy()).RetryIfErr)
 }
 
-// cgiVariable returns the name a CGI gateway hands name on under, less the HTTP_ in front (RFC 3875 Section 4.1.18).
+// cgiVariable returns the name a CGI gateway hands name on under, less the HTTP_ in front (RFC 3875 Section 4.1.18), for
+// one that reads any punctuation as "_".
 func cgiVariable(name []byte) string {
-	return strings.ReplaceAll(strings.ToUpper(string(name)), "-", "_")
+	return strings.Map(func(r rune) rune {
+		if strings.ContainsRune("!#$%&'*+-.^`|~", r) {
+			return '_'
+		}
+		return r
+	}, strings.ToUpper(string(name)))
 }
 
 func Test_Proxy_RealIPAliasesRemoved(t *testing.T) {
@@ -3517,7 +3776,8 @@ func Test_Proxy_RealIPAliasesRemoved(t *testing.T) {
 					send = sendRawUnnormalized
 				}
 				body := send(t, app, rawGet+"X_Real_IP: 6.6.6.6\r\nx_real-ip: 6.6.6.6\r\nX-REAL_IP: 6.6.6.6\r\n"+
-					"X_Real_IP: 6.6.6.6\r\nX_Real_IPs: kept\r\nX-Real-IP: 6.6.6.6\r\n\r\n")
+					"X_Real_IP: 6.6.6.6\r\nX.Real.IP: 6.6.6.6\r\nx~real|ip: 6.6.6.6\r\nX-Real!IP: 6.6.6.6\r\n"+
+					"X_Real_IPs: kept\r\nX-Real-IP: 6.6.6.6\r\n\r\n")
 				require.Equal(t, "upstream", body)
 				lines := apptest.Recv(t, seen, 5*time.Second)
 				require.Len(t, lines, 2, "one X-Real-IP, and the field that is not one: %v", lines)
@@ -3525,6 +3785,16 @@ func Test_Proxy_RealIPAliasesRemoved(t *testing.T) {
 				require.NotContains(t, lines, "X_REAL_IP=6.6.6.6")
 			})
 		}
+	}
+}
+
+func Test_Proxy_IsRealIPAlias(t *testing.T) {
+	t.Parallel()
+	for name, want := range map[string]bool{
+		"X_Real_IP": true, "x-real.ip": true, "X!Real-IP": true, "X~REAL|IP": true,
+		"X-Real-IP": false, "x-real-ip": false, "XaReal-IP": false, "X-Real9IP": false, "X-Real-I_": false, "X_Real_IPs": false,
+	} {
+		require.Equal(t, want, isRealIPAlias([]byte(name)), name)
 	}
 }
 
@@ -3878,4 +4148,25 @@ func Test_Proxy_IfRangeBehindCompress(t *testing.T) {
 			require.Equal(t, [2]string{"bytes=5-", tc.ifRange}, after)
 		})
 	}
+}
+
+func Test_Proxy_DoRedirects_LowercaseLocationWithoutNormalizing(t *testing.T) {
+	t.Parallel()
+	upstream := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+	upstream.Get("/start", func(c fiber.Ctx) error {
+		c.Response().Header.Set("location", "/final")
+		return c.SendStatus(fiber.StatusFound)
+	})
+	upstream.Get("/final", func(c fiber.Ctx) error {
+		return c.SendString("reached")
+	})
+	addr := listenUpstream(t, upstream)
+
+	cli := &fasthttp.Client{DisableHeaderNamesNormalizing: true}
+	app := fiber.New()
+	app.Get("/go", func(c fiber.Ctx) error {
+		return DoRedirects(c, "http://"+addr+"/start", 3, cli)
+	})
+
+	apptest.ExpectBody(t, app, "/go", fiber.StatusOK, "reached")
 }

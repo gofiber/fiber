@@ -975,3 +975,16 @@ func Test_Response_Reset_PreservesCookieCapacityAndClearsPointers(t *testing.T) 
 		require.Nil(t, c, "backing array slot %d should be cleared after Reset", i)
 	}
 }
+
+func Test_Response_Reset_DropsLargeBodyBuffer(t *testing.T) {
+	t.Parallel()
+	resp := AcquireResponse()
+	for size, isKept := range map[int]bool{1024: true, maxPooledBody + 1: false} {
+		resp.RawResponse.KeepBodyBuffer = true // so that Reset leaves the buffer here rather than in the pool
+		resp.RawResponse.SetBody(make([]byte, size))
+		resp.Reset()
+		resp.RawResponse.KeepBodyBuffer = true
+		resp.RawResponse.AppendBodyString("x")
+		require.Equal(t, isKept, cap(resp.RawResponse.Body()) >= size, size)
+	}
+}

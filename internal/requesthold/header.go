@@ -22,12 +22,14 @@ import (
 // fasthttpadaptor's map is given what fasthttpadaptor has to add to the response.
 type carriedHeader struct {
 	resp    *fasthttp.ResponseHeader
-	own     http.Header  // the header of the handler, nil when nothing was set in front: it works on fasthttpadaptor's
+	own     http.Header  // the header of the handler, nil when it works on fasthttpadaptor's, see carry
 	lines   []headerLine // the lines set in front, as the handler was given them
 	length  int          // the length the handler declared as it started the response, 0 for none
 	start   sync.Once    // the handler started the response, see started
 	settled sync.Once    // used by what comes first: the first flush, a hijack, the return or the panic, see settle
 	interim atomic.Bool  // the handler sent an interim response and has not asked for its header since
+	hasBoth bool         // the response can have a length and trailer fields, which HTTP/1.1 has no room for
+	flushed bool         // a flush settled the response; the adaptor has returned on that, or as the handler returned
 }
 
 // headerLine is a line of the header, under the canonical name net/http keeps it by.
@@ -53,6 +55,9 @@ func (h *carriedHeader) carry(resp *fasthttp.ResponseHeader) {
 		size += len(name) + len(v)
 	}
 	if h.lines == nil {
+		if h.hasBoth { // fasthttpadaptor is not given all of it, see keepsLength
+			h.own = make(http.Header)
+		}
 		return
 	}
 	// The lines are views of the response, which the handler can outlive: one copy holds them all.
@@ -98,7 +103,11 @@ func (h *carriedHeader) header(adapted http.Header) http.Header {
 // which is when net/http fixes the header. What it does to them later is ignored, but for the value of a trailer field.
 func (h *carriedHeader) started(adapted http.Header) {
 	h.start.Do(func() {
-		defer func() { h.length = declaredLength(adapted) }()
+		defer func() {
+			if h.length = declaredLength(adapted); h.keepsLength() {
+				delete(adapted, fasthttp.HeaderContentLength)
+			}
+		}()
 		if h.own == nil {
 			for _, name := range [...]string{fasthttp.HeaderContentEncoding, fasthttp.HeaderConnection} {
 				if values := adapted[name]; len(values) > 1 {
@@ -131,6 +140,9 @@ func (h *carriedHeader) started(adapted http.Header) {
 // that is there already: a goroutine of the handler may have fasthttpadaptor read adapted for a Write meanwhile.
 func (h *carriedHeader) pass(adapted http.Header) {
 	for name, values := range h.own {
+		if name == fasthttp.HeaderContentLength && h.keepsLength() {
+			continue
+		}
 		values = joined(name, values)
 		if now, ok := adapted[name]; !h.fixed(name) && (!ok || !slices.Equal(now, values)) {
 			adapted[name] = values
@@ -142,6 +154,10 @@ func (h *carriedHeader) pass(adapted http.Header) {
 		}
 	}
 }
+
+// keepsLength reports whether the length that the handler has declared is kept from fasthttpadaptor, which would drop the
+// trailer fields of the response for it. The response is given it afterwards.
+func (h *carriedHeader) keepsLength() bool { return h.hasBoth && h.length > 0 }
 
 // joined returns the values of the field name on one line if it is a list fasthttp keeps the last line of alone, which
 // would leave out a coding of the body (RFC 9110 Section 8.4) or an option of the connection (Section 7.6.1).
@@ -167,7 +183,7 @@ func (h *carriedHeader) fixed(name string) bool {
 func (h *carriedHeader) settle(adapted http.Header, flusher errorFlusher) bool {
 	first := false
 	h.settled.Do(func() {
-		first = true
+		first, h.flushed = true, flusher != nil
 		h.started(adapted)
 		if h.own != nil {
 			h.takeOff()
@@ -198,12 +214,32 @@ func (h *carriedHeader) takeOff() {
 	}
 }
 
-// returned settles the response as the handler returns, or hands on the trailer fields of one that flushed.
+// addTrailers gives the response, which has a small body that was not flushed, the trailer fields that the handler has set after
+// it. fasthttpadaptor drops them, as HTTP/1.1 has no chunks for them. A field that is in the header, too, stays there alone.
+func (h *carriedHeader) addTrailers() {
+	added := 0
+	for key, values := range h.own {
+		name, ok := strings.CutPrefix(key, http.TrailerPrefix)
+		if !ok || len(h.resp.Peek(name)) > 0 || h.resp.AddTrailer(name) != nil {
+			continue
+		}
+		for _, value := range values {
+			h.resp.Add(name, value)
+		}
+		added++
+		if added == fieldname.MaxTrailers {
+			return
+		}
+	}
+}
+
+// returned settles the response as the handler returns, or hands on the trailer fields of one that flushed, which it reports.
 // When it settles, adapted is up to date before settle lets a goroutine's flush go on, which has fasthttpadaptor read it.
-func (h *carriedHeader) returned(adapted http.Header) {
+func (h *carriedHeader) returned(adapted http.Header) bool {
 	if !h.settle(adapted, nil) && h.own != nil {
 		h.pass(adapted)
 	}
+	return h.flushed // a hijack that failed has settled the response, too
 }
 
 // letGo leaves the response as it is from now on: that of a handler that panicked is answered for by the error handler

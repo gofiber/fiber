@@ -1,6 +1,7 @@
 package csrf
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -10,13 +11,16 @@ import (
 
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
+	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	originpkg "github.com/gofiber/fiber/v3/internal/origin"
+	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/redact"
 	"github.com/gofiber/fiber/v3/internal/schemehost"
 	"github.com/gofiber/fiber/v3/middleware/logger"
@@ -65,6 +69,7 @@ var registerLogContextTagsOnce sync.Once
 type Handler struct {
 	sessionManager *sessionManager
 	storageManager *storageManager
+	singleUse      *singleUse
 	config         Config
 }
 
@@ -109,11 +114,10 @@ func New(config ...Config) fiber.Handler {
 		storageManager = newStorageManager(cfg.Storage, redactKeys)
 	}
 
-	var singleUse *singleUse
+	singleUse := newSingleUse()
 	if cfg.SingleUseToken {
-		singleUse = newSingleUse()
+		singleUse.used() // made here, as every request needs it
 	}
-
 	trusted := parseTrustedOrigins(cfg.TrustedOrigins, maskValue)
 
 	// Create the handler outside of the returned function
@@ -121,6 +125,7 @@ func New(config ...Config) fiber.Handler {
 		config:         cfg,
 		sessionManager: sessionManager,
 		storageManager: storageManager,
+		singleUse:      singleUse,
 	}
 
 	// Return new handler
@@ -133,23 +138,12 @@ func New(config ...Config) fiber.Handler {
 		// Store the CSRF handler in the context
 		fiber.StoreInContext(c, handlerKey, handler)
 
-		var token string
+		// The token an unsafe request sent, which has to be valid. It stays "" for a safe one.
+		var sent string
 
 		// Action depends on the HTTP method
 		switch c.Method() {
 		case fiber.MethodGet, fiber.MethodHead, fiber.MethodOptions, fiber.MethodTrace, fiber.MethodQuery:
-			cookieToken := c.Cookies(cfg.CookieName)
-
-			if cookieToken != "" {
-				raw, err := getRawFromStorage(c, cookieToken, &cfg, sessionManager, storageManager)
-				if err != nil {
-					return cfg.ErrorHandler(c, err)
-				}
-
-				if raw != nil {
-					token = cookieToken // Token is valid, safe to set it
-				}
-			}
 		default:
 			// Assume that anything not defined as 'safe' by RFC7231 needs protection
 
@@ -179,7 +173,7 @@ func New(config ...Config) fiber.Handler {
 			}
 
 			// Extract token from client request i.e. header, query, param, form
-			extractedToken, err := cfg.Extractor.Extract(c)
+			sent, err = cfg.Extractor.Extract(c)
 			if err != nil {
 				if errors.Is(err, extractors.ErrNotFound) {
 					return cfg.ErrorHandler(c, ErrTokenNotFound)
@@ -188,7 +182,7 @@ func New(config ...Config) fiber.Handler {
 				return cfg.ErrorHandler(c, err)
 			}
 
-			if extractedToken == "" {
+			if sent == "" {
 				return cfg.ErrorHandler(c, ErrTokenNotFound)
 			}
 
@@ -196,66 +190,42 @@ func New(config ...Config) fiber.Handler {
 			// This prevents CSRF attacks by requiring attackers to know both the cookie AND submit
 			// the same token through a different channel (header, form, etc.)
 			// WARNING: If using a custom extractor that reads from the same cookie, this provides no protection
-			if !compareStrings(extractedToken, c.Cookies(cfg.CookieName)) {
+			if !compareStrings(sent, c.Cookies(cfg.CookieName)) {
 				return cfg.ErrorHandler(c, ErrTokenInvalid)
 			}
+		}
 
-			var valid bool
-			if cfg.SingleUseToken {
-				used, err := singleUse.take(c, extractedToken, &cfg, sessionManager, storageManager)
-				if err != nil {
-					return cfg.ErrorHandler(c, err)
-				}
-				if valid = used != ""; valid {
-					defer singleUse.done(used)
-				}
+		if cfg.SingleUseToken && sent != "" {
+			if singleUse.takenBy(c, sent) {
+				sent = "" // c.RestartRouting led the request here again, which has shown that it knew the token
 			} else {
-				raw, err := getRawFromStorage(c, extractedToken, &cfg, sessionManager, storageManager)
-				if err != nil {
-					return cfg.ErrorHandler(c, err)
-				}
-				if valid = raw != nil; valid {
-					token = extractedToken // Token is valid, safe to set it
-				}
-			}
-
-			if !valid {
-				// If token is not in storage, expire the cookie
-				expireCSRFCookie(c, &cfg)
-				// and return an error
-				return cfg.ErrorHandler(c, ErrTokenNotFound)
+				sent = utils.CopyString(sent) // the handlers may change what it was read from, see singleUse.done
 			}
 		}
 
-		// A token the session keeps is handed out again: a new one would make a reader of the session its writer.
-		if token == "" && cfg.Session != nil {
-			token = sessionManager.keptKey(c, dummyValue, cfg.IdleTimeout)
+		changes := singleUse.changes.Load()
+		// A context that has ended already is left to the storage, which refuses or ignores it.
+		endedBefore := c.Context().Err() != nil
+		var token string
+		var expires time.Time
+		var err error
+		if cfg.Session != nil {
+			token, expires, err = sessionManager.hold(c, sent, &cfg, singleUse)
+		} else {
+			token, expires, err = storageManager.hold(c, sent, &cfg, singleUse)
 		}
-		// Generate CSRF token if not exist
-		if token == "" {
-			// And generate a new token
-			token = cfg.KeyGenerator()
-		}
-
-		// A new token would make a request that leaves the token of the session as it is a writer of the session.
-		replaceable := cfg.SingleUseToken && (cfg.Session == nil || sessionManager.keptKey(c, dummyValue, cfg.IdleTimeout) != token)
-
-		// Create or extend the token in the storage
-		expires, err := createOrExtendTokenInStorage(c, token, &cfg, sessionManager, storageManager)
 		if err != nil {
 			return cfg.ErrorHandler(c, err)
 		}
-		if replaceable && singleUse.takenMeanwhile(token) {
-			// A session holds one token, which the new one replaces.
-			if cfg.Session == nil {
-				if err = deleteTokenFromStorage(c, token, &cfg, sessionManager, storageManager); err != nil {
-					return cfg.ErrorHandler(c, err)
-				}
-			}
-			token = cfg.KeyGenerator()
-			if expires, err = createOrExtendTokenInStorage(c, token, &cfg, sessionManager, storageManager); err != nil {
-				return cfg.ErrorHandler(c, err)
-			}
+		if token == "" {
+			// If the token is not valid, expire the cookie
+			expireCSRFCookie(c, &cfg)
+			// and return an error
+			return cfg.ErrorHandler(c, ErrTokenNotFound)
+		}
+		if cfg.SingleUseToken && sent != "" {
+			singleUse.begin(c, sent, cfg.IdleTimeout)
+			defer singleUse.done(sent)
 		}
 
 		// Update the CSRF cookie
@@ -267,8 +237,24 @@ func New(config ...Config) fiber.Handler {
 		// Store the token in the context
 		fiber.StoreInContext(c, tokenKey, token)
 
+		// What is written to a session, and for a single-use token, was waited for. The client keeps the token that was
+		// stored for it. Any other request only fails when the storage itself reports the end of the context.
+		if (cfg.SingleUseToken || cfg.Session != nil) && !endedBefore {
+			if err = c.Context().Err(); err != nil {
+				return cfg.ErrorHandler(c, err)
+			}
+		}
+
 		// Continue stack
-		return c.Next()
+		err = c.Next()
+
+		// Another request may have used or deleted the token since. The client has the answer to that by now, and this
+		// cookie would bring the token back.
+		if singleUse.changes.Load() != changes && !answer.Of(c.IsAbandoned(), c.RequestCtx()).TimedOut() &&
+			singleUse.takenMeanwhile(token) {
+			dropCSRFCookie(c, &cfg, token)
+		}
+		return err
 	}, &handlerinfo.Info{Sources: handlerinfo.SourcesOf(cfg.Extractor), Cookie: cfg.CookieName})
 }
 
@@ -303,38 +289,9 @@ func HandlerFromContext(ctx any) *Handler {
 	return nil
 }
 
-// getRawFromStorage returns the raw value from the storage for the given token
-// returns nil if the token does not exist, is expired or is invalid
-func getRawFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) ([]byte, error) {
-	var raw []byte
-	var err error
-	if cfg.Session != nil {
-		raw, err = sessionManager.getRaw(c, token, dummyValue)
-	} else {
-		raw, err = storageManager.getRaw(c, token)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("csrf: failed to fetch token from storage: %w", err)
-	}
-	return raw, nil
-}
-
-// createOrExtendTokenInStorage creates or extends the token in the storage and returns when it expires.
-func createOrExtendTokenInStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) (time.Time, error) {
-	if cfg.Session != nil {
-		expires, err := sessionManager.setRaw(c, token, dummyValue, cfg.IdleTimeout)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("csrf: failed to store token in storage: %w", err)
-		}
-		return expires, nil
-	}
-	if err := storageManager.setRaw(c, token, dummyValue, cfg.IdleTimeout); err != nil {
-		return time.Time{}, fmt.Errorf("csrf: failed to store token in storage: %w", err)
-	}
-	return time.Now().Add(cfg.IdleTimeout), nil
-}
-
 func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManager *sessionManager, storageManager *storageManager) error {
+	restore := detach(c)
+	defer restore()
 	var err error
 	if cfg.Session != nil {
 		err = sessionManager.delRaw(c)
@@ -347,9 +304,31 @@ func deleteTokenFromStorage(c fiber.Ctx, token string, cfg *Config, sessionManag
 	return nil
 }
 
+// detach has c.Context() go on without the end of the request, until the returned function is called.
+func detach(c fiber.Ctx) func() {
+	original := c.Context()
+	if original.Done() == nil {
+		return func() {}
+	}
+	c.SetContext(context.WithoutCancel(original))
+	return func() { c.SetContext(original) }
+}
+
 // expireCSRFCookie has the browser drop the cookie at once.
 func expireCSRFCookie(c fiber.Ctx, cfg *Config) {
 	setCSRFCookie(c, cfg, "", time.Now().Add(-time.Hour))
+}
+
+// dropCSRFCookie takes token off the response again, unless a handler has set the cookie since.
+func dropCSRFCookie(c fiber.Ctx, cfg *Config, token string) {
+	cookie := fasthttp.AcquireCookie()
+	defer fasthttp.ReleaseCookie(cookie)
+	cookie.SetKey(cfg.CookieName)
+	header := &c.Response().Header
+	if header.Cookie(cookie) && string(cookie.Value()) == token {
+		header.DelCookie(cfg.CookieName)
+		personalheader.MarkResponse(c.RequestCtx()) // for this client only, as the cookie said to a cache in front
+	}
 }
 
 // setCSRFCookie sends token in the cookie, which expires with the stored token.
@@ -371,21 +350,33 @@ func setCSRFCookie(c fiber.Ctx, cfg *Config, token string, expires time.Time) {
 	c.Cookie(cookie)
 }
 
-// DeleteToken removes the token found in the context from the storage or session
+// DeleteToken removes the token of the cookie and the one found in the context from the storage or session
 // and expires the CSRF cookie. When the token cannot be removed, the cookie is kept
-// and the result of the ErrorHandler is returned.
+// and the result of the ErrorHandler is returned. A request without the cookie has
+// ErrTokenNotFound for a result, unless Config.Session holds the token, which needs no cookie.
 func (handler *Handler) DeleteToken(c fiber.Ctx) error {
 	// Extract token from the client request cookie
 	cookieToken := c.Cookies(handler.config.CookieName)
-	if cookieToken == "" {
+	if cookieToken == "" && handler.config.Session == nil {
 		return handler.config.ErrorHandler(c, ErrTokenNotFound)
 	}
-	// Remove the token from storage
-	if err := deleteTokenFromStorage(c, cookieToken, &handler.config, handler.sessionManager, handler.storageManager); err != nil {
-		return handler.config.ErrorHandler(c, err)
+	// Both, as the token in the context can belong to another csrf middleware that ran after this one.
+	tokens := []string{cookieToken}
+	if token := TokenFromContext(c); token != "" && token != cookieToken {
+		tokens = append(tokens, token)
+	}
+	// Remove the tokens from storage
+	for _, token := range tokens {
+		if err := deleteTokenFromStorage(c, token, &handler.config, handler.sessionManager, handler.storageManager); err != nil {
+			return handler.config.ErrorHandler(c, err)
+		}
 	}
 	// Expire the cookie
 	expireCSRFCookie(c, &handler.config)
+	// Requests that were given the token before do not bring it back
+	if token := TokenFromContext(c); token != "" {
+		handler.singleUse.add(token, true, usedGrace)
+	}
 	return nil
 }
 
@@ -416,6 +407,13 @@ func validateSecFetchSite(c fiber.Ctx) error {
 	default:
 		return ErrFetchSiteInvalid
 	}
+}
+
+// fromSameOrigin reports whether Sec-Fetch-Site says that the request comes from the same
+// origin. A page of another origin cannot make a browser send that.
+func fromSameOrigin(c fiber.Ctx) bool {
+	secFetchSite, ok := headerlookup.Value(c, fiber.HeaderSecFetchSite)
+	return ok && utils.EqualFold(utils.Trim(secFetchSite, ' '), "same-origin")
 }
 
 // parseTrustedOrigins panics on an entry that is not a valid origin.
@@ -469,13 +467,18 @@ func originMatchesHost(c fiber.Ctx, trusted originpkg.AllowList) error {
 
 // refererMatchesHost checks that the referer header matches the host header
 // returns an error if the referer header is not present or is invalid
-// returns nil if the referer header is valid
+// returns nil if the referer header is valid, or missing in a request of the same origin
 func refererMatchesHost(c fiber.Ctx, trusted originpkg.AllowList) error {
 	referer, ok := headerlookup.Value(c, fiber.HeaderReferer)
 	if !ok {
 		return ErrRefererInvalid
 	}
 	if referer == "" {
+		// On a page whose Referrer-Policy is no-referrer, a form sends neither an origin nor
+		// a referer, but the browser still says where it comes from.
+		if fromSameOrigin(c) {
+			return nil
+		}
 		return ErrRefererNotFound
 	}
 

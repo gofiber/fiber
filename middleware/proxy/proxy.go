@@ -329,6 +329,9 @@ func doActionBy(
 	if restoreRange := dropDatedRange(c, req, normalized); restoreRange != nil {
 		defer restoreRange()
 	}
+	if restoreEarly := markEarly(c, req, normalized); restoreEarly != nil {
+		defer restoreEarly()
+	}
 	if !policy.KeepHopByHopHeaders && !stripHopByHopRequestHeaders(req, normalized) {
 		return fiber.ErrRequestHeaderFieldsTooLarge
 	}
@@ -383,9 +386,9 @@ func doActionBy(
 	}
 	hold := holdUpload(c.RequestCtx(), bound)
 	defer hold.end()
-	sent := action(cli, req, upstream, u)
+	sent := sendUpload(req, func() error { return action(cli, req, upstream, u) })
 	hold.release()
-	return adoptUpstreamResponse(c.RequestCtx(), upstream, sent, connect, policy, cli.MaxResponseBodySize, bound)
+	return adoptUpstreamResponse(c.RequestCtx(), upstream, hideAddresses(sent), connect, policy, cli.MaxResponseBodySize, bound)
 }
 
 // forwardRouted forwards the routed path to base for DomainForward and BalancerForward. A path

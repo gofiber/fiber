@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"reflect"
 
 	"github.com/gofiber/utils/v2"
@@ -324,6 +325,8 @@ func wrapHTTPHandler(handler http.Handler) Handler {
 			switch {
 			case errors.Is(err, fasthttp.ErrBodyTooLarge):
 				return ErrRequestEntityTooLarge
+			case errors.Is(err, os.ErrDeadlineExceeded): // the upload has stalled
+				return ErrRequestTimeout
 			case errors.As(err, &fe): // a stream that fails with a status keeps it
 				return fe
 			}

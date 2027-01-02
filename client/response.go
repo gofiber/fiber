@@ -35,7 +35,9 @@ type Response struct {
 	respondedPath []byte
 	// respondedSecure records that it was served over https, which a Secure cookie needs.
 	respondedSecure bool
-	requestOwned    bool
+	// jarSitsOut keeps the cookies of this response out of the jar, see redirectOptions.jarSitsOut.
+	jarSitsOut   bool
+	requestOwned bool
 }
 
 // setClient sets the client instance in the response. The client object is used by core functionalities.
@@ -43,11 +45,8 @@ func (r *Response) setClient(c *Client) {
 	r.client = c
 }
 
-// setRequest sets the request object in the response along with a snapshot of
-// its ownership. The caller reads owned before the transport goroutine starts:
-// Request objects are pooled, so req.clientOwned may already be reset, or
-// belong to a new logical request, by the time the response is built or
-// Response.Close is called.
+// setRequest sets the request object in the response and whether Response.Close releases it.
+// The call that sent the request decides that, as the pooled object may belong to another call by then.
 func (r *Response) setRequest(req *Request, owned bool) {
 	r.request = req
 	r.requestOwned = owned
@@ -70,6 +69,10 @@ func (r *Response) setRespondedURI(uri *fasthttp.URI) {
 // otherwise leave every pooled Response holding a buffer sized to the longest
 // it ever saw.
 const maxOriginBuf = 4 * 1024
+
+// maxPooledBody bounds the body buffer a released response leaves to fasthttp's pool. The remote server chooses its size
+// with the length it declares, and a server in the process keeps what it draws from that pool for a whole connection.
+const maxPooledBody = 4 * 1024 * 1024
 
 // resetOriginBuf empties b for reuse, dropping it outright when it grew past
 // what is worth carrying between requests.
@@ -399,6 +402,7 @@ func (r *Response) Reset() {
 	r.respondedHost = resetOriginBuf(r.respondedHost)
 	r.respondedPath = resetOriginBuf(r.respondedPath)
 	r.respondedSecure = false
+	r.jarSitsOut = false
 
 	cookies := r.cookie
 	r.cookie = r.cookie[:0]
@@ -407,6 +411,7 @@ func (r *Response) Reset() {
 		fasthttp.ReleaseCookie(c)
 	}
 
+	r.RawResponse.ReleaseBody(maxPooledBody)
 	r.RawResponse.Reset()
 	r.saveErr = nil
 }

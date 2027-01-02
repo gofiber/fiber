@@ -1249,6 +1249,14 @@ func Test_Req_Res_AccessorsImmutable(t *testing.T) {
 			read: Ctx.MediaType,
 		},
 		{
+			name: "Bind.DecoderMediaType", header: HeaderContentType, value: "application/cbor", want: "application/cbor",
+			read: func(c Ctx) string { return c.Bind().DecoderMediaType() },
+		},
+		{
+			name: "Bind.DecoderMediaType of a form", header: HeaderContentType, value: "multipart/form-data; boundary=x", want: "multipart/form-data",
+			read: func(c Ctx) string { return c.Bind().DecoderMediaType() },
+		},
+		{
 			name: "Charset", header: HeaderContentType, value: "text/plain; charset=iso-8859-1", want: "iso-8859-1",
 			read: Ctx.Charset,
 		},

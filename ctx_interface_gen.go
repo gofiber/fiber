@@ -130,6 +130,10 @@ type Ctx interface {
 	// If status is not specified, status defaults to 303 See Other.
 	// You can use Redirect().To(), Redirect().Route() and Redirect().Back() for redirection.
 	Redirect() *Redirect
+	// Refusal returns the error the server refused this request with while reading it, such as ErrRequestEntityTooLarge for
+	// a body over BodyLimit, or nil for any other request. No route handler runs for a refused request: the handlers
+	// registered with Use run, then the ErrorHandler gets this error and answers.
+	Refusal() error
 	// ViewBind Add vars to default view var map binding to template engine.
 	// Variables are read by the Render method and may be overwritten.
 	ViewBind(vars Map) error
@@ -279,22 +283,12 @@ type Ctx interface {
 	// It gives custom binding support, detailed binding options and more.
 	// Replacement of: BodyParser, ParamsParser, GetReqHeaders, GetRespHeaders, AllParams, QueryParser, ReqHeaderParser
 	Bind() *Bind
-	// Methods to use with next stack.
+	// defaultCtx returns what a custom context embeds.
+	defaultCtx() *DefaultCtx
 	getMethodInt() int
-	getIndexRoute() int
-	getTreePathHash() int
-	// pathSlashCount lazily counts the '/' bytes of the detection path and caches
-	// the result for the request; matching uses it to reject route candidates
-	// without walking their segments. app is the serving App, which can differ
-	// from c.app when an App value was copied. When it registers no route that
-	// consults the count, counting is skipped and 0 is returned — a real detection
-	// path always contains a '/', so 0 doubles as the "unknown" state that makes
-	// Route.match skip the quick-reject entirely.
-	pathSlashCount(app *App) int
 	getDetectionPath() string
 	// getPath is the path parameters are cut from, at offsets found in the detection path; a custom Path may not fit them.
 	getPath() string
-	getValues() *[maxParams]string
 	getMatched() bool
 	isErrorHandled() bool
 	// nextDone notes that Next is over for a middleware, which may go on.
@@ -321,14 +315,7 @@ type Ctx interface {
 	// failedRoute returns the route an error came from, or nil as runningRoute does, and has its ErrorHandler run as a
 	// handler of that route.
 	failedRoute() *Route
-	getSkipNonUseRoutes() bool
-	getFirstMatchIndex() int
-	setIndexHandler(handler int)
-	setIndexRoute(route int)
-	setMatched(matched bool)
 	setSkipNonUseRoutes(skip bool)
-	setFirstMatchIndex(index int)
-	setRoute(route *Route)
 	getPathOriginal() string
 	// Accepts checks if the specified extensions or content types are acceptable.
 	Accepts(offers ...string) string
@@ -350,11 +337,9 @@ type Ctx interface {
 	// Returned value is only valid within the handler. Do not store any references.
 	// Make copies or use the Immutable setting instead.
 	BodyRaw() []byte
-	// tryDecodeBodyInOrder undoes the codings last-applied first and never replaces the request body.
-	tryDecodeBodyInOrder(encodings []string) ([]byte, error)
 	// decodeContentCoding undoes one content coding of src's body within DecompressedBodyLimit.
 	decodeContentCoding(src *fasthttp.Request, encoding string) ([]byte, error)
-	// decodeBody returns the body with the codings its Content-Encoding names undone, as Body returns it, or the error
+	// decodeBody returns the body with the coding its Content-Encoding names undone, as Body returns it, or the error
 	// that kept it from being read or decoded. It answers nothing.
 	decodeBody() ([]byte, error)
 	// bodyOrError returns the request body as Body does, and the error itself where Body returns the text of one. It
@@ -658,7 +643,7 @@ type Ctx interface {
 	// IsFromUnixSocket returns true if the request arrived over a Unix domain socket.
 	IsFromUnixSocket() bool
 	// rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
-	// failed, where getBody returns its text. It answers nothing.
+	// failed, or of a multipart form that cannot be written back, where getBody returns its text. It answers nothing.
 	rawBody() ([]byte, error)
 	getBody() []byte
 	// streamedBody returns a body that came as a stream, which buffer reads first if nobody has. Goroutines of a handler may
@@ -743,6 +728,7 @@ type Ctx interface {
 	// It uses Accepts to select a proper format.
 	// The supported content types are text/html, text/plain, application/json, application/xml, application/vnd.msgpack, and application/cbor.
 	// When text/html is selected, the body is treated as plain text and HTML-escaped before being wrapped in a `<p>` element.
+	// As text, a struct, map, slice, array or pointer is its JSON encoding, unless it is an error or a fmt.Stringer.
 	// For more flexible content negotiation, use Format.
 	// If the header is not specified or there is no proper format, text/plain is used.
 	AutoFormat(body any) error
@@ -891,10 +877,10 @@ type Ctx interface {
 	Drop() error
 	// End immediately flushes the current response and closes the underlying connection.
 	//
-	// Note: End does not work when using streaming (e.g. fasthttp's HijackConn or SendStream),
-	// because in streaming mode the connection is managed asynchronously and ctx.Conn() may return nil.
+	// It sends a body stream to its end. Do not call it in the function given to SendStreamWriter or Hijack, which must not use the
+	// Ctx.
 	//
-	// Once the response is being sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
-	// sse middleware, and in a handler that goes on after its request timed out.
+	// After Drop, and once the response is being sent or was sent, End returns net.ErrClosed and does nothing. The latter is so in
+	// the handler of the sse middleware, and in a handler that goes on after its request timed out.
 	End() error
 }

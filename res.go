@@ -3,6 +3,7 @@ package fiber
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -19,9 +20,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/gofiber/fiber/v3/internal/answer"
+	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/bufpool"
 	"github.com/gofiber/fiber/v3/internal/byterange"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
+	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/filecompress"
 	"github.com/gofiber/fiber/v3/internal/filestream"
@@ -871,6 +874,7 @@ func (r *DefaultRes) Format(handlers ...ResFmt) error {
 // It uses Accepts to select a proper format.
 // The supported content types are text/html, text/plain, application/json, application/xml, application/vnd.msgpack, and application/cbor.
 // When text/html is selected, the body is treated as plain text and HTML-escaped before being wrapped in a `<p>` element.
+// As text, a struct, map, slice, array or pointer is its JSON encoding, unless it is an error or a fmt.Stringer.
 // For more flexible content negotiation, use Format.
 // If the header is not specified or there is no proper format, text/plain is used.
 func (r *DefaultRes) AutoFormat(body any) error {
@@ -888,35 +892,47 @@ func (r *DefaultRes) AutoFormat(body any) error {
 
 	// Set accepted content type
 	r.c.fasthttp.Response.Header.SetContentType(accept)
-	// Type convert provided body
-	var b string
-	switch val := body.(type) {
-	case string:
-		b = val
-	case []byte:
-		b = r.c.app.toString(val)
-	default:
-		b = fmt.Sprintf("%v", val)
-	}
 
 	// Format based on the accept content type
 	switch accept {
-	case MIMETextPlainCharsetUTF8:
-		return r.SendString(b)
 	case MIMEApplicationJSONCharsetUTF8:
 		return r.JSON(body)
 	case MIMEApplicationXMLCharsetUTF8:
 		return r.XML(body)
-	case MIMETextHTMLCharsetUTF8:
-		return r.SendString("<p>" + template.HTMLEscapeString(b) + "</p>")
 	case MIMEApplicationMsgPack:
 		return r.MsgPack(body)
 	case MIMEApplicationCBOR:
 		return r.CBOR(body)
 	}
 
-	// Default case
-	return r.SendString(b)
+	text, err := bodyText(r.c.app, body)
+	if err != nil {
+		return err
+	}
+	if accept == MIMETextHTMLCharsetUTF8 {
+		text = "<p>" + template.HTMLEscapeString(text) + "</p>"
+	}
+	return r.SendString(text)
+}
+
+// bodyText returns body as text. A value made of others is encoded as JSON, since %v also prints the fields that
+// a struct keeps out of the other formats.
+func bodyText(app *App, body any) (string, error) {
+	switch val := body.(type) {
+	case string:
+		return val, nil
+	case []byte:
+		return app.toString(val), nil
+	case error, fmt.Stringer, fmt.Formatter:
+		return fmt.Sprintf("%v", val), nil
+	}
+	switch reflect.ValueOf(body).Kind() {
+	case reflect.Struct, reflect.Map, reflect.Slice, reflect.Array, reflect.Pointer:
+		raw, err := app.config.JSONEncoder(body)
+		return app.toString(raw), err
+	default:
+		return fmt.Sprintf("%v", body), nil
+	}
 }
 
 // ContentLength returns what the Content-Length response header declares: a
@@ -1608,11 +1624,15 @@ func (r *DefaultRes) SendEarlyHints(hints []string) error {
 	if len(hints) == 0 {
 		return nil
 	}
+	header := &r.c.fasthttp.Response.Header
 	for _, h := range hints {
-		r.c.fasthttp.Response.Header.Add("Link", h)
+		header.Add("Link", h)
 	}
 	if stream, ok := r.c.fasthttp.Conn().(*httpbridge.StreamConn); ok {
-		return stream.EarlyHints(r.c.fasthttp.Response.Header.PeekAll(HeaderLink))
+		if r.c.fasthttp.LastTimeoutErrorResponse() != nil {
+			return fasthttp.ErrTimeout
+		}
+		return stream.EarlyHints(fieldname.Lines(header, HeaderLink, fieldname.Canonical(header)))
 	}
 	// A server MUST NOT send a 1xx response to an HTTP/1.0 (or earlier)
 	// client (RFC 9110 Section 15.2), and fasthttp can only write interim
@@ -1729,12 +1749,8 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		response.Header.CopyTo(&ahead.Header)
 	}
 
-	// Serve file; a caller's fs.FS runs its code while the response is written
-	if cfg.FS == nil {
-		filestream.Serve(r.c.fasthttp, sf.handler)
-	} else {
-		sf.handler(r.c.fasthttp)
-	}
+	// Serve file
+	filestream.Serve(r.c.fasthttp, sf.handler, cfg.FS == nil)
 
 	// Get the status code which is set by fasthttp
 	fsStatus := response.StatusCode()
@@ -1862,11 +1878,11 @@ func (r *DefaultRes) SendString(body string) error {
 
 // SendStream sets response body stream and optional body size.
 func (r *DefaultRes) SendStream(stream io.Reader, size ...int) error {
+	length := -1
 	if len(size) > 0 && size[0] >= 0 {
-		r.c.fasthttp.Response.SetBodyStream(stream, size[0])
-	} else {
-		r.c.fasthttp.Response.SetBodyStream(stream, -1)
+		length = size[0]
 	}
+	r.c.fasthttp.Response.SetBodyStream(bodystream.Until(r.c.fasthttp, stream, length), length)
 
 	return nil
 }
@@ -1874,7 +1890,8 @@ func (r *DefaultRes) SendStream(stream io.Reader, size ...int) error {
 // SendStreamWriter sets response body stream writer
 func (r *DefaultRes) SendStreamWriter(streamWriter func(*bufio.Writer)) error {
 	filestream.StartWriter(r.c.fasthttp)
-	r.c.fasthttp.Response.SetBodyStreamWriter(fasthttp.StreamWriter(streamWriter))
+	stream := fasthttp.NewStreamReader(streamWriter)
+	r.c.fasthttp.Response.SetBodyStream(bodystream.Until(r.c.fasthttp, stream, -1), -1)
 
 	return nil
 }
@@ -2122,11 +2139,11 @@ func (r *DefaultRes) Drop() error {
 
 // End immediately flushes the current response and closes the underlying connection.
 //
-// Note: End does not work when using streaming (e.g. fasthttp's HijackConn or SendStream),
-// because in streaming mode the connection is managed asynchronously and ctx.Conn() may return nil.
+// It sends a body stream to its end. Do not call it in the function given to SendStreamWriter or Hijack, which must not use the
+// Ctx.
 //
-// Once the response is being sent, End returns net.ErrClosed and does nothing. That is so in the handler of the
-// sse middleware, and in a handler that goes on after its request timed out.
+// After Drop, and once the response is being sent or was sent, End returns net.ErrClosed and does nothing. The latter is so in
+// the handler of the sse middleware, and in a handler that goes on after its request timed out.
 func (r *DefaultRes) End() error {
 	ctx := r.c.fasthttp
 	if ctx == nil {
@@ -2138,45 +2155,110 @@ func (r *DefaultRes) End() error {
 		return nil
 	}
 
+	if ctx.LastTimeoutErrorResponse() != nil {
+		return answer.ErrEndedLate
+	}
 	// The response that is sent already ends without this End, and its body may come from the very handler that calls it,
-	// as in a stream of the sse middleware.
-	if r.c.isReleased.Load() || !r.c.isEnding.CompareAndSwap(false, true) {
+	// as in a stream of the sse middleware. Nothing is sent after c.Drop.
+	sent := answer.Of(false, ctx)
+	if r.c.isReleased.Load() || sent.Dropped() || sent.Ended() != nil || !r.c.isEnding.CompareAndSwap(false, true) {
 		return net.ErrClosed
 	}
 	defer r.c.isEnding.Store(false)
 
+	// The response is sent before it is back at the middleware in front: encryptcookie encrypts its cookies for that now.
+	takeOff := cookielayer.Keep(ctx)
+	defer takeOff()
+	if err := cookielayer.Send(ctx); err != nil {
+		return err
+	}
+	end := wiretarget.BeginEnd(ctx)
+	if end == nil {
+		return answer.ErrEndedLate
+	}
+	return endOn(conn, r.c, end)
+}
+
+// endOn calls sendOn and tells end what became of the response, also after a panic.
+func endOn(conn net.Conn, c *DefaultCtx, end *wiretarget.End) (err error) { //nolint:nonamedreturns // the deferred function sets it
+	isSent := false
+	defer func() {
+		if !end.Finish(isSent) {
+			err = errors.Join(net.ErrClosed, err)
+		}
+	}()
+	isSent, err = sendOn(conn, c, end)
+	return err
+}
+
+// sendOn writes the response of c to conn at once and closes it. It reports whether any of it may have gone out: if not, the
+// ErrorHandler can still answer.
+func sendOn(conn net.Conn, c *DefaultCtx, end *wiretarget.End) (bool, error) {
+	ctx := c.fasthttp
 	// fasthttp marks the answer to HEAD body-less only after the handler returns, and the
 	// connection is closed below, so both are announced here.
-	if r.c.sentHead || ctx.Request.Header.IsHead() {
+	if c.sentHead || ctx.Request.Header.IsHead() {
 		ctx.Response.SkipBody = true
 	}
 	// The request handler leaves a 205 or a 2xx to CONNECT without content, and a refusal without freshness, only after the handler
 	// returns as well.
-	if finish.Needed(ctx.Response.StatusCode(), r.c.sentConnect) {
-		finish.Response(ctx, r.c.sentConnect)
+	if finish.Needed(ctx.Response.StatusCode(), c.sentConnect) {
+		finish.Response(ctx, c.sentConnect)
 	}
-	if stream, ok := conn.(*httpbridge.StreamConn); ok {
-		return stream.End(&ctx.Response)
+	if bridge, ok := conn.(interface {
+		End(resp *fasthttp.Response, isInTime func() bool) (bool, error)
+	}); ok { // net/http's server has the connection
+		return bridge.End(&ctx.Response, func() bool { return end.Use(func() {}) })
 	}
 	ctx.Response.SetConnectionClose()
 
 	// fasthttp arms the write deadline of a request only after its handler returns, so the one on
 	// the connection still belongs to the previous response on a keep-alive connection and may have
 	// expired: arm it for this write, with the timeout the server uses (app.Server() may have changed it).
-	if wt := r.c.app.server.WriteTimeout; wt > 0 {
+	if wt := c.app.server.WriteTimeout; wt > 0 {
 		if err := conn.SetWriteDeadline(time.Now().Add(wt)); err != nil {
-			return err //nolint:wrapcheck // unnecessary to wrap it
+			return false, err //nolint:wrapcheck // unnecessary to wrap it
 		}
 	}
 
-	bw := bufio.NewWriter(conn)
-	if err := ctx.Response.Write(bw); err != nil {
-		return err
+	sent := &usedConn{Conn: conn, end: end}
+	bw := bufio.NewWriter(sent)
+	err := ctx.Response.Write(bw)
+	if err == nil {
+		err = bw.Flush()
 	}
-
-	if err := bw.Flush(); err != nil {
-		return err //nolint:wrapcheck // unnecessary to wrap it
+	dropStream(&ctx.Response)
+	if sent.isUsed {
+		// Closed after a failure as well, as without End: the client would take an error page for the rest of this response.
+		err = errors.Join(err, conn.Close())
 	}
+	return sent.isUsed, err
+}
 
-	return conn.Close() //nolint:wrapcheck // unnecessary to wrap it
+// dropStream closes the body stream that fasthttp leaves on resp if its Read panics. The next one to read it would not expect that.
+func dropStream(resp *fasthttp.Response) {
+	defer func() { _ = recover() }() //nolint:errcheck // End returns the first panic as an error
+	_ = resp.CloseBodyStream()       //nolint:errcheck // not needed
+}
+
+// usedConn knows whether anything was written to its connection.
+type usedConn struct {
+	net.Conn
+	end    *wiretarget.End // is asked before that
+	isUsed bool
+}
+
+func (c *usedConn) Write(p []byte) (n int, err error) { //nolint:nonamedreturns // write sets them
+	write := func() { n, err = c.Conn.Write(p) }
+	if c.isUsed {
+		write()
+	} else if c.isUsed = c.end.Use(write); !c.isUsed {
+		return 0, net.ErrClosed
+	}
+	return n, err //nolint:wrapcheck // the caller gets what the connection says
+}
+
+// ReadFrom leaves a file to the connection, which can send it without a copy. The header was written before.
+func (c *usedConn) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(c.Conn, r) //nolint:wrapcheck // the caller gets what the connection says
 }

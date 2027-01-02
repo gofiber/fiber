@@ -80,7 +80,7 @@ type Config struct {
 	// }
 	LimitReached fiber.Handler
 
-	// Max number of recent connections during `Expiration` seconds before sending a 429 response
+	// Max number of recent requests during `Expiration` seconds before sending a 429 response
 	//
 	// Default: 5
 	Max int
@@ -104,16 +104,18 @@ type Config struct {
 	// Default: false
 	RequireClientIP bool
 
-	// When set to true, requests with StatusCode >= 400 won't be counted.
-	// A handler error that is not a *fiber.Error counts as a 500 unless it set an error status.
+	// When set to true, requests with StatusCode >= 400 won't be counted once they have ended. Until then they are, so
+	// within a window Max also limits how many of them a client can run at once.
+	// A handler error that is not a *fiber.Error counts as a 500 unless it set an error status. So does a panic.
 	// A refusal counts by the status LimitReached answers with, except that a 429 never counts
 	// when either Skip option is set.
 	//
 	// Default: false
 	SkipFailedRequests bool
 
-	// When set to true, requests with StatusCode < 400 won't be counted.
-	// A handler error that is not a *fiber.Error counts as a 500 unless it set an error status.
+	// When set to true, requests with StatusCode < 400 won't be counted once they have ended. Until then they are, so
+	// within a window Max also limits how many of them a client can run at once.
+	// A handler error that is not a *fiber.Error counts as a 500 unless it set an error status. So does a panic.
 	// A refusal counts by the status LimitReached answers with, except that a 429 never counts
 	// when either Skip option is set.
 	//

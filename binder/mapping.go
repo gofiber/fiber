@@ -423,7 +423,7 @@ func checkKeyDepth(key string) error {
 // Parse data into the struct with gofiber/schema
 func parseToStruct(aliasTag string, out any, data map[string][]string, files ...map[string][]*multipart.FileHeader) error {
 	// Only a file part fills a *multipart.FileHeader, see fileHeaders.
-	if g := guardFileHeaders(out, files); g != nil {
+	if g := guardFileHeaders(aliasTag, out, files); g != nil {
 		defer g.restore(out)
 	}
 
@@ -443,11 +443,30 @@ func parseToStruct(aliasTag string, out any, data map[string][]string, files ...
 
 	// Alias tag is baked in at build time (see newDecoder); setting it here
 	// would reset the decoder's type cache on every request.
-	if err := schemaDecoder.Decode(out, data, files...); err != nil {
-		return err //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
-	}
+	return ownKeys(schemaDecoder.Decode(out, data, files...))
+}
 
-	return nil
+// ownKeys copies the request keys a decode error names, which lie in buffers that the next request overwrites: the
+// application may keep the error, and its text is only built when it is asked for.
+func ownKeys(err error) error {
+	multiErr, ok := err.(schema.MultiError) //nolint:errorlint // schema returns it unwrapped
+	if !ok {
+		return err
+	}
+	owned := make(schema.MultiError, len(multiErr))
+	for key, fieldErr := range multiErr {
+		key = strings.Clone(key)
+		switch e := fieldErr.(type) { //nolint:errorlint // as above
+		case schema.ConversionError:
+			e.Key = strings.Clone(e.Key)
+			fieldErr = e
+		case schema.UnknownKeyError:
+			e.Key = strings.Clone(e.Key)
+			fieldErr = e
+		}
+		owned[key] = fieldErr
+	}
+	return owned
 }
 
 // formKeys yields keys, the keys of data and those of each of files.
@@ -476,13 +495,13 @@ func formKeys(keys []string, data map[string][]string, files []map[string][]*mul
 // parseValuesToStruct is parseToStruct for key/value pairs: values[i] is a
 // value of keys[i].
 func parseValuesToStruct(aliasTag string, out any, keys, values []string, files ...map[string][]*multipart.FileHeader) error {
-	if g := guardFileHeaders(out, files); g != nil {
+	if g := guardFileHeaders(aliasTag, out, files); g != nil {
 		defer g.restore(out)
 	}
 
 	d := getDecoders(aliasTag)
 	if !anyNested(keys, files) {
-		return d.flat.DecodeValues(out, keys, values, files...) //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
+		return ownKeys(d.flat.DecodeValues(out, keys, values, files...))
 	}
 
 	schemaDecoder := d.nested.Get().(*pooledDecoder) //nolint:errcheck,forcetypeassert // not needed
@@ -504,11 +523,7 @@ func parseValuesToStruct(aliasTag string, out any, keys, values []string, files 
 		return err
 	}
 
-	if err := schemaDecoder.DecodeValues(out, keys, values, files...); err != nil {
-		return err //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
-	}
-
-	return nil
+	return ownKeys(schemaDecoder.DecodeValues(out, keys, values, files...))
 }
 
 // anyNested reports whether one of keys, or of those of files, has a dot, as each does that
@@ -610,17 +625,23 @@ func parseToMap(target reflect.Value, data map[string][]string) error {
 	return nil
 }
 
+// parseParamSquareBrackets rewrites the brackets of a name to dots: foo[bar] is foo.bar. An empty pair marks a list at
+// the end of the name and is dropped there. Anywhere else it stays, so that the name matches no field.
 func parseParamSquareBrackets(k string) (string, error) {
+	k = strings.TrimSuffix(k, "[]")
 	out := make([]byte, 0, 64) // stays on the stack unless the key is longer
 	openBracketsCount := 0
 
-	for i := range len(k) {
+	for i := 0; i < len(k); i++ {
 		b := k[i]
 		if b == '[' {
-			openBracketsCount++
-			if i+1 < len(k) && k[i+1] != ']' {
-				out = append(out, '.')
+			if i+1 < len(k) && k[i+1] == ']' {
+				out = append(out, "[]"...)
+				i++
+				continue
 			}
+			openBracketsCount++
+			out = append(out, '.')
 			continue
 		}
 

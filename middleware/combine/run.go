@@ -129,6 +129,7 @@ func (s *refusals) release() {
 // undo takes back what a handler of r changed before it refused the request with err, so the next handler finds the
 // request as the first one did. It returns false if the group ends here instead, see discard.
 func (s *refusals) undo(r *anyRun, err error) bool {
+	s.before.putCookiesBack(r.RequestCtx())
 	resp := &r.RequestCtx().Response
 	s.challenge(&resp.Header)
 	if failed(resp, err) {
@@ -163,6 +164,7 @@ func (s *refusals) answer(r *anyRun, err error) error {
 	h := &resp.Header
 	s.challenge(h)
 	if s.failure != nil && !failed(resp, err) {
+		s.before.putCookiesBack(r.RequestCtx())
 		if !s.discard(r) {
 			return err
 		}

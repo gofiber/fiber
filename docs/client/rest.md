@@ -203,11 +203,7 @@ func (c *Client) Custom(url, method string, cfg ...Config) (*Response, error)
 
 ## Request Configuration
 
-The `Config` type holds per-request parameters. JSON is used to serialize the body by default. If multiple body sources are set, precedence is:
-
-1. Body
-2. FormData
-3. File
+The `Config` type holds per-request parameters. JSON is used to serialize the body by default. `Body` takes precedence over `FormData` and `File`. When both `FormData` and `File` are set, the form fields and the files are sent together in one `multipart/form-data` body.
 
 ```go
 type Config struct {
@@ -1004,7 +1000,7 @@ func (cj *CookieJar) Get(uri *fasthttp.URI) []*fasthttp.Cookie
 
 ### CookieJar.Set
 
-**Set** stores copies of the cookies for the host of a URI, ignoring the port. A cookie without a usable `Path` is scoped to the default path of the URI (RFC 6265), so cookies set against `/a/b` apply to `/a` and below; set `Path` on the cookie to widen it. A `Max-Age` on the cookie counts from the call and takes precedence over `Expires`, and a negative one deletes the stored cookie; the jar keeps the date it stands for, so the cookies [CookieJar.Get](#cookiejarget) returns carry `Expires` and no `Max-Age`, and storing one again does not extend it. A cookie whose `Domain` the host may not set, such as an unrelated domain, a public suffix or a domain above the host's registrable domain, is skipped. This and the other setters below also skip a cookie without a name, and whitespace around a name is not part of it. They store a `Secure` or prefixed cookie whatever the scheme of the URI: the [rules for a response](./examples.md#cookie-jar) are about who may set a cookie from the network, and these cookies come from the application.
+**Set** stores copies of the cookies for the host of a URI, ignoring the port. A cookie without a usable `Path` is scoped to the default path of the URI (RFC 6265), so cookies set against `/a/b` apply to `/a` and below; set `Path` on the cookie to widen it. A cookie without one is skipped when the default path is longer than 1024 bytes, and every cookie is when the host is. A `Max-Age` on the cookie counts from the call and takes precedence over `Expires`, and a negative one deletes the stored cookie; the jar keeps the date it stands for, so the cookies [CookieJar.Get](#cookiejarget) returns carry `Expires` and no `Max-Age`, and storing one again does not extend it. A cookie whose `Domain` the host may not set, such as an unrelated domain, a public suffix or a domain above the host's registrable domain, is skipped. This and the other setters below also skip a cookie without a name, and whitespace around a name is not part of it. They store a `Secure` or prefixed cookie whatever the scheme of the URI: the [rules for a response](./examples.md#cookie-jar) are about who may set a cookie from the network, and these cookies come from the application.
 
 ```go title="Signature"
 func (cj *CookieJar) Set(uri *fasthttp.URI, cookies ...*fasthttp.Cookie)
@@ -1137,7 +1133,7 @@ func (c *Client) DoDeadline(req *fasthttp.Request, resp *fasthttp.Response, dead
 
 ### DoRedirects
 
-Like `Do`, but follows up to `maxRedirects` redirects, on every kind of client, with the rules described under [SetMaxRedirects](./request.md#setmaxredirects). A chain of more than `maxRedirects` redirects fails with `fasthttp.ErrTooManyRedirects`, so `0` fails on the first redirect, and a negative value allows 16. Unlike the `Request` methods, it follows redirects for any request method. It drops the headers named with [SetRedirectSensitiveHeaders](#setredirectsensitiveheaders) on the client as well; there is no request-level list, because it takes a raw `fasthttp` request.
+Like `Do`, but follows up to `maxRedirects` redirects, on every kind of client, with the rules described under [SetMaxRedirects](./request.md#setmaxredirects). A chain of more than `maxRedirects` redirects fails with `fasthttp.ErrTooManyRedirects`, so `0` fails on the first redirect, and a negative value allows 16. Unlike the `Request` methods, it follows redirects for any request method. It drops the headers named with [SetRedirectSensitiveHeaders](#setredirectsensitiveheaders) on the client as well; there is no request-level list, because it takes a raw `fasthttp` request. With [response streaming](#response-streaming), a chain that ends in an error closes the body stream of its last redirect.
 
 ```go title="Signature"
 func (c *Client) DoRedirects(req *fasthttp.Request, resp *fasthttp.Response, maxRedirects int) error

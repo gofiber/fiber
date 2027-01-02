@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/escapedpath"
 	"github.com/gofiber/fiber/v3/internal/redact"
 	"github.com/gofiber/utils/v2"
+	"github.com/gofiber/utils/v2/simd"
+	"github.com/valyala/fasthttp"
 )
 
 var errMalformedAddress = errors.New("malformed address")
@@ -24,7 +27,9 @@ func parseUpstream(raw string) (*url.URL, error) {
 	if raw == "" {
 		return nil, ErrUpstreamHostInvalid
 	}
-	if !strings.Contains(raw, "://") {
+	// A "://" in the path or the query, which can be the client's, ends no scheme: net/url would read the user name or
+	// the host in front of it as one, and the error for a scheme quotes it.
+	if scheme, _, found := strings.Cut(raw, "://"); !found || utils.IndexAny3(scheme, '/', '?', '#') >= 0 {
 		raw = "http://" + raw
 	}
 	u, err := url.Parse(raw)
@@ -35,6 +40,9 @@ func parseUpstream(raw string) (*url.URL, error) {
 			urlErr.URL, urlErr.Err = redact.Placeholder, errMalformedAddress
 		}
 		return nil, fmt.Errorf("%w: %w", ErrUpstreamHostInvalid, err)
+	}
+	if u.Opaque != "" { // "user:pass@host" with a "://" right behind it: no host, and the user for a scheme
+		return nil, ErrUpstreamHostInvalid
 	}
 	// net/url ignores a RawPath it would not write ("/café") and writes Path again, which turns a
 	// "%2F" into a separator. Escaping only the bytes a path cannot hold keeps every escape the
@@ -71,6 +79,32 @@ func escapeRawQuery(raw string) string {
 		return raw
 	}
 	return string(b)
+}
+
+// targetBytes are those that do not end the target in a request line (RFC 9112 Section 3.2).
+var targetBytes = simd.NewByteSet(func(c byte) bool { return c > ' ' && c != 0x7f })
+
+// escapeTarget escapes the spaces and control bytes in the path and the query of uri, which a handler can have written there
+// from what c.Query returned. The rest goes on byte for byte, so that a signed URL keeps its signature.
+func escapeTarget(uri *fasthttp.URI) {
+	escape := func(part []byte) []byte {
+		var escaped []byte
+		for _, c := range part {
+			if targetBytes.Contains(c) {
+				escaped = append(escaped, c)
+			} else {
+				escaped = fmt.Appendf(escaped, "%%%02X", c)
+			}
+		}
+		return escaped
+	}
+	if path := uri.PathOriginal(); utils.IndexNotIn(path, targetBytes) >= 0 {
+		uri.SetPathBytes(escape(path))
+	}
+	// Arguments that were changed through QueryArgs are sent in place of the query, and escaped.
+	if query := uri.QueryString(); utils.IndexNotIn(query, targetBytes) >= 0 && bytes.HasSuffix(uri.RequestURI(), query) {
+		uri.SetQueryStringBytes(escape(query))
+	}
 }
 
 // isValidRawQueryByte reports whether c is permitted raw in an RFC 3986
@@ -116,7 +150,8 @@ func validateUpstreamBy(raw string, policy SecurityPolicy, lookups *lookupCache,
 // parseAllowedUpstream parses raw and enforces the scheme allowlist and
 // host presence without performing any DNS resolution. url.Parse can
 // leave Host set while Hostname() is empty (e.g. "http://:8080"), so the
-// presence check uses Hostname.
+// presence check uses Hostname. fasthttp keeps the address it dials as
+// written, so the host and the port are held to the length they can have.
 func parseAllowedUpstream(raw string, policy SecurityPolicy) (*url.URL, error) {
 	u, err := parseUpstream(raw)
 	if err != nil {
@@ -125,10 +160,22 @@ func parseAllowedUpstream(raw string, policy SecurityPolicy) (*url.URL, error) {
 	if !schemeAllowed(u.Scheme, policy.AllowedSchemes) {
 		return nil, fmt.Errorf("%w: %q", ErrUpstreamSchemeNotAllowed, u.Scheme)
 	}
-	if u.Hostname() == "" {
+	if host := u.Hostname(); host == "" || len(host) > lookupCacheMaxHost {
 		return nil, ErrUpstreamHostInvalid
 	}
+	if port := u.Port(); port != "" && !validPort(port) {
+		return nil, ErrUpstreamHostInvalid
+	}
+	// net/url keeps a space in the query, which would end the target in the request line (RFC 9112 Section 3.2). The query of
+	// a client has none, and goes on byte for byte: unlike escapeRawQuery, this leaves a signed URL its signature.
+	u.RawQuery = strings.ReplaceAll(u.RawQuery, " ", "%20")
 	return u, nil
+}
+
+// validPort reports whether port is a TCP port of at most five digits: a URL allows any number of leading zeros.
+func validPort(port string) bool {
+	_, err := utils.ParseUint16(port)
+	return err == nil && len(port) <= len("65535")
 }
 
 // validateUpstreamForBalancer validates a statically configured Balancer
@@ -146,7 +193,7 @@ func validateUpstreamForBalancer(raw string, policy SecurityPolicy) (*url.URL, e
 	if err != nil {
 		return nil, err
 	}
-	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, fmt.Errorf("%w: %q", ErrUpstreamNotOrigin, raw)
 	}
 	if policy.AllowPrivateIPs {

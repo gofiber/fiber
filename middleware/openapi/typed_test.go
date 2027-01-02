@@ -430,7 +430,7 @@ type recursiveQuery struct {
 // as it reads it, and through bracketKey.
 func Test_OpenAPI_BracketKeyMatchesTheBinder(t *testing.T) {
 	t.Parallel()
-	for _, key := range []string{"page", "ids[]", "pa[]ge", "filter[name]", "a[b][c]", "a[]b[]", "limit[", "limit]", "a]b[", "q[a", "[]", "x[[y]]"} {
+	for _, key := range []string{"page", "ids[]", "pa[]ge", "filter[name]", "a[b][c]", "a[]b[]", "a[][]", "a[][b]", "limit[", "limit]", "a]b[", "q[a", "[]", "x[[y]]"} {
 		t.Run(key, func(t *testing.T) {
 			t.Parallel()
 			var req fasthttp.Request
@@ -476,8 +476,13 @@ func Test_OpenAPI_TypedStrictRejectsUnknownQueryParameters(t *testing.T) {
 				{"field":"q[k]","in":"query","rule":"unknown","detail":"is not a parameter of the route"},
 				{"field":"ids[0]","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
 		},
-		// The binder drops an empty pair of brackets, so limit[] is limit, a scalar too.
+		// The binder drops an empty pair of brackets at the end, so limit[] is limit, a scalar too.
 		{name: "empty brackets on a scalar", target: "/search?limit[]=7", status: fiber.StatusOK, want: `{"echo":"7 []"}`},
+		{
+			name: "empty brackets inside a name", target: "/search?li[]mit=7", status: fiber.StatusBadRequest,
+			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[
+				{"field":"li[]mit","in":"query","rule":"unknown","detail":"is not a parameter of the route"}]}`,
+		},
 		{
 			name: "unmatched brackets", target: "/search?limit%5B=7&limit%5D=8&q[a=1", status: fiber.StatusBadRequest,
 			want: `{"title":"Bad Request","status":400,"detail":"The request failed validation.","errors":[
