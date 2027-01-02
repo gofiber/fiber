@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofiber/utils/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
+	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 )
@@ -2507,4 +2510,194 @@ func Test_Timeout_OnTimeoutIsOfTheSameRequest(t *testing.T) {
 	handled, timedOut := apptest.Recv(t, seen, time.Second), apptest.Recv(t, seen, time.Second)
 	require.Equal(t, handled, timedOut)
 	require.GreaterOrEqual(t, apptest.Recv(t, elapsed, time.Second), 20*time.Millisecond)
+}
+
+// The error of OnTimeout is read after it has returned, also by the middleware in front, and may be a view of its ctx.
+func Test_Timeout_OnTimeoutErrorKeepsItsText(t *testing.T) {
+	t.Parallel()
+	for name, app := range map[string]*fiber.App{"default": fiber.New(), "custom": newCustomCtxApp()} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			errs := make(chan error, 1)
+			app.Use("/reports", func(c fiber.Ctx) error {
+				err := c.Next()
+				errs <- err
+				return err
+			})
+			app.Get("/reports/:id", New(untilDeadline, Config{
+				Timeout:   5 * time.Millisecond,
+				OnTimeout: func(c fiber.Ctx) error { return fiber.NewError(fiber.StatusGatewayTimeout, c.Path()) },
+			}))
+			for range 5 {
+				apptest.ExpectBody(t, app, "/reports/mallory", fiber.StatusGatewayTimeout, "/reports/mallory")
+				err := apptest.Recv(t, errs, 5*time.Second)
+				for range 20 {
+					apptest.Expect(t, app, "/invites/a1b2c3d", fiber.StatusNotFound)
+				}
+				require.EqualError(t, err, "/reports/mallory")
+			}
+		})
+	}
+}
+
+// What OnTimeout stores is closed as after any other request, and what was stored in front of it only once, with that request.
+func Test_Timeout_OnTimeoutLocalsAreClosed(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		onTimeout fiber.Handler
+		status    int
+	}{
+		"returns": {status: fiber.StatusGatewayTimeout, onTimeout: func(fiber.Ctx) error { return fiber.ErrGatewayTimeout }},
+		"panics":  {status: fiber.StatusInternalServerError, onTimeout: func(fiber.Ctx) error { panic("boom") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			closed, release := make(chan string, 10), make(chan struct{})
+			store := func(c fiber.Ctx, key, value string) {
+				c.Locals(key, apptest.Closer(func() { closed <- value }))
+			}
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				store(c, "front", "front")
+				store(c, "replaced", "front") // closed by nobody once it is replaced, in any request
+				return c.Next()
+			})
+			app.Get("/", New(func(fiber.Ctx) error { <-release; return nil }, Config{
+				Timeout: 5 * time.Millisecond,
+				OnTimeout: func(c fiber.Ctx) error {
+					store(c, "own", "own")
+					c.Locals("panics", apptest.Closer(func() { panic("boom") }))
+					return tc.onTimeout(c)
+				},
+			}))
+			apptest.Expect(t, app, "/", tc.status)
+			require.Equal(t, "own", apptest.Recv(t, closed, 5*time.Second))
+			require.Never(t, func() bool { return len(closed) > 0 }, 50*time.Millisecond, 5*time.Millisecond)
+			close(release)
+			require.Equal(t, "front", apptest.Recv(t, closed, 5*time.Second))
+			require.Equal(t, "front", apptest.Recv(t, closed, 5*time.Second))
+			require.Empty(t, closed)
+		})
+	}
+}
+
+// A net/http handler that takes the connection over in OnTimeout closes none of the request's locals.
+func Test_Timeout_OnTimeoutHijackLeavesTheLocals(t *testing.T) {
+	t.Parallel()
+	closed, release := make(chan struct{}, 10), make(chan struct{})
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Locals("front", apptest.Closer(func() { closed <- struct{}{} }))
+		return c.Next()
+	})
+	app.Get("/", New(func(fiber.Ctx) error { <-release; return nil }, Config{
+		Timeout: 5 * time.Millisecond,
+		OnTimeout: adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			assert.NoError(t, err)
+			assert.NoError(t, conn.Close())
+		}),
+	}))
+	conn := apptest.Dial(t, apptest.Serve(t, app))
+	_, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
+	require.NoError(t, err)
+	_, err = io.ReadAll(conn)
+	require.NoError(t, err)
+	require.Never(t, func() bool { return len(closed) > 0 }, 50*time.Millisecond, 5*time.Millisecond, "closed while the handler runs")
+	close(release)
+	apptest.Recv(t, closed, 5*time.Second)
+	require.Never(t, func() bool { return len(closed) > 0 }, 50*time.Millisecond, 5*time.Millisecond, "closed twice")
+}
+
+// pooledLocal is a local that the request returns to a pool.
+type pooledLocal struct{ io.Closer }
+
+func (pooledLocal) CtxCopyOmits() bool { return true }
+
+// OnTimeout finds the locals as they were when the handler started, whatever the handler does to them.
+func Test_Timeout_OnTimeoutLocalsAreItsOwn(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Domain(":tenant.example.com").Get("/", func(c fiber.Ctx) error {
+		c.Locals("host", c.Get(fiber.HeaderHost))
+		c.Locals("pooled", pooledLocal{apptest.Closer(func() {})})
+		return c.Next()
+	}, New(func(c fiber.Ctx) error {
+		copy(c.Request().Header.Peek(fiber.HeaderHost), "rewritten")
+		c.Request().URI().SetHost("rewritten.example.com")
+		<-c.Context().Done()
+		return nil
+	}, Config{Timeout: 5 * time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+		return c.SendString(fmt.Sprint(c.Locals("host"), " ", fiber.DomainParam(c, "tenant"), " ", c.Locals("pooled")))
+	}}))
+	apptest.ExpectBody(t, app, "http://alice.example.com/", fiber.StatusOK, "alice.example.com alice <nil>")
+}
+
+// OnTimeout finds the locals of a handler that returned a timeout error, so a cache in front must not give its response to others.
+func Test_Timeout_OnTimeoutIsAsPersonalAsTheHandler(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		handler, onTimeout func(c fiber.Ctx)
+		control, vary      string
+		cached             bool
+	}{
+		"private": {handler: func(c fiber.Ctx) { c.Set(fiber.HeaderCacheControl, "private") }, control: "private", vary: "Origin"},
+		"cookie":  {handler: func(c fiber.Ctx) { c.Cookie(&fiber.Cookie{Name: "session", Value: "1"}) }, vary: "Origin"},
+		"vary":    {handler: func(c fiber.Ctx) { c.Vary(fiber.HeaderCookie) }, vary: "Origin, Cookie"},
+		"locals":  {handler: func(fiber.Ctx) {}, vary: "Origin"},
+		"made public": {
+			handler:   func(c fiber.Ctx) { c.Set(fiber.HeaderCacheControl, "private") },
+			onTimeout: func(c fiber.Ctx) { c.Set(fiber.HeaderCacheControl, "public, max-age=60") },
+			control:   "public, max-age=60", vary: "Origin", cached: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(cache.New())
+			app.Use(func(c fiber.Ctx) error { c.Vary(fiber.HeaderOrigin); return c.Next() })
+			app.Get("/", New(func(c fiber.Ctx) error {
+				tc.handler(c)
+				c.Locals("user", utils.CopyString(c.Get("X-User")))
+				return context.DeadlineExceeded
+			}, Config{Timeout: time.Minute, OnTimeout: func(c fiber.Ctx) error {
+				if tc.onTimeout != nil {
+					tc.onTimeout(c)
+				}
+				return c.SendString("page of " + fiber.Locals[string](c, "user"))
+			}}))
+
+			resp := apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-User", "alice")), fiber.StatusOK, "page of alice")
+			require.Equal(t, tc.control, resp.Header.Get(fiber.HeaderCacheControl))
+			require.Equal(t, tc.vary, resp.Header.Get(fiber.HeaderVary))
+			want := "page of bob"
+			if tc.cached {
+				want = "page of alice"
+			}
+			apptest.ExpectBody(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader("X-User", "bob")), fiber.StatusOK, want)
+		})
+	}
+}
+
+// The handler that was given up on may still write to the connection, also when a fasthttp handler answers while OnTimeout runs.
+func Test_Timeout_FastHTTPAnswerClosesConnection(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	answered := make(chan struct{})
+	app.Get("/", New(func(c fiber.Ctx) error {
+		<-c.Context().Done()
+		time.Sleep(20 * time.Millisecond) // OnTimeout runs
+		c.RequestCtx().TimeoutError("fasthttp")
+		close(answered)
+		return nil
+	}, Config{Timeout: 5 * time.Millisecond, OnTimeout: func(fiber.Ctx) error { <-answered; return nil }}))
+
+	conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
+	_, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	reply, err := io.ReadAll(conn) // ends as the server closes the connection
+	require.NoError(t, err)
+	require.Contains(t, string(reply), "fasthttp")
+	require.Contains(t, string(reply), "Connection: close")
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -1473,4 +1474,130 @@ func Test_abandonTimedOut(t *testing.T) {
 			require.Equal(t, tc.answered || tc.abandoned || tc.wantErr != nil, c.IsAbandoned())
 		})
 	}
+}
+
+// Test_Adapter_FastHTTP_TimedOutHandlerClosesConnection pins that the timeout response of a fasthttp handler is the last one on its
+// connection, which the handler that was given up on may still write to. An HTTP/2 connection stays open.
+func Test_Adapter_FastHTTP_TimedOutHandlerClosesConnection(t *testing.T) {
+	t.Parallel()
+	for name, outer := range map[string]time.Duration{"alone": 0, "behind another that gives up first": 20 * time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			timeout := 20 * time.Millisecond
+			if outer > 0 {
+				timeout = 60 * time.Millisecond
+			}
+			returned := make(chan struct{}, 2)
+			api := New()
+			api.Get("/fast", func(c Ctx) error { return c.SendString("fast") })
+			api.Get("/", fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) {
+				time.Sleep(150 * time.Millisecond)
+				returned <- struct{}{}
+			}, timeout, "timeout"))
+			app := api
+			if outer > 0 {
+				app = New()
+				app.Use(fasthttp.TimeoutHandler(api.Handler(), outer, "timeout"))
+			}
+
+			const get = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"
+			responses, after := rawExchange(t, startRawServer(t, app), get+get, 1)
+			require.Equal(t, StatusRequestTimeout, responses[0].status)
+			require.True(t, responses[0].closes)
+			require.Equal(t, connClosed, after)
+			apptest.Recv(t, returned, 5*time.Second)
+			require.Empty(t, returned, "the request behind ran")
+
+			client, url := protocolClient(t, true), listenHTTP2(t, app)
+			require.Contains(t, exchange(t, client, MethodGet, url, nil, nil), "] 408 ")
+			require.Contains(t, exchange(t, client, MethodGet, url+"/fast", nil, nil), "] 200 ")
+		})
+	}
+}
+
+// Test_Adapter_FastHTTP_FlushedHandlerKeepsPathViews pins that a net/http handler that goes on reads the path values that a guard has
+// left for it in the Locals, whatever is requested meanwhile.
+func Test_Adapter_FastHTTP_FlushedHandlerKeepsPathViews(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		adapt   func(http.Handler) any
+		dropped bool
+	}{
+		"fasthttp.RequestHandler": {adapt: func(h http.Handler) any { return fasthttpadaptor.NewFastHTTPHandler(h) }},
+		"func(*fasthttp.RequestCtx) error": {adapt: func(h http.Handler) any {
+			return func(ctx *fasthttp.RequestCtx) error { fasthttpadaptor.NewFastHTTPHandler(h)(ctx); return nil }
+		}},
+		"stream dropped": {adapt: func(h http.Handler) any { return fasthttpadaptor.NewFastHTTPHandler(h) }, dropped: true},
+		"http.Handler":   {adapt: func(h http.Handler) any { return h }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			proceed, read := make(chan struct{}), make(chan string, 1)
+			app := New()
+			app.Use(func(c Ctx) error {
+				err := c.Next()
+				if tc.dropped && c.Response().IsBodyStream() {
+					c.Response().ResetBody()
+				}
+				return err
+			})
+			app.Get("/rooms/:room", func(c Ctx) error {
+				if c.Params("room") != "lobby" {
+					return ErrForbidden
+				}
+				c.Locals("room", c.Params("room"))
+				return c.Next()
+			}, tc.adapt(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = http.NewResponseController(w).Flush() //nolint:errcheck // fails once the stream was dropped
+				<-proceed
+				room, ok := r.Context().Value("room").(string)
+				assert.True(t, ok)
+				read <- room
+			})))
+			handler := app.Handler()
+			get := func(path string) {
+				fctx := &fasthttp.RequestCtx{}
+				fctx.Request.SetRequestURI(path)
+				handler(fctx)
+			}
+			get("/rooms/lobby")
+			for range 50 { // the pool may not hand out the same Ctx at once
+				get("/rooms/staff")
+			}
+			close(proceed)
+			require.Equal(t, "lobby", apptest.Recv(t, read, 5*time.Second))
+		})
+	}
+}
+
+// The app that calls the Handler of another one learns that a handler was given up on there, without any timeout.New. Other
+// tests here call that, so this one runs in a process of its own.
+func Test_Adapter_TimeoutHandler_TellsTheAppInFront(t *testing.T) {
+	t.Parallel()
+	const child = "FIBER_TEST_ONLY_TIMEOUT_HANDLER"
+	if os.Getenv(child) == "" {
+		exe, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return
+	}
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	inner := New()
+	inner.Get("/", fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, time.Millisecond, "late"))
+	handler := inner.Handler()
+	told := make(chan error, 1)
+	app := New()
+	app.Use(func(c Ctx) error {
+		err := c.Next()
+		require.True(t, c.IsAbandoned())
+		told <- err
+		return err
+	})
+	app.Get("/", func(c Ctx) error { handler(c.RequestCtx()); return nil })
+	apptest.ExpectBody(t, app, "/", StatusRequestTimeout, "late")
+	require.Equal(t, NewError(StatusRequestTimeout), <-told)
 }

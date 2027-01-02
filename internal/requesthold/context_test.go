@@ -72,6 +72,21 @@ func Test_Context_Value(t *testing.T) {
 	require.Nil(t, ctx.UserValue(handoffKey{}), "the handler takes the offer")
 }
 
+// Test_Context_Value_CopiesStrings pins that a string is copied: a handler behind a bridge that gave up on it still reads it once
+// another request is in the memory of this one.
+func Test_Context_Value_CopiesStrings(t *testing.T) {
+	t.Parallel()
+	buf := []byte("request-a")
+	ctx := newCtx()
+	ctx.SetUserValue("id", utils.UnsafeString(buf))
+	var id any
+	serve(ctx, func(_ http.ResponseWriter, r *http.Request) {
+		copy(buf, "request-b")
+		id = r.Context().Value("id")
+	})
+	require.Equal(t, "request-a", id)
+}
+
 // Test_Offer_ContextThatReadsTheLocals pins that a c.Context() that ends in the user values of the request, as one
 // derived from c or from its RequestCtx does, answers with none of its values: the locals are read as copied.
 func Test_Offer_ContextThatReadsTheLocals(t *testing.T) {
