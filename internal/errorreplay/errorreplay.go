@@ -27,6 +27,12 @@ func Mark(ctx *fasthttp.RequestCtx, err error) *Refusal {
 // SetInChain says whether the middleware runs now, and not the ErrorHandler.
 func (r *Refusal) SetInChain(in bool) { r.inChain.Store(in) }
 
+// RefusedInFront reports whether outer, the context of a net/http request, is that of a request the server refused.
+func RefusedInFront(outer context.Context) bool {
+	_, ok := outer.Value(key{}).(*Refusal)
+	return ok
+}
+
 // Follow flags ctx as refused if outer does, the context of the net/http request that ctx is built of.
 func Follow(ctx *fasthttp.RequestCtx, outer context.Context) { //nolint:revive // context-as-argument: as in Mark, it is ctx that changes
 	if r, ok := outer.Value(key{}).(*Refusal); ok {
