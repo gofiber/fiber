@@ -2812,7 +2812,8 @@ Please use [`Config.TrustProxy`](fiber.md#trustproxy) to prevent header spoofing
 
 Only `http` and `https` are ever returned. When the proxy is trusted, the
 forwarding headers (`X-Forwarded-Proto`, `X-Forwarded-Protocol`,
-`X-Forwarded-Ssl`, `X-Url-Scheme`) are read, but a value naming anything else is
+`X-Forwarded-Ssl`, `X-Url-Scheme`) are read. `ws` and `wss`, which some proxies
+send for a WebSocket handshake, count as `http` and `https`; a value naming anything else is
 ignored rather than passed through: the result is spliced into
 [`BaseURL`](#baseurl) and compared for origin equality by CSRF and
 `Redirect().Back()`, so a header announcing, say, `javascript` must not become

@@ -16,6 +16,7 @@ import (
 	"mime/multipart"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -226,13 +227,11 @@ func (c *DefaultCtx) App() *App {
 
 // BaseURL returns (protocol + host), such as "https://example.com". It carries no path.
 func (c *DefaultCtx) BaseURL() string {
-	// TODO: Could be improved: 53.8 ns/op  32 B/op  1 allocs/op
-	// Should work like https://codeigniter.com/user_guide/helpers/url_helper.html
-	if c.baseURI != "" {
-		return c.baseURI
+	scheme, host := c.Scheme(), c.Host()
+	// A handler can change both during the request, so the URL built before is kept only while it says the same.
+	if base := c.baseURI; len(base) == len(scheme)+len("://")+len(host) && strings.HasPrefix(base, scheme) && strings.HasSuffix(base, host) {
+		return base
 	}
-	scheme := c.Scheme()
-	host := c.Host()
 	buf := make([]byte, 0, len(scheme)+len("://")+len(host))
 	buf = append(buf, scheme...)
 	buf = append(buf, "://"...)

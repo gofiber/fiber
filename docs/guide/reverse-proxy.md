@@ -190,7 +190,7 @@ Nginx sets `$host` from the `Host` the client sent, so behind this config `c.Hos
 
 The same trust check guards the other values a proxy forwards. When the connecting peer is trusted:
 
-- `c.Scheme()` follows `X-Forwarded-Proto`, `X-Forwarded-Protocol`, `X-Forwarded-Ssl: on` or `X-Url-Scheme`, in that order of precedence whatever order they arrive in, and accepts only `http` or `https`. A proxy that sets `X-Forwarded-Proto` therefore decides the scheme even when it passes the other three through from the client. Have the proxy set `X-Forwarded-Proto` and drop the other three; a proxy that sets one of the others instead must drop every header ranked above it.
+- `c.Scheme()` follows `X-Forwarded-Proto`, `X-Forwarded-Protocol`, `X-Forwarded-Ssl: on` or `X-Url-Scheme`, in that order of precedence whatever order they arrive in, and accepts only `http` or `https`, or `ws` and `wss`, which Traefik sends for a WebSocket handshake and which count as those two. A proxy that sets `X-Forwarded-Proto` therefore decides the scheme even when it passes the other three through from the client. Have the proxy set `X-Forwarded-Proto` and drop the other three; a proxy that sets one of the others instead must drop every header ranked above it.
 - `c.Host()` and `c.Hostname()` use the first non-empty value of `X-Forwarded-Host`, and the `Host` header when it has none.
 - `c.BaseURL()` is built from those two.
 
