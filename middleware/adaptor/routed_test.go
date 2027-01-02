@@ -299,6 +299,28 @@ func Test_HTTPMiddleware_SeesRoutedPath(t *testing.T) {
 	}
 }
 
+// An edit of the query alone must not route a path sent with raw bytes in its escaped spelling.
+func Test_HTTPMiddleware_QueryEditKeepsPath(t *testing.T) {
+	t.Parallel()
+	for name, mw := range map[string]func(http.Handler) http.Handler{
+		"semicolons": http.AllowQuerySemicolons,
+		"query":      adaptorTestRewriteRequest(func(r *http.Request) { r.URL.RawQuery = "a=1" }),
+		"no line":    adaptorTestRewriteRequest(func(r *http.Request) { r.RequestURI = "" }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(HTTPMiddleware(mw))
+			app.Get("/%C3%BCber", func(c fiber.Ctx) error { return c.SendString("escaped") })
+			app.Use(func(c fiber.Ctx) error { return c.SendString(c.Path() + "|" + c.Query("a")) })
+
+			adaptorTestRequireRawOK(t, app, "/\u00fcber?a=1&b;c", "/\u00fcber|1")
+			adaptorTestRequireRawOK(t, app, "/a[1]?a=1&b;c", "/a[1]|1")
+			adaptorTestRequireRawOK(t, app, "/%C3%BCber?a=1&b;c", "escaped")
+		})
+	}
+}
+
 // Test_HTTPMiddleware_KeepsCaseAndTrailingSlash pins that the middleware is handed the letter case and the trailing
 // slash the client sent, which the router ignores by default when it matches a route: it reads the c.Path() the
 // handlers behind it read. Folded the way the router folds a path for matching, a name in it such as "John" would

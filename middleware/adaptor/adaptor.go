@@ -1,6 +1,7 @@
 package adaptor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -536,8 +537,12 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 			if r.URL != nil {
 				if rewritten := r.URL.RequestURI(); rewritten != "" && rewritten != requestURI {
 					requestURI = rewritten
-					// Clone now: r.URL aliases the storage SetRequestURI overwrites.
-					newPath = strings.Clone(r.URL.EscapedPath())
+					// Not compared with c.Path(), which may hold raw bytes that the line given to the middleware has escaped.
+					given, _, _ := bytes.Cut(fhdr.RequestURI(), []byte{'?'})
+					if escaped := r.URL.EscapedPath(); escaped != string(given) {
+						// Clone now: r.URL aliases the storage SetRequestURI overwrites.
+						newPath = strings.Clone(escaped)
+					}
 				}
 				// As in requestTarget. An Opaque that begins with "//" is the one that asks for an absolute URL.
 				if requestURI[0] != '/' && !strings.HasPrefix(r.URL.Opaque, "//") {
