@@ -846,7 +846,7 @@ A custom constraint named `regex` gets its pattern as written, like the built-in
 
 ### New Methods
 
-- **AutoFormat**: Similar to Express.js, automatically formats the response based on the request's `Accept` header.
+- **AutoFormat**: Similar to Express.js, automatically formats the response based on the request's `Accept` header. For `text/plain` and `text/html` it writes a struct, map, slice, array or pointer as JSON, where it used to print every field with `%v`, unexported ones and those tagged `json:"-"` too. An `error`, `fmt.Stringer` or `fmt.Formatter` still writes its own text.
 - **Deadline**: For implementing `context.Context`.
 - **Done**: For implementing `context.Context`.
 - **Err**: For implementing `context.Context`.

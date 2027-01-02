@@ -2126,6 +2126,12 @@ func Test_Ctx_AutoFormat(t *testing.T) {
 	}
 	message := Message{Recipients: []string{"Alice", "Bob"}, Sender: "Carol", Urgency: 3}
 	type broken string
+	type Account struct {
+		Name     string
+		Password string `json:"-"`
+		note     string
+	}
+	account := Account{Name: "Carol", Password: "hidden", note: "hidden"}
 
 	tests := []struct {
 		body        any
@@ -2143,7 +2149,14 @@ func Test_Ctx_AutoFormat(t *testing.T) {
 		{name: "complex number as text", accept: MIMETextPlain, body: complex(1, 1), contentType: MIMETextPlainCharsetUTF8, want: "(1+1i)"},
 		{name: "string as XML", accept: MIMEApplicationXML, body: "Hello, World!", contentType: MIMEApplicationXMLCharsetUTF8, want: `<string>Hello, World!</string>`},
 		{name: "complex number as XML", accept: MIMEApplicationXML, body: complex(1, 1), wantErr: true},
-		{name: "map as text", accept: MIMETextPlain, body: Map{}, contentType: MIMETextPlainCharsetUTF8, want: "map[]"},
+		{name: "map as text", accept: MIMETextPlain, body: Map{}, contentType: MIMETextPlainCharsetUTF8, want: "{}"},
+		{name: "struct as text", accept: MIMETextPlain, body: account, contentType: MIMETextPlainCharsetUTF8, want: `{"Name":"Carol"}`},
+		{name: "pointer as text", accept: MIMETextPlain, body: &account, contentType: MIMETextPlainCharsetUTF8, want: `{"Name":"Carol"}`},
+		{name: "slice as HTML", accept: MIMETextHTML, body: []Account{account}, contentType: MIMETextHTMLCharsetUTF8, want: `<p>[{&#34;Name&#34;:&#34;Carol&#34;}]</p>`},
+		{name: "error as text", accept: MIMETextPlain, body: ErrNotFound, contentType: MIMETextPlainCharsetUTF8, want: "Not Found"},
+		{name: "stringer as text", accept: MIMETextPlain, body: time.Second, contentType: MIMETextPlainCharsetUTF8, want: "1s"},
+		{name: "nil as text", accept: MIMETextPlain, contentType: MIMETextPlainCharsetUTF8, want: "<nil>"},
+		{name: "struct without JSON as text", accept: MIMETextPlain, body: struct{ C chan int }{}, wantErr: true},
 		{name: "unknown media type falls back to text", accept: "broken/accept", body: broken("Hello, World!"), contentType: MIMETextPlainCharsetUTF8, want: "Hello, World!"},
 		{name: "JSON with charset", accept: MIMEApplicationJSONCharsetUTF8, body: "Hello, World!", contentType: MIMEApplicationJSONCharsetUTF8, want: `"Hello, World!"`},
 		{name: "text with charset over HTML", accept: "text/plain; charset=utf-8, text/html;q=0.5", body: "Hello, World!", contentType: MIMETextPlainCharsetUTF8, want: "Hello, World!"},
@@ -2281,9 +2294,7 @@ func Test_Ctx_AutoFormat_XSS_Prevention(t *testing.T) {
 	t.Run("struct", func(t *testing.T) {
 		t.Parallel()
 		body := autoFormatHTML(t, struct{ Value string }{Value: "<script>alert('XSS')</script>"})
-		// When formatted as a string via fmt.Sprintf with %v, the struct becomes something like {<script>...}
-		require.NotContains(t, body, "<script>", "Script tags in struct should be escaped")
-		require.Contains(t, body, "&lt;script&gt;", "Escaped script tags should be present")
+		require.Equal(t, `<p>{&#34;Value&#34;:&#34;\u003cscript\u003ealert(&#39;XSS&#39;)\u003c/script\u003e&#34;}</p>`, body)
 	})
 }
 

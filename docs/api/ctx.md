@@ -3080,7 +3080,8 @@ app.Get("/non-ascii", func(c fiber.Ctx) error {
 
 Performs content-negotiation on the [Accept](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept) HTTP header. It uses [Accepts](ctx.md#accepts) to select a proper format.
 The supported content types are `text/html`, `text/plain`, `application/json`, `application/vnd.msgpack`, `application/xml`, and `application/cbor`.
-For `text/html` the body is converted to text, HTML-escaped and wrapped in a `<p>` element.
+For `text/plain` the body is converted to text: a string or `[]byte` as it is, an `error`, `fmt.Stringer` or `fmt.Formatter` by its own method, and any other struct, map, slice, array or pointer as JSON, so a field tagged `json:"-"` stays out of it. An `error` from the [`JSONEncoder`](./fiber.md#jsonencoder) is returned.
+For `text/html` that text is HTML-escaped and wrapped in a `<p>` element.
 `application/vnd.msgpack` and `application/cbor` need an encoder in the app config ([`MsgPackEncoder`](./fiber.md#msgpackencoder), [`CBOREncoder`](./fiber.md#cborencoder)); without one, `AutoFormat` returns an error when the client asks for them.
 Because the representation is selected from the Accept header, `Vary: Accept` is added to the response.
 For more flexible content negotiation, use [Format](ctx.md#format).
@@ -3108,6 +3109,10 @@ app.Get("/", func(c fiber.Ctx) error {
     Name string
   }
   user := User{"John Doe"}
+
+  // Accept: text/plain
+  c.AutoFormat(user)
+  // => {"Name":"John Doe"}
 
   // Accept: application/json
   c.AutoFormat(user)
