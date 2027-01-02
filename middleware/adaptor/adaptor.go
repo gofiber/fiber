@@ -552,14 +552,17 @@ func HTTPMiddleware(mw func(http.Handler) http.Handler) fiber.Handler {
 					newPath = "/" + newPath
 				}
 			}
-			// The Host header goes first: a target that begins with "//" is a path read with it, which the
-			// rewrite may have left holding "://" (wiretarget.RestoreTarget reads it as one, as Reset does).
-			// Unchanged, it is left alone: an earlier handler may have set another host there than the URI has.
-			if !bytes.Equal(host, freq.URI().Host()) {
-				fhdr.SetHostBytes(host)
+			// Most middleware changes neither. An earlier handler may have set another Host header than the URI has.
+			newHost := !bytes.Equal(host, freq.URI().Host())
+			if newHost || requestURI != string(fhdr.RequestURI()) {
+				// The Host header goes first: a target that begins with "//" is a path read with it, which the
+				// rewrite may have left holding "://" (wiretarget.RestoreTarget reads it as one, as Reset does).
+				if newHost {
+					fhdr.SetHostBytes(host)
+				}
+				wiretarget.RestoreTarget(c.RequestCtx(), requestURI)
+				freq.URI().SetHostBytes(host)
 			}
-			wiretarget.RestoreTarget(c.RequestCtx(), requestURI)
-			freq.URI().SetHostBytes(host)
 			// Only a genuine rewrite re-routes. The decoded path differs from the raw
 			// one for every escaped or non-canonical request, and overriding it there
 			// re-buckets the tree, resuming the chain past middleware that already ran.

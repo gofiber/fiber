@@ -3420,6 +3420,45 @@ func Test_HTTPMiddleware_KeepsEarlierViews(t *testing.T) {
 	apptest.ExpectBody(t, app, req, fiber.StatusOK, token+"|"+cookie)
 }
 
+// What a handler read of the query, the host or the request line keeps its bytes when another target is set.
+func Test_Adaptor_KeepsEarlierTargetViews(t *testing.T) {
+	t.Parallel()
+	rewrite := func(edit func(r *http.Request)) fiber.Handler { return HTTPMiddleware(adaptorTestRewriteRequest(edit)) }
+	convert := func(c fiber.Ctx) error {
+		_, err := ConvertRequest(c, true)
+		return err
+	}
+	const target, unrouted = "/?key=first&b=second", "/a/../?key=first&b=second"
+
+	for name, tc := range map[string]struct {
+		handler fiber.Handler
+		target  string
+	}{
+		"semicolons":     {HTTPMiddleware(http.AllowQuerySemicolons), "/?a=1;b=second&key=first"},
+		"query":          {rewrite(func(r *http.Request) { r.URL.RawQuery = "b=second" }), target},
+		"host":           {rewrite(func(r *http.Request) { r.Host = "other.example" }), target},
+		"routed path":    {rewrite(func(*http.Request) {}), unrouted},
+		"ConvertRequest": {convert, unrouted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				key, host, line := c.Query("key"), c.Hostname(), c.OriginalURL()
+				if err := c.Next(); err != nil {
+					return err
+				}
+				// The arguments of the new target are parsed once one of them is read.
+				return c.SendString(c.Query("b") + "|" + key + "|" + host + "|" + line)
+			}, tc.handler)
+			app.Get("/", func(fiber.Ctx) error { return nil })
+
+			req := apptest.Req(fiber.MethodGet, tc.target, apptest.WithHost("first.example"))
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "second|first|first.example|"+tc.target)
+		})
+	}
+}
+
 // Test_FiberApp_HostIsRequestHost pins that the Fiber request has one host, r.Host, whatever r.Header holds under
 // Host, as net/http's HTTP/2 server leaves a "host" field sent next to ":authority" there.
 func Test_FiberApp_HostIsRequestHost(t *testing.T) {
