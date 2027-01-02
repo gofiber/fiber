@@ -635,7 +635,7 @@ func Test_Security_ValidateHostForSSRF_LookupFailure(t *testing.T) {
 	require.ErrorIs(t, err, ErrUpstreamHostUnresolvable)
 	var dnsErr *net.DNSError
 	require.ErrorAs(t, err, &dnsErr)
-	require.NotContains(t, err.Error(), "blocked address")
+	require.EqualError(t, err, "proxy: upstream host does-not-exist.invalid could not be resolved", "the resolver stays out of the text")
 }
 
 // Test_Security_ValidateHostForSSRF_IPLiteralAllocs pins that an IP literal costs no allocation and no lookup.
@@ -656,7 +656,7 @@ func Test_Security_ValidateHostForSSRF_ZonedLiteral(t *testing.T) {
 	t.Parallel()
 	err := validateHostForSSRF("fe80::1%eth0", nil)
 	require.ErrorIs(t, err, ErrUpstreamHostBlocked)
-	require.ErrorContains(t, err, "fe80::1%eth0 -> fe80::1")
+	require.ErrorContains(t, err, "fe80::1%eth0")
 	require.NoError(t, validateHostForSSRF("2606:4700:4700::1111%eth0", nil))
 }
 
@@ -669,12 +669,13 @@ func Test_Security_ValidateResolved(t *testing.T) {
 	_, err := validateResolved("empty.test", nil)
 	require.ErrorIs(t, err, ErrUpstreamHostBlocked)
 	require.ErrorIs(t, err, ErrUpstreamHostUnresolvable)
-	require.ErrorContains(t, err, "empty.test could not be resolved: no addresses")
+	require.ErrorIs(t, err, errNoAddresses)
+	require.EqualError(t, err, "proxy: upstream host empty.test could not be resolved")
 
 	_, err = validateResolved("mixed.test", []net.IPAddr{public, private})
 	require.ErrorIs(t, err, ErrUpstreamHostBlocked)
 	require.NotErrorIs(t, err, ErrUpstreamHostUnresolvable)
-	require.ErrorContains(t, err, "mixed.test -> 10.0.0.1")
+	require.EqualError(t, err, ErrUpstreamHostBlocked.Error()+": mixed.test", "the address stays out of the text")
 
 	ips, err := validateResolved("ok.test", []net.IPAddr{public})
 	require.NoError(t, err)

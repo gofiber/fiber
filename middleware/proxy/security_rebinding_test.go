@@ -294,6 +294,7 @@ func Test_Security_Do_BlocksDNSRebinding(t *testing.T) {
 			require.Equal(t, fiber.StatusInternalServerError, resp.StatusCode)
 			require.NotContains(t, body, "SECRET_INTERNAL_DATA")
 			require.Contains(t, body, "blocked")
+			require.NotContains(t, body, "127.0.0.1", "the client does not learn the address")
 			// >= 2 A lookups proves the up-front validation lookup (public,
 			// allowed) happened AND a second dial-time lookup (rebound,
 			// blocked) happened — i.e. the block is genuinely at dial time,

@@ -146,7 +146,8 @@ func checkResolved(host string, addrs []net.IPAddr) error {
 	}
 	for _, addr := range addrs {
 		if isBlockedIP(addr.IP) {
-			return fmt.Errorf("%w: %s -> %s", ErrUpstreamHostBlocked, host, addr.IP)
+			// Without the address: the default error handler sends this text, and it is the internal one.
+			return fmt.Errorf("%w: %s", ErrUpstreamHostBlocked, host)
 		}
 	}
 	return nil
@@ -173,8 +174,9 @@ type unresolvableError struct {
 	host  string
 }
 
+// Error leaves out the cause, which names the resolver: the default error handler sends this text.
 func (e *unresolvableError) Error() string {
-	return "proxy: upstream host " + e.host + " could not be resolved: " + e.cause.Error()
+	return "proxy: upstream host " + e.host + " could not be resolved"
 }
 
 func (e *unresolvableError) Unwrap() []error {
