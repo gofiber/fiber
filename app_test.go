@@ -33,6 +33,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 
@@ -1142,6 +1143,72 @@ func Test_App_RefusedRequest_ChainBodyIsNotSent(t *testing.T) {
 	resp := rawExpectStatus(t, ln, get+"Content-Length: 99999\r\n\r\n", StatusRequestEntityTooLarge)
 	require.Equal(t, "Request Entity Too Large", resp.body)
 	require.Equal(t, MIMETextPlainCharsetUTF8, resp.header.Get(HeaderContentType), "it has the type of the other body")
+}
+
+// A handler that restarts for a route, which is skipped for a refused request, does so only a few times.
+func Test_App_RefusedRequest_RestartsEnd(t *testing.T) {
+	t.Parallel()
+	restartAt := func(path string) Handler {
+		return func(c Ctx) error {
+			c.Path(path)
+			return c.RestartRouting()
+		}
+	}
+	for name, app := range map[string]*App{
+		"default": New(Config{BodyLimit: 16}),
+		"custom":  NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} }, Config{BodyLimit: 16}),
+		"ErrorHandler": New(Config{BodyLimit: 16, ErrorHandler: func(c Ctx, err error) error {
+			if restartErr := restartAt("/home")(c); restartErr != nil {
+				return DefaultErrorHandler(c, err)
+			}
+			return nil
+		}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app.All("/home", func(c Ctx) error { return c.SendString("home") })
+			app.Use(restartAt("/home"))
+			ln := startRawServer(t, app)
+			require.Equal(t, "home", rawExpectStatus(t, ln, "GET /other HTTP/1.1\r\nHost: example.com\r\n\r\n", StatusOK).body)
+			rawExpectStatus(t, ln, "GET /other HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99999\r\n\r\n", StatusRequestEntityTooLarge)
+		})
+	}
+}
+
+// No route handler of another app runs either, which a Use handler hands the request to.
+func Test_App_RefusedRequest_AnotherAppSkipsRoutes(t *testing.T) {
+	t.Parallel()
+	for name, handler := range map[string]func(app *App) any{
+		"Handler": func(app *App) any { return func(c Ctx) error { app.Handler()(c.RequestCtx()); return nil } },
+		"bridge": func(app *App) any {
+			return func(w http.ResponseWriter, r *http.Request) {
+				x := httpbridge.Acquire()
+				defer x.Release(nil)
+				x.Begin(w, r, app.Server())
+				x.SetHeader(r, r.URL.Path, 0)
+				x.SetContext(r)
+				app.Handler()(&x.Ctx)
+				x.Answer()
+			}
+		},
+	} {
+		for _, other := range []*App{New(), NewWithCustomCtx(func(app *App) CustomCtx { return &customCtx{DefaultCtx: *NewDefaultCtx(app)} })} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				ran := make(chan string, 4)
+				other.Use(func(c Ctx) error { ran <- "use"; return c.Next() })
+				other.Post("/", func(c Ctx) error { ran <- "route"; return c.SendString("ok") })
+				app := New(Config{BodyLimit: 16})
+				app.Use(handler(other))
+				ln := startRawServer(t, app)
+				rawExpectStatus(t, ln, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99999\r\n\r\n", StatusRequestEntityTooLarge)
+				require.Equal(t, "use", <-ran)
+				require.Empty(t, ran)
+				rawExpectStatus(t, ln, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n", StatusOK)
+				require.Equal(t, []string{"use", "route"}, []string{<-ran, <-ran})
+			})
+		}
+	}
 }
 
 // What a handler answered before it returned an error is not sent when the ErrorHandler fails.

@@ -108,6 +108,10 @@ type Ctx interface {
 	// RestartRouting instead of going to the next handler. This may be useful after
 	// changing the request path. Note that handlers might be executed again. Next
 	// goes on behind the handler that restarted once RestartRouting has returned.
+	//
+	// No route handler runs for a request the server refused (see Refusal), so a
+	// handler registered with Use that restarts for one runs again. After ten
+	// restarts of such a request, RestartRouting returns ErrNotFound.
 	RestartRouting() error
 	// ctxForHandlers returns the context user code is handed: the custom context
 	// when the app uses one, otherwise the DefaultCtx itself, as Next does.
