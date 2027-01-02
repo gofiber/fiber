@@ -1,7 +1,6 @@
 package csrf
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -9,6 +8,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/memory"
+	"github.com/gofiber/fiber/v3/internal/storagectx"
 )
 
 // storagePrefix keeps tokens apart from other middleware sharing the Storage, as the client
@@ -61,13 +61,23 @@ func (m *storageManager) hold(c fiber.Ctx, sent string, cfg *Config, singleUse *
 		}
 		token = sent
 	}
+	// Cut short, a renewal could still reach the storage after another request used the token and took it out, and a
+	// replacement would leave the client without a token.
+	if cfg.SingleUseToken && (token != "" || sent != "") {
+		restore := detach(c)
+		defer restore()
+	}
 	if token == "" {
 		token = cfg.KeyGenerator()
 	}
 
 	expires, err := m.renew(c, token, cfg)
-	if err == nil && cfg.SingleUseToken && singleUse.takenMeanwhile(token) { // and is stored again now
-		if err = deleteTokenFromStorage(c, token, cfg, nil, m); err == nil {
+	// After an error too, as a driver can report one for a write that reached its server.
+	if cfg.SingleUseToken && singleUse.takenMeanwhile(token) {
+		if delErr := deleteTokenFromStorage(c, token, cfg, nil, m); delErr != nil {
+			return "", time.Time{}, delErr
+		}
+		if err == nil {
 			token = cfg.KeyGenerator()
 			expires, err = m.renew(c, token, cfg)
 		}
@@ -79,8 +89,8 @@ func (m *storageManager) hold(c fiber.Ctx, sent string, cfg *Config, singleUse *
 }
 
 // has reports whether the token is stored.
-func (m *storageManager) has(ctx context.Context, token string) (bool, error) {
-	raw, err := m.getRaw(ctx, token)
+func (m *storageManager) has(c fiber.Ctx, token string) (bool, error) {
+	raw, err := m.getRaw(c, token)
 	if err != nil {
 		return false, fmt.Errorf("csrf: failed to fetch token from storage: %w", err)
 	}
@@ -88,16 +98,18 @@ func (m *storageManager) has(ctx context.Context, token string) (bool, error) {
 }
 
 // renew stores the token for its full lifetime and returns when it expires.
-func (m *storageManager) renew(ctx context.Context, token string, cfg *Config) (time.Time, error) {
-	if err := m.setRaw(ctx, token, dummyValue, cfg.IdleTimeout); err != nil {
+func (m *storageManager) renew(c fiber.Ctx, token string, cfg *Config) (time.Time, error) {
+	if err := m.setRaw(c, token, dummyValue, cfg.IdleTimeout); err != nil {
 		return time.Time{}, fmt.Errorf("csrf: failed to store token in storage: %w", err)
 	}
 	return time.Now().Add(cfg.IdleTimeout), nil
 }
 
 // get raw data from storage or memory
-func (m *storageManager) getRaw(ctx context.Context, key string) ([]byte, error) {
+func (m *storageManager) getRaw(c fiber.Ctx, key string) ([]byte, error) {
 	if m.storage != nil {
+		ctx, release := storagectx.NewWithContextValues(c)
+		defer release()
 		raw, err := m.storage.GetWithContext(ctx, storagePrefix+key)
 		if err != nil {
 			return nil, fmt.Errorf("csrf: failed to get value from storage: %w", err)
@@ -117,8 +129,10 @@ func (m *storageManager) getRaw(ctx context.Context, key string) ([]byte, error)
 }
 
 // set data to storage or memory
-func (m *storageManager) setRaw(ctx context.Context, key string, raw []byte, exp time.Duration) error {
+func (m *storageManager) setRaw(c fiber.Ctx, key string, raw []byte, exp time.Duration) error {
 	if m.storage != nil {
+		ctx, release := storagectx.NewWithContextValues(c)
+		defer release()
 		if err := m.storage.SetWithContext(ctx, storagePrefix+key, raw, exp); err != nil {
 			return fmt.Errorf("csrf: failed to store key %q: %w", m.logKey(key), err)
 		}
@@ -130,8 +144,10 @@ func (m *storageManager) setRaw(ctx context.Context, key string, raw []byte, exp
 }
 
 // delete data from storage or memory
-func (m *storageManager) delRaw(ctx context.Context, key string) error {
+func (m *storageManager) delRaw(c fiber.Ctx, key string) error {
 	if m.storage != nil {
+		ctx, release := storagectx.NewWithContextValues(c)
+		defer release()
 		if err := m.storage.DeleteWithContext(ctx, storagePrefix+key); err != nil {
 			return fmt.Errorf("csrf: failed to delete key %q: %w", m.logKey(key), err)
 		}

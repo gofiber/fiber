@@ -3500,7 +3500,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### End
 
-End immediately flushes the current response and closes the underlying connection. The response carries `Connection: close`, and the answer to a `HEAD` request ends after its header block. `End` writes straight to the connection, so it is not for a client that pipelines requests: the responses the server still holds for the earlier requests on the connection are lost.
+End immediately flushes the current response and closes the underlying connection. The response carries `Connection: close`, and the answer to a `HEAD` request ends after its header block. If a client has sent several requests at once, the responses to the earlier ones are sent first.
 
 Over [HTTP/2](./fiber.md#http2), the connection stays open for the client's other requests. There, and behind [`adaptor.FiberApp`](../middleware/adaptor.md), the response goes out at once and nothing can change it any more, but the client sees its end only when the handlers return.
 
@@ -3521,7 +3521,7 @@ Calling `c.End()` will disallow further writes to the underlying connection.
 :::
 
 :::warning
-`c.End()` sends the body of `SendStream`, `SendStreamWriter` or `SendFile` to its end before it returns. In the function given to `SendStreamWriter` or `Hijack`, which runs once the handler has returned, it does nothing and returns `nil`.
+`c.End()` sends the body of `SendStream`, `SendStreamWriter` or `SendFile` to its end before it returns. Do not call it in the function given to `SendStreamWriter` or `Hijack`, which must not use `c`.
 
 In the handler of the [SSE middleware](../middleware/sse.md) it returns `net.ErrClosed`, and the stream goes on. Return from the handler to end it. It returns `net.ErrClosed` and sends nothing as well once the response was sent, a [timeout](../middleware/timeout.md) has answered, or [`c.Drop()`](#drop) has closed the connection. A timeout that ends while `c.End()` sends a body stream closes the connection.
 

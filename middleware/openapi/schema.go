@@ -1115,7 +1115,7 @@ type validateTarget struct {
 	// typ is the Go type of the value the schema describes.
 	typ reflect.Type
 	// bytes: byte slice value; base64: one written as base64; ownForm: see hasOwnForm; quoted: see isQuoted;
-	// pointer: pointer value.
+	// pointer: pointer or interface value.
 	bytes, base64, ownForm, quoted, pointer bool
 	omitted                                 bool
 }
@@ -1134,7 +1134,7 @@ func newValidateTarget(schema map[string]any, typ reflect.Type, asString bool) v
 		base64:  bytes && !marshalsItself(derefType(typ)),
 		ownForm: !bytes && hasOwnForm(schema, derefType(typ)) && (quoted || !handsValue(typ)),
 		quoted:  quoted,
-		pointer: typ.Kind() == reflect.Pointer,
+		pointer: typ.Kind() == reflect.Pointer || typ.Kind() == reflect.Interface,
 	}
 	// XML has the bytes as they are, in a schema without a format.
 	target.base64 = target.base64 && schema[schemaKeyFormat] != nil
@@ -1246,6 +1246,11 @@ func (t *validateTarget) apply(key, value string) {
 		t.omitted = true
 		return
 	}
+	if key != ruleOneOf && t.typ != nil && derefType(t.typ) == reflect.TypeFor[time.Duration]() && t.schema[schemaKeyType] == schemaTypeInteger {
+		if d, err := time.ParseDuration(value); err == nil {
+			value = strconv.FormatInt(int64(d), 10)
+		}
+	}
 	// An empty value is allowed after omitempty and omitzero.
 	if t.omitted && !t.zeroMeets(key, value) {
 		switch key {
@@ -1292,8 +1297,20 @@ func (t *validateTarget) apply(key, value string) {
 	case "eq":
 		t.equal(value)
 	case "ne":
-		if enum := t.single(value); enum != nil {
-			t.schema["not"] = map[string]any{schemaKeyEnum: enum}
+		asText := value != "" && t.typ != nil && derefType(t.typ).Kind() == reflect.String
+		if enum := t.single(value); len(enum) > 0 && (!t.omitted || asText || !reflect.ValueOf(enum[0]).IsZero()) {
+			excluded := map[string]any{schemaKeyEnum: enum}
+			if not, ok := t.schema[schemaKeyNot].(map[string]any); ok {
+				if earlier, isEnum := not[schemaKeyEnum].([]any); isEnum && len(not) == 1 {
+					excluded[schemaKeyEnum] = slices.Concat(earlier, enum)
+				} else {
+					excluded = map[string]any{
+						schemaKeyType:  t.schema[schemaKeyType],
+						schemaKeyAnyOf: []any{not, excluded},
+					}
+				}
+			}
+			t.schema[schemaKeyNot] = excluded
 		}
 	case "unique":
 		// A parameter names the field of the elements that must differ, which a schema cannot say.

@@ -2432,7 +2432,7 @@ rather than its shape.
 | `min`, `max`, `len`, `gte`, `lte` | `minimum`/`maximum` for numbers, `minLength`/`maxLength` for strings, `minItems`/`maxItems` for lists, `minProperties`/`maxProperties` for maps |
 | `gt`, `lt` | the same, one step inside the limit (ignored on floats) |
 | `oneof=a b` | `enum`; `'two words'` is one value |
-| `eq=v`, `ne=v` | a one-value `enum`, a `not` |
+| `eq=v`, `ne=v` | a one-value `enum`, a `not` with the value of every `ne` |
 | `unique` | `uniqueItems` on a list |
 | `port` | an integer from 1 to 65535 |
 | `email`, `uuid`, `url`, `uri`, `ipv4`, `ipv6`, `hostname`, `base64`, RFC 3339 `datetime` | `format`, unless the `openapi` tag set one |
@@ -2442,12 +2442,14 @@ rather than its shape.
 The tag's structure is followed: rules after `dive` apply to the elements, rules
 between `keys` and `endkeys` are skipped, and after `omitempty` the rules an
 empty value would break are left out: `min`, `gte`, `gt`, `len`, `oneof`, `eq`,
-`port`, `startswith`, `endswith`, `contains` and every `pattern` rule but
-`ascii`. A number keeps a rule that 0 meets, such as `gte=0` or `oneof=0 1`. On
-a pointer field `omitempty` leaves every rule in, as the validator skips only a nil pointer. `omitzero` leaves the same rules out, on a pointer
-field too, as the validator also skips a pointer to an empty value. A `[]byte`
-gets base64 character counts (item counts in a parameter or a form, where it is
-a list of numbers), a number quoted with `json:",string"` gets no bounds, and a rule the schema cannot
+`port`, `startswith`, `endswith`, `contains`, an `ne` with the empty value and
+every `pattern` rule but `ascii`. A number keeps a rule that 0 meets, such as
+`gte=0` or `oneof=0 1`. On a pointer field `omitempty` leaves every rule in, as
+the validator skips only a nil pointer. `omitzero` leaves the same rules out, on
+a pointer field too, as the validator also skips a pointer to an empty value. A
+`[]byte` gets base64 character counts (item counts in a parameter or a form,
+where it is a list of numbers), a number quoted with `json:",string"` gets no
+bounds, and a rule the schema cannot
 express is ignored. Neither of those two gets an `enum` from `oneof`, `eq` or
 `ne`, since the validator compares the bytes or the number and not its JSON
 text. A byte slice that marshals itself, such as `net.IP`, gets no bounds and
@@ -2466,6 +2468,9 @@ with a value the validator could not compare with the Go value, such as
 `json:",string"`. Rules after `dive` treat an element as they would a field of
 its type, so a `[]byte` element gets base64 counts and `omitempty` keeps every
 rule on a pointer element.
+
+On a `time.Duration`, which JSON holds as a number of nanoseconds, a limit such
+as `min=1s` is documented in nanoseconds: `minimum: 1000000000`.
 
 The tag is read with the validator's syntax. A rule with alternatives, such as
 `eq=red|eq=blue`, is one the schema leaves out, as any of them may hold, and
@@ -2506,6 +2511,9 @@ app.Use(openapi.New(openapi.Config{TypeSchemas: map[reflect.Type]any{
     reflect.TypeFor[time.Duration](): map[string]any{"type": "integer", "format": "int64", "description": "nanoseconds"},
 }}))
 ```
+
+An integer schema for `time.Duration` counts as nanoseconds: a rule such as
+`min=1s` adds its limit in nanoseconds, whatever unit the schema describes.
 
 A Go value, or its `reflect.Type`, in a schema position of either map (an item of
 `oneOf`, `anyOf` or `allOf`, `items`, `properties`, a `discriminator` mapping) is

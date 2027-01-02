@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/cors"
+	"github.com/gofiber/fiber/v3/middleware/encryptcookie"
 	recoverer "github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/gofiber/fiber/v3/middleware/requestid"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
@@ -2130,6 +2131,77 @@ func Test_New_PanicUnlocksKey(t *testing.T) {
 	require.Equal(t, "ok", body)
 }
 
+// The lookup before the handler passes the request context cancellation, so a canceled request reaches storage as canceled.
+func Test_Idempotency_GetUsesRequestContext(t *testing.T) {
+	t.Parallel()
+	storage := storagetest.New()
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.SetContext(storagetest.MarkedCanceled("idempotency"))
+		return c.Next()
+	})
+	app.Use(New(Config{Storage: storage}))
+	app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+	resp, body := idempotencyTestPost(t, app, "/", validKey)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode)
+	require.Equal(t, "ok", body)
+
+	gets := storage.Calls(storagetest.OpGet)
+	require.NotEmpty(t, gets)
+	for _, call := range gets {
+		require.True(t, call.Canceled)
+	}
+}
+
+// The lookup and the post-handler write use the same Fiber values, so storage
+// that partitions keys by a context value reads the response it stored.
+func Test_Idempotency_StorageNamespaceMatchesBetweenReadAndWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		local  bool
+	}{
+		{name: "context value only", prefix: "|"},
+		{name: "Fiber local and context value", local: true, prefix: "local-tenant|"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			key := new(int)
+			storage := &storagetest.Namespaced{Memory: storagetest.New(), NamespaceKey: key}
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.SetContext(context.WithValue(c.Context(), key, "context-tenant"))
+				if tc.local {
+					c.Locals(key, "local-tenant")
+				}
+				return c.Next()
+			})
+			app.Use(New(Config{Storage: storage}))
+			var calls atomic.Int32
+			app.Post("/", func(c fiber.Ctx) error {
+				calls.Add(1)
+				return c.SendString("ok")
+			})
+
+			for range 2 {
+				resp, body := idempotencyTestPost(t, app, "/", validKey)
+				require.Equal(t, fiber.StatusOK, resp.StatusCode)
+				require.Equal(t, "ok", body)
+			}
+			require.Equal(t, int32(1), calls.Load(), "retry was not served from the stored response")
+
+			keys := storage.Keys()
+			require.NotEmpty(t, keys)
+			for _, stored := range keys {
+				require.NotContains(t, stored, "context-tenant")
+				require.True(t, strings.HasPrefix(stored, tc.prefix), "stored key %q does not start with %q", stored, tc.prefix)
+			}
+		})
+	}
+}
+
 // The response is stored after the handler returns, so a handler's own deferred
 // cancel must not reach storage through Ctx.Err().
 func Test_Idempotency_Store_After_Handler_Cancel(t *testing.T) {
@@ -2430,6 +2502,35 @@ func Test_Idempotency_EndedResponse(t *testing.T) {
 	}
 }
 
+// Test_Idempotency_EndedCookie pins that a retry is given the cookie that c.End has sent, encrypted once, whatever the handler did
+// to it after that.
+func Test_Idempotency_EndedCookie(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]fiber.Handler{
+		"removed": func(c fiber.Ctx) error { c.Response().Header.DelAllCookies(); return nil },
+		"changed": func(c fiber.Ctx) error { c.Cookie(&fiber.Cookie{Name: "order", Value: "late"}); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			key := encryptcookie.GenerateKey(32)
+			app := fiber.New()
+			app.Use(encryptcookie.New(encryptcookie.Config{Key: key}), New(Config{KeepResponseHeaders: []string{fiber.HeaderSetCookie}}))
+			app.Post("/", func(c fiber.Ctx) error {
+				c.Cookie(&fiber.Cookie{Name: "order", Value: "1"})
+				return errors.Join(c.SendString("paid"), c.End(), change(c))
+			})
+			for range 2 {
+				req := apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey))
+				cookies := apptest.ExpectBody(t, app, req, fiber.StatusOK, "paid").Cookies()
+				require.Len(t, cookies, 1)
+				value, err := encryptcookie.DecryptCookie("order", cookies[0].Value, key)
+				require.NoError(t, err)
+				require.Equal(t, "1", value)
+			}
+		})
+	}
+}
+
 // Test_Idempotency_ReplaysWhatIsStored pins that a replay does not add what the stored response did not say, a Content-Type,
 // and does not announce the trailer fields, which are not stored.
 func Test_Idempotency_ReplaysWhatIsStored(t *testing.T) {
@@ -2494,7 +2595,7 @@ func Test_Idempotency_TimedOutRequest(t *testing.T) {
 	apptest.Recv(t, entered, 10*time.Second)
 	close(resume)
 	require.NotNil(t, apptest.Recv(t, held, 10*time.Second))
-	require.ErrorIs(t, apptest.Recv(t, resumed, 10*time.Second), ErrRequestInProgress)
+	require.ErrorIs(t, apptest.Recv(t, resumed, 10*time.Second), context.DeadlineExceeded)
 	close(leave)
 	require.Equal(t, fiber.StatusCreated, apptest.Recv(t, status, 10*time.Second))
 }
@@ -2517,12 +2618,17 @@ func Test_Idempotency_CopyCtx(t *testing.T) {
 	apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(ConfigDefault.KeyHeader, validKey)), fiber.StatusOK)
 }
 
+// ignoresDeadline returns a config whose lookup succeeds after the deadline too, so that the handler runs on a slow machine.
+func ignoresDeadline() Config {
+	return Config{Storage: storagetest.New()}
+}
+
 // The unfinished response of a handler that was given up on is not stored, also when a middleware in between answers
 // its error: the retry runs the handler.
 func Test_Idempotency_TimedOutResponseIsNotStored(t *testing.T) {
 	t.Parallel()
 	answertest.Run(t, &answertest.Case{
-		New:    func() fiber.Handler { return New() },
+		New:    func() fiber.Handler { return New(ignoresDeadline()) },
 		Method: fiber.MethodPost,
 		Header: []string{ConfigDefault.KeyHeader, validKey},
 	})
@@ -2561,7 +2667,7 @@ func Test_Idempotency_TimedOutResponseIsNotStored(t *testing.T) {
 			release := make(chan struct{})
 			defer close(release)
 			app := fiber.New()
-			app.Use(limit(next, time.Minute), New(), swallow(next))
+			app.Use(limit(next, time.Minute), New(ignoresDeadline()), swallow(next))
 			handlers := tc.inner(func(c fiber.Ctx) error {
 				if calls.Add(1) > 1 {
 					return c.SendString("done")
@@ -2591,7 +2697,7 @@ func Test_Idempotency_FastHTTPTimeoutBehindTimeoutIsNotStored(t *testing.T) {
 	answer := sync.OnceFunc(func() { close(answered) })
 	defer answer()
 	var calls atomic.Int32
-	inner := New()
+	inner := New(ignoresDeadline())
 	app := fiber.New()
 	app.Post("/", timeout.New(func(c fiber.Ctx) error {
 		defer finish()
@@ -2627,7 +2733,7 @@ func Test_Idempotency_FastHTTPHandlerDoneWhileTimeoutAnswers(t *testing.T) {
 	t.Parallel()
 	answering, returned := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
-	inner := New()
+	inner := New(ignoresDeadline())
 	app := fiber.New()
 	app.Post("/", timeout.New(func(c fiber.Ctx) error {
 		if calls.Load() == 0 {
@@ -2665,7 +2771,7 @@ func Test_Idempotency_BehindTimeoutStoresTheResponse(t *testing.T) {
 	finish := sync.OnceFunc(func() { close(release) })
 	defer finish()
 	var calls atomic.Int32
-	inner := New()
+	inner := New(ignoresDeadline())
 	app.Post("/", timeout.New(func(c fiber.Ctx) error {
 		if calls.Load() == 0 {
 			defer close(stored)

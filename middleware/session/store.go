@@ -19,6 +19,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
+	"github.com/gofiber/fiber/v3/internal/storagectx"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -253,7 +254,7 @@ func (s *Store) Get(c fiber.Ctx) (*Session, error) {
 		return nil, ErrSessionAlreadyLoadedByMiddleware
 	}
 
-	sess, err := s.loadSession(c, nil)
+	sess, err := s.loadSessionForGet(c)
 	if err != nil {
 		return nil, err
 	}
@@ -324,10 +325,28 @@ func (s *Store) installed(m *Middleware) bool { return m.store == s }
 //	    // handle error
 //	}
 func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
+	ctx, release := storagectx.New(c)
+	defer release()
+	return s.loadSessionWithReadContext(ctx, c, outer)
+}
+
+// loadSessionForGet is loadSession for Store.Get, which also runs after c.Next(), when a handler may have canceled the
+// context it set: one that has ended bounds no new read.
+func (s *Store) loadSessionForGet(c fiber.Ctx) (*Session, error) {
+	ctx, release := storagectx.New(c)
+	defer release()
+	if ctx.Err() != nil {
+		ctx = c
+	}
+	return s.loadSessionWithReadContext(ctx, c, nil)
+}
+
+// loadSessionWithReadContext is loadSession with readCtx as the context of its storage calls.
+func (s *Store) loadSessionWithReadContext(readCtx context.Context, c fiber.Ctx, outer *Middleware) (*Session, error) {
 	var found storedSession
 	cached := requestIDs(c.RequestCtx())
 	if outer != nil || cached != nil {
-		if err := s.cachedSession(c, outer, cached, &found); err != nil {
+		if err := s.cachedSession(readCtx, outer, cached, &found); err != nil {
 			return nil, err
 		}
 	}
@@ -347,7 +366,7 @@ func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
 		}
 		found.res = res
 		if s.mayBeStored(cached, found.handed.id, res.Value) {
-			if found.unreadable, err = s.readSession(c, res.Value, &found); err != nil {
+			if found.unreadable, err = s.readSession(readCtx, res.Value, &found); err != nil {
 				return nil, err
 			}
 			// The other way round: the record that the session of a middleware s runs
@@ -360,7 +379,7 @@ func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
 
 	if found.raw == nil {
 		if id := s.sentID(c); id != "" {
-			if _, err := s.readSession(c, id, &found); err != nil {
+			if _, err := s.readSession(readCtx, id, &found); err != nil {
 				return nil, err
 			}
 		}
@@ -411,7 +430,7 @@ func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
 		// deadline, and it has passed. Reset arms the session that takes its place
 		// when the store has an AbsoluteTimeout; a store without one gives it none,
 		// where a deadline of now would make the next load start it over again.
-		if err := sess.Reset(); err != nil {
+		if err := sess.ResetWithContext(readCtx); err != nil {
 			return nil, fmt.Errorf("failed to reset session: %w", err)
 		}
 	}
@@ -480,11 +499,11 @@ func (s *Store) sentID(c fiber.Ctx) string {
 // found is told what that middleware handed over. The key readSession returns for a
 // record s cannot read is dropped: the record is under an ID another store holds or
 // issued, and is the session of that store.
-func (s *Store) cachedSession(c fiber.Ctx, outer *Middleware, cached *cachedID, found *storedSession) error {
+func (s *Store) cachedSession(readCtx context.Context, outer *Middleware, cached *cachedID, found *storedSession) error {
 	if outer != nil {
 		if ident, ok := outer.sharedID(s); ok {
 			found.handed = handover{id: ident.id, unreadable: ident.unreadable}
-			if _, err := s.readSession(c, ident.id, found); err != nil || found.raw != nil {
+			if _, err := s.readSession(readCtx, ident.id, found); err != nil || found.raw != nil {
 				found.res = s.places().adopt(ident.res)
 				return err
 			}
@@ -494,7 +513,7 @@ func (s *Store) cachedSession(c fiber.Ctx, outer *Middleware, cached *cachedID, 
 		if !s.sharesSource(cached.store) {
 			continue
 		}
-		if _, err := s.readSession(c, cached.id, found); err != nil || found.raw != nil {
+		if _, err := s.readSession(readCtx, cached.id, found); err != nil || found.raw != nil {
 			found.res = s.places().adopt(cached.res)
 			return err
 		}
