@@ -104,7 +104,7 @@ func CloseAfterTimeout(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) *fasth
 	resp.CopyTo(closing)
 	closing.SetConnectionClose()
 	if !held.CompareAndSwap(resp, closing) {
-		return resp
+		return CloseAfterTimeout(ctx, held.Load()) // replaced meanwhile, and Adopt needs the one that ctx holds
 	}
 	return closing
 }
