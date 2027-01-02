@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -1677,7 +1678,9 @@ func New(config ...Config) fiber.Handler {
 				}
 			} else if !isKeptHeader(key) && // no kept name is ignored, so the one lookup settles both
 				// A 405 must carry Allow (RFC 9110 Section 15.5.6).
-				(status != fiber.StatusMethodNotAllowed || !utils.EqualFold(utils.UnsafeString(key), fiber.HeaderAllow)) {
+				(status != fiber.StatusMethodNotAllowed || !utils.EqualFold(utils.UnsafeString(key), fiber.HeaderAllow)) &&
+				// The caches in front would go by the Cache-Control of a hit without it.
+				!freshness.Restricts(&c.Response().Header, key) {
 				continue
 			}
 			if personal.Has(key) || (connection != "" && headerlist.ContainsFold(connection, utils.UnsafeString(key))) {

@@ -441,6 +441,48 @@ func Test_Cache_Security_HitNamesTheHeadersTheKeySplitsBy(t *testing.T) {
 	}
 }
 
+// A cache in front reads the field written for it in place of Cache-Control, so a hit has to keep it from storing the page
+// as the miss did. A field that lets it store the page is left out, as it says nothing of the time the entry was kept.
+func Test_Cache_Security_HitKeepsCachesInFrontFromStoring(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		kept  bool
+	}{
+		{name: "CDN-Cache-Control", lines: []string{"no-store"}, kept: true},
+		{name: "Cdn-Cache-Control", lines: []string{"max-age=60", "private"}, kept: true},
+		{name: "Example-CDN-Cache-Control", lines: []string{"max-age=0"}, kept: true},
+		{name: "Surrogate-Control", lines: []string{"no-store"}, kept: true},
+		{name: "X-Accel-Expires", lines: []string{"0"}, kept: true},
+		{name: "CDN-Cache-Control", lines: []string{"max-age=600"}},
+		{name: "X-Accel-Expires", lines: []string{"600"}},
+		{name: "X-Cache-Control-Note", lines: []string{"no-store"}},
+	} {
+		t.Run(tc.name+"/"+strings.Join(tc.lines, ","), func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(New())
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderCacheControl, "max-age=60")
+				for _, line := range tc.lines {
+					c.Response().Header.Add(tc.name, line)
+				}
+				return c.SendString("page")
+			})
+			for _, want := range []string{cacheMiss, cacheHit} {
+				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/"))
+				require.Equal(t, want, resp.Header.Get("X-Cache"))
+				if want == cacheMiss || tc.kept {
+					require.Equal(t, tc.lines, resp.Header.Values(tc.name))
+				} else {
+					require.Empty(t, resp.Header.Values(tc.name))
+				}
+			}
+		})
+	}
+}
+
 // The session middleware in front of the cache sends its ID once the hit is written, so the hit has to be private before.
 func Test_Cache_HitBehindASessionIsPrivate(t *testing.T) {
 	t.Parallel()

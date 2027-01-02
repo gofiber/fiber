@@ -214,6 +214,12 @@ That covers what [helmet](./helmet.md) sets when it is registered behind the
 cache. A hit sends the ones the response was stored with, in place of any that a
 middleware in front of the cache set for the request.
 
+So is a field that caches in front of the app read in place of `Cache-Control`
+(`CDN-Cache-Control` and every other name ending in `-Cache-Control`,
+`Surrogate-Control` and `X-Accel-Expires`) when it keeps them from storing or
+reusing the response, as `no-store` and `private` do. One that lets them store
+it needs `StoreResponseHeaders`.
+
 A field that grants rather than restricts is not among them, the CORS fields
 for one: a hit without it is refused what the first response allowed. Register
 [cors](./cors.md) in front of the cache, or set `StoreResponseHeaders`, to send
