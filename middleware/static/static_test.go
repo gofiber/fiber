@@ -2058,6 +2058,19 @@ func Test_Static_Download_ListingFollowsIndexFile(t *testing.T) {
 	require.Contains(t, apptest.Body(t, resp), "<h1>/files</h1>")
 }
 
+func Test_Static_Download_DanglingIndexOutsideRootIsNoListing(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "docs"), 0o750))
+	if err := os.Symlink(filepath.Join(t.TempDir(), "gone.html"), filepath.Join(dir, "docs", "index.html")); err != nil {
+		t.Skipf("symlinks are not available: %v", err)
+	}
+	app := fiber.New()
+	app.Get("/files*", New(dir, Config{Browse: true, Download: true, CacheDuration: -1}))
+
+	apptest.Expect(t, app, "/files/docs", fiber.StatusNotFound)
+}
+
 // deletedOnOpenFS deletes its index file as soon as it is opened.
 type deletedOnOpenFS struct{ fstest.MapFS }
 
