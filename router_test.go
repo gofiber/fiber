@@ -803,6 +803,121 @@ func Test_Route_Match_Middleware_WildcardBeforeConst(t *testing.T) {
 	})
 }
 
+func Test_Route_Match_Middleware_WildcardBeforeParam(t *testing.T) {
+	t.Parallel()
+	deny := func(c Ctx) error { return c.SendStatus(StatusUnauthorized) }
+	ok := func(c Ctx) error { return c.SendStatus(StatusOK) }
+	guards := map[string]func(app *App, prefix string){
+		"use":    func(app *App, prefix string) { app.Use(prefix, deny) },
+		"group":  func(app *App, prefix string) { app.Group(prefix, deny) },
+		"nested": func(app *App, prefix string) { app.Group("/").Group(prefix, deny) },
+		"domain": func(app *App, prefix string) { app.Domain("example.com").Use(prefix, deny) },
+		"mount": func(app *App, prefix string) {
+			sub := New(Config{StrictRouting: app.config.StrictRouting})
+			sub.Use(deny)
+			app.Use(prefix, sub)
+		},
+	}
+	shapes := []struct {
+		prefix, below, path string
+		open                []string
+		strict              bool // only StrictRouting lets the route below answer path
+	}{
+		{prefix: "/*/:id<int>", below: "/s", path: "/a/1/s", open: []string{"/a/b/c", "/a/1x/s"}},
+		{prefix: "/+/:id<int>", below: "/:q", path: "/a/1/s", open: []string{"/a/b/c", "/1/s"}},
+		{prefix: "/*/v/:id<int>", below: "/v", path: "/a/v/1/v", open: []string{"/a/v/b/v", "/a/1/v"}},
+		{prefix: "/+a:p", below: "/a", path: "/bac/a", open: []string{"/bc/d", "/ac/d"}},
+		{prefix: "/*-+", below: "/-", path: "/-c/-", open: []string{"/c/d"}},
+		{prefix: "/*:p:q", below: "/*", path: "/a/b", open: []string{"/a"}},
+		{prefix: "/:p<int>?*a", below: "/s", path: "/ba/a/s", open: []string{"/b/s"}},
+		{prefix: "/*/*", below: "/*", path: "/1", strict: true},
+		{prefix: "/*/:p", below: "/:q?", path: "/a/b", strict: true},
+		{prefix: "/+/:p", below: "/", path: "/a/b/", open: []string{"/a"}, strict: true},
+	}
+	for name, guard := range guards {
+		for _, shape := range shapes {
+			for _, strict := range []bool{false, true} {
+				if shape.strict && !strict {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s %s/strict=%v", name, shape.prefix, strict), func(t *testing.T) {
+					t.Parallel()
+					unguarded := New(Config{StrictRouting: strict})
+					unguarded.Get(shape.prefix+shape.below, ok)
+					routerTestExpectStatus(t, unguarded, MethodGet, StatusOK, shape.path)
+
+					app := New(Config{StrictRouting: strict})
+					guard(app, shape.prefix)
+					app.Get("/*", ok)
+					routerTestExpectStatus(t, app, MethodGet, StatusUnauthorized, shape.path)
+					routerTestExpectStatus(t, app, MethodGet, StatusOK, shape.open...)
+				})
+			}
+		}
+	}
+}
+
+// The tries for a prefix with many ends must not multiply.
+func Test_Route_Match_Middleware_WildcardTriesAreBounded(t *testing.T) {
+	t.Parallel()
+	parser := parseRoute("/*"+strings.Repeat(":a?", maxParams-2)+"x*z", nil)
+	parser.markTail()
+	require.True(t, parser.guessesEnd)
+
+	path := "/" + strings.Repeat("yx", 1000)
+	var params [maxParams]string
+	require.False(t, parser.getMatch(path, path, &params, slashesOf(path), true))
+}
+
+func Test_Route_Match_Middleware_WildcardLongPath(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("-", 3000)
+	for _, tc := range []struct{ name, prefix, covered, value, open, path string }{
+		{name: "regex", prefix: `/*-:id<regex(^[a-z\-]+x$)>`, covered: "/a-bx/s", value: "bx", open: "/a-b/s", path: "/" + long},
+		{name: "int", prefix: "/*-:id<int>", covered: "/a-1/s", value: "1", open: "/a-b/s", path: "/" + long},
+		{name: "int at every byte", prefix: "/*:id<int>", covered: "/a1/s", value: "1", open: "/a/s", path: "/" + long[:70]},
+		{name: "int per segment", prefix: "/*/:id<int>", covered: "/a/1/s", value: "1", open: "/a/b/s", path: strings.Repeat("/a", 1500)},
+		{
+			name: "datetime", prefix: `/*/:id<datetime(2006\-01\-02)>`, covered: "/a/2024-05-01/s", value: "2024-05-01",
+			open: "/a/2024-05/s", path: strings.Repeat("/2024-05", 400),
+		},
+		{name: "custom", prefix: "/*-:id<counting>", open: "/a-b/s", path: "/" + long},
+		// the constraint takes every value, and the text behind it fails
+		{name: "accepted", prefix: `/*-:id<regex(^[a-z\-]+$)>/:n<int>`, covered: "/a-b/1/s", value: "b", open: "/a-b/c", path: "/" + long + "/c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			app := New()
+			app.RegisterCustomConstraint(countingConstraint{calls: &calls})
+			app.Use(tc.prefix, func(c Ctx) error { return c.SendString("guard id=" + c.Params("id")) })
+			app.Get("/*", func(c Ctx) error { return c.SendString("route") })
+
+			if tc.covered != "" { // the counting constraint refuses every value
+				apptest.ExpectBody(t, app, tc.covered, StatusOK, "guard id="+tc.value)
+			}
+			apptest.ExpectBody(t, app, tc.open, StatusOK, "route")
+			calls = 0
+			apptest.ExpectBody(t, app, tc.path, StatusOK, "guard id=")
+			// the first guess asks once more
+			require.LessOrEqual(t, calls, maxConstraintChecks+1)
+		})
+	}
+}
+
+func Test_Route_Match_Middleware_WildcardSpansSegments(t *testing.T) {
+	t.Parallel()
+	deny := func(c Ctx) error { return c.SendStatus(StatusUnauthorized) }
+	for prefix, want := range map[string]int{"/*/:id<int>": StatusUnauthorized, "/:name/:id<int>": StatusOK} {
+		app := New()
+		app.Use(prefix, deny)
+		app.Get("/*", func(c Ctx) error { return c.SendStatus(StatusOK) })
+
+		apptest.Expect(t, app, "/blog/2024/comments", StatusUnauthorized)
+		apptest.Expect(t, app, "/blog/posts/2024/comments", want)
+	}
+}
+
 func Test_Route_Match_Middleware_ParamBeforeConst(t *testing.T) {
 	t.Parallel()
 	deny := func(c Ctx) error { return c.SendStatus(StatusUnauthorized) }

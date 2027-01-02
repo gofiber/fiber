@@ -468,9 +468,10 @@ func init() {
 				pathTestPartialMatch("/files/a.json/b.json.bak", "a"), pathTestPartialMatch("/files/a/b.json", "a/b"),
 				pathTestPartialMiss("/files/a.json.bak"),
 			),
-			// two wildcards keep the guess
+			// two wildcards try every end where the guess fails
 			pathTestRoute("/api/*/x/*/admin",
-				pathTestPartialMatch("/api/a/x/b/admin/c", "a", "b"), pathTestPartialMiss("/api/a/x/b/admin/admins"),
+				pathTestPartialMatch("/api/a/x/b/admin/c", "a", "b"), pathTestPartialMatch("/api/a/x/b/admin/admins", "a", "b"),
+				pathTestPartialMiss("/api/a/x/b/admins"),
 			),
 			// a prefix's plain parameter ends where the constant after it ends the segment;
 			// an endpoint keeps the first match
