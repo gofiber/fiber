@@ -6599,3 +6599,46 @@ func Test_App_Mount_AutoHeadUnresolvedConstraint(t *testing.T) {
 		})
 	}
 }
+
+// Test_Ctx_Method_ResumesBehindAutoHead pins that a generated HEAD route counts as the GET route it stands for when a
+// later HEAD route changes the method: the GET handler ran already.
+func Test_Ctx_Method_ResumesBehindAutoHead(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var ran []string
+	app.Get("/:any", func(c Ctx) error {
+		ran = append(ran, "get")
+		return c.Next()
+	})
+	app.Head("/item", func(c Ctx) error {
+		ran = append(ran, "head")
+		c.Method(MethodGet)
+		return c.Next()
+	})
+	app.Get("/item", func(Ctx) error {
+		ran = append(ran, "item")
+		return nil
+	})
+	app.Handler()(routerTestRequestCtx(MethodHead, "/item"))
+	require.Equal(t, []string{"get", "head", "item"}, ran)
+}
+
+// Benchmark_Ctx_Method_Next measures a handler of one method, behind many routes, that hands the request on as another.
+func Benchmark_Ctx_Method_Next(b *testing.B) {
+	app := New()
+	for i := range 100 {
+		app.All("/r"+strconv.Itoa(i), testSimpleHandler)
+	}
+	app.Post("/item", func(c Ctx) error {
+		c.Method(MethodGet)
+		return c.Next()
+	})
+	app.Get("/item", testSimpleHandler)
+	handler := app.Handler()
+	fctx := routerTestRequestCtx(MethodPost, "/item")
+	b.ReportAllocs()
+	for b.Loop() {
+		handler(fctx)
+		fctx.Request.Header.SetMethod(MethodPost)
+	}
+}

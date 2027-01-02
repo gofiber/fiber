@@ -2025,7 +2025,7 @@ func (app *App) routeIndexInTree(c *DefaultCtx) int {
 			// Resume early: rerunning a route is safer than skipping a guard.
 			return -1
 		}
-		pos = tree.lastCopyIndex(method.routes, ahead)
+		pos = app.lastCopyIndex(method, ahead)
 	}
 
 	// Every bucket is a subsequence of method.routes, so its routes up to pos lead it. The
@@ -2131,19 +2131,16 @@ func (app *App) routesAhead(route *Route) ([]*Route, bool) {
 	return tree.routes[:end+1], true
 }
 
-// lastCopyIndex returns the index of the last route in routes that copies one in
-// ahead, or -1. Routes only the other method holds stay behind it, unordered.
-func (t *routeTree) lastCopyIndex(routes, ahead []*Route) int {
-	byID := make(map[uint64][]*Route, len(ahead))
+// lastCopyIndex returns the index in method of the last route that copies one in
+// ahead, or -1. Routes only method holds stay behind it, unordered.
+func (app *App) lastCopyIndex(method *methodTree, ahead []*Route) int {
+	last := -1
 	for _, route := range ahead {
-		byID[route.id] = append(byID[route.id], route)
-	}
-	for i, route := range slices.Backward(routes) {
-		if !route.autoHead && slices.ContainsFunc(byID[route.id], func(other *Route) bool { return t.isCopy(route, other) }) {
-			return i
+		if pos, ok := app.copyPosition(method, route); ok {
+			last = max(last, pos)
 		}
 	}
-	return -1
+	return last
 }
 
 // buildTree build the prefix tree from the previously registered routes
