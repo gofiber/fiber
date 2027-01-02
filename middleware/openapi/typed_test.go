@@ -2579,7 +2579,6 @@ func Test_OpenAPI_TypedFormAppliesTheRequiredOptionToEveryBody(t *testing.T) {
 	} {
 		apptest.Expect(t, app, strictPost(tc.path, tc.contentType, tc.body), tc.status)
 	}
-	apptest.ExpectBody(t, app, strictPost("/optional", "", ""), fiber.StatusOK, `{"echo":"user"}`)
 
 	spec := modelSpec(t, app)
 	require.Contains(t, chainResponses(t, modelOperation(t, spec, "/file", "post")), "415")
@@ -2705,4 +2704,35 @@ func Test_OpenAPI_TypedTransformPromotedThroughANilEmbeddedPointer(t *testing.T)
 	document := string(fetchSpecBody(t, app))
 	require.Contains(t, document, `"title":"contact"`)
 	require.Contains(t, document, `"title":"own true"`)
+}
+
+func Test_OpenAPI_TypedFormWithoutABody(t *testing.T) {
+	t.Parallel()
+	type listRequest struct {
+		Page int `form:"page,default:1" query:"page" header:"X-Page" cookie:"page"`
+	}
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/list", func(_ fiber.Ctx, req *listRequest) (*userResponse, error) {
+		return &userResponse{Echo: strconv.Itoa(req.Page)}, nil
+	})
+	type keyRequest struct {
+		Key string `form:"key,required"`
+	}
+	Typed(app, fiber.MethodPost, "/key", func(_ fiber.Ctx, req *keyRequest) (*userResponse, error) { return &userResponse{Echo: req.Key}, nil })
+
+	header := func(key, value string) *http.Request {
+		req := strictPost("/list", fiber.MIMEApplicationForm, "")
+		req.Header.Set(key, value)
+		return req
+	}
+	// A default of the form does not take the place of what another source sent.
+	apptest.ExpectBody(t, app, strictPost("/list?page=3", "", ""), fiber.StatusOK, `{"echo":"3"}`)
+	apptest.ExpectBody(t, app, header("X-Page", "3"), fiber.StatusOK, `{"echo":"3"}`)
+	apptest.ExpectBody(t, app, header(fiber.HeaderCookie, "page=3"), fiber.StatusOK, `{"echo":"3"}`)
+
+	for _, contentType := range []string{"", fiber.MIMEApplicationForm, fiber.MIMEMultipartForm, fiber.MIMEMultipartForm + "; boundary=x"} {
+		apptest.Expect(t, app, strictPost("/list", contentType, ""), fiber.StatusOK)
+		apptest.Expect(t, app, strictPost("/key", contentType, ""), fiber.StatusBadRequest)
+	}
+	apptest.Expect(t, app, header(fiber.HeaderContentEncoding, "gzip"), fiber.StatusOK)
 }

@@ -664,7 +664,7 @@ type typedBinding struct {
 	object     *typedBinding // reads any other CBOR body, when a struct in the request type is written as an array; nil otherwise
 	locations  []*locationView
 	refused    []string // the tags of the formats a form cannot be sent in, as they skip its required option
-	form       bool     // the body is documented as a form, and an empty one is read too
+	needsForm  bool     // a form field is required, so an empty body is read as a form too
 	strict     bool     // the JSON body rejects unknown fields
 }
 
@@ -733,15 +733,20 @@ func newTypedBinding(t reflect.Type, method string) *typedBinding {
 	return binding
 }
 
-// readForm has the body of request type t read as a form: an empty one as well, so that the form binder applies the
-// required and default options, and none in a format that a required field has no tag for.
+// readForm has the required fields of request type t required of any body: an empty one is read as a form, so that the
+// form binder misses them, and one in a format that such a field has no tag for is refused.
 func (b *typedBinding) readForm(t reflect.Type) {
-	b.form = true
+	required := func(field *reflect.StructField) bool {
+		_, required := binderOption(field, tagForm, "required")
+		return required
+	}
+	if b.needsForm = anyBodyField(t, required); !b.needsForm {
+		return
+	}
 	for _, tag := range bodyTags {
 		skipsRequired := func(field *reflect.StructField) bool {
-			_, required := binderOption(field, tagForm, "required")
 			value := fieldTag(field, tag)
-			return required && (value == "" || value == "-")
+			return required(field) && (value == "" || value == "-")
 		}
 		ownDecoder := tag == tagJSON && b.root != nil // it says itself what JSON needs
 		if tag != tagForm && !ownDecoder && anyBodyField(t, skipsRequired) {
@@ -1001,7 +1006,7 @@ func (b *typedBinding) bind(c fiber.Ctx, req any) (fieldSources, error) {
 		}
 		decoder = b.forBody(bind)
 		hasBody = decoder.readsFields()
-	case b.form:
+	case b.needsForm:
 		hasBody, decode = true, bind.Form
 	default:
 	}
