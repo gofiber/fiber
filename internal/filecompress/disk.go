@@ -176,7 +176,7 @@ type siblings struct {
 
 // Open implements fs.FS.
 func (s *siblings) Open(name string) (fs.File, error) {
-	if !s.isCopy(name) {
+	if !isCopy(name, s.suffixes) {
 		// The file server asks for the file to compress it. Told that there is none, it tries the next index name.
 		info, err := s.Stat(name)
 		if err != nil {
@@ -190,8 +190,8 @@ func (s *siblings) Open(name string) (fs.File, error) {
 }
 
 // isCopy reports whether name is one that the app gives a copy.
-func (s *siblings) isCopy(name string) bool {
-	for _, suffix := range s.suffixes {
+func isCopy(name string, suffixes []string) bool {
+	for _, suffix := range suffixes {
 		if strings.HasSuffix(name, suffix) {
 			return true
 		}

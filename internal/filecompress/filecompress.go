@@ -78,6 +78,7 @@ type server struct {
 	disk     *disk
 	copies   *copies
 	suffixes [len(encodings)]string // of the copies that the app makes, empty for an encoding it configured none for
+	made     []string               // the suffixes that are set in suffixes
 	lifetime time.Duration          // for which the file server keeps a file open, 0 if it opens it for each request
 	id       uint64
 }
@@ -110,11 +111,10 @@ func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
 	// The suffixes under which former versions wrote their own copies, the defaults among them, are never looked up:
 	// what lies under them was not put there by the app.
 	s := &server{copies: copies, path: files.PathRewrite}
-	var suffixes []string
 	for i := range encodings {
 		if suffix := configured[encodings[i].name]; suffix != "" && !fspath.CompressedCopy([]byte(suffix)) {
 			s.suffixes[i] = suffix
-			suffixes = append(suffixes, suffix)
+			s.made = append(s.made, suffix)
 		}
 	}
 
@@ -131,7 +131,7 @@ func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
 			s.lifetime = fasthttp.FSHandlerCacheDuration
 		}
 	}
-	if len(suffixes) > 0 || files.GenerateIndexPages {
+	if len(s.made) > 0 || files.GenerateIndexPages {
 		path := files.PathRewrite
 		if s.disk.isFile {
 			// The file server looks for no copy of what an empty path names, so the one file goes by its name there.
@@ -139,7 +139,7 @@ func newHandler(files *fasthttp.FS, copies *copies) fasthttp.RequestHandler {
 			path = func(*fasthttp.RequestCtx) []byte { return name }
 		}
 		s.siblings = (&fasthttp.FS{
-			FS: &siblings{disk: s.disk, suffixes: suffixes}, AllowEmptyRoot: true, PathRewrite: path,
+			FS: &siblings{disk: s.disk, suffixes: s.made}, AllowEmptyRoot: true, PathRewrite: path,
 			IndexNames: files.IndexNames, GenerateIndexPages: files.GenerateIndexPages,
 			Compress: true, CompressBrotli: true, CompressZstd: true, CompressedFileSuffixes: files.CompressedFileSuffixes,
 			CacheDuration: files.CacheDuration, SkipCache: files.SkipCache, CleanStop: files.CleanStop,
@@ -307,6 +307,10 @@ func resetDate(header *fasthttp.ResponseHeader, appDate string) {
 // it answered and whether the response was sent compressed. It reports false for both, with the file as it is stored, if
 // there is neither, or only a copy that is older than the file.
 func (s *server) serveSibling(ctx *fasthttp.RequestCtx, appDate string) (answered, coded bool) { //nolint:nonamedreturns // gocritic unnamedResult requires naming the pair
+	// Asked for by its own name, a copy is a file as any other, which the file server would compress for each request.
+	if isCopy(utils.UnsafeString(s.path(ctx)), s.made) {
+		return false, false
+	}
 	resp := &ctx.Response
 	resetDate(&resp.Header, appDate) // before the header is kept: a file asked for again has its own date, or none
 	before := fasthttp.AcquireResponse()
