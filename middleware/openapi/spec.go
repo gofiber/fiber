@@ -33,6 +33,7 @@ const (
 	locHeader           = "header"
 	ruleContains        = "contains"  // the validate rule, and the schema keyword of that name
 	tagOmitEmpty        = "omitempty" // the json option, and the validate rule of that name
+	tagOmitZero         = "omitzero"
 	ruleMin             = "min"
 	schemaKeyMinimum    = "minimum"
 	schemaKeyThen       = "then"

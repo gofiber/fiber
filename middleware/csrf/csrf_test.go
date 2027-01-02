@@ -2940,7 +2940,67 @@ func Test_CSRF_CanceledRequest_ContextIgnoringStorageStillRunsHandler(t *testing
 	}
 }
 
-// Test_CSRF_SessionMiddleware_ContextEnds: storing the token in a loaded session ends with the request too.
+// Test_CSRF_Session_ContextEnds: at whichever storage call of csrf the context of a request ends, the handler does not
+// run, and csrf waits for what it writes to the session. Cut short, a write could reach the storage after a logout, and
+// bring the session back.
+func Test_CSRF_Session_ContextEnds(t *testing.T) {
+	t.Parallel()
+	for _, managed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("session middleware=%t", managed), func(t *testing.T) {
+			t.Parallel()
+			for call, ended := 1, true; ended; call++ {
+				ended = false
+				storage := &storagetest.Hooked{Memory: storagetest.New()}
+				storage.HonorContext = true
+				sessions, store := session.NewWithStore(session.Config{Storage: storage})
+				calls, writes, cut := 0, 0, false
+				app := fiber.New()
+				app.Get("/login", sessions, func(c fiber.Ctx) error {
+					session.FromContext(c).Set("user", "a")
+					return nil
+				})
+				if managed {
+					app.Use(sessions)
+				}
+				app.Use(func(c fiber.Ctx) error {
+					ctx, end := context.WithCancel(context.Background())
+					defer end()
+					c.SetContext(ctx)
+					storage.ClearCalls()
+					storage.Served = func(ctx context.Context) error {
+						calls++
+						if calls == call {
+							ended = true
+							end()
+						}
+						if n := len(storage.Calls(storagetest.OpSet)); n > writes {
+							writes = n
+							cut = cut || ctx.Err() != nil
+						}
+						return ctx.Err()
+					}
+					return c.Next()
+				}, New(Config{Session: store}))
+				app.Get("/", func(c fiber.Ctx) error {
+					storage.Served = nil // csrf is done
+					return c.SendStatus(fiber.StatusOK)
+				})
+
+				cookies := cookieHeaderOf(apptest.Expect(t, app, "/login", fiber.StatusOK))
+				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, cookies)))
+				want := fiber.StatusOK
+				if ended {
+					want = fiber.StatusForbidden
+				}
+				require.Equal(t, want, resp.StatusCode, "the context ended at call %d", call)
+				require.False(t, cut, "the write at call %d was cut short", call)
+			}
+		})
+	}
+}
+
+// Test_CSRF_SessionMiddleware_ContextEnds: a context that has ended fails the read before the token is stored in a loaded
+// session, when the storage honors the context.
 func Test_CSRF_SessionMiddleware_ContextEnds(t *testing.T) {
 	t.Parallel()
 	storage := storagetest.New()
@@ -2972,4 +3032,91 @@ func Test_CSRF_SessionMiddleware_ContextEnds(t *testing.T) {
 	apptest.Expect(t, app, request(), fiber.StatusForbidden)
 	ended = false
 	apptest.Expect(t, app, request(), fiber.StatusOK)
+}
+
+func Test_CSRF_DeleteToken_RevokesContextToken(t *testing.T) {
+	t.Parallel()
+	t.Run("single use POST logout", func(t *testing.T) {
+		t.Parallel()
+		storage := storagetest.New()
+		app := fiber.New()
+		app.Use(New(Config{Storage: storage, SingleUseToken: true}))
+		app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+		app.Post("/protected", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+		var rotated string
+		app.Post("/logout", func(c fiber.Ctx) error {
+			rotated = TokenFromContext(c)
+			return HandlerFromContext(c).DeleteToken(c)
+		})
+
+		resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+		token1 := responseCookie(t, resp, ConfigDefault.CookieName).Value
+		require.NotEmpty(t, token1)
+
+		logout := apptest.Req(fiber.MethodPost, "/logout",
+			apptest.WithHeader(fiber.HeaderCookie, ConfigDefault.CookieName+"="+token1),
+			apptest.WithHeader(HeaderName, token1),
+		)
+		apptest.Expect(t, app, logout, fiber.StatusOK)
+		require.NotEmpty(t, rotated)
+		require.NotEqual(t, token1, rotated)
+
+		// The rotated token created during POST /logout must be revoked from storage.
+		_, exists := storage.Data[storagePrefix+rotated]
+		require.False(t, exists)
+
+		replay := apptest.Req(fiber.MethodPost, "/protected",
+			apptest.WithHeader(fiber.HeaderCookie, ConfigDefault.CookieName+"="+rotated),
+			apptest.WithHeader(HeaderName, rotated),
+		)
+		apptest.Expect(t, app, replay, fiber.StatusForbidden)
+	})
+
+	t.Run("stale cookie on GET logout", func(t *testing.T) {
+		t.Parallel()
+		storage := storagetest.New()
+		app := fiber.New()
+		app.Use(New(Config{Storage: storage}))
+		app.Post("/protected", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+
+		var minted string
+		app.Get("/logout", func(c fiber.Ctx) error {
+			minted = TokenFromContext(c)
+			return HandlerFromContext(c).DeleteToken(c)
+		})
+
+		logout := apptest.Req(fiber.MethodGet, "/logout",
+			apptest.WithHeader(fiber.HeaderCookie, ConfigDefault.CookieName+"=stale"),
+		)
+		apptest.Expect(t, app, logout, fiber.StatusOK)
+		require.NotEmpty(t, minted)
+
+		replay := apptest.Req(fiber.MethodPost, "/protected",
+			apptest.WithHeader(fiber.HeaderCookie, ConfigDefault.CookieName+"="+minted),
+			apptest.WithHeader(HeaderName, minted),
+		)
+		apptest.Expect(t, app, replay, fiber.StatusForbidden)
+	})
+
+	t.Run("handler of an outer middleware", func(t *testing.T) {
+		t.Parallel()
+		app := fiber.New()
+		app.Use(New(Config{CookieName: "outer"}))
+		app.Use("/inner", func(c fiber.Ctx) error {
+			c.Locals("outer", HandlerFromContext(c))
+			return c.Next()
+		}, New(Config{CookieName: "inner"}))
+		app.Get("/", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+		app.Post("/protected", func(c fiber.Ctx) error { return c.SendStatus(fiber.StatusOK) })
+		app.Get("/inner/logout", func(c fiber.Ctx) error {
+			return fiber.Locals[*Handler](c, "outer").DeleteToken(c)
+		})
+
+		outer := responseCookie(t, apptest.Expect(t, app, "/", fiber.StatusOK), "outer").Value
+		cookie := apptest.WithHeader(fiber.HeaderCookie, "outer="+outer)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/protected", cookie, apptest.WithHeader(HeaderName, outer)), fiber.StatusOK)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/inner/logout", cookie), fiber.StatusOK)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/protected", cookie, apptest.WithHeader(HeaderName, outer)), fiber.StatusForbidden)
+	})
 }

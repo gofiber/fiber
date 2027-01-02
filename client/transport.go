@@ -15,6 +15,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/crosshost"
 	"github.com/gofiber/fiber/v3/internal/escapedpath"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/redirectbody"
 	"github.com/gofiber/fiber/v3/internal/tlshandshake"
 	"github.com/gofiber/utils/v2"
@@ -760,7 +761,7 @@ func doRedirectsWithClient(req *fasthttp.Request, resp *fasthttp.Response, opts 
 			return fasthttp.ErrTooManyRedirects
 		}
 
-		location := resp.Header.Peek("Location")
+		location := fieldname.First(&resp.Header, fasthttp.HeaderLocation, !resp.Header.NormalizingDisabled())
 		if len(location) == 0 {
 			opts.readCookies(req, resp)
 			return fasthttp.ErrMissingLocation

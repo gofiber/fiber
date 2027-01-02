@@ -311,9 +311,10 @@ func NewFastHTTPHandler(h http.Handler) fasthttp.RequestHandler {
 		if offered {
 			defer func() { hc.contain(recover()) }()
 		}
+		inherited := ctx.Response.IsBodyStream()
 		adapted(ctx)
 		if offered {
-			hc.writer.frame(ctx)
+			hc.writer.frame(ctx, inherited)
 			if !hc.writer.carried.flushed && hc.stopped {
 				wiretarget.SetBeforeAnswer(ctx, stoppedKey{}, true)
 			}
@@ -360,8 +361,8 @@ func (w *watchedWriter) release() {
 }
 
 // frame gives the response that the handler has returned or flushed the length that net/http would give it, and the trailer fields that
-// fasthttpadaptor has dropped.
-func (w *watchedWriter) frame(ctx *fasthttp.RequestCtx) {
+// fasthttpadaptor has dropped. inherited tells that the response had a body stream before, which stays if the handler wrote nothing.
+func (w *watchedWriter) frame(ctx *fasthttp.RequestCtx, inherited bool) { //nolint:revive // flag-parameter: what the response was
 	if ctx.Hijacked() {
 		return // the handler may go on to write
 	}
@@ -373,7 +374,7 @@ func (w *watchedWriter) frame(ctx *fasthttp.RequestCtx) {
 		resp.Header.SetContentLength(length) // which fasthttpadaptor leaves out, or was not told
 	}
 	switch {
-	case resp.IsBodyStream() && w.whole > 0 && !w.carried.flushed && w.written.Load() >= int64(length):
+	case resp.IsBodyStream() && w.whole > 0 && !w.carried.flushed && w.written.Load() >= int64(length) && (!inherited || w.written.Load() > 0):
 		resp.Body() // makes it one: it is whole already, and a stream for the trailer fields alone, which follow a body too
 	case resp.IsBodyStream():
 	case ctx.IsHead():

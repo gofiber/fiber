@@ -74,6 +74,45 @@ func Test_PutOn(t *testing.T) {
 	require.Equal(t, []string{"id=xyb; path=/", "skipped=c"}, sent(ctx), "from in front of them")
 }
 
+// Test_PutBack pins that a response which Ctx.End has sent gets the cookies back that it was sent with, whatever was done to them
+// since, each with the layers that it has by then, and gets the others once on the rest of the way.
+func Test_PutBack(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(header *fasthttp.ResponseHeader){
+		"not changed": func(*fasthttp.ResponseHeader) {},
+		"removed":     func(header *fasthttp.ResponseHeader) { header.DelAllCookies() },
+		"replaced": func(header *fasthttp.ResponseHeader) {
+			header.DelAllCookies()
+			header.Add(fasthttp.HeaderSetCookie, "id=late")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := request(t, "Cookie: id=xya")
+			outer := cookielayertest.Codec("x", nil).Enter(ctx)
+			inner := cookielayertest.Codec("y", nil).Enter(ctx)
+			set(ctx, "id=b; path=/")
+			set(ctx, "skipped=c")
+
+			takeOff, response := cookielayer.Keep(ctx), new(fasthttp.Response)
+			require.NoError(t, cookielayer.Send(ctx))
+			ctx.Response.CopyTo(response)
+			takeOff()
+			putBack := func(want string) {
+				change(&ctx.Response.Header)
+				cookielayer.PutBack(ctx, response)
+				require.Equal(t, []string{want, "skipped=c"}, sent(ctx))
+				require.Equal(t, "id=b; path=/", cookielayer.AsSet(ctx, want))
+			}
+			putBack("id=b; path=/")
+			require.NoError(t, inner.Leave(ctx))
+			putBack("id=yb; path=/")
+			require.NoError(t, outer.Leave(ctx))
+			putBack("id=xyb; path=/")
+		})
+	}
+}
+
 // Test_Leave_Fails pins that no cookie is left without its layer.
 func Test_Leave_Fails(t *testing.T) {
 	t.Parallel()
