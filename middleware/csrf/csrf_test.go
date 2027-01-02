@@ -2940,7 +2940,67 @@ func Test_CSRF_CanceledRequest_ContextIgnoringStorageStillRunsHandler(t *testing
 	}
 }
 
-// Test_CSRF_SessionMiddleware_ContextEnds: storing the token in a loaded session ends with the request too.
+// Test_CSRF_Session_ContextEnds: at whichever storage call of csrf the context of a request ends, the handler does not
+// run, and csrf waits for what it writes to the session. Cut short, a write could reach the storage after a logout, and
+// bring the session back.
+func Test_CSRF_Session_ContextEnds(t *testing.T) {
+	t.Parallel()
+	for _, managed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("session middleware=%t", managed), func(t *testing.T) {
+			t.Parallel()
+			for call, ended := 1, true; ended; call++ {
+				ended = false
+				storage := &storagetest.Hooked{Memory: storagetest.New()}
+				storage.HonorContext = true
+				sessions, store := session.NewWithStore(session.Config{Storage: storage})
+				calls, writes, cut := 0, 0, false
+				app := fiber.New()
+				app.Get("/login", sessions, func(c fiber.Ctx) error {
+					session.FromContext(c).Set("user", "a")
+					return nil
+				})
+				if managed {
+					app.Use(sessions)
+				}
+				app.Use(func(c fiber.Ctx) error {
+					ctx, end := context.WithCancel(context.Background())
+					defer end()
+					c.SetContext(ctx)
+					storage.ClearCalls()
+					storage.Served = func(ctx context.Context) error {
+						calls++
+						if calls == call {
+							ended = true
+							end()
+						}
+						if n := len(storage.Calls(storagetest.OpSet)); n > writes {
+							writes = n
+							cut = cut || ctx.Err() != nil
+						}
+						return ctx.Err()
+					}
+					return c.Next()
+				}, New(Config{Session: store}))
+				app.Get("/", func(c fiber.Ctx) error {
+					storage.Served = nil // csrf is done
+					return c.SendStatus(fiber.StatusOK)
+				})
+
+				cookies := cookieHeaderOf(apptest.Expect(t, app, "/login", fiber.StatusOK))
+				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderCookie, cookies)))
+				want := fiber.StatusOK
+				if ended {
+					want = fiber.StatusForbidden
+				}
+				require.Equal(t, want, resp.StatusCode, "the context ended at call %d", call)
+				require.False(t, cut, "the write at call %d was cut short", call)
+			}
+		})
+	}
+}
+
+// Test_CSRF_SessionMiddleware_ContextEnds: a context that has ended fails the read before the token is stored in a loaded
+// session, when the storage honors the context.
 func Test_CSRF_SessionMiddleware_ContextEnds(t *testing.T) {
 	t.Parallel()
 	storage := storagetest.New()
