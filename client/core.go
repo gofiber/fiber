@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"sync"
@@ -58,6 +59,10 @@ func (c *core) getRetryConfig() *RetryConfig {
 // execFunc is the core logic to send the request and receive the response.
 // It leverages the fasthttp client, optionally with retries or redirects.
 func (c *core) execFunc() (*Response, error) {
+	if _, closed := c.req.RawRequest.BodyStream().(closedBody); closed {
+		return nil, http.ErrBodyReadAfterClose
+	}
+
 	// do not close, these will be returned to the pool
 	errChan := acquireErrChan()
 	respChan := acquireResponseChan()
@@ -68,12 +73,19 @@ func (c *core) execFunc() (*Response, error) {
 	// already done gets ErrTimeoutOrCancel at once and may release its request.
 	reqv := fasthttp.AcquireRequest()
 	c.req.RawRequest.CopyTo(reqv)
-	// A body stream is the caller's own reader: a call that can return before the goroutine only lends it.
+	// A body stream is the caller's own reader: a call that can return before the transport is done only lends
+	// it, and so does one with a closer that RawRequest, which holds it as well, must not close again.
 	var lent *lentBody
 	if bodyStream := c.req.RawRequest.BodyStream(); bodyStream != nil {
 		size := c.req.RawRequest.Header.ContentLength()
-		if c.ctx.Done() != nil {
-			lent = &lentBody{r: bodyStream}
+		closesOnce := mustCloseOnce(bodyStream)
+		// A PipelineClient behind a balancer goes on writing after the balancer's own timeout.
+		if closesOnce || c.ctx.Done() != nil || c.client.LBClient() != nil {
+			lent = &lentBody{r: bodyStream, ctx: c.ctx}
+			if closesOnce {
+				lent.owner = c.req.RawRequest
+			}
+			defer lent.Close() //nolint:errcheck // the call reports its own error
 			bodyStream = lent.reader(size)
 		}
 		reqv.SetBodyStream(bodyStream, size)
@@ -203,9 +215,6 @@ func (c *core) execFunc() (*Response, error) {
 	case <-c.ctx.Done():
 		// The exchange in flight ends with the call: its connection is closed.
 		c.cancel.end()
-		if lent != nil {
-			_ = lent.Close() //nolint:errcheck // the call has failed already, with the error to report
-		}
 		go func() { // drain the channels and release the response
 			select {
 			case resp := <-respChan:
@@ -229,6 +238,8 @@ func bodyStreamSpent(req *fasthttp.Request) bool {
 // caller's body after the call returned (a relayed c.BodyStream() is back in the server's pool by then).
 type lentBody struct {
 	r     io.Reader
+	ctx   context.Context   //nolint:containedctx // the context of the call
+	owner *fasthttp.Request // set when r must be closed once: the request that holds it, too
 	err   error
 	mu    sync.Mutex // held while the reader is in use
 	once  sync.Once
@@ -252,16 +263,25 @@ func (b *lentBody) reader(size int) io.Reader {
 func (b *lentBody) Read(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.ended.Load() {
+	if b.givenUp() {
 		return 0, ErrTimeoutOrCancel
 	}
-	return b.r.Read(p) //nolint:wrapcheck // the caller's reader, passed through
+	n, err := b.r.Read(p)
+	// Asked again: the pipe of a SetBodyStreamWriter ends with io.EOF when it is closed, which would complete the body.
+	if b.givenUp() {
+		return 0, ErrTimeoutOrCancel
+	}
+	return n, err //nolint:wrapcheck // the caller's reader, passed through
+}
+
+func (b *lentBody) givenUp() bool {
+	return b.ended.Load() || b.ctx.Err() != nil
 }
 
 // Close ends the loan, waits out a Read in progress and closes the reader once.
 func (b *lentBody) Close() error {
 	b.ended.Store(true)
-	if b.closesDuringRead() {
+	if closesDuringRead(b.r) {
 		// Before taking mu: closing is what ends a Read blocked on a pipe, file or conn.
 		b.closeOnce()
 	}
@@ -272,20 +292,42 @@ func (b *lentBody) Close() error {
 }
 
 // closesDuringRead reports whether the reader is documented as safe to close while a Read is in progress.
-func (b *lentBody) closesDuringRead() bool {
-	switch b.r.(type) {
+func closesDuringRead(r io.Reader) bool {
+	switch r.(type) {
 	case *io.PipeReader, *os.File, net.Conn:
 		return true
 	}
 	return false
 }
 
+// mustCloseOnce reports whether a second Close may do harm, as it does when Close hands a buffer back to a pool.
+func mustCloseOnce(r io.Reader) bool {
+	_, ok := r.(io.Closer)
+	return ok && !closesDuringRead(r)
+}
+
 func (b *lentBody) closeOnce() {
 	b.once.Do(func() {
+		if b.owner != nil {
+			// A request lets go of its stream only by closing it, so the owner does.
+			size := b.owner.Header.ContentLength()
+			b.err = b.owner.CloseBodyStream()
+			if size != 0 {
+				b.owner.SetBodyStream(closedBody{}, size)
+			}
+			return
+		}
 		if closer, ok := b.r.(io.Closer); ok {
 			b.err = closer.Close()
 		}
 	})
+}
+
+// closedBody stands in for a stream that was closed with content still announced, so that it is not sent again as empty.
+type closedBody struct{}
+
+func (closedBody) Read([]byte) (int, error) {
+	return 0, io.EOF
 }
 
 type sizedBody struct {

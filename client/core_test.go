@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1347,20 +1349,39 @@ func Test_Execute_CancelTakesBackBodyStream(t *testing.T) {
 				}()
 				return pr, reading
 			}},
+			{name: "stream writer", body: func(t *testing.T) (io.Reader, <-chan struct{}) {
+				t.Helper()
+				done := make(chan struct{})
+				t.Cleanup(func() { close(done) })
+				conn, ok := fasthttp.NewStreamReader(func(*bufio.Writer) { <-done }).(net.Conn)
+				require.True(t, ok)
+				body := &readingConn{Conn: conn, reading: make(chan struct{})}
+				return body, body.reading
+			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				body, reading := tc.body(t)
-				finished := make(chan struct{})
+				finished := make(chan error, 1)
 				result := canceled(t, body, reading, func(stream io.Reader) {
-					defer close(finished)
-					_, _ = io.Copy(io.Discard, stream) //nolint:errcheck // ends with the closed reader
+					_, err := io.Copy(io.Discard, stream)
+					finished <- err
 				})
 
 				require.ErrorIs(t, apptest.Recv(t, result, time.Second, "the call did not return"), ErrTimeoutOrCancel)
-				apptest.Recv(t, finished, time.Second, "the transport did not finish")
+				require.ErrorIs(t, apptest.Recv(t, finished, time.Second, "the transport did not finish"), ErrTimeoutOrCancel,
+					"the transport took the body for a complete one")
 			})
 		}
+	})
+
+	t.Run("a writer that ends after the cancellation does not complete the body", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		body := lentBody{ctx: ctx, r: fasthttp.NewStreamReader(func(*bufio.Writer) { cancel() })}
+		_, err := io.Copy(io.Discard, &body)
+		require.ErrorIs(t, err, ErrTimeoutOrCancel)
+		require.NoError(t, body.Close())
 	})
 
 	t.Run("a LimitedReader still gives the length", func(t *testing.T) {
@@ -1401,6 +1422,130 @@ func Test_Execute_CancelTakesBackBodyStream(t *testing.T) {
 		require.Equal(t, "7 payload", resp.String())
 		require.ErrorIs(t, file.Close(), os.ErrClosed, "the body was not closed")
 	})
+}
+
+func Test_Core_BodyStreamIsClosedOnce(t *testing.T) {
+	t.Parallel()
+	const site = "http://example.com/"
+	refused := func(string) (net.Conn, error) { return nil, errors.New("connection refused") }
+
+	for _, tc := range []struct {
+		dial    fasthttp.DialFunc
+		name    string
+		timeout time.Duration
+		size    int
+	}{
+		{name: "sent", size: 7},
+		{name: "sent in chunks", size: -1},
+		{name: "sent with a timeout", size: 7, timeout: time.Minute},
+		{name: "not sent", size: 7, dial: refused},
+		{name: "not sent with a timeout", size: -1, timeout: time.Minute, dial: refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := clientTestAClient(t, func(app *fiber.App) {
+				app.Post("/", func(c fiber.Ctx) error { return c.Send(c.Body()) })
+			})
+			if tc.dial != nil {
+				client.SetDial(tc.dial)
+			}
+			post := func(req *Request) (string, error) {
+				resp, err := req.Post(site)
+				if err != nil {
+					return "", err
+				}
+				defer resp.Close()
+				return resp.String(), nil
+			}
+			body := &countedBody{Reader: strings.NewReader("payload")}
+			req := AcquireRequest().SetClient(client).SetTimeout(tc.timeout)
+			req.RawRequest.SetBodyStream(body, tc.size)
+
+			got, err := post(req)
+			require.Equal(t, int32(1), body.closes.Load(), "the body was not closed when the call returned")
+			_, resendErr := post(req)
+			require.ErrorIs(t, resendErr, http.ErrBodyReadAfterClose)
+			if tc.dial == nil {
+				require.NoError(t, err)
+				require.Equal(t, "payload", got)
+
+				req.RawRequest.SetBodyStream(strings.NewReader("another"), 7)
+				got, err = post(req)
+				require.NoError(t, err)
+				require.Equal(t, "another", got)
+			} else {
+				require.Error(t, err)
+			}
+
+			ReleaseRequest(req)
+			require.Equal(t, int32(1), body.closes.Load())
+		})
+	}
+
+	t.Run("a stream announced as empty can be sent again", func(t *testing.T) {
+		t.Parallel()
+		body := &countedBody{Reader: strings.NewReader("")}
+		req := clientTestBRequest(t).SetClient(clientAOKClient(t))
+		req.RawRequest.SetBodyStream(body, 0)
+		for range 2 {
+			resp, err := req.Get(site)
+			require.NoError(t, err)
+			resp.Close()
+		}
+		require.Equal(t, int32(1), body.closes.Load())
+	})
+}
+
+// countedBody counts how often it is closed.
+type countedBody struct {
+	io.Reader
+	closes atomic.Int32
+}
+
+func (b *countedBody) Close() error {
+	b.closes.Add(1)
+	return nil
+}
+
+// pipelineLBClient returns a client whose balancer sends through a PipelineClient.
+func pipelineLBClient(dial fasthttp.DialFunc, timeout time.Duration) *Client {
+	return NewWithLBClient(&fasthttp.LBClient{Timeout: timeout, Clients: []fasthttp.BalancingClient{
+		&fasthttp.PipelineClient{Addr: "example.com:80", Dial: dial},
+	}})
+}
+
+// The writer goroutine of a PipelineClient still has the body stream when the balancer's timeout ends the call.
+func Test_LBClient_TakesBackBodyStream(t *testing.T) {
+	t.Parallel()
+	for _, redirects := range []int{0, 1} {
+		t.Run(strconv.Itoa(redirects)+" redirects", func(t *testing.T) {
+			t.Parallel()
+			const timeout = 50 * time.Millisecond
+			dial, hungUp := silentServer(t)
+			body := &stalledBody{reading: make(chan struct{}), release: make(chan struct{})}
+			req := clientTestBRequest(t).SetClient(pipelineLBClient(dial, timeout)).SetMaxRedirects(redirects)
+			req.RawRequest.SetBodyStream(body, -1)
+
+			result := make(chan error, 1)
+			go func() {
+				_, err := req.Query("http://example.com/upload")
+				result <- err
+			}()
+			apptest.Recv(t, body.reading, time.Second, "the body was not read")
+			select {
+			case err := <-result:
+				close(body.release)
+				require.FailNow(t, "the call returned while its body was being read", "%v", err)
+			case <-time.After(3 * timeout):
+			}
+			close(body.release)
+			require.ErrorIs(t, apptest.Recv(t, result, time.Second, "the call did not return"), fasthttp.ErrTimeout)
+			require.Equal(t, int32(1), body.closes.Load())
+			require.False(t, body.closedMidRead.Load(), "the body was closed during its read")
+			apptest.Recv(t, hungUp, time.Second, "the request was not given up")
+			require.Equal(t, int32(1), body.reads.Load(), "the body was read again")
+		})
+	}
 }
 
 // readingConn signals the first Read, which then blocks until the connection is closed.
