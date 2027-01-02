@@ -505,3 +505,44 @@ func (noopRoundTripper) RoundTrip(_ *fasthttp.HostClient, _ *fasthttp.Request, r
 	resp.Header.SetStatusCode(fasthttp.StatusNoContent)
 	return false, nil
 }
+
+// BenchmarkForward_UpstreamHeaders forwards a response with a usual number of header lines. Only a response that holds
+// header lines already needs buffers of its own for them.
+func BenchmarkForward_UpstreamHeaders(b *testing.B) {
+	policy := normalizePolicy(proxyTestAllowPrivatePolicy())
+	cli := &fasthttp.Client{Transport: roundTripperFunc(func(_ *fasthttp.Request, res *fasthttp.Response) error {
+		for _, name := range []string{
+			"Cache-Control", "Etag", "Last-Modified", "Vary", "X-Content-Type-Options", "X-Frame-Options",
+			"Referrer-Policy", "Strict-Transport-Security", "X-Request-Id", "X-Runtime", "Accept-Ranges", "Age",
+		} {
+			res.Header.Set(name, "upstream-value")
+		}
+		return nil
+	})}
+	send := func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
+		return cli.Do(req, res)
+	}
+	for _, preset := range []bool{false, true} {
+		b.Run(fmt.Sprintf("HeaderSetBefore=%t", preset), func(b *testing.B) {
+			app := fiber.New()
+			app.Get("/", func(c fiber.Ctx) error {
+				if preset {
+					c.Set("X-First", "first")
+				}
+				return doActionWithPolicy(c, "http://203.0.113.5/", policy, nil, send, cli)
+			})
+			handler := app.Handler()
+			var ctx fasthttp.RequestCtx
+			ctx.Request.Header.SetMethod(fiber.MethodGet)
+			ctx.Request.SetRequestURI("/")
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx.Response.Reset()
+				handler(&ctx)
+			}
+			if ctx.Response.StatusCode() != fiber.StatusOK || len(ctx.Response.Header.Peek("X-Runtime")) == 0 {
+				b.Fatalf("unexpected response: %s", ctx.Response.String())
+			}
+		})
+	}
+}

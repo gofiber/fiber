@@ -24,7 +24,9 @@ import (
 // A handler may still hold the body res has by now. It keeps the buffer of that one: the client would give it to another
 // request at once where it takes a second buffer for the upstream's, as for a body that declares no length.
 func upstreamResponse(streams bool, res *fasthttp.Response) *fasthttp.Response { //nolint:revive // flag-parameter: streams is the client's setting
-	fieldname.DetachResponse(&res.Header) // the same goes for the header values a handler read
+	if holdsFields(&res.Header) {
+		fieldname.DetachResponse(&res.Header) // the same goes for the header values a handler read
+	}
 	if !streams && !res.StreamBody {
 		if !res.IsBodyStream() && len(res.Body()) > 0 {
 			res.SwapBody(nil)
@@ -37,6 +39,19 @@ func upstreamResponse(streams bool, res *fasthttp.Response) *fasthttp.Response {
 	res.Header.CopyTo(&upstream.Header)
 	upstream.StreamBody, upstream.StreamBodyIf, upstream.SkipBody = res.StreamBody, res.StreamBodyIf, res.SkipBody
 	return upstream
+}
+
+// defaultContentType is what a header without a Content-Type of its own reports, in bytes that no response overwrites.
+var defaultContentType = new(fasthttp.ResponseHeader).ContentType()
+
+// holdsFields reports whether h has a value in its own buffers that a handler can have read.
+func holdsFields(h *fasthttp.ResponseHeader) bool {
+	for _, value := range h.All() {
+		if len(value) == 0 || &value[0] != &defaultContentType[0] {
+			return true
+		}
+	}
+	return false
 }
 
 // streamPastLimit has upstream stream a body that is not known to fit limit, whatever its StreamBodyIf says. A
@@ -116,8 +131,12 @@ type unreadableFieldsError struct {
 	cause error
 }
 
-func (unreadableFieldsError) Error() string {
-	return "proxy: cannot read the header fields of the upstream response"
+func (e unreadableFieldsError) Error() string {
+	const text = "proxy: cannot read the header fields of the upstream response"
+	if _, ok := errors.AsType[*fasthttp.ErrSmallBuffer](e.cause); ok {
+		return text + ": small read buffer, increase ReadBufferSize"
+	}
+	return text
 }
 
 func (e unreadableFieldsError) Unwrap() error { return e.cause }
