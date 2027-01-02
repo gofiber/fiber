@@ -26,6 +26,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/fspath"
 	"github.com/gofiber/fiber/v3/internal/precondition"
+	"github.com/gofiber/fiber/v3/internal/routematch"
 	"github.com/gofiber/fiber/v3/internal/urlnorm"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
@@ -42,6 +43,7 @@ const invalidPathSentinel = "/__fiber_invalid__"
 type rewrite struct {
 	path   []byte
 	sent   []byte                  // the request URI's path as sent, while a listing is built from the routed one
+	typ    []byte                  // the response's Content-Type before the file server, empty if none was set
 	header fasthttp.ResponseHeader // the response header before the file server, which keeps only a 304's own fields
 }
 
@@ -63,7 +65,6 @@ type fileServer struct {
 	root          string
 	wildcard      string // a trailing wildcard after another parameter, whose value is the rest of the path
 	prefix        string // the route prefix stripped from the path, prefixLen bytes long
-	prefixPattern string // the route pattern before the wildcard
 	fsRootPrefix  []byte // the fs.FS subdirectory served, put before every path
 	prefixLen     int    // length of the route prefix stripped from the path, without its trailing slash; -1 when a parameter hides it
 	decodeEscapes bool   // off under UnescapePath, which already decoded everything
@@ -127,14 +128,21 @@ func (s *fileServer) prefixEnd(c fiber.Ctx, p string) int {
 		}
 		if at := s.overriddenEnd(req, value); at < 0 {
 			// a file root needs no name, only a path that is still on the route
-			if s.rootIsFile && fiber.RoutePatternMatch(p, c.Route().Path, *s.config) {
+			if _, matches := routematch.LastParam(c); s.rootIsFile && matches {
 				return -1
 			}
 			return at
 		}
 	}
-	if moved && (end < 0 || !fiber.RoutePatternMatch(p[:end], s.prefixPattern, *s.config)) {
-		return movedPrefix
+	if moved {
+		rest, matches := routematch.LastParam(c)
+		at := len(matched) - len(rest)
+		if at > 0 && p[at-1] == '/' {
+			at--
+		}
+		if !matches || at != end {
+			return movedPrefix
+		}
 	}
 	return end
 }
@@ -433,9 +441,6 @@ func New(root string, cfg ...Config) fiber.Handler {
 		if prefixLen > 0 {
 			server.prefix = prefix[:prefixLen]
 		}
-		if wildcard != "" {
-			server.prefixPattern = strings.TrimSuffix(pattern[:len(pattern)-1], "/")
-		}
 		return server
 	}
 
@@ -508,12 +513,19 @@ func New(root string, cfg ...Config) fiber.Handler {
 
 			// fasthttp caches a listing under the routed path but writes its links from
 			// the request URI, which reads "/pub/..%2F..%2Fx/.." as "/x/", not "/pub/"
-			rerouted := config.Browse && path != utils.UnsafeString(fctx.URI().PathOriginal())
-			if rerouted {
-				uri := fctx.URI()
+			uri := fctx.URI()
+			rerouted := config.Browse && path != utils.UnsafeString(uri.PathOriginal())
+			// fasthttp redirects dir to dir/ unless the request URI ends in a slash, which it also reads an encoded one
+			// as. The router does not under StrictRouting, so the index would skip the guard of the route for dir/.
+			encodedSlash := server.strictRouting && !strings.HasSuffix(path, "/") && bytes.HasSuffix(uri.Path(), []byte{'/'})
+			if rerouted || encodedSlash {
 				rw.sent = append(rw.sent[:0], uri.PathOriginal()...)
-				target := wiretarget.Routed(c)
-				uri.SetPath(target[:pathEnd(target)])
+				if encodedSlash {
+					uri.SetPath(invalidPathSentinel)
+				} else {
+					target := wiretarget.Routed(c)
+					uri.SetPath(target[:pathEnd(target)])
+				}
 			}
 
 			// fasthttp keeps only the fields a 304 must repeat, which has to say what the 200 would: without a
@@ -524,6 +536,10 @@ func New(root string, cfg ...Config) fiber.Handler {
 			if conditional {
 				fctx.Response.Header.CopyTo(&rw.header)
 			}
+			header := &fctx.Response.Header
+			header.SetNoDefaultContentType(true)
+			rw.typ = append(rw.typ[:0], header.ContentType()...)
+			header.SetNoDefaultContentType(server.config.DisableDefaultContentType)
 			// A file goes out as 200 whatever status was set ahead, the 404 of a miss that NotFoundHandler answers
 			// for one, so the request is judged as one for a 200 (RFC 9110 §13.2.1).
 			fctx.Response.SetStatusCode(fiber.StatusOK)
@@ -549,10 +565,13 @@ func New(root string, cfg ...Config) fiber.Handler {
 				c.Vary(fiber.HeaderAcceptEncoding)
 			}
 
-			if rerouted {
-				fctx.URI().SetPathBytes(rw.sent)
+			if rerouted || encodedSlash {
+				uri.SetPathBytes(rw.sent)
 			}
 			fctx.RemoveUserValue(rewriteKey{})
+			if status := fctx.Response.StatusCode(); status == fiber.StatusNotFound || status == fiber.StatusForbidden {
+				fctx.SetContentTypeBytes(rw.typ) // a miss has no type of its own
+			}
 
 			// fasthttp redirects a directory named without its slash to the path
 			// it opened, which lacks the route prefix
@@ -634,7 +653,6 @@ func New(root string, cfg ...Config) fiber.Handler {
 		}
 
 		// Reset response to default
-		fctx.SetContentType("") // Issue #420
 		fctx.Response.SetStatusCode(fiber.StatusOK)
 		fctx.Response.SetBodyString("")
 

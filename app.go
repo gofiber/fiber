@@ -34,11 +34,13 @@ import (
 	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/freshness"
+	"github.com/gofiber/fiber/v3/internal/httpbridge"
 	"github.com/gofiber/fiber/v3/internal/iprange"
 	"github.com/gofiber/fiber/v3/internal/logtemplate"
 	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -2210,6 +2212,7 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	app.answerRefusedRequest(rctx, err)
 
 	if timeoutResp := rctx.LastTimeoutErrorResponse(); timeoutResp != nil {
+		go httpbridge.LogPanic("the reset of a refused request", func() { wiretarget.CloseTimedOut(rctx) }) // no server does it
 		if requesthold.Bridged(fctx) {
 			// This keeps the connection, which the handler may still use, from another request. fasthttp's server closes its own.
 			fctx.TimeoutErrorWithResponse(timeoutResp)

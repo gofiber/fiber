@@ -1500,6 +1500,73 @@ func Test_App_RefusedRequest_StreamedAnswer(t *testing.T) {
 	apptest.Recv(t, closed, time.Second, "the local is closed")
 }
 
+// blockedStream is a body whose first Read waits for proceed, and that fails once it is closed.
+type blockedStream struct {
+	io.Reader
+	reading, proceed chan struct{}
+	once             sync.Once
+	closed           atomic.Bool
+}
+
+func (s *blockedStream) Read(p []byte) (int, error) {
+	s.once.Do(func() { close(s.reading); <-s.proceed })
+	if s.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	return s.Reader.Read(p) //nolint:wrapcheck // it passes io.EOF on
+}
+
+func (s *blockedStream) Close() error { s.closed.Store(true); return nil }
+
+// The end of a net/http handler that took the connection of a refused request over leaves the answer of the ErrorHandler, which the
+// server may be reading, alone.
+func Test_App_RefusedRequest_HijackedChainLeavesTheAnswer(t *testing.T) {
+	t.Parallel()
+	stream := &blockedStream{Reader: strings.NewReader("too large"), reading: make(chan struct{}), proceed: make(chan struct{})}
+	app := New(Config{BodyLimit: 16, ErrorHandler: func(c Ctx, _ error) error {
+		return c.Status(StatusRequestEntityTooLarge).SendStream(stream)
+	}})
+	app.Use(func(c Ctx) error {
+		// Closed behind the hold, once the handler has returned.
+		c.Locals("last", apptest.Closer(func() { close(stream.proceed) }))
+		return c.Next()
+	}, func(w http.ResponseWriter, _ *http.Request) {
+		_, _, err := http.NewResponseController(w).Hijack()
+		assert.NoError(t, err)
+		<-stream.reading
+	})
+	app.Handler()
+
+	fctx := wireRequestCtx(t, "POST / HTTP/1.1\r\nHost: example.com\r\n\r\n", nil)
+	app.serverErrorHandler(fctx, fasthttp.ErrBodyTooLarge)
+	require.Equal(t, StatusRequestEntityTooLarge, fctx.Response.StatusCode())
+	body, err := io.ReadAll(fctx.Response.BodyStream())
+	require.NoError(t, err)
+	require.Equal(t, "too large", string(body))
+	require.False(t, stream.closed.Load())
+}
+
+// What the chain of a refused request left open is closed once a handler that a fasthttp.TimeoutHandler gave up on is done.
+func Test_App_RefusedRequest_TimedOutChainIsClosed(t *testing.T) {
+	t.Parallel()
+	app := New(Config{BodyLimit: 16})
+	closed, release := make(closedLocal), make(chan struct{})
+	app.Use(func(c Ctx) error {
+		c.Locals("local", closed)
+		return c.Next()
+	}, fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, 20*time.Millisecond, "late"))
+
+	resp := rawExpectStatus(t, startRawServer(t, app), "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 99999\r\n\r\n", StatusRequestTimeout)
+	require.Equal(t, "late", resp.body)
+	select {
+	case <-closed:
+		require.Fail(t, "closed while the handler still runs")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	apptest.Recv(t, closed, 5*time.Second, "the local is not closed")
+}
+
 // A refused request with no Use chain and the default ErrorHandler is answered in place, with few allocations.
 // AllocsPerRun panics under t.Parallel, so this test stays sequential.
 func Test_App_RefusedRequest_WithoutChainAnswersInPlace(t *testing.T) {

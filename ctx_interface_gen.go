@@ -256,8 +256,9 @@ type Ctx interface {
 	// armed: a second release would hand one context to two requests.
 	ForceRelease()
 	releaseAbandoned()
-	// ScheduleReclaim arms automatic reclamation of an abandoned context, returning
-	// it to the pool once it is safe to do so.
+	// ScheduleReclaim arms automatic reclamation of an abandoned context, releasing
+	// it once it is safe to do so. It is left to the garbage collector then, not pooled:
+	// a ForceRelease that comes late cannot reach another request.
 	//
 	// handlerDone must be closed once the goroutine that still uses this context
 	// (for the timeout middleware, the handler goroutine) has completely finished.
