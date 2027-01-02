@@ -18,6 +18,13 @@ import (
 	"github.com/valyala/fasthttp"
 )
 
+// readsAs reports whether host is what fasthttp reads the Host field as in a URI, in lower case and percent-decoded.
+func readsAs(host, field []byte) bool {
+	uri := fasthttp.AcquireURI()
+	defer fasthttp.ReleaseURI(uri)
+	return uri.Parse(field, nil) == nil && bytes.Equal(uri.Host(), host)
+}
+
 // Balancer creates a load balancer among multiple upstream servers.
 // Servers (or a Client with Clients) is required: without one Balancer panics at startup.
 func Balancer(config ...Config) fiber.Handler {
@@ -197,7 +204,7 @@ func Balancer(config ...Config) fiber.Handler {
 				return nil
 			}
 			// fasthttp sends the host of a parsed URI, which is still the client's if the hook read the URI before it set the field.
-			if host := req.Header.Host(); len(host) > 0 && !bytes.Equal(host, originalHost) && utils.EqualFold(req.URI().Host(), originalHost) {
+			if host := req.Header.Host(); len(host) > 0 && !bytes.Equal(host, originalHost) && readsAs(req.URI().Host(), originalHost) {
 				req.URI().SetHostBytes(host[bytes.LastIndexByte(host, '@')+1:])
 			}
 		}

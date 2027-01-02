@@ -237,6 +237,7 @@ func Test_Proxy_Balancer_ModifyRequestSetsHost(t *testing.T) {
 		hook   func(c fiber.Ctx)
 		name   string
 		want   string
+		client string // the Host received, unless the usual one
 		noHost bool
 	}{
 		{name: "field", want: "pinned.example", hook: func(c fiber.Ctx) { c.Request().Header.SetHost("pinned.example") }},
@@ -245,6 +246,10 @@ func Test_Proxy_Balancer_ModifyRequestSetsHost(t *testing.T) {
 			c.Request().Header.Set(fiber.HeaderHost, "Pinned.example")
 		}},
 		{name: "field after the query was read, no Host received", noHost: true, want: "pinned.example", hook: func(c fiber.Ctx) {
+			_ = c.Query("x")
+			c.Request().Header.SetHost("pinned.example")
+		}},
+		{name: "field after the query was read, escaped Host received", client: "m%C3%BCnchen.example", want: "pinned.example", hook: func(c fiber.Ctx) {
 			_ = c.Query("x")
 			c.Request().Header.SetHost("pinned.example")
 		}},
@@ -271,8 +276,8 @@ func Test_Proxy_Balancer_ModifyRequestSetsHost(t *testing.T) {
 				return nil
 			}}))
 			client := "Public.example"
-			if tc.noHost {
-				client = ""
+			if tc.client != "" || tc.noHost {
+				client = tc.client
 			}
 			require.Equal(t, tc.want+"/a?x=1", string(rawRequest(t, app, "/a?x=1", client).Body()))
 		})
