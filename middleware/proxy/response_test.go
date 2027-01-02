@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -106,6 +107,74 @@ func Test_Proxy_UpstreamBodyReadFailure(t *testing.T) {
 			// As a client of the caller's own can stream it.
 			_, err = (&upstreamBody{Reader: iotest.ErrReader(io.ErrClosedPipe), limit: limit}).Read(make([]byte, 8))
 			require.ErrorIs(t, err, io.ErrClosedPipe, "the time of the exchange did not close it")
+		})
+	}
+}
+
+// Test_Proxy_UpstreamBody_ReleasedOnce checks that a streamed body gives the upstream's response back to the pool on the
+// first Close only, and is not read after it: an HTTP client that is handed the body closes it, and so does fasthttp.
+func Test_Proxy_UpstreamBody_ReleasedOnce(t *testing.T) {
+	t.Parallel()
+	upstream := fasthttp.AcquireResponse()
+	upstream.SetBodyString("pooled")
+	body := &upstreamBody{Reader: bytes.NewReader(upstream.Body()), upstream: upstream, closed: make(chan struct{})}
+	require.NoError(t, body.Close())
+
+	again := false
+	body.upstream = new(fasthttp.Response) // another test may hold the pooled one by now
+	body.upstream.SetCompletionCallback(func() { again = true })
+	require.NoError(t, body.Close())
+	require.False(t, again)
+
+	_, err := body.Read(make([]byte, 8))
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+}
+
+// busyStream is read once, by a Read that lingers for a moment after end was closed.
+type busyStream struct {
+	started, end chan struct{}
+	reading      atomic.Bool
+}
+
+func (s *busyStream) Read([]byte) (int, error) {
+	s.reading.Store(true)
+	defer s.reading.Store(false)
+	close(s.started)
+	<-s.end
+	time.Sleep(20 * time.Millisecond)
+	return 0, io.EOF
+}
+
+// closableStream is a busyStream that Close ends.
+type closableStream struct{ *busyStream }
+
+func (s closableStream) Close() error { close(s.end); return nil }
+
+// Test_Proxy_UpstreamBody_CloseDuringRead checks that the response is released only once a running Read has returned, which
+// Close cuts short for a stream that can be closed.
+func Test_Proxy_UpstreamBody_CloseDuringRead(t *testing.T) {
+	t.Parallel()
+	for name, closable := range map[string]bool{"closable stream": true, "stream without a Close": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			busy := &busyStream{started: make(chan struct{}), end: make(chan struct{})}
+			var stream io.Reader = busy
+			if closable {
+				stream = closableStream{busy}
+			}
+			released := make(chan bool, 1)
+			upstream := new(fasthttp.Response)
+			upstream.SetBodyStream(stream, -1)
+			upstream.SetCompletionCallback(func() { released <- busy.reading.Load() })
+			body := &upstreamBody{Reader: stream, upstream: upstream}
+
+			go func() { _, err := body.Read(nil); assert.ErrorIs(t, err, io.EOF) }()
+			apptest.Recv(t, busy.started, 5*time.Second)
+			if !closable {
+				time.AfterFunc(20*time.Millisecond, func() { close(busy.end) })
+			}
+			require.NoError(t, body.Close())
+			require.False(t, apptest.Recv(t, released, 5*time.Second), "released during the read")
 		})
 	}
 }

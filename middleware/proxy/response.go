@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -140,7 +141,9 @@ type upstreamBody struct {
 	err      error         // the failure of a read, a body past its limit included, which the reads after it return too
 	limit    int64
 	read     int64
+	mu       sync.Mutex  // held by a Read: an HTTP client that sends the body on reads it on a goroutine of its own
 	timedOut atomic.Bool // timer went off
+	released atomic.Bool // see Close
 }
 
 // endAfter closes the connection to the upstream when bound, the time the exchange had, has passed again and the body
@@ -176,6 +179,11 @@ func (b *upstreamBody) endWithClient(ctx *fasthttp.RequestCtx) {
 }
 
 func (b *upstreamBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.err == nil && b.released.Load() {
+		b.err = io.ErrClosedPipe // the stream may read from a buffer that is another response's by now
+	}
 	if b.err != nil {
 		return 0, b.err
 	}
@@ -201,13 +209,25 @@ func (b *upstreamBody) Read(p []byte) (int, error) {
 	return n, err // fasthttp expects the reader's own io.EOF
 }
 
+// Close releases the upstream's response, once: an HTTP client that sends the body on closes it too, besides fasthttp,
+// and a response released twice would serve two requests at a time.
 func (b *upstreamBody) Close() error {
+	if b.released.Swap(true) {
+		return nil
+	}
 	if b.timer != nil {
 		b.timer.Stop()
 	}
 	if b.closed != nil {
 		close(b.closed)
 	}
+	switch b.Reader.(type) {
+	case fasthttp.ReadCloserWithError, io.Closer:
+		_ = b.upstream.CloseBodyStream() //nolint:errcheck // ends a Read that waits for the upstream, which holds mu
+	default: // a stream of a caller's transport that cannot be closed while it is read
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	fasthttp.ReleaseResponse(b.upstream)
 	return nil
 }
@@ -219,6 +239,8 @@ func (b *upstreamBody) Close() error {
 // exactly the error's text cannot be told from what Body left, so it counts as the failure: a caller that
 // wants a status of its own returns an error.
 func (b *upstreamBody) failureStands(res *fasthttp.Response) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.err == nil {
 		return false
 	}
