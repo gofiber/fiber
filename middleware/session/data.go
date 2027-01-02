@@ -48,6 +48,10 @@ type data struct {
 	// mutated is set by Set, Delete and Reset: the request changed the session, so its save
 	// stands over a change another request stored meanwhile. Only a decode clears it.
 	mutated atomic.Bool
+	// reads are the keys the handler has read, under readMu as a Get holds the read lock only. They are few, so a list
+	// is faster than a map.
+	reads  []any
+	readMu sync.Mutex
 }
 
 // valueMayAlias reports whether the caller could mutate the session through v
@@ -138,6 +142,10 @@ func (d *data) reset(f format) {
 	d.mutated.Store(true)
 	d.errs = nil
 	clear(d.Data)
+	d.readMu.Lock()
+	clear(d.reads) // the keys may refer to a request
+	d.reads = d.reads[:0]
+	d.readMu.Unlock()
 }
 
 // Get retrieves a value from the data map by key. The value of a session with a codec is
@@ -449,6 +457,60 @@ func (d *data) decodeRecord(rawData []byte, codec *namedCodec) ([]byte, error) {
 		d.format = held
 	}
 	return snapshot, err
+}
+
+// noteRead notes that the handler was given the value under key, or was told that there is none. It comes after that read,
+// which panics for a key that cannot be compared.
+func (d *data) noteRead(key any) {
+	d.readMu.Lock()
+	if !slices.Contains(d.reads, key) {
+		d.reads = append(d.reads, key)
+	}
+	d.readMu.Unlock()
+}
+
+// heldData is what hold returns of a data.
+type heldData struct {
+	format  format
+	values  map[any]any
+	isDirty bool
+}
+
+// hold returns what a decode replaces, for putBack.
+func (d *data) hold() heldData {
+	d.RLock()
+	defer d.RUnlock()
+	held := heldData{format: d.format, values: d.Data, isDirty: d.dirty.Load()}
+	if len(held.values) == 0 { // a decode would fill this map
+		held.values = make(map[any]any)
+	}
+	return held
+}
+
+// putBack undoes the decodes since hold returned held.
+func (d *data) putBack(held heldData) {
+	d.Lock()
+	defer d.Unlock()
+	d.format, d.Data = held.format, held.values
+	d.dirty.Store(held.isDirty)
+}
+
+// sameReads reports whether the values that the handler has read are the same in before, which it read them from.
+func (d *data) sameReads(before map[any]any) bool {
+	d.RLock()
+	defer d.RUnlock()
+	d.readMu.Lock()
+	defer d.readMu.Unlock()
+	read, now := make(map[any]any, len(d.reads)), make(map[any]any, len(d.reads))
+	for _, key := range d.reads {
+		if value, ok := before[key]; ok {
+			read[key] = value
+		}
+		if value, ok := d.Data[key]; ok {
+			now[key] = value
+		}
+	}
+	return sameData(read, now)
 }
 
 // editedSince reports whether the data differs from snapshot, the bytes it was decoded

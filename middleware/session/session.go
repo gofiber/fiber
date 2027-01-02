@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -46,7 +45,6 @@ type Session struct {
 	isFresh     bool                    // if new session
 	loaded      bool                    // the data was read from storage under the current id
 	dropped     bool                    // another request ended or rotated it: never stored or sent again
-	read        atomic.Bool             // the handler was given a value or the keys
 	destroyed   bool                    // Destroy deleted it: a save starts it over under a new ID
 	left        bool                    // leaveCtx was called: it neither hands out ctx nor caches its ID on the request any more; under reqMu
 }
@@ -126,7 +124,6 @@ func releaseSession(s *Session) {
 	s.loaded = false
 	s.dropped = false
 	s.destroyed = false
-	s.read.Store(false)
 	if s.data != nil {
 		s.data.reset(gobStream)
 	}
@@ -327,17 +324,16 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 	// Another request changed it since the load and this one changed nothing, in place
 	// included: the rotated session carries that change, not the snapshot this request loaded.
 	if stored != nil {
-		switch {
-		case !s.overtakenBy(stored):
-			s.takeKept(stored)
-		case s.read.Load():
-			// What the handler sets from now on may rest on the values it has read, so they stay.
-			overtaken = stored
-		default:
+		if s.overtakenBy(stored) {
 			// Rotated even when the decode fails: the old key is already gone, so the save
 			// stores this request's snapshot, which a failed decode leaves as it was, under
 			// the new ID rather than nothing.
-			err = s.decodeSessionData(stored)
+			var yielded bool
+			if yielded, err = s.yieldTo(stored); !yielded {
+				overtaken = stored
+			}
+		} else {
+			s.takeKept(stored)
 		}
 	}
 
@@ -354,6 +350,18 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 		_ = s.storeRotated(ctx) //nolint:errcheck // the rotation stands; the save stores the session again
 	}
 	return err
+}
+
+// yieldTo takes over raw, which another request changed, and reports whether it did. It does not if a value that the
+// handler has read is another one there, as what the handler sets next may rest on it. The caller holds s.mu.
+func (s *Session) yieldTo(raw []byte) (bool, error) {
+	own, snapshot := s.data.hold(), s.rawData
+	if err := s.decodeSessionData(raw); err != nil || s.data.sameReads(own.values) {
+		return true, err
+	}
+	s.data.putBack(own)
+	s.rawData = snapshot
+	return false, nil
 }
 
 // storeOvertaken stores raw, which another request changed, under the new ID and keeps the snapshot of this one: the save
@@ -734,7 +742,6 @@ func (s *Session) Keys() []any {
 	if s.data == nil {
 		return []any{}
 	}
-	s.read.Store(true)
 	return s.data.Keys()
 }
 
@@ -1076,8 +1083,9 @@ func (s *Session) Get(key any) any {
 	if s.data == nil {
 		return nil
 	}
-	s.read.Store(true)
-	return s.data.Get(key)
+	value := s.data.Get(key)
+	s.data.noteRead(key)
+	return value
 }
 
 // fetch returns what is stored under key, as it is held, and whether there is a value.
@@ -1086,8 +1094,9 @@ func (s *Session) fetch(key any) (any, bool) {
 	if s.data == nil {
 		return nil, false
 	}
-	s.read.Store(true)
-	return s.data.fetch(key)
+	value, ok := s.data.fetch(key)
+	s.data.noteRead(key)
+	return value, ok
 }
 
 // GetAs returns the value stored under key as a V, and whether it is one: ok is
