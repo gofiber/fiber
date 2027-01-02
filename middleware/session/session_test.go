@@ -2615,6 +2615,54 @@ func Test_Session_RegenerateDropsWhatWasDeleted(t *testing.T) {
 	}
 }
 
+// Test_Session_TakingARightAway: only the end of the session holds against a request that changes it, as its save stores what it loaded.
+func Test_Session_TakingARightAway(t *testing.T) {
+	t.Parallel()
+	set := func(t *testing.T, s *Session) { t.Helper(); s.Set("user", "alice") }
+	regenerate := func(t *testing.T, s *Session) { t.Helper(); require.NoError(t, s.Regenerate()) }
+	for _, tc := range []struct {
+		name  string
+		role  any // what is stored once another request deleted the key
+		steps []func(t *testing.T, s *Session)
+	}{
+		{name: "Set", role: "admin", steps: []func(*testing.T, *Session){set}},
+		{name: "Set, Regenerate", role: "admin", steps: []func(*testing.T, *Session){set, regenerate}},
+		{name: "Regenerate, Set", steps: []func(*testing.T, *Session){regenerate, set}},
+	} {
+		for _, ends := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, ends %t", tc.name, ends), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				store := NewStore(Config{Storage: memory.New()})
+				id := seedSession(t, app, store, func(s *Session) { s.Set("role", "admin") })
+
+				inFlight := loadSession(t, app, store, id)
+				require.Equal(t, "admin", inFlight.Get("role"))
+				if ends {
+					require.NoError(t, store.Delete(t.Context(), id))
+				} else {
+					other := loadSession(t, app, store, id)
+					other.Delete("role")
+					require.NoError(t, other.Save())
+				}
+				for _, step := range tc.steps {
+					step(t, inFlight)
+				}
+				require.NoError(t, inFlight.Save())
+
+				if ends {
+					sessionTestRequireGone(t, store, id)
+					sessionTestRequireGone(t, store, inFlight.ID())
+					return
+				}
+				stored := sessionTestStored(t, store, inFlight.ID())
+				require.Equal(t, tc.role, stored.Get("role"))
+				require.Equal(t, "alice", stored.Get("user"))
+			})
+		}
+	}
+}
+
 // Test_Session_RegenerateKeepsEdits: a value that was read before Regenerate and changed in place after it is stored.
 func Test_Session_RegenerateKeepsEdits(t *testing.T) {
 	t.Parallel()
