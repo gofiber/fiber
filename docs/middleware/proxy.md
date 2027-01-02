@@ -152,7 +152,7 @@ app.Use(proxy.Balancer(proxy.Config{
 
 The request reaches the upstream as HTTP/1.1, whatever protocol the inbound request used. A protocol token inherited from it, such as `HTTP/2` behind the `net/http` adaptor, is reset so that the request line stays valid.
 
-The upstream's response replaces the whole response: headers a handler or middleware set before the proxy ran, such as `Cache-Control: no-store`, `Vary` or a `Set-Cookie`, do not go out unless the upstream sends them too. Set them again in `ModifyResponse`, or after `Do` returns.
+The upstream's response replaces the whole response: headers a handler or middleware set before the proxy ran, such as `Cache-Control: no-store`, `Vary` or a `Set-Cookie`, do not go out unless the upstream sends them too. A value read from one of them before keeps what was read. Set them again in `ModifyResponse`, or after `Do` returns.
 
 ### Response body size, timeouts and connection caps
 

@@ -940,6 +940,55 @@ func Test_Proxy_FailedExchangeKeepsStreamChoice(t *testing.T) {
 	}
 }
 
+// Test_Proxy_ResponseHeaderReadBefore checks that a response header a handler read before the exchange keeps its value.
+func Test_Proxy_ResponseHeaderReadBefore(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// No more lines than the handler set, which then fit the slots of those.
+		w.Header()[fiber.HeaderDate] = nil
+		w.Header()["X-Upstream"] = []string{"other", "others"}
+		w.Header().Set(fiber.HeaderSetCookie, "k=o")
+	}))
+	t.Cleanup(upstream.Close)
+	for name, handler := range proxyTestStreamedHandlers(strings.TrimPrefix(upstream.URL, "http://"), 0) {
+		for mode, streamIf := range map[string]func(*fasthttp.ResponseHeader) bool{
+			"streamed": nil,
+			"buffered": func(*fasthttp.ResponseHeader) bool { return false },
+		} {
+			t.Run(name+", "+mode, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Get("/", func(c fiber.Ctx) error {
+					c.Set("X-First", "first")
+					c.Set("X-Second", "second")
+					c.Response().Header.Set(fiber.HeaderSetCookie, "a=b")
+					c.Response().StreamBodyIf = streamIf
+					first, second, cookie := c.GetRespHeader("X-First"), c.GetRespHeader("X-Second"), c.GetRespHeader(fiber.HeaderSetCookie)
+					err := handler(c)
+					assert.Equal(t, []string{"first", "second", "a=b"}, []string{first, second, cookie})
+					return err
+				})
+				apptest.Expect(t, app, "/", fiber.StatusOK)
+			})
+		}
+	}
+	t.Run("default client", func(t *testing.T) {
+		t.Parallel()
+		app := fiber.New()
+		app.Get("/", func(c fiber.Ctx) error {
+			c.Set("X-First", "first")
+			first := c.GetRespHeader("X-First")
+			err := doActionWithPolicy(c, upstream.URL, normalizePolicy(proxyTestAllowPrivatePolicy()), nil,
+				func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
+					return cli.Do(req, res)
+				})
+			assert.Equal(t, "first", first)
+			return err
+		})
+		apptest.Expect(t, app, "/", fiber.StatusOK)
+	})
+}
+
 // A failed exchange leaves the response empty whichever response the client filled, as fasthttp does for its own.
 func Test_Proxy_FailedExchangeEmptiesTheResponse(t *testing.T) {
 	t.Parallel()

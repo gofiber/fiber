@@ -11,6 +11,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/bodyhold"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
@@ -23,6 +24,7 @@ import (
 // A handler may still hold the body res has by now. It keeps the buffer of that one: the client would give it to another
 // request at once where it takes a second buffer for the upstream's, as for a body that declares no length.
 func upstreamResponse(streams bool, res *fasthttp.Response) *fasthttp.Response { //nolint:revive // flag-parameter: streams is the client's setting
+	fieldname.DetachResponse(&res.Header) // the same goes for the header values a handler read
 	if !streams && !res.StreamBody {
 		if !res.IsBodyStream() && len(res.Body()) > 0 {
 			res.SwapBody(nil)
