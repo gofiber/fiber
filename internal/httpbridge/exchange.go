@@ -2,7 +2,6 @@
 package httpbridge
 
 import (
-	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -14,23 +13,23 @@ import (
 
 	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/fiber/v3/log"
 )
 
 // Exchange is a request that a net/http server has read, and Ctx the ctx a fasthttp handler answers it on. It bundles
-// the RequestCtx with the per-request scratch space it needs (the noopConn handed to fasthttp, the io.LimitedReader used
-// to bound the request body, the URI the host is checked with), so a single pool entry serves them all and the request
-// path stays allocation-free.
+// the RequestCtx with the per-request scratch space it needs (the io.LimitedReader used to bound the request body, the URI the
+// host is checked with), so a single pool entry serves them all. Of a request that a server has read, only the connection is
+// allocated.
 type Exchange struct {
-	used     *noopConn   // the one of the three below that Ctx has
+	conn     *answerConn // the one that Ctx has: that of stream or of a requestConn
 	stream   *StreamConn // of a request that BeginStream has begun
-	conn     noopConn
-	tlsConn  tlsNoopConn
-	lr       io.LimitedReader
 	Ctx      fasthttp.RequestCtx
+	lr       io.LimitedReader
 	received []byte
 	uri      fasthttp.URI
-	probe    [1]byte // takes the read that reports the end of a body, see readDeclared
+	unnamed  requestConn // used again and again, for the requests that have no address as no server has read them
+	probe    [1]byte     // takes the read that reports the end of a body, see readDeclared
 }
 
 var pool = sync.Pool{
@@ -59,32 +58,61 @@ func Acquire() *Exchange {
 	return x
 }
 
-// Release gives x back to the pool, unless its ctx may still be in use.
-func (x *Exchange) Release() {
-	fctx := &x.Ctx
-	if x.stream != nil {
-		x.stream.detach()
+// Release gives x back to the pool, unless its ctx may still be in use. conn is what the request holds until no net/http
+// handler of it runs any more, or nil.
+func (x *Exchange) Release(conn interface{ Release() }) {
+	fctx, isOver := &x.Ctx, conn != nil
+	defer func() {
+		if isOver {
+			conn.Release()
+		}
+	}()
+	// What produces a body stream, as the compressor of the compress middleware does on a goroutine of its own, can go on
+	// once that is closed before its end, and still set a field of the response: it must be none of another request.
+	var drained bool
+	if x.conn != nil {
+		var w http.ResponseWriter
+		w, drained = x.conn.detach()
+		if x.stream != nil {
+			defer x.stream.limitEnd(w) // after the reset, which can wait for a net/http handler
+		}
 	}
 	switch {
-	case fctx.LastTimeoutErrorResponse() != nil || fctx.Hijacked():
-		// As fasthttp's server does, a timed-out ctx is left to the handler that may still run on it. A hijack
-		// stays on the ctx, which no Reset clears, so a hijacked ctx is not reused either.
-	case requesthold.Pending(fctx):
-		// A net/http handler flushed and outlived its response, as it does once the client has left. The reset
-		// waits for it, which Fiber's server does on the goroutine of the connection; net/http's server ends
-		// the exchange when this returns, so the reset is left to a goroutine. The ctx is not reused after it:
-		// what the handler left running may still read a local of its request that is a view of this ctx.
-		go x.resetAfterHandler()
+	case fctx.LastTimeoutErrorResponse() != nil:
+		// As with fasthttp's server, the handler that timed out may still run on the ctx.
+		go logPanic(func() { wiretarget.CloseTimedOut(fctx) })
+	case fctx.Hijacked() || requesthold.Pending(fctx):
+		// A net/http handler flushed and outlived its response, as it does once the client has left, or a handler
+		// hijacked the connection, which stays on the ctx whatever is reset. The reset waits for a net/http handler,
+		// which Fiber's server does on the goroutine of the connection; net/http's server ends the exchange when this
+		// returns, so the reset is left to a goroutine. The ctx is not reused after it: what the handler left running
+		// may still read a local of its request that is a view of this ctx.
+		//
+		// A server of the app waits here once the client has left. That keeps nobody waiting, and the handler counts for
+		// the requests that the client can run at once.
+		if x.stream != nil && x.stream.request.Context().Err() != nil {
+			logPanic(x.reset)
+			break
+		}
+		isOver = false
+		go func() {
+			if conn != nil {
+				defer conn.Release()
+			}
+			logPanic(x.reset)
+		}()
 	default:
 		x.reset()
-		pool.Put(x)
+		if drained {
+			pool.Put(x)
+		}
 	}
 }
 
 // reset resets x once its request was answered, as fasthttp's server resets a ctx then, and not when the pool hands
 // it to another request, if it ever does: the values of the request are closed when the request ends, and a ctx that
-// waits in the pool holds nothing of the request before, not its values, its bodies or its context, nor its address
-// or the state of its TLS connection.
+// waits in the pool holds nothing of the request before but the connection, which is replaced: not its values, its bodies
+// or its context.
 //
 // The request first, as fasthttp's server resets them: that closes the values the request left on it, and what a
 // value still writes to the response as it is closed must not be in the response of another request.
@@ -94,24 +122,25 @@ func (x *Exchange) reset() {
 	x.Ctx.Response.KeepBodyBuffer = false
 	x.Ctx.Request.Reset()
 	x.Ctx.Response.Reset()
-	// After the values, which may still read the addresses and the TLS state as they are closed.
-	x.stream, x.used = nil, nil
-	x.conn.remoteAddr, x.conn.localAddr = nil, nil
-	x.tlsConn.remoteAddr, x.tlsConn.localAddr = nil, nil
-	x.tlsConn.state = tls.ConnectionState{}
+	// After the values, which may still use the connection as they are closed.
+	if x.conn != nil && x.stream == nil { // a StreamConn needs its request until net/http has sent the end of the response
+		x.conn.reset()
+	}
+	x.conn, x.stream = nil, nil
 }
 
-// resetAfterHandler resets x for a request whose net/http handler outlived the response: the hold is the first value of
-// the request, and its Close waits for the handler before any other value is closed and before anything of the request
-// is given up. It runs on a goroutine of its own, where the panic of a value's Close would end the process and not the
-// one exchange net/http's server ends for a panic in its handler, so it is logged with its stack and goes no further.
-func (x *Exchange) resetAfterHandler() {
+// logPanic runs end, which closes the values of a request whose handler outlived the response. That of a net/http handler
+// waits for it: the hold is the first value of the request, and its Close waits before any other value is closed and
+// before anything of the request is given up. It runs on a goroutine of its own, where the panic of a value's Close would
+// end the process and not the one exchange net/http's server ends for a panic in its handler, so it is logged with its
+// stack and goes no further.
+func logPanic(end func()) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			log.Errorw("panic recovered in the reset of a request", "panic", rec, "stack", string(debug.Stack()))
 		}
 	}()
-	x.reset()
+	end()
 }
 
 // rootTarget is the target a host is parsed with; shared and never written.
@@ -123,36 +152,40 @@ func (x *Exchange) ParsesHost(host string) bool {
 	return x.uri.Parse(utils.UnsafeBytes(host), rootTarget) == nil
 }
 
-// Begin prepares the ctx of x for r: its connection and its method.
-func (x *Exchange) Begin(r *http.Request) {
+// Begin prepares the ctx of x for r, which Answer or the handler answers with w: its connection, its method, and what server
+// sets for its responses.
+func (x *Exchange) Begin(w http.ResponseWriter, r *http.Request, server *fasthttp.Server) {
 	// The address net/http's server took the connection on, which it leaves in the context of the request.
 	localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 	if !ok {
 		localAddr = nil
 	}
-	remoteAddr, err := resolveRemoteAddr(r.RemoteAddr, localAddr)
+	c := &x.unnamed
+	if r.RemoteAddr != "" || localAddr != nil {
+		c = new(requestConn)
+	}
+	remoteAddr, err := resolveRemoteAddr(r.RemoteAddr, localAddr, &c.addr)
 	if err != nil {
 		remoteAddr = nil // Fallback to nil
 	}
-	noop := &x.conn
-	var conn net.Conn = noop
+	x.conn = &c.answerConn
+	var conn net.Conn = x.conn
 	if r.TLS != nil {
 		// Carry the TLS state over, so c.Scheme() and c.Secure() describe the connection.
-		noop = &x.tlsConn.noopConn
-		x.tlsConn.state = *r.TLS
-		conn = &x.tlsConn
+		c.state = r.TLS
+		conn = &c.tlsAnswerConn
 	}
-	noop.reset(remoteAddr, localAddr)
-	x.used = noop
+	x.conn.open(w, r, server, remoteAddr, localAddr)
 
-	// Init2 mirrors fasthttp's RequestCtx.Init, but with a no-op
-	// connection instead of fasthttp's fakeAddrer, whose Write panics.
-	// Interim responses (e.g. SendEarlyHints' 103) are then silently
-	// discarded instead of panicking; the final response still reaches
-	// the client through the ResponseWriter, see Answer. Init2 only
+	// Init2 mirrors fasthttp's RequestCtx.Init, but with a connection
+	// that leads to the ResponseWriter, see answerConn. Init2 only
 	// touches connection metadata and buffer-retention flags, so the
 	// request is built directly into x.Ctx.Request afterwards — the same
 	// order fasthttp's Init uses, minus its full request copy.
 	x.Ctx.Init2(conn, disabledLogger, true)
 	x.Ctx.Request.Header.SetMethod(r.Method)
+	x.Ctx.Response.Header.SetNoDefaultContentType(server.NoDefaultContentType)
+	if server.DisableHeaderNamesNormalizing {
+		x.Ctx.Response.Header.DisableNormalizing() // net/http has spelled the names of the request already
+	}
 }

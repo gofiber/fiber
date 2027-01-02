@@ -31,7 +31,7 @@ type Config struct {
 	// ErrorHandler is called when a request is rejected.
 	// Receives ErrForbiddenHost as the error.
 	//
-	// Optional. Default: returns 403 Forbidden.
+	// Optional. Default: returns 403 Forbidden, or 421 Misdirected Request over HTTP/2.
 	ErrorHandler fiber.ErrorHandler
 
 	// AllowedHosts is the list of permitted host values.
@@ -67,6 +67,13 @@ func configDefault(config ...Config) Config {
 
 	if cfg.ErrorHandler == nil {
 		cfg.ErrorHandler = func(c fiber.Ctx, _ error) error {
+			// A client uses an HTTP/2 or HTTP/3 connection for every host that its certificate names, also for one that another
+			// server answers. It asks again on a connection of its own then (RFC 9110 Section 15.5.20), but it does not ask that
+			// server for its CORS policy once the one of this app has let the request through.
+			isLetThrough := c.Get(fiber.HeaderOrigin) != "" && c.GetRespHeader(fiber.HeaderAccessControlAllowOrigin) != ""
+			if protocol := c.Protocol(); (protocol == "HTTP/2" || protocol == "HTTP/3") && !isLetThrough {
+				return c.SendStatus(fiber.StatusMisdirectedRequest)
+			}
 			return c.SendStatus(fiber.StatusForbidden)
 		}
 	}

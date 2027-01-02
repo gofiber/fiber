@@ -36,6 +36,75 @@ func newStorageManager(storage fiber.Storage, shouldRedactKeys bool) *storageMan
 	return storageManager
 }
 
+// hold is sessionManager.hold for tokens that are stored on their own. A safe request is handed the one of its cookie, if
+// that is valid, which is renewed every time.
+func (m *storageManager) hold(c fiber.Ctx, sent string, cfg *Config, singleUse *singleUse) (string, time.Time, error) {
+	var token string
+	switch {
+	case sent == "":
+		if cookieToken := c.Cookies(cfg.CookieName); cookieToken != "" {
+			valid, err := m.has(c, cookieToken)
+			if err != nil {
+				return "", time.Time{}, err
+			}
+			if valid {
+				token = cookieToken
+			}
+		}
+	case cfg.SingleUseToken:
+		if taken, err := singleUse.take(c, sent, cfg, m); err != nil || !taken {
+			return "", time.Time{}, err
+		}
+	default:
+		if valid, err := m.has(c, sent); err != nil || !valid {
+			return "", time.Time{}, err
+		}
+		token = sent
+	}
+	// Cut short, a renewal could still reach the storage after another request used the token and took it out, and a
+	// replacement would leave the client without a token.
+	if cfg.SingleUseToken && (token != "" || sent != "") {
+		restore := detach(c)
+		defer restore()
+	}
+	if token == "" {
+		token = cfg.KeyGenerator()
+	}
+
+	expires, err := m.renew(c, token, cfg)
+	// After an error too, as a driver can report one for a write that reached its server.
+	if cfg.SingleUseToken && singleUse.takenMeanwhile(token) {
+		if delErr := deleteTokenFromStorage(c, token, cfg, nil, m); delErr != nil {
+			return "", time.Time{}, delErr
+		}
+		if err == nil {
+			token = cfg.KeyGenerator()
+			expires, err = m.renew(c, token, cfg)
+		}
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return token, expires, nil
+}
+
+// has reports whether the token is stored.
+func (m *storageManager) has(c fiber.Ctx, token string) (bool, error) {
+	raw, err := m.getRaw(c, token)
+	if err != nil {
+		return false, fmt.Errorf("csrf: failed to fetch token from storage: %w", err)
+	}
+	return raw != nil, nil
+}
+
+// renew stores the token for its full lifetime and returns when it expires.
+func (m *storageManager) renew(c fiber.Ctx, token string, cfg *Config) (time.Time, error) {
+	if err := m.setRaw(c, token, dummyValue, cfg.IdleTimeout); err != nil {
+		return time.Time{}, fmt.Errorf("csrf: failed to store token in storage: %w", err)
+	}
+	return time.Now().Add(cfg.IdleTimeout), nil
+}
+
 // get raw data from storage or memory
 func (m *storageManager) getRaw(c fiber.Ctx, key string) ([]byte, error) {
 	if m.storage != nil {

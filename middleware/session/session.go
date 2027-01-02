@@ -20,12 +20,12 @@ import (
 // Session serializes access to its internal state with mutexes, but it is
 // request-scoped and must not be used after the request lifecycle ends.
 type Session struct {
-	ctx fiber.Ctx // fiber context of the request; read it with requestCtx, which leaveCtx makes answer nil
-	// rctx is the request itself, for a session a panic unwound the middleware of. It
-	// still writes its cookies there, for whatever recovers the panic, while the handlers
-	// of the request run, which is as long as ctx serves that request: the fiber.Ctx goes
-	// back to the pool when they return, and serves another request then. Set and cleared
-	// by leaveCtx, under reqMu, with rconn and rnum.
+	ctx fiber.Ctx // fiber context of the request; read it with requestCtx, which answers nil once it is not the session's to use
+	// rctx is the request itself, nil for a session that has none or whose request is
+	// over. The session writes its cookies there, and only while the handlers of the
+	// request run, which is as long as ctx serves that request: the fiber.Ctx goes back
+	// to the pool when they return, and serves another request then. Set and cleared
+	// under reqMu, with rconn and rnum.
 	rctx        *fasthttp.RequestCtx
 	config      *Store                  // store configuration
 	data        *data                   // key value data
@@ -38,7 +38,7 @@ type Session struct {
 	sink        [1]extractors.Extractor // backs the one-element result of getExtractorInfo
 	idleTimeout time.Duration           // idleTimeout of this session
 	loadGen     uint64                  // idLock generation when the data was read from storage
-	rconn       uint64                  // connection of the request rctx served when the session was told of it, and
+	rconn       uint64                  // connection of the request rctx served when it was set, and
 	rnum        uint64                  // its number on that connection: rctx serves the requests that follow as well
 	mu          sync.RWMutex            // Mutex to protect non-data fields
 	reqMu       sync.Mutex              // held while the session touches its request, and by what ends the request for it (leaveCtx); taken after mu
@@ -46,7 +46,7 @@ type Session struct {
 	loaded      bool                    // the data was read from storage under the current id
 	dropped     bool                    // another request ended or rotated it: never stored or sent again
 	destroyed   bool                    // Destroy deleted it: a save starts it over under a new ID
-	requestOver bool                    // the request is over for the session, which touches none any more; under reqMu
+	left        bool                    // leaveCtx was called: it neither hands out ctx nor caches its ID on the request any more; under reqMu
 }
 
 // CtxCopyOmits leaves a session stored as a Local out of a copy of the request (see fiber.CopyCtx): it goes back to
@@ -116,7 +116,7 @@ func releaseSession(s *Session) {
 	s.idleTimeout = 0
 	s.ctx = nil
 	s.reqMu.Lock()
-	s.rctx, s.requestOver = nil, false
+	s.rctx, s.left = nil, false
 	s.reqMu.Unlock()
 	s.config = nil
 	s.extractor = extractors.Result{}
@@ -322,11 +322,15 @@ func (s *Session) RegenerateWithContext(ctx context.Context) error {
 	}
 	// Another request changed it since the load and this one changed nothing, in place
 	// included: the rotated session carries that change, not the snapshot this request loaded.
-	if stored != nil && s.overtakenBy(stored) {
-		// Rotated even when the decode fails: the old key is already gone, so the save
-		// stores this request's snapshot, which a failed decode leaves as it was, under
-		// the new ID rather than nothing.
-		err = s.decodeSessionData(stored)
+	if stored != nil {
+		if s.overtakenBy(stored) {
+			// Rotated even when the decode fails: the old key is already gone, so the save
+			// stores this request's snapshot, which a failed decode leaves as it was, under
+			// the new ID rather than nothing.
+			err = s.decodeSessionData(stored)
+		} else {
+			s.takeKept(stored)
+		}
 	}
 
 	// Generate a new session, and set session.isFresh to true
@@ -481,33 +485,34 @@ func (s *Session) refresh() {
 // an unwound middleware, and the marks a cache reads (the header a session ID travels
 // in, and a response that holds the session). The writes of the goroutine serving the
 // request take it too, or they would race those: the session ID and the middleware that
-// the session middleware stores, clears and restores, the context it shadows, and the ID
-// that Store.Get caches. fasthttp appends to those values without a lock, so of two
-// writes at once one is lost: a session whose entry is lost is never told that its
-// request ended, a lost mark lets the cache store the response, and a lost session ID or
-// middleware breaks the lookup of the session. Two sessions of a request have a lock each
-// for their own writes (reqMu), which is why this one is shared; nothing but those
-// writes, and the reads that go with them, is done under it, so it is taken under the
-// lock of a session, a middleware or a storage shard, never around one. What Fiber and
-// the application read or write in the same values is not covered.
+// the session middleware stores, clears and restores, the context it shadows, and what
+// Store.Get keeps there, the ID it issued and the entry that ends the request for its
+// sessions. fasthttp appends to those values without a lock, so of two writes at once one
+// is lost: a session whose entry is lost is never told that its request ended, a lost mark
+// lets the cache store the response, and a lost session ID or middleware breaks the lookup
+// of the session. Two sessions of a request have a lock each for their own writes (reqMu),
+// which is why this one is shared; nothing but those writes, and the reads that go with
+// them, is done under it, so it is taken under the lock of a session, a middleware or a
+// storage shard, never around one. What Fiber and the application read or write in the
+// same values is not covered.
 var valuesMu sync.Mutex
 
 // recache tells the request of the session that its ID is no longer old: a store that is
 // asked again in this request finds the session under its new ID, not under the one that
 // was just deleted. Like a Save, this uses the request of the session, so Regenerate and
-// Reset belong to the goroutine that serves it. It goes through the fiber.Ctx only: once
-// that is no longer the session's to use, no store asks the request for the session
-// again. The caller holds s.mu.
+// Reset belong to the goroutine that serves it. Once the fiber.Ctx is no longer the
+// session's to use, no store asks the request for the session again. The caller holds
+// s.mu.
 func (s *Session) recache(old string) {
 	s.reqMu.Lock()
 	defer s.reqMu.Unlock()
-	if s.ctx == nil || s.rctx != nil || s.requestOver {
+	if s.left || !s.handlersRun() {
 		return
 	}
 	ident := s.identityLocked()
 	valuesMu.Lock()
 	defer valuesMu.Unlock()
-	recacheID(s.ctx, s.config, old, &ident)
+	recacheID(s.rctx, s.config, old, &ident)
 }
 
 // storageKey returns the key the session is stored under; the caller holds s.mu.
@@ -630,6 +635,12 @@ func (s *Session) saveSessionWithContext(ctx context.Context) error {
 			if s.overtakenBy(raw) {
 				s.setSession(ttl)
 				return nil // changed by another request: a snapshot this one did not change must not undo that
+			}
+			if s.takeKept(raw) {
+				if data, _, err = s.encode(); err != nil {
+					s.markPersonal()
+					return err
+				}
 			}
 		}
 		if changed {
@@ -769,7 +780,7 @@ func (s *Session) setSession(ttl time.Duration) {
 			// response for other clients must leave it out, as it does Set-Cookie.
 			// Under valuesMu, as the mark of markPersonal: a session may run on a goroutine of its own.
 			valuesMu.Lock()
-			personalheader.Mark(s.fasthttpCtx(), s.config.places().headers)
+			personalheader.Mark(s.rctx, s.config.places().headers)
 			valuesMu.Unlock()
 		case extractors.SourceCookie:
 			fcookie := fasthttp.AcquireCookie()
@@ -803,7 +814,7 @@ func (s *Session) markPersonal() {
 	if _, resp := s.requestResponse(); resp != nil {
 		valuesMu.Lock()
 		defer valuesMu.Unlock()
-		personalheader.MarkResponse(s.fasthttpCtx())
+		personalheader.MarkResponse(s.rctx)
 	}
 }
 
@@ -1203,61 +1214,37 @@ func (s *Session) AbsoluteExpiry() (time.Time, bool) {
 }
 
 // requestCtx returns the context of the request the session belongs to, or nil if it
-// has none, or was told to leave it (leaveCtx): the fiber.Ctx may serve another request
-// by then, and is no longer asked which middleware manages the session, or given to the
-// storage as the context of a call.
+// has none, was told to leave it (leaveCtx), or the handlers have returned: the fiber.Ctx
+// may serve another request by then, and is no longer asked which middleware manages the
+// session, or given to the storage as the context of a call.
 func (s *Session) requestCtx() fiber.Ctx {
 	s.mu.RLock()
-	c := s.ctx
-	s.mu.RUnlock()
-	if c == nil {
-		return nil
-	}
+	defer s.mu.RUnlock()
 	s.reqMu.Lock()
-	left := s.rctx != nil || s.requestOver
-	s.reqMu.Unlock()
-	if left {
+	defer s.reqMu.Unlock()
+	if s.left || !s.handlersRun() {
 		return nil
 	}
-	return c
+	return s.ctx
 }
 
-// requestResponse returns the request and the response the session writes its ID to:
-// those of its fiber.Ctx, or nil when it has none or the request is over for it. Once a
-// panic unwound the middleware they are those of the request itself, and only while the
-// handlers of that request can still be running (handlersRun): after that the response
-// is being sent, and the request is reused. The caller holds s.mu and s.reqMu.
+// requestResponse returns the request and the response the session writes its ID to, and
+// nil when it has none, or the handlers of its request have returned (handlersRun): the
+// response is being sent then, and the request is reused after that. The caller holds
+// s.mu and s.reqMu.
 func (s *Session) requestResponse() (*fasthttp.Request, *fasthttp.Response) {
-	switch {
-	case s.requestOver || s.ctx == nil:
-		return nil, nil
-	case s.rctx == nil:
-		return s.ctx.Request(), s.ctx.Response()
-	case s.handlersRun():
-		return &s.rctx.Request, &s.rctx.Response
-	default:
+	if !s.handlersRun() {
 		return nil, nil
 	}
+	return &s.rctx.Request, &s.rctx.Response
 }
 
-// fasthttpCtx returns the fasthttp context of the request that requestResponse answers
-// for, which the caller found to be there, and holds s.reqMu. It decides as
-// requestResponse does: the context of a request that a panic unwound the middleware of
-// is kept, because the fiber.Ctx may be given back to the pool, without a lock, while a
-// goroutine still asks.
-func (s *Session) fasthttpCtx() *fasthttp.RequestCtx {
-	if s.rctx != nil {
-		return s.rctx
-	}
-	return s.ctx.RequestCtx()
-}
-
-// handlersRun reports whether the handlers of the request a panic unwound the middleware
-// in can still be running, which a session can only tell by its fiber.Ctx: that goes back
-// to the pool when they return, and serves another request then. It still serves this one
-// when it holds the same fasthttp context under the same connection and request number;
-// the context alone does not say, since it serves the next request of the connection as
-// well, and another connection after that. The caller holds s.reqMu.
+// handlersRun reports whether the handlers of the session's request can still be running,
+// which a session can only tell by its fiber.Ctx: that goes back to the pool when they
+// return, and serves another request then. It still serves this one when it holds the same
+// fasthttp context under the same connection and request number; the context alone does not
+// say, since it serves the next request of the connection as well, and another connection
+// after that. The caller holds s.mu and s.reqMu.
 //
 // The question keeps the session out of other requests. It does not make its own safe to
 // share: while the handlers run they write to the response, and read the values of the
@@ -1266,16 +1253,20 @@ func (s *Session) fasthttpCtx() *fasthttp.RequestCtx {
 // either, which gives the fiber.Ctx back without a lock: such a goroutine can be told
 // that they still run just as they return, and then writes to the response while it is
 // sent. That write does not reach another request: the end of the request waits for it
-// (leaveCtx) and comes before the response is reset. A fiber.Ctx that was abandoned is
-// not given back when the handlers return, so for such a request the answer stays yes
-// until the request ends.
+// (leaveCtx, endRequest) and comes before the response is reset. A fiber.Ctx that was
+// abandoned is not given back when the handlers return, so for such a request the answer
+// stays yes until the request ends.
 //
-// The end of the request is what stops the session for good (Middleware.endUnwound), and
-// this question only stands in for it should the session never be told. It has a gap
-// then: the server numbers a request once it has read it, so what it answers to one it
-// could not read, an oversized body or a broken header, is written on the context under
-// the numbers of the request before, which is the session's own to this question.
+// The end of the request is what stops the session for good (requestEnd, and
+// Middleware.endUnwound), and this question only stands in for it should the session never
+// be told. It has a gap then: the server numbers a request once it has read it, so what it
+// answers to one it could not read, an oversized body or a broken header, is written on the
+// context under the numbers of the request before, which is the session's own to this
+// question.
 func (s *Session) handlersRun() bool {
+	if s.ctx == nil || s.rctx == nil {
+		return false
+	}
 	rctx := s.ctx.RequestCtx()
 	return rctx == s.rctx && rctx.ConnID() == s.rconn && rctx.ConnRequestNum() == s.rnum
 }
@@ -1301,14 +1292,26 @@ func (s *Session) handlersRun() bool {
 func (s *Session) leaveCtx(rctx *fasthttp.RequestCtx) {
 	s.reqMu.Lock()
 	defer s.reqMu.Unlock()
-	if rctx == nil {
-		s.requestOver = true
+	s.left = true
+	if rctx == nil || s.rctx == nil {
+		s.rctx = nil
+		return
 	}
-	if s.requestOver {
-		rctx = nil
+	s.setRequest(rctx)
+}
+
+// endRequest is leaveCtx(nil) for a session of Store.Get, told by the end of the request of
+// rctx (see requestEnd). The session may have been released since, and belong to another one.
+func (s *Session) endRequest(rctx *fasthttp.RequestCtx) {
+	s.reqMu.Lock()
+	defer s.reqMu.Unlock()
+	if s.rctx == rctx {
+		s.rctx = nil
 	}
-	s.rctx = rctx
-	if rctx != nil {
-		s.rconn, s.rnum = rctx.ConnID(), rctx.ConnRequestNum()
-	}
+}
+
+// setRequest makes the request that rctx serves now the one of the session. The caller
+// holds s.reqMu.
+func (s *Session) setRequest(rctx *fasthttp.RequestCtx) {
+	s.rctx, s.rconn, s.rnum = rctx, rctx.ConnID(), rctx.ConnRequestNum()
 }

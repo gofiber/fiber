@@ -95,6 +95,23 @@ func Do[C any, T Target](tb testing.TB, app Tester[C], target T, cfg ...C) *http
 	return resp
 }
 
+// DoAsync sends a request with client while the test goes on, and returns the channel that gets the error of it.
+func DoAsync(tb testing.TB, client *http.Client, method, url string, body io.Reader) <-chan error {
+	tb.Helper()
+
+	req, err := http.NewRequestWithContext(tb.Context(), method, url, body)
+	require.NoError(tb, err)
+	answered := make(chan error, 1)
+	go func() {
+		resp, err := client.Do(req)
+		if err == nil {
+			err = resp.Body.Close()
+		}
+		answered <- err
+	}()
+	return answered
+}
+
 // Expect sends target through app and fails the test unless the response has
 // the given status. A mismatch reports the response body, which usually says
 // why. The response is returned for further assertions on its headers.

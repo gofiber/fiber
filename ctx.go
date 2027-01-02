@@ -18,7 +18,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/cookielayer"
+	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/underway"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -65,6 +68,7 @@ type DefaultCtx struct {
 	watched                *watchState                  // What the request keeps for the watcher of its app; nil without one
 	viewBindMap            Map                          // Default view map to bind template engine
 	resume                 *chainPosition               // Handler that Next goes on behind after its RestartRouting; nil for the one of route
+	underway               underway.Notes               // What middlewares that run noted, to know it after a RestartRouting
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
 	pathOriginal           string                       // Original HTTP path
@@ -97,6 +101,7 @@ type DefaultCtx struct {
 	isNextOK               bool                         // Next has returned without an error, or found no route
 	isChainOver            bool                         // An ErrorHandler runs, for which Next finds no handler
 	errorHandlerRuns       uint8                        // The ErrorHandler that runs, and the runs its restarts have led to
+	cookieLayers           int                          // The encryptcookie instances of another app in front of this one
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -241,7 +246,13 @@ func (c *DefaultCtx) Context() context.Context {
 	if c.fasthttp == nil {
 		return context.Background()
 	}
-	if ctx, ok := c.fasthttp.UserValue(userContextKey).(context.Context); ok && ctx != nil {
+	var value any
+	if wiretarget.UsesTimeouts() {
+		value = c.fasthttp.Value(userContextKey)
+	} else {
+		value = c.fasthttp.UserValue(userContextKey)
+	}
+	if ctx, ok := value.(context.Context); ok && ctx != nil {
 		return ctx
 	}
 	// Not stored: it is the same context on every call, and keeping it cost each request
@@ -467,6 +478,14 @@ func (c *DefaultCtx) RestartRouting() error {
 	if c.watched != nil {
 		defer c.watchNextDone(c.watchNext())
 	}
+	if !c.isAbandoned.Load() { // the handler a timeout gave up on may still write the locals
+		before := cookielayer.BeginRound(c.fasthttp, c.cookieLayers)
+		defer func() {
+			if !c.isAbandoned.Load() {
+				cookielayer.EndRound(c.fasthttp, before)
+			}
+		}()
+	}
 	if c.route != nil { // nil for a request the server refused before any handler ran
 		defer c.resumeAt(c.handlerPosition(), c.isAbandoned.Load())
 	}
@@ -540,6 +559,13 @@ func (c *DefaultCtx) Redirect() *Redirect {
 	}
 
 	return c.redirect
+}
+
+// Refusal returns the error the server refused this request with while reading it, such as ErrRequestEntityTooLarge for
+// a body over BodyLimit, or nil for any other request. No route handler runs for a refused request: the handlers
+// registered with Use run, then the ErrorHandler gets this error and answers.
+func (c *DefaultCtx) Refusal() error {
+	return errorreplay.Err(c.fasthttp)
 }
 
 // ViewBind Add vars to default view var map binding to template engine.
@@ -820,19 +846,19 @@ func (c *DefaultCtx) Status(status int) Ctx {
 // unlike RequestID, which reads a header. It is not unique across processes or
 // restarts, so use it to correlate log lines within one server run.
 func (c *DefaultCtx) ID() uint64 {
-	return c.fasthttp.ID()
+	return wiretarget.RequestOf(c.fasthttp).ID
 }
 
 // StartTime returns the time the server began handling this request, before it
 // has read the request's body. It is the reference point Elapsed measures from.
 func (c *DefaultCtx) StartTime() time.Time {
-	return c.fasthttp.Time()
+	return wiretarget.RequestOf(c.fasthttp).Start
 }
 
 // Elapsed returns how long this request has been handled so far, measured from
 // StartTime. Called after the handler chain has run, it is the request latency.
 func (c *DefaultCtx) Elapsed() time.Duration {
-	return time.Since(c.fasthttp.Time())
+	return time.Since(c.StartTime())
 }
 
 // LocalAddr returns the server-side address of the connection this request
@@ -874,7 +900,7 @@ func (c *DefaultCtx) String() string {
 	// Start with the ID, converting it to a hex string without fmt.Sprintf
 	const hex = "0123456789abcdef"
 	var id [16]byte
-	ctxID := c.fasthttp.ID()
+	ctxID := c.ID()
 	for i := len(id) - 1; i >= 0; i-- {
 		id[i] = hex[ctxID&0xf]
 		ctxID >>= 4
@@ -903,6 +929,9 @@ func (c *DefaultCtx) String() string {
 func (c *DefaultCtx) Value(key any) any {
 	if c.fasthttp == nil {
 		return nil
+	}
+	if wiretarget.UsesTimeouts() {
+		return c.fasthttp.Value(key)
 	}
 	return c.fasthttp.UserValue(key)
 }
@@ -1006,8 +1035,12 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Only written where it differs, so that goroutines that share one RequestCtx, as the parallel benchmarks of the router
 	// do, go on without waiting for each other.
 	streamed := fctx.Request.IsBodyStream()
-	if fctx.Request.KeepBodyBuffer == streamed {
-		fctx.Request.KeepBodyBuffer = !streamed
+	keeps := !streamed
+	if streamed {
+		_, keeps = fctx.Request.BodyStream().(*http2Body) // which reads from no buffer of the request
+	}
+	if fctx.Request.KeepBodyBuffer != keeps {
+		fctx.Request.KeepBodyBuffer = keeps
 	}
 	if !fctx.Response.KeepBodyBuffer {
 		fctx.Response.KeepBodyBuffer = true
@@ -1020,6 +1053,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.indexRoute = -1
 	c.indexHandler = 0
 	c.resume = nil
+	c.underway.Clear()
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
@@ -1027,6 +1061,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.sentHead = false
 	c.pathSwapped = false
 	c.errorHandlerRuns = 0
+	c.cookieLayers = cookielayer.InFront(fctx)
 	c.timeouts = wiretarget.WatchTimeouts(fctx, c.timeouts)
 	if c.isIPAsked.Load() {
 		c.isIPAsked.Store(false)

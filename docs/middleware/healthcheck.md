@@ -16,7 +16,7 @@ app.Get(healthcheck.ReadinessEndpoint, healthcheck.New())
 app.Get(healthcheck.StartupEndpoint, healthcheck.New())
 ```
 
-By default the probe returns `true`, so each endpoint responds with `200 OK`; returning `false` yields `503 Service Unavailable`.
+By default the probe returns `true`, so each endpoint responds with `200 OK`; returning `false` yields `503 Service Unavailable`. Both carry `Cache-Control: no-store`, unless the app has set that header, so that no cache repeats a `200` once the probe fails.
 
 The default response format is plain text, but you can configure the middleware to return responses in JSON, XML, MessagePack, or CBOR formats.
 
@@ -59,11 +59,11 @@ app.Get("/healthz", healthcheck.New())
 
 This readiness probe fails as soon as the app begins to shut down, which tells a load balancer to stop sending requests. Set `ShutdownDelay` to give it time to notice; see [Shutdown behind a load balancer](../api/fiber.md#shutdown-behind-a-load-balancer). Leave `IsShuttingDown` out of the liveness probe. If that one fails, an orchestrator may kill the app before its requests have finished.
 
-The middleware responds to GET and HEAD, where HEAD returns the same status code without a body. Use `app.All` to expose a probe on every method; other methods fall through to the next handler:
+Give a probe that can block, such as a database ping, a deadline of its own. A check that its client gave up on goes on running, and over [HTTP/2](../api/fiber.md#http2) it counts for the [requests of that connection](../api/fiber.md#maxconcurrentstreams) until it returns.
 
-```go
-app.All("/healthz", healthcheck.New())
-```
+Behind [`adaptor.FiberApp`](./adaptor.md), neither `IsShuttingDown` nor `ShutdownDelay` applies. Have the probe read a flag of your own, set it, wait until the load balancer has noticed, and then call `Shutdown` on the `http.Server`. That waits for open [event streams](./sse.md#stream), which only `app.Shutdown()` ends, so have the server call it with `RegisterOnShutdown`.
+
+The middleware responds to GET and HEAD, where HEAD returns the same status code without a body. On a route registered with `app.Get`, other methods are answered `405 Method Not Allowed`. With `app.All` they go on to the next handler, and get a `404` if there is none.
 
 ### Response Formats
 

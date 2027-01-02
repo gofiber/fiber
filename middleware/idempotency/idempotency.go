@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sync"
 
@@ -18,6 +19,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/bodystream"
+	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/ctxlocal"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/handlerinfo"
@@ -136,8 +138,8 @@ func scopedKey(scope, key string) string {
 
 // bufferBodyStream reads a streamed request body into memory within BodyLimit. With StreamRequestBody the server
 // passes on a body of any size, and c.Request().Body(), which a Fingerprint is given to read it with, takes all of
-// a stream and keeps a read error as the body. A body past the limit is refused with 413 and one that fails to
-// read with 400, before the handler runs.
+// a stream and keeps a read error as the body. A body past the limit is refused with 413, one that stalls with 408
+// and one that fails to read with 400, before the handler runs.
 func bufferBodyStream(c fiber.Ctx) error {
 	req := c.Request()
 	if !req.IsBodyStream() {
@@ -147,6 +149,9 @@ func bufferBodyStream(c fiber.Ctx) error {
 	if err := bodystream.Buffer(req, c.App().Server().MaxRequestBodySize); err != nil {
 		if errors.Is(err, fasthttp.ErrBodyTooLarge) {
 			return fiber.ErrRequestEntityTooLarge
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return fiber.ErrRequestTimeout
 		}
 		// A stream that fails with a status keeps it.
 		if fe, ok := errors.AsType[*fiber.Error](err); ok {
@@ -204,8 +209,12 @@ func New(config ...Config) fiber.Handler {
 	// keepHeader reports whether a header the handler wrote is stored and a
 	// stored one is replayed: with no list, every header but the cookies, which
 	// only a name in the list keeps; with one, the named headers and the
-	// requiredHeaders alone.
+	// requiredHeaders alone. Trailer never is, as the fields it announces are not
+	// stored.
 	keepHeader := func(header string) bool {
+		if utils.EqualFold(header, fiber.HeaderTrailer) {
+			return false
+		}
 		if keepResponseHeaders == nil {
 			return !isCookieHeader(header)
 		}
@@ -248,6 +257,9 @@ func New(config ...Config) fiber.Handler {
 				}
 				for _, val := range vals {
 					c.RequestCtx().Response.Header.Add(header, val)
+				}
+				if header == fiber.HeaderContentType && len(vals) == 1 && vals[0] == "" {
+					c.RequestCtx().Response.Header.SetNoDefaultContentType(true)
 				}
 			}
 
@@ -408,28 +420,43 @@ func New(config ...Config) fiber.Handler {
 		before := answer.Before(c.RequestCtx())
 		// Execute the request handler
 		requesthold.Everything.Ask(c.RequestCtx()) // a response is stored whatever its size
-		if err := c.Next(); err != nil {
-			// If the request handler returned an error, return it and skip idempotency
-			return err
+		requesthold.Finish(c.RequestCtx())
+		chainErr := c.Next()
+		after := before.After(c.IsAbandoned())
+		ended := after.Ended()
+		if chainErr != nil && ended == nil && !errors.Is(chainErr, answer.ErrEndedLate) {
+			// If the request handler returned an error, return it and skip idempotency. An error does not undo what the
+			// handler has done before it called c.End.
+			return chainErr
 		}
 
 		// A handler timeout.New gave up on may still write the response, also when a middleware in between answered its
 		// error.
-		after := before.After(c.IsAbandoned())
 		if after.Unfinished() {
-			return nil
+			return chainErr
 		}
 
-		// A dropped or hijacked connection is sent nothing, so there is no answer to replay.
-		if after.Unsent() {
-			return nil
+		// A dropped or hijacked connection is sent nothing, so there is no answer to replay, nor is there one of a stream
+		// that c.End has sent.
+		if after.Unsent() || after.Gone() {
+			return chainErr
+		}
+		if ended != nil {
+			cookielayer.PutBack(c.RequestCtx(), ended)
+		}
+
+		// The retry has to be processed if this request was not. A handler may not know that the upload broke off, as
+		// c.Body returns the error as the body.
+		if status := c.Res().StatusCode(); status == fiber.StatusTooEarly || status == fiber.StatusMisdirectedRequest ||
+			bodystream.Failed(c.Request()) {
+			return chainErr
 		}
 
 		// Body reads a stream to its end, maybe never, and keeps a read error as the body. One that
 		// declares no length or more than maxStoredStream, or delivers other than it declares, goes out unrecorded.
 		if c.Response().IsBodyStream() {
 			if n := c.Response().Header.ContentLength(); n < 0 || n > maxStoredStream || !sizedstream.Read(c.RequestCtx(), n) {
-				return nil
+				return chainErr
 			}
 		}
 
@@ -473,6 +500,10 @@ func New(config ...Config) fiber.Handler {
 					}
 				}
 			}
+			// An empty one marks a response without a type. One that has none here has the default.
+			if len(c.Response().Header.ContentType()) == 0 && keepHeader(fiber.HeaderContentType) {
+				headers[fiber.HeaderContentType] = []string{""}
+			}
 			res.Headers = headers
 		}
 
@@ -489,7 +520,7 @@ func New(config ...Config) fiber.Handler {
 
 		_ = ctxlocal.Set(c, localsKeyWasPutToCache, true)
 
-		return nil
+		return chainErr
 	}, &handlerinfo.Info{Header: cfg.KeyHeader, ReplayHeader: cfg.ReplayHeader, RequireKey: cfg.RequireKey})
 }
 

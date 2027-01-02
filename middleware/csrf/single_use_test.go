@@ -17,6 +17,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
+	"github.com/gofiber/fiber/v3/middleware/cache"
 	"github.com/gofiber/fiber/v3/middleware/session"
 )
 
@@ -194,6 +195,136 @@ func Test_CSRF_SingleUseToken_Renewal(t *testing.T) {
 	}
 }
 
+// tokenStores are the ways to keep the tokens, each with what it does to the app in front of csrf.
+var tokenStores = map[string]func(app *fiber.App) Config{
+	"storage":       func(*fiber.App) Config { return Config{} },
+	"session store": func(*fiber.App) Config { return Config{Session: session.NewStore()} },
+	"session middleware": func(app *fiber.App) Config {
+		handler, store := session.NewWithStore()
+		app.Use(handler)
+		return Config{Session: store}
+	},
+}
+
+// requestsAfter returns a function for the requests of the client that got resp, with the token they send.
+func requestsAfter(resp *http.Response) func(method, path, token string) *http.Request {
+	sessionCookie := ""
+	for _, cookie := range resp.Cookies() {
+		if cookie.Name == "session_id" {
+			sessionCookie = "session_id=" + cookie.Value + "; "
+		}
+	}
+	return func(method, path, token string) *http.Request {
+		return apptest.Req(method, path, apptest.WithHeader(HeaderName, token),
+			apptest.WithHeader(fiber.HeaderCookie, sessionCookie+ConfigDefault.CookieName+"="+token))
+	}
+}
+
+// Test_CSRF_SingleUseToken_PageDuringPost: a page that is loaded while the request that used the token still runs is given
+// one that works.
+func Test_CSRF_SingleUseToken_PageDuringPost(t *testing.T) {
+	t.Parallel()
+	for name, setup := range tokenStores {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			cfg := setup(app)
+			cfg.SingleUseToken = true
+			app.Use(New(cfg))
+			entered, proceed := make(chan struct{}), make(chan struct{})
+			app.Post("/slow", func(fiber.Ctx) error { close(entered); <-proceed; return nil })
+			app.All("/", func(c fiber.Ctx) error { return c.SendString(TokenFromContext(c)) })
+
+			resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+			request, token := requestsAfter(resp), apptest.Body(t, resp)
+			done := make(chan error, 1)
+			go func() {
+				_, err := app.Test(request(fiber.MethodPost, "/slow", token), fiber.TestConfig{Timeout: 0})
+				done <- err
+			}()
+			apptest.Recv(t, entered, 5*time.Second)
+			page := apptest.Body(t, apptest.Expect(t, app, request(fiber.MethodGet, "/", token), fiber.StatusOK))
+			close(proceed)
+			require.NoError(t, apptest.Recv(t, done, 5*time.Second))
+			apptest.Expect(t, app, request(fiber.MethodPost, "/", page), fiber.StatusOK)
+		})
+	}
+}
+
+// Test_CSRF_LateAnswerKeepsTheNewCookie: a request that was given the token before another one used or deleted it, and is
+// answered after that, does not bring it back.
+func Test_CSRF_LateAnswerKeepsTheNewCookie(t *testing.T) {
+	t.Parallel()
+	for store, setup := range tokenStores {
+		for _, single := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/SingleUseToken=%t", store, single), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Use(cache.New())
+				cfg := setup(app)
+				cfg.SingleUseToken = single
+				app.Use(New(cfg))
+				entered, proceed := make(chan struct{}), make(chan struct{})
+				app.Get("/poll", func(fiber.Ctx) error { close(entered); <-proceed; return nil })
+				app.All("/", func(c fiber.Ctx) error { return c.SendString(TokenFromContext(c)) })
+				app.Post("/logout", func(c fiber.Ctx) error { return HandlerFromContext(c).DeleteToken(c) })
+
+				resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+				request, token := requestsAfter(resp), apptest.Body(t, resp)
+				late := make(chan *http.Response, 1)
+				go func() {
+					res, err := app.Test(request(fiber.MethodGet, "/poll", token), fiber.TestConfig{Timeout: 0})
+					if err != nil {
+						t.Error(err)
+					}
+					late <- res
+				}()
+				apptest.Recv(t, entered, 5*time.Second)
+				if single {
+					apptest.Expect(t, app, request(fiber.MethodPost, "/", token), fiber.StatusOK)
+				} else {
+					resp = apptest.Expect(t, app, request(fiber.MethodPost, "/logout", token), fiber.StatusOK)
+					require.Empty(t, responseCookie(t, resp, ConfigDefault.CookieName).Value, "the cookie that a handler has set stays")
+				}
+				close(proceed)
+				resp = apptest.Recv(t, late, 5*time.Second)
+				require.NotNil(t, resp)
+				require.NotContains(t, cookieHeaderOf(resp), ConfigDefault.CookieName)
+				require.Equal(t, "unreachable", resp.Header.Get("X-Cache"), "no page for one client is stored for all")
+			})
+		}
+	}
+}
+
+// Test_CSRF_SingleUseToken_RestartRouting: a request uses its token once, however often it restarts the routing.
+func Test_CSRF_SingleUseToken_RestartRouting(t *testing.T) {
+	t.Parallel()
+	for name, setup := range tokenStores {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			cfg := setup(app)
+			cfg.SingleUseToken = true
+			app.Use(New(cfg))
+			app.All("/", func(c fiber.Ctx) error { return c.SendString(TokenFromContext(c)) })
+			app.Post("/old", func(c fiber.Ctx) error {
+				c.Path("/gone")
+				if err := c.RestartRouting(); !errors.Is(err, fiber.ErrNotFound) {
+					return fmt.Errorf("restart to a route that is not there: %w", err)
+				}
+				c.Path("/")
+				return c.RestartRouting()
+			})
+
+			resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+			request, token := requestsAfter(resp), apptest.Body(t, resp)
+			next := apptest.Body(t, apptest.Expect(t, app, request(fiber.MethodPost, "/old", token), fiber.StatusOK))
+			apptest.Expect(t, app, request(fiber.MethodPost, "/", token), fiber.StatusForbidden)
+			apptest.Expect(t, app, request(fiber.MethodPost, "/", next), fiber.StatusOK)
+		})
+	}
+}
+
 // Test_CSRF_SingleUseToken_RenewalBehindSession: a request that read the session before its token was used, and
 // renews it as less than half its lifetime is left, does not put it back in place of the new one.
 func Test_CSRF_SingleUseToken_RenewalBehindSession(t *testing.T) {
@@ -346,7 +477,10 @@ func Test_CSRF_SingleUseToken_ContextEnds(t *testing.T) {
 
 func Test_CSRF_SingleUseToken_LateAnswer(t *testing.T) {
 	t.Parallel()
-	answertest.Run(t, &answertest.Case{New: func() fiber.Handler {
-		return New(Config{SingleUseToken: true})
-	}})
+	answertest.Run(t, &answertest.Case{
+		New: func() fiber.Handler { return New(Config{SingleUseToken: true}) },
+		Handler: func(c fiber.Ctx) { // as if another request had used the token by now
+			HandlerFromContext(c).singleUse.add(TokenFromContext(c), true, usedGrace)
+		},
+	})
 }

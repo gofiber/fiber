@@ -40,6 +40,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"testing/iotest"
 	"text/template"
 	"time"
 	"unsafe"
@@ -55,6 +56,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/cookielayer/cookielayertest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/log"
@@ -1106,15 +1108,15 @@ func Test_Ctx_Body_With_Compression(t *testing.T) {
 		expectedBody    []byte
 	}{
 		{name: "gzip", contentEncoding: "gzip", body: []byte("john=doe"), expectedBody: []byte("john=doe")},
-		{name: "gzip twice", contentEncoding: "gzip, gzip", body: []byte("double"), expectedBody: []byte("double")},
+		{name: "gzip twice, unsupported", contentEncoding: "gzip, gzip", body: []byte("double"), expectedBody: []byte("Unsupported Media Type")},
 		// RFC 9110 §5.6.1.2: empty list elements must be parsed and
 		// ignored, so a trailing comma must not yield 415.
 		{name: "gzip trailing comma", contentEncoding: "gzip,", body: []byte("john=doe"), expectedBody: []byte("john=doe")},
-		{name: "gzip twice with empty element between", contentEncoding: "gzip, , gzip", body: []byte("double"), expectedBody: []byte("double")},
+		{name: "gzip after identity and an empty element", contentEncoding: "identity, , gzip", body: []byte("john=doe"), expectedBody: []byte("john=doe")},
 		{name: "unsupported_encoding", contentEncoding: "undefined", body: []byte("keeps_ORIGINAL"), expectedBody: []byte("Unsupported Media Type")},
 		{name: "compress_not_implemented", contentEncoding: "compress", body: []byte("foo"), expectedBody: []byte("Not Implemented")},
 		{name: "gzip then unsupported", contentEncoding: "gzip, undefined", body: []byte("Go, be gzipped"), expectedBody: []byte("Unsupported Media Type")},
-		{name: "invalid_deflate", contentEncoding: "gzip,deflate", body: []byte("I'm not correctly compressed"), expectedBody: []byte(zlib.ErrHeader.Error())},
+		{name: "invalid_deflate", contentEncoding: "deflate", body: []byte("I'm not correctly compressed"), expectedBody: []byte(zlib.ErrHeader.Error())},
 		{name: "identity", contentEncoding: "identity", body: []byte("bar"), expectedBody: []byte("bar")},
 	}
 
@@ -1458,19 +1460,15 @@ type ctxBenchCompression struct {
 	want            []byte
 }
 
-// ctxBenchCompressions returns the Body decoding sub-benchmarks: a gzip body, an unsupported coding, a deflate body
-// and a gzip,deflate chain whose inner layer is not deflate.
+// ctxBenchCompressions returns the Body decoding sub-benchmarks: a gzip body, a deflate body and a list that is refused.
 func ctxBenchCompressions(b *testing.B) []ctxBenchCompression {
 	b.Helper()
 	input := []byte("john=doe")
 	gzipped, deflated := ctxTestACompress(b, StrGzip, input), ctxTestACompress(b, StrDeflate, input)
-	// deflated, then gzipped: the reverse of the order "gzip,deflate" names
-	gzippedDeflated := ctxTestACompress(b, StrGzip, deflated)
 	return []ctxBenchCompression{
 		{contentEncoding: "gzip", body: gzipped, want: input},
 		{contentEncoding: "gzip,invalid", body: gzipped, want: []byte(ErrUnsupportedMediaType.Error())},
 		{contentEncoding: StrDeflate, body: deflated, want: input},
-		{contentEncoding: "gzip,deflate", body: gzippedDeflated, want: []byte(zlib.ErrHeader.Error())},
 	}
 }
 
@@ -2849,18 +2847,18 @@ func Test_Ctx_Fresh_MultiFieldLines(t *testing.T) {
 func Test_Ctx_Body_With_Compression_MultiFieldLines(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name    string
-		payload string
-		lines   []string // the Content-Encoding field lines; the payload is encoded with each non-empty one in turn
+		name  string
+		want  string
+		lines []string // the Content-Encoding field lines; the body is encoded with each non-empty one in turn
 	}{
-		{name: "repeated lines", lines: []string{StrGzip, StrGzip}, payload: "double"},
+		{name: "repeated lines", lines: []string{StrGzip, StrGzip}, want: ErrUnsupportedMediaType.Error()},
 		// An empty first field line does not hide the later encodings.
-		{name: "empty first line", lines: []string{"", StrGzip}, payload: "john=doe"},
+		{name: "empty first line", lines: []string{"", StrGzip}, want: "john=doe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			c := apptest.Ctx(t, New())
-			body := []byte(tc.payload)
+			body := []byte("john=doe")
 			for _, line := range tc.lines {
 				c.Request().Header.Add(HeaderContentEncoding, line)
 				if line != "" {
@@ -2869,7 +2867,7 @@ func Test_Ctx_Body_With_Compression_MultiFieldLines(t *testing.T) {
 			}
 
 			c.Request().SetBody(body)
-			require.Equal(t, []byte(tc.payload), c.Body())
+			require.Equal(t, tc.want, string(c.Body()))
 		})
 	}
 }
@@ -12552,7 +12550,7 @@ func Test_Ctx_Format_CustomCtx(t *testing.T) {
 	}
 }
 
-// The identity step must not re-set the body with a slice aliasing it.
+// identity beside a coding changes neither the result nor the request body.
 func Test_Ctx_Body_With_Compression_IdentityChain(t *testing.T) {
 	t.Parallel()
 	compressed := gzipLayers(t, []byte("john=doe"), 1)
@@ -12582,53 +12580,7 @@ func gzipLayers(t *testing.T, data []byte, layers int) []byte {
 	return data
 }
 
-func Test_Ctx_Body_With_Compression_TooManyCodings(t *testing.T) {
-	t.Parallel()
-	codings := func(coding string, n int) string { return strings.TrimSuffix(strings.Repeat(coding+",", n), ",") }
-	plain := []byte("john=doe")
-	refused := []byte(ErrUnsupportedMediaType.Error())
-
-	app := New()
-	for _, tc := range []struct {
-		name     string
-		encoding string
-		sent     []byte
-		want     []byte
-		wantCode int
-	}{
-		{
-			name: "gzip up to the cap", encoding: codings(StrGzip, maxContentCodings),
-			sent: gzipLayers(t, plain, maxContentCodings), want: plain, wantCode: StatusOK,
-		},
-		{
-			name: "gzip past the cap", encoding: codings(StrGzip, maxContentCodings+1),
-			sent: gzipLayers(t, plain, maxContentCodings+1), want: refused, wantCode: StatusUnsupportedMediaType,
-		},
-		{
-			name: "identity past the cap", encoding: codings(StrIdentity, maxContentCodings+1),
-			sent: plain, want: refused, wantCode: StatusUnsupportedMediaType,
-		},
-		// 256 members wrapped the former one-byte decode counter.
-		{
-			name: "256 members", encoding: codings(StrIdentity, 255) + "," + StrGzip,
-			sent: gzipLayers(t, plain, 2), want: refused, wantCode: StatusUnsupportedMediaType,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			c := apptest.Ctx(t, app)
-			c.Request().Header.Set(HeaderContentEncoding, tc.encoding)
-			c.Request().SetBody(tc.sent)
-
-			require.Equal(t, tc.want, c.Body())
-			require.Equal(t, tc.wantCode, c.Response().StatusCode())
-			require.Equal(t, tc.sent, c.Request().Body())
-		})
-	}
-}
-
-// Body and BodyRaw results alias the request body, so decoding must leave it in place, and no result may alias the
-// request a chain is decoded on, which goes back to the pool.
+// Body and BodyRaw results alias the request body, so decoding must leave it in place.
 func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 	t.Parallel()
 	plain := []byte("john=doe")
@@ -12642,7 +12594,6 @@ func Test_Ctx_Body_With_Compression_KeepsRequestBuffer(t *testing.T) {
 		{encoding: "identity, identity", sent: plain, want: plain},
 		{encoding: "gzip, identity", sent: gzipLayers(t, plain, 1), want: plain},
 		{encoding: "identity, gzip", sent: gzipLayers(t, plain, 1), want: plain},
-		{encoding: "gzip, gzip", sent: gzipLayers(t, plain, 2), want: plain},
 		{encoding: "unknown, gzip", sent: gzipLayers(t, plain, 1), want: []byte(ErrUnsupportedMediaType.Error())},
 	} {
 		c := app.AcquireCtx(&fasthttp.RequestCtx{})
@@ -13013,6 +12964,130 @@ func Test_Ctx_End_WriteDeadlineError(t *testing.T) {
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Init2(deadlineRefusingConn{err: refused}, nil, true)
 	require.ErrorIs(t, apptest.CtxFor(t, app, fctx).End(), refused)
+}
+
+// Test_Ctx_End_EncryptsCookies pins that End sends the cookies encrypted by the middleware in front, as encryptcookie does on
+// the way back, and takes that back for the way there. The connection still counts as closed, or the server would go on to
+// the next request on it. If a cookie cannot be encrypted, End sends nothing, so that the ErrorHandler answers.
+func Test_Ctx_End_EncryptsCookies(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		err    error
+		cookie string
+		body   string
+		status int
+	}{
+		"encrypts": {cookie: "id=encrypted", body: "sent", status: StatusOK},
+		"fails":    {err: NewError(StatusTeapot, "failed"), cookie: "id=", body: "failed", status: StatusTeapot},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			var isClosing bool
+			app.Use(func(c Ctx) error {
+				cookielayertest.Codec("encrypted", tc.err).Enter(c.RequestCtx())
+				err := c.Next()
+				assert.Equal(t, "id=", c.GetRespHeader(HeaderSetCookie))
+				isClosing = c.Response().ConnectionClose()
+				return err
+			})
+			app.Get("/", func(c Ctx) error {
+				c.Set(HeaderSetCookie, "id=")
+				if err := c.SendString("sent"); err != nil {
+					return err
+				}
+				return c.End()
+			})
+			resp := apptest.ExpectBody(t, app, "/", tc.status, tc.body)
+			require.Equal(t, tc.cookie, resp.Header.Get(HeaderSetCookie))
+			require.Equal(t, tc.err == nil, isClosing)
+		})
+	}
+}
+
+// Test_Ctx_RestartRouting_Abandoned pins that a restart leaves the locals as they are once a timeout has given up on the
+// request, before or during the restart: the handler may still write them.
+func Test_Ctx_RestartRouting_Abandoned(t *testing.T) {
+	t.Parallel()
+	locals := func(c Ctx) []any {
+		var values []any
+		c.RequestCtx().VisitUserValuesAll(func(_, value any) { values = append(values, value) })
+		return values
+	}
+	for name, isBefore := range map[string]bool{"before the restart": true, "during the restart": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			var before, during, after []any
+			app.Get("/", func(c Ctx) error {
+				cookielayertest.Codec("", nil).Enter(c.RequestCtx())
+				if isBefore {
+					c.Abandon()
+				}
+				before = locals(c)
+				c.Path("/restarted")
+				err := c.RestartRouting()
+				after = locals(c)
+				return err
+			})
+			app.Get("/restarted", func(c Ctx) error { c.Abandon(); during = locals(c); return nil })
+			fctx := new(fasthttp.RequestCtx)
+			fctx.Request.SetRequestURI("/")
+			app.Handler()(fctx)
+			require.Equal(t, isBefore, slices.Equal(before, during))
+			require.True(t, slices.Equal(during, after))
+		})
+	}
+}
+
+// Test_Ctx_End_BreaksOff pins that nothing follows a response that End could send only in part: the client would take an
+// error page for the rest of its body. If the body fails before any of it was sent, the client gets the error page. A panic of what
+// it is read from is an error of End as well.
+func Test_Ctx_End_BreaksOff(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		fails io.Reader
+		want  string
+		sent  int // of the body, before it fails
+	}{
+		"in part":         {fails: iotest.ErrReader(ErrTeapot), sent: 9000, want: "HTTP/1.1 200 OK\r\n"},
+		"before anything": {fails: iotest.ErrReader(ErrTeapot), sent: 100, want: "HTTP/1.1 418 I'm a teapot\r\n"},
+		"with a panic":    {fails: io.LimitReader(nil, 1), sent: 9000, want: "HTTP/1.1 200 OK\r\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/", func(c Ctx) error {
+				body := io.MultiReader(strings.NewReader(strings.Repeat("a", tc.sent)), tc.fails)
+				return errors.Join(c.SendStream(body, 9100), c.End())
+			})
+			conn := apptest.Dial(t, apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true}))
+			_, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: app.example\r\n\r\n"))
+			require.NoError(t, err)
+			sent, err := io.ReadAll(conn)
+			require.NoError(t, err)
+			require.True(t, bytes.HasPrefix(sent, []byte(tc.want)), "%.99s", sent)
+			require.Equal(t, 1, bytes.Count(sent, []byte("HTTP/1.1")), "another response follows")
+		})
+	}
+}
+
+// Test_Ctx_End_Pipelined pins that End sends its response after those that the server holds back while it has the next request, as
+// the client would take it for the first of them.
+func Test_Ctx_End_Pipelined(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/first", func(c Ctx) error { return c.SendString("first") })
+	app.Get("/second", func(c Ctx) error { return errors.Join(c.SendString("second"), c.End()) })
+	conn := apptest.Dial(t, apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true}))
+	_, err := io.WriteString(conn, "GET /first HTTP/1.1\r\nHost: app.example\r\n\r\nGET /second HTTP/1.1\r\nHost: app.example\r\n\r\n")
+	require.NoError(t, err)
+	reader := bufio.NewReader(conn)
+	for _, want := range []string{"first", "second"} {
+		resp, err := http.ReadResponse(reader, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, apptest.Body(t, resp))
+	}
 }
 
 // endingBody is a response body that calls End when it is read.
