@@ -39,6 +39,10 @@ type data struct {
 	// later Set or Delete of the key forgets its error. Allocated by the first failure.
 	errs map[any]error
 
+	// reads are the keys the handler has read, under readMu as a Get holds the read lock only. They are few, so a list
+	// is faster than a map.
+	reads []any
+
 	sync.RWMutex `msg:"-"`
 
 	// dirty is set by a Get or Keys returning a value the caller may change in place, so
@@ -48,10 +52,7 @@ type data struct {
 	// mutated is set by Set, Delete and Reset: the request changed the session, so its save
 	// stands over a change another request stored meanwhile. Only a decode clears it.
 	mutated atomic.Bool
-	// reads are the keys the handler has read, under readMu as a Get holds the read lock only. They are few, so a list
-	// is faster than a map.
-	reads  []any
-	readMu sync.Mutex
+	readMu  sync.Mutex // guards reads
 }
 
 // valueMayAlias reports whether the caller could mutate the session through v
