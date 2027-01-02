@@ -479,6 +479,7 @@ func init() {
 				pathTestMatch("/editor/edit/edits", "editor", "edits"), pathTestMatch("//edit/editor", "", "editor"),
 				pathTestPartialMatch("/docs/edit/editor/edits", "docs", "editor"),
 				pathTestMiss("/docs/editor/42"), pathTestMiss("/docs/edit"), pathTestMiss("/docs/edit/editor/x"),
+				pathTestMiss("/docs/editor/edits"),
 			),
 			pathTestRoute("/+/edit/:id?",
 				pathTestMatch("/docs/edit/editor", "docs", "editor"), pathTestMatch("/docs/edit", "docs", ""),
