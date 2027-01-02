@@ -342,7 +342,7 @@ func (h *indexedHeap) takeOrphans() []string {
 	for manifest := range h.orphans {
 		orphans = append(orphans, manifest)
 	}
-	clear(h.orphans)
+	h.orphans = nil // not cleared: a map keeps the size it grew to, and ranging over it walks all of that
 	return orphans
 }
 

@@ -55,6 +55,15 @@ func TestIndexedHeapOrphansAManifestWithItsLastEntry(t *testing.T) {
 	require.Nil(t, h.takeOrphans())
 }
 
+// A map keeps the size it grew to, which ranging over it walks, so the set is not reused.
+func TestIndexedHeapDropsTheOrphansItHandsOver(t *testing.T) {
+	t.Parallel()
+	h := &indexedHeap{}
+	h.remove(h.put("m|a", 1, 1, 1, "m", purgeTag{}))
+	require.Len(t, h.takeOrphans(), 1)
+	require.Nil(t, h.orphans)
+}
+
 func TestIndexedHeapPutBackNodesLeaveNoOrphans(t *testing.T) {
 	t.Parallel()
 	h := &indexedHeap{}
