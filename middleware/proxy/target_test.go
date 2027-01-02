@@ -257,6 +257,10 @@ func Test_Proxy_Balancer_ModifyRequestSetsHost(t *testing.T) {
 			c.Request().SetHost("uri.example")
 			c.Request().Header.SetHost("pinned.example")
 		}},
+		{name: "field removed after the host was read", want: "public.example", hook: func(c fiber.Ctx) {
+			_ = c.Hostname()
+			c.Request().Header.Del(fiber.HeaderHost)
+		}},
 		{name: "neither", want: "public.example", hook: func(c fiber.Ctx) { _ = c.Hostname() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -299,7 +303,20 @@ func Test_Proxy_Balancer_ModifyRequestRefuses(t *testing.T) {
 	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/end"), fiber.StatusForbidden)
 	require.Zero(t, executed.Load())
 
-	// An answer sent before the proxy ran is not the hook's.
+	// A drop or an answer before the proxy ran is not the hook's: the request is forwarded as without a hook.
+	dropFirst := func(c fiber.Ctx) error {
+		if err := c.Drop(); err != nil {
+			return err
+		}
+		return c.Next()
+	}
+	app.Use("/dropped", dropFirst, forward(nil))
+	app.Use("/dropped-hook", dropFirst, forward(func(fiber.Ctx) error { return nil }))
+	for i, path := range []string{"/dropped", "/dropped-hook"} {
+		_, err = app.Test(apptest.Req(fiber.MethodGet, path))
+		require.ErrorIs(t, err, fiber.ErrTestGotEmptyResponse)
+		require.Eventually(t, func() bool { return int(executed.Load()) == i+1 }, 5*time.Second, time.Millisecond, path)
+	}
 	app.Use("/ended", func(c fiber.Ctx) error {
 		if err := c.Status(fiber.StatusAccepted).End(); err != nil {
 			return err
@@ -307,7 +324,7 @@ func Test_Proxy_Balancer_ModifyRequestRefuses(t *testing.T) {
 		return c.Next()
 	}, forward(func(fiber.Ctx) error { return nil }))
 	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/ended"), fiber.StatusAccepted)
-	require.Eventually(t, func() bool { return executed.Load() == 1 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return executed.Load() == 3 }, 5*time.Second, time.Millisecond)
 }
 
 // Under UnescapePath, c.Path() is decoded, so a hook that strips a prefix with it hands the decoded path back.
