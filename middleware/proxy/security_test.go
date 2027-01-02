@@ -164,6 +164,11 @@ func Test_Security_ValidateUpstream_Rejects(t *testing.T) {
 		// "http:///path" parses with scheme "http" and no host, which the post-scheme-check
 		// "host empty" guard rejects.
 		{upstream: "http:///path", policy: strict, err: ErrUpstreamHostInvalid},
+		// Under either policy, fasthttp's dialer holds on to the address, as written, past the request.
+		{upstream: "http://8.8.8.8:65536", policy: strict, err: ErrUpstreamHostInvalid},
+		{upstream: "http://8.8.8.8:000080", policy: strict, err: ErrUpstreamHostInvalid},
+		{upstream: "http://127.0.0.1:000080", policy: allowPrivate, err: ErrUpstreamHostInvalid},
+		{upstream: "http://[::ffff:127.0.0.1%25" + strings.Repeat("z", 254) + "]", policy: allowPrivate, err: ErrUpstreamHostInvalid},
 	} {
 		t.Run(cmp.Or(tc.upstream, "empty"), func(t *testing.T) {
 			t.Parallel()
@@ -186,6 +191,8 @@ func Test_Security_ValidateUpstream_Accepts(t *testing.T) {
 			policy: proxyTestAllowPrivatePolicy(),
 		},
 		{name: "public IP literal", upstream: "http://8.8.8.8", host: "8.8.8.8", policy: DefaultSecurityPolicy()},
+		{name: "highest port", upstream: "http://8.8.8.8:65535", host: "8.8.8.8:65535", policy: DefaultSecurityPolicy()},
+		{name: "empty port", upstream: "http://8.8.8.8:", host: "8.8.8.8:", policy: DefaultSecurityPolicy()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

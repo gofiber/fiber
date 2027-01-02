@@ -150,7 +150,8 @@ func validateUpstreamBy(raw string, policy SecurityPolicy, lookups *lookupCache,
 // parseAllowedUpstream parses raw and enforces the scheme allowlist and
 // host presence without performing any DNS resolution. url.Parse can
 // leave Host set while Hostname() is empty (e.g. "http://:8080"), so the
-// presence check uses Hostname.
+// presence check uses Hostname. fasthttp keeps the address it dials as
+// written, so the host and the port are held to the length they can have.
 func parseAllowedUpstream(raw string, policy SecurityPolicy) (*url.URL, error) {
 	u, err := parseUpstream(raw)
 	if err != nil {
@@ -159,13 +160,22 @@ func parseAllowedUpstream(raw string, policy SecurityPolicy) (*url.URL, error) {
 	if !schemeAllowed(u.Scheme, policy.AllowedSchemes) {
 		return nil, fmt.Errorf("%w: %q", ErrUpstreamSchemeNotAllowed, u.Scheme)
 	}
-	if u.Hostname() == "" {
+	if host := u.Hostname(); host == "" || len(host) > lookupCacheMaxHost {
+		return nil, ErrUpstreamHostInvalid
+	}
+	if port := u.Port(); port != "" && !validPort(port) {
 		return nil, ErrUpstreamHostInvalid
 	}
 	// net/url keeps a space in the query, which would end the target in the request line (RFC 9112 Section 3.2). The query of
 	// a client has none, and goes on byte for byte: unlike escapeRawQuery, this leaves a signed URL its signature.
 	u.RawQuery = strings.ReplaceAll(u.RawQuery, " ", "%20")
 	return u, nil
+}
+
+// validPort reports whether port is a TCP port of at most five digits: a URL allows any number of leading zeros.
+func validPort(port string) bool {
+	_, err := utils.ParseUint16(port)
+	return err == nil && len(port) <= len("65535")
 }
 
 // validateUpstreamForBalancer validates a statically configured Balancer
