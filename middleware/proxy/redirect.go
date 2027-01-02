@@ -134,8 +134,10 @@ type hopCaching struct {
 // maxCarriedVary bounds the Vary names of a chain: one that names more varies on "*", which stands for any field.
 const maxCarriedVary = 64
 
+const noStore = "no-store"
+
 // restrictiveDirectives are carried only bare: a field-qualified one names a field of the hop itself.
-var restrictiveDirectives = [...]string{"no-store", "private", "no-cache"}
+var restrictiveDirectives = [...]string{noStore, "private", "no-cache"}
 
 func (k *hopCaching) collect(h *fasthttp.ResponseHeader) {
 	canonical := fieldname.Canonical(h)
@@ -236,15 +238,15 @@ func dropTargeted(h *fasthttp.ResponseHeader, canonical bool) { //nolint:revive 
 		}
 		kept := ""
 		switch {
-		case restricts(value, "no-store"):
-			kept = "no-store"
+		case restricts(value, noStore):
+			kept = noStore
 		case restricts(value, "private"):
 			kept = "private"
 		default:
 		}
 		if utils.EqualFold(name, "Surrogate-Control") && !endsInQuotes(value) {
 			if others := withoutStorage(value); others != "" {
-				kept = others + ", no-store"
+				kept = others + ", " + noStore
 			}
 		}
 		fieldname.Del(h, name, canonical)
@@ -259,7 +261,7 @@ func withoutStorage(list string) string {
 	var kept []string
 	for directive := range headerlist.AllQuotedPairs(list) {
 		key := utilsstrings.ToLower(directiveKey(directive))
-		if key != "no-store" && key != "max-age" && key != "s-maxage" && !strings.HasPrefix(key, "stale-") {
+		if key != noStore && key != "max-age" && key != "s-maxage" && !strings.HasPrefix(key, "stale-") {
 			kept = append(kept, directive)
 		}
 	}
