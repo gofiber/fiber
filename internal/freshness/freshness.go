@@ -193,7 +193,8 @@ func keepsFromCaches(directives []byte) bool {
 		name, value, _ := utils.CutByte(headerlist.TrimOWS(element), '=')
 		switch d := utils.UnsafeString(headerlist.TrimOWS(name)); {
 		case utils.EqualFold(d, "no-store"), utils.EqualFold(d, "no-cache"), utils.EqualFold(d, "private"):
-			if len(value) == 0 || string(value) == "?1" {
+			value, _, _ = utils.CutByte(value, ';') // parameters do not change it
+			if value = headerlist.TrimOWS(value); len(value) == 0 || string(value) == "?1" {
 				return true
 			}
 		case utils.EqualFold(d, "max-age"):
