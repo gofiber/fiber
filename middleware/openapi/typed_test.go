@@ -2356,3 +2356,41 @@ func Test_OpenAPI_TypedLeavesOutAnUnexportedPointer(t *testing.T) {
 	require.NotContains(t, none, "requestBody")
 	require.NotContains(t, none, "parameters")
 }
+
+type hiddenPriceOrder struct {
+	Meta struct {
+		Page int    `query:"page"`
+		Note string `json:"note"`
+	} `json:"meta"`
+	SKU   string `json:"sku" validate:"required"`
+	Price int    `json:"price" openapi:"-" db:"orders.price"`
+	Limit int    `query:"limit"`
+}
+
+func Test_OpenAPI_TypedBadRequestDoesNotPrintAStruct(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBORDecoder: cbor.Unmarshal, MsgPackDecoder: msgpack.Unmarshal})
+	echo := func(_ fiber.Ctx, req *hiddenPriceOrder) (*hiddenPriceOrder, error) { return req, nil }
+	Typed(app, fiber.MethodPost, "/orders", echo)
+	Typed(app, fiber.MethodPost, "/strict", echo, WithStrictBody())
+	Typed(app, fiber.MethodPost, "/auto", echo, WithMiddleware(func(c fiber.Ctx) error {
+		c.Bind().WithAutoHandling()
+		return c.Next()
+	}))
+	for _, tc := range []struct{ path, contentType, body string }{
+		{"/orders", fiber.MIMEApplicationJSON, "[]"},
+		{"/orders", fiber.MIMEApplicationJSON, `{"meta":1}`},
+		{"/strict", fiber.MIMEApplicationJSON, "1"},
+		{"/auto", fiber.MIMEApplicationJSON, `"a"`},
+		{"/orders", fiber.MIMEApplicationCBOR, "\x80"},
+		{"/orders", fiber.MIMEApplicationCBOR, "\xa1\x65price\x61x"},
+		{"/orders", fiber.MIMEApplicationMsgPack, "\xa1a"},
+		{"/orders", fiber.MIMEApplicationForm, "meta=1"},
+	} {
+		body := apptest.Body(t, apptest.Expect(t, app, strictPost(tc.path, tc.contentType, tc.body), fiber.StatusBadRequest))
+		require.NotContains(t, body, "orders.price", "%s %s %q", tc.path, tc.contentType, tc.body)
+		require.NotContains(t, body, "struct {", "%s %s %q", tc.path, tc.contentType, tc.body)
+	}
+	body := apptest.Body(t, apptest.Expect(t, app, strictPost("/orders", fiber.MIMEApplicationJSON, `{"sku":1}`), fiber.StatusBadRequest))
+	require.Contains(t, body, "of type string", "a message that names no view is sent whole")
+}

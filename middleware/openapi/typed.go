@@ -2037,11 +2037,23 @@ func decodeStrictJSON(c fiber.Ctx, out any) error {
 	return nil
 }
 
+// typedBadRequest returns the error of a request that does not bind: a *fiber.Error as it is, and a 400 otherwise. The
+// message of a decoder can name the type of a view, which prints as the list of its fields with their tags, so it ends there.
 func typedBadRequest(err error) error {
-	if _, ok := errors.AsType[*fiber.Error](err); ok {
+	fe, ok := err.(*fiber.Error) //nolint:errorlint // one that is wrapped keeps its chain
+	if !ok {
+		if _, wrapped := errors.AsType[*fiber.Error](err); wrapped {
+			return err
+		}
+		fe = fiber.NewError(fiber.StatusBadRequest, "Bad request: "+err.Error())
+	}
+	if fe == nil {
 		return err
 	}
-	return fiber.NewError(fiber.StatusBadRequest, "Bad request: "+err.Error())
+	if message, _, found := strings.Cut(fe.Message, "struct { "); found {
+		return fiber.NewError(fe.Code, message+"struct")
+	}
+	return fe
 }
 
 func hasBodyTag(field *reflect.StructField) bool {
