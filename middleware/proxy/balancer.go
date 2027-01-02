@@ -124,6 +124,9 @@ func Balancer(config ...Config) fiber.Handler {
 		if restoreRange := dropDatedRange(c, req, normalized); restoreRange != nil {
 			defer restoreRange()
 		}
+		if restoreEarly := markEarly(c, req, normalized); restoreEarly != nil {
+			defer restoreEarly()
+		}
 		if !policy.KeepHopByHopHeaders && !stripHopByHopRequestHeaders(req, normalized, keepHeaders...) {
 			return fiber.ErrRequestHeaderFieldsTooLarge
 		}

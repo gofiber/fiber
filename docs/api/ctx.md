@@ -2986,7 +2986,7 @@ Appends the given value to the response header field as a **new field line**, le
 This differs from [`Append`](#append), which folds values into a single comma-separated line: headers whose values may themselves contain commas, such as `WWW-Authenticate` and `Link`, have to be sent as separate lines to stay unambiguous (RFC 9110, Section 5.3).
 
 :::caution
-`Add` does not append for most of the headers fasthttp stores in a slot of their own: `Content-Type`, `Content-Encoding`, `Content-Length`, `Connection`, `Server` and `Date` are **replaced**, and `Transfer-Encoding` is **ignored** because fasthttp writes it itself. Use [`Set`](#set) for those. A `Date` you set can be read back, but Fiber's server sends its own in its place unless [`DisableDefaultDate`](./fiber.md#disabledefaultdate) is set. `Set-Cookie` is slotted too but does repeat, so `Add` appends a line; prefer [`Cookie`](#cookie), which builds the field value for you. `Trailer` accumulates as well: each `Add` extends the set of announced trailer fields.
+`Add` does not append for most of the headers fasthttp stores in a slot of their own: `Content-Type`, `Content-Encoding`, `Content-Length`, `Connection`, `Server` and `Date` are **replaced**, and `Transfer-Encoding` is **ignored** because fasthttp writes it itself. Use [`Set`](#set) for those. A `Date` you set can be read back, but over HTTP/1.1 Fiber's server sends its own in its place unless [`DisableDefaultDate`](./fiber.md#disabledefaultdate) is set. `Set-Cookie` is slotted too but does repeat, so `Add` appends a line; prefer [`Cookie`](#cookie), which builds the field value for you. `Trailer` accumulates as well: each `Add` extends the set of announced trailer fields.
 :::
 
 ```go title="Signature"
@@ -3502,7 +3502,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 End immediately flushes the current response and closes the underlying connection. The response carries `Connection: close`, and the answer to a `HEAD` request ends after its header block. `End` writes straight to the connection, so it is not for a client that pipelines requests: the responses the server still holds for the earlier requests on the connection are lost.
 
-Over [HTTP/2](./fiber.md#http2), the connection stays open for the client's other requests. The response goes out at once and nothing can change it any more, but the client sees its end only when the handlers return.
+Over [HTTP/2](./fiber.md#http2), the connection stays open for the client's other requests. There, and behind [`adaptor.FiberApp`](../middleware/adaptor.md), the response goes out at once and nothing can change it any more, but the client sees its end only when the handlers return.
 
 ```go title="Signature"
 func (c fiber.Ctx) End() error

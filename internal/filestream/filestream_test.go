@@ -43,60 +43,64 @@ func Test_Marked(t *testing.T) {
 		build     func(ctx *fasthttp.RequestCtx)
 		name      string
 		marked    bool
+		isForeign bool // a file, but of a caller's fs.FS
 		unwatched bool
 	}{
-		{name: "no stream", build: func(ctx *fasthttp.RequestCtx) { Serve(ctx, miss) }},
+		{name: "no stream", build: func(ctx *fasthttp.RequestCtx) { Serve(ctx, miss, true) }},
 		{name: "body, no stream", build: func(ctx *fasthttp.RequestCtx) {
-			Serve(ctx, func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyString("body") })
+			Serve(ctx, func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyString("body") }, true)
 		}},
 		{name: "stream not marked", build: func(ctx *fasthttp.RequestCtx) {
 			ctx.Response.SetBodyStream(strings.NewReader("body"), -1)
 		}},
 		{name: "marked stream", marked: true, build: func(ctx *fasthttp.RequestCtx) {
-			Serve(ctx, serveFile)
+			Serve(ctx, serveFile, true)
 		}},
-		{name: "stream not watched", unwatched: true, build: func(ctx *fasthttp.RequestCtx) { Serve(ctx, serveFile) }},
+		{name: "marked stream of a caller's fs.FS", isForeign: true, build: func(ctx *fasthttp.RequestCtx) {
+			Serve(ctx, serveFile, false)
+		}},
+		{name: "stream not watched", unwatched: true, build: func(ctx *fasthttp.RequestCtx) { Serve(ctx, serveFile, true) }},
 		{name: "file that replaced a handler's stream", build: func(ctx *fasthttp.RequestCtx) {
 			ctx.Response.SetBodyStreamWriter(writer)
-			Serve(ctx, serveFile)
+			Serve(ctx, serveFile, true)
 		}},
 		{name: "pooled reader back after a handler's stream", build: func(ctx *fasthttp.RequestCtx) {
 			file := strings.NewReader("file")
 			serve := func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyStream(file, -1) }
-			Serve(ctx, serve)
+			Serve(ctx, serve, true)
 			ctx.Response.SetBodyStreamWriter(writer)
-			Serve(ctx, serve)
+			Serve(ctx, serve, true)
 		}},
 		{name: "file that replaced a marked one", marked: true, build: func(ctx *fasthttp.RequestCtx) {
-			Serve(ctx, serveFile)
-			Serve(ctx, serveFile)
+			Serve(ctx, serveFile, true)
+			Serve(ctx, serveFile, true)
 		}},
 		{name: "handler's stream left in place by a miss", build: func(ctx *fasthttp.RequestCtx) {
 			ctx.Response.SetBodyStreamWriter(writer)
-			Serve(ctx, miss)
+			Serve(ctx, miss, true)
 		}},
 		{name: "marked stream left in place by a miss", marked: true, build: func(ctx *fasthttp.RequestCtx) {
-			Serve(ctx, serveFile)
-			Serve(ctx, miss)
+			Serve(ctx, serveFile, true)
+			Serve(ctx, miss, true)
 		}},
 		{name: "incomparable stream left in place by a miss", build: func(ctx *fasthttp.RequestCtx) {
 			ctx.Response.SetBodyStream(sliceReader("body"), -1)
-			Serve(ctx, miss)
+			Serve(ctx, miss, true)
 		}},
 		{name: "wrapped incomparable stream left in place by a miss", build: func(ctx *fasthttp.RequestCtx) {
 			ctx.Response.SetBodyStream(struct{ io.Reader }{sliceReader("body")}, -1)
-			Serve(ctx, miss)
+			Serve(ctx, miss, true)
 		}},
 		{name: "incomparable stream that replaced a marked one", build: func(ctx *fasthttp.RequestCtx) {
-			Serve(ctx, serveFile)
+			Serve(ctx, serveFile, true)
 			ctx.Response.SetBodyStream(sliceReader("body"), -1)
 		}},
 		{name: "stream that replaced a marked one", build: func(ctx *fasthttp.RequestCtx) {
-			Serve(ctx, serveFile)
+			Serve(ctx, serveFile, true)
 			ctx.Response.SetBodyStreamWriter(writer)
 		}},
 		{name: "marked stream replaced by a body", build: func(ctx *fasthttp.RequestCtx) {
-			Serve(ctx, serveFile)
+			Serve(ctx, serveFile, true)
 			ctx.Response.SetBodyString("body")
 		}},
 	} {
@@ -108,6 +112,7 @@ func Test_Marked(t *testing.T) {
 			}
 			tc.build(&ctx)
 			require.Equal(t, tc.marked, Marked(&ctx))
+			require.Equal(t, tc.marked || tc.isForeign, IsFile(&ctx))
 		})
 	}
 }
@@ -119,7 +124,7 @@ func Test_Mark_ResetDoesNotCloseTheStream(t *testing.T) {
 	var ctx fasthttp.RequestCtx
 	stream := &closeCounter{Reader: strings.NewReader("file")}
 	Watch(&ctx)
-	Serve(&ctx, func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyStream(stream, -1) })
+	Serve(&ctx, func(ctx *fasthttp.RequestCtx) { ctx.Response.SetBodyStream(stream, -1) }, true)
 	require.True(t, Marked(&ctx))
 
 	ctx.ResetUserValues()

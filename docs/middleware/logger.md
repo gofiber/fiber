@@ -33,6 +33,8 @@ import (
 Registration order matters: only routes added after the logger are logged, so register it early.
 :::
 
+A request that Fiber or Go answers before the middleware runs has no line, such as one with an [unknown method](../guide/error-handling.md#errors-before-a-handler-runs) or a malformed path over [HTTP/2](../api/fiber.md#http2).
+
 Once your Fiber app is initialized, use the middleware like this:
 
 ```go
@@ -339,7 +341,7 @@ Logger provides predefined formats that you can use by name or directly by speci
 | `ECSFormat` | `"{\"@timestamp\":\"${time}\",\"ecs\":{\"version\":\"1.6.0\"},\"client\":{\"ip\":\"${ip}\"},\"http\":{\"request\":{\"method\":\"${method}\",\"url\":\"${url}\",\"protocol\":\"${protocol}\"},\"response\":{\"status_code\":${status},\"body\":{\"bytes\":${bytesSent}}}},\"log\":{\"level\":\"INFO\",\"logger\":\"fiber\"},\"message\":\"${method} ${url} responded with ${status}\"}\n"` | Elastic Common Schema (ECS) format for structured logging. |
 
 :::tip
-`${bytesSent}` returns the value the `Content-Length` response header declares when the logger runs. For an ordinary buffered response fasthttp fills the header in on write, after the logger, so `0` is logged; a streaming response of unknown length (chunked encoding) logs `-1`. Likewise `${bytesReceived}` reports the request's declared `Content-Length`: `-2` for a request without a body and `-1` for a chunked one. Fiber does not calculate the actual body sizes for performance reasons.
+`${bytesSent}` returns the value the `Content-Length` response header declares when the logger runs. For an ordinary buffered response fasthttp fills the header in on write, after the logger, so `0` is logged; a streaming response of unknown length (chunked encoding) logs `-1`. Likewise `${bytesReceived}` reports the request's declared `Content-Length`: `-2` for a request without a body and `-1` for one whose length is not known, such as a chunked one. Fiber does not calculate the actual body sizes for performance reasons.
 :::
 
 :::tip
@@ -361,7 +363,7 @@ A request that the server refused while reading it, such as one with a body over
 :::
 
 :::note
-A request closed with `c.Drop()` or a net/http handler behind the [adaptor](./adaptor.md) that aborts with `http.ErrAbortHandler` logs the non-standard NGINX `444` status in `${status}` and in the default status column, since the client gets no response at all. A hijacked connection logs the status set on the response, because its handler usually writes the answer itself, as a WebSocket upgrade does. `Skip`, `CustomTags` and a custom `LoggerFunc` read `c.Response().StatusCode()`, which for a dropped request is still the status the handler set, `200` by default. Timeout responses keep their timeout status.
+A request closed with `c.Drop()` or a net/http handler behind the [adaptor](./adaptor.md) that aborts with `http.ErrAbortHandler` logs the non-standard NGINX `444` status in `${status}` and in the default status column, since the client gets no response at all. A hijacked connection logs the status set on the response, because its handler usually writes the answer itself, as a WebSocket upgrade does. Over [HTTP/2](../api/fiber.md#http2) and behind `adaptor.FiberApp` that handler never runs and the client gets nothing, so it logs `444`, as an interim status over HTTP/2 does. `Skip`, `CustomTags` and a custom `LoggerFunc` read `c.Response().StatusCode()`, which for a dropped request is still the status the handler set, `200` by default. Timeout responses keep their timeout status.
 :::
 
 ## The `${ips}` tag
@@ -402,7 +404,7 @@ Scrubbing covers the default format as well as these tags:
 
 Scrubbing does not redact: `${reqHeaders}`, `${reqHeader:Authorization}`, `${cookie:}`, `${body}`, `${form:}` and `${query:}` write credentials, session IDs and passwords to the log as the client sent them. Keep such tags out of production formats, or log only names you know carry no secret.
 
-Tags whose values the framework controls (`${status}`, `${method}`, `${protocol}`, `${port}`, `${latency}`, `${pid}`, `${time}`, `${bytesSent}`, `${bytesReceived}` and the color tags) are written unchanged. `${method}` and `${protocol}` come from the request line, which fasthttp rejects outright if it holds a control byte.
+Tags whose values the framework controls (`${status}`, `${method}`, `${protocol}`, `${port}`, `${latency}`, `${pid}`, `${time}`, `${bytesSent}`, `${bytesReceived}` and the color tags) are written unchanged. `${method}` is one of the app's [`RequestMethods`](../api/fiber.md#requestmethods), since any other request is answered before the middleware runs.
 
 The scrubbed tags, except `${body}`, `${resBody}` and `${respHeader:}`, also escape `"` and `\` with a backslash, so a value cannot end a quoted field of the format, as in `CombinedFormat` or `JSONFormat`. The default format writes them unchanged.
 

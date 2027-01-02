@@ -1609,11 +1609,15 @@ func (r *DefaultRes) SendEarlyHints(hints []string) error {
 	if len(hints) == 0 {
 		return nil
 	}
+	header := &r.c.fasthttp.Response.Header
 	for _, h := range hints {
-		r.c.fasthttp.Response.Header.Add("Link", h)
+		header.Add("Link", h)
 	}
 	if stream, ok := r.c.fasthttp.Conn().(*httpbridge.StreamConn); ok {
-		return stream.EarlyHints(r.c.fasthttp.Response.Header.PeekAll(HeaderLink))
+		if r.c.fasthttp.LastTimeoutErrorResponse() != nil {
+			return fasthttp.ErrTimeout
+		}
+		return stream.EarlyHints(fieldname.Lines(header, HeaderLink, fieldname.Canonical(header)))
 	}
 	// A server MUST NOT send a 1xx response to an HTTP/1.0 (or earlier)
 	// client (RFC 9110 Section 15.2), and fasthttp can only write interim
@@ -1730,12 +1734,8 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		response.Header.CopyTo(&ahead.Header)
 	}
 
-	// Serve file; a caller's fs.FS runs its code while the response is written
-	if cfg.FS == nil {
-		filestream.Serve(r.c.fasthttp, sf.handler)
-	} else {
-		sf.handler(r.c.fasthttp)
-	}
+	// Serve file
+	filestream.Serve(r.c.fasthttp, sf.handler, cfg.FS == nil)
 
 	// Get the status code which is set by fasthttp
 	fsStatus := response.StatusCode()
@@ -2157,8 +2157,10 @@ func (r *DefaultRes) End() error {
 	if finish.Needed(ctx.Response.StatusCode(), r.c.sentConnect) {
 		finish.Response(ctx, r.c.sentConnect)
 	}
-	if stream, ok := conn.(*httpbridge.StreamConn); ok {
-		return stream.End(&ctx.Response)
+	if bridge, ok := conn.(interface {
+		End(resp *fasthttp.Response, isInTime func() bool) error
+	}); ok { // net/http's server has the connection
+		return bridge.End(&ctx.Response, func() bool { return ctx.LastTimeoutErrorResponse() == nil })
 	}
 	ctx.Response.SetConnectionClose()
 

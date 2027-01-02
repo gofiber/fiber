@@ -202,7 +202,7 @@ A page links to:
 
 The link targets are built from the path and query of the request's target, as the client sent it, and name no scheme or host: they are references relative to the request's URL, which RFC 8288 Section 3.1 has recipients resolve against it, so they lead to the same origin whatever the request line held. An absolute-form target such as `http://evil.example/items` gives `/items`, and a path that starts with two slashes, which a client would read as a host, is written with a leading `/.`: `//evil.example/items` gives `/.//evil.example/items`, which resolves to that path on this origin. A character a URI path may not hold, such as `|` or `[`, is percent-encoded: `/items/a|b` gives `/items/a%7Cb`. By default Fiber routes on the path as sent, so on the linked page a route parameter reads `a%7Cb` instead of `a|b`; set `UnescapePath` in the app's config to read `a|b` on both. `RequestLinks(c)` returns the same links for a response body.
 
-For clients that follow a link as given, such as Python's `requests`, `LinkPrefix` puts an absolute URL before each target. Return a URL from your configuration, not one built from the request's `Host` header. Behind a proxy that strips a path prefix, include it:
+For clients that follow a link as given, such as Python's `requests`, `LinkPrefix` puts an absolute URL before each target. Return a URL from your configuration, not one built from the request's `Host` header. Behind a proxy or an `http.StripPrefix` that takes a path prefix off, include it, or return the prefix alone, such as `/api`:
 
 ```go
 app.Use(paginate.New(paginate.Config{

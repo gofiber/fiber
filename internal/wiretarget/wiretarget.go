@@ -96,12 +96,12 @@ func (a *TimeoutAnswer) Adopt(ctx *fasthttp.RequestCtx, resp *fasthttp.Response)
 var (
 	// timeoutHandlers is the number of handlers that a fasthttp.TimeoutHandler runs, less one once fasthttp's server has
 	// let go of the request.
-	timeoutHandlers = timeoutField[atomic.Int32]("timeoutHandlers")
+	timeoutHandlers = field[fasthttp.RequestCtx, atomic.Int32]("timeoutHandlers")
 	// timeoutRetained is set by ctx.TimeoutError, whose caller may go on using the request for any time.
-	timeoutRetained = timeoutField[atomic.Bool]("timeoutRetained")
+	timeoutRetained = field[fasthttp.RequestCtx, atomic.Bool]("timeoutRetained")
 	// requestServer is the server of the request. A custom one, which sets the RequestCtx up itself, never lets go of the
 	// request in that count, whatever ConnRequestNum says.
-	requestServer = timeoutField[*fasthttp.Server]("s")
+	requestServer = field[fasthttp.RequestCtx, *fasthttp.Server]("s")
 	customServer  = sync.OnceValue(func() *fasthttp.Server {
 		ctx := new(fasthttp.RequestCtx)
 		ctx.Init2(nil, nil, false)
@@ -109,15 +109,26 @@ var (
 	})
 )
 
-// timeoutField returns the function that finds the unexported field name of a RequestCtx. It returns nil if there is no
-// such field of type T.
-func timeoutField[T any](name string) func(ctx *fasthttp.RequestCtx) *T {
-	field, ok := reflect.TypeFor[fasthttp.RequestCtx]().FieldByName(name)
-	if !ok || field.Type != reflect.TypeFor[T]() {
-		return func(*fasthttp.RequestCtx) *T { return nil }
+// requestIsTLS is set by fasthttp's server on a request that arrived over TLS. Bridge until it has an accessor.
+var requestIsTLS = field[fasthttp.Request, bool]("isTLS")
+
+// field returns the function that finds the unexported field name of an S. It returns nil if there is no such field of
+// type T.
+func field[S, T any](name string) func(*S) *T {
+	f, ok := reflect.TypeFor[S]().FieldByName(name)
+	if !ok || f.Type != reflect.TypeFor[T]() {
+		return func(*S) *T { return nil }
 	}
-	return func(ctx *fasthttp.RequestCtx) *T {
-		return (*T)(unsafe.Add(unsafe.Pointer(ctx), field.Offset)) //nolint:gosec // G103: the field has this type
+	return func(s *S) *T {
+		return (*T)(unsafe.Add(unsafe.Pointer(s), f.Offset)) //nolint:gosec // G103: the field has this type
+	}
+}
+
+// SetTLS marks req as one that arrived over TLS, as fasthttp's server does: its URI has the scheme https then, also once a
+// handler gave req another target. A client that sends it on goes by that scheme.
+func SetTLS(req *fasthttp.Request) {
+	if isTLS := requestIsTLS(req); isTLS != nil {
+		*isTLS = true
 	}
 }
 
@@ -162,6 +173,24 @@ func timeoutHandlersDone(ctx *fasthttp.RequestCtx, limit time.Duration) bool {
 		time.Sleep(wait)
 	}
 	return true
+}
+
+// CloseTimedOut closes what the request on ctx, which has timed out, holds: its values, temporary files and body streams. It
+// waits until every handler that a fasthttp.TimeoutHandler gave up on is done, as fasthttp's server does with a request of
+// its own, unless something calls ctx.TimeoutError until then: such a request is left to its caller.
+func CloseTimedOut(ctx *fasthttp.RequestCtx) {
+	retained := timeoutRetained(ctx)
+	if retained == nil || retained.Load() {
+		return
+	}
+	awaitTimeoutHandlers(ctx)
+	if retained.Load() {
+		return
+	}
+	ctx.Request.ResetUserValues()
+	ctx.Request.RemoveMultipartFormFiles()
+	_ = ctx.Request.CloseBodyStream()  //nolint:errcheck // nobody reads it any more
+	_ = ctx.Response.CloseBodyStream() //nolint:errcheck // it is never sent
 }
 
 // SetBeforeAnswer sets a user value of ctx, unless timeout.New has answered the request: it does so on another goroutine

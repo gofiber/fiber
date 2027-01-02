@@ -21,21 +21,21 @@ func Test_copyResponseHeaders(t *testing.T) {
 		src.SetCookie(&fasthttp.Cookie{})
 
 		dst := make(http.Header)
-		copyResponseHeaders(dst, &src)
+		copyResponseHeaders(dst, &src, 2)
 
 		require.Equal(t, []string{"text/plain"}, dst["Content-Type"])
 		require.Equal(t, []string{"1"}, dst["X-One"])
 		require.Equal(t, []string{"a", "b"}, dst["X-Multi"])
 	})
 
-	t.Run("keys are canonicalized like Header.Add", func(t *testing.T) {
+	t.Run("keys are canonicalized over HTTP/2, whatever the header does", func(t *testing.T) {
 		t.Parallel()
 		var src fasthttp.ResponseHeader
 		src.DisableNormalizing()
 		src.Set("x-lower-case", "value")
 
 		dst := make(http.Header)
-		copyResponseHeaders(dst, &src)
+		copyResponseHeaders(dst, &src, 2)
 
 		require.Equal(t, "value", dst.Get("X-Lower-Case"))
 	})
@@ -47,9 +47,22 @@ func Test_copyResponseHeaders(t *testing.T) {
 
 		dst := make(http.Header)
 		dst.Add("X-One", "preexisting")
-		copyResponseHeaders(dst, &src)
+		copyResponseHeaders(dst, &src, 2)
 
 		require.Equal(t, []string{"preexisting", "from-fasthttp"}, dst["X-One"])
+	})
+
+	t.Run("a field with one value replaces that in front, and the response sends the lines it has", func(t *testing.T) {
+		t.Parallel()
+		var src fasthttp.ResponseHeader
+		src.SetNoDefaultContentType(true)
+		src.Add("Strict-Transport-Security", "max-age=60")
+		src.Add("Strict-Transport-Security", "max-age=0") // a browser takes the first (RFC 6797 Section 8.1)
+
+		dst := http.Header{"Strict-Transport-Security": {"in front"}}
+		copyResponseHeaders(dst, &src, 2)
+
+		require.Equal(t, http.Header{"Strict-Transport-Security": {"max-age=60", "max-age=0"}}, dst)
 	})
 
 	t.Run("entries sharing a backing array stay independent", func(t *testing.T) {
@@ -60,7 +73,7 @@ func Test_copyResponseHeaders(t *testing.T) {
 		src.Set("X-Three", "3")
 
 		dst := make(http.Header)
-		copyResponseHeaders(dst, &src)
+		copyResponseHeaders(dst, &src, 2)
 
 		// Growing one entry must not overwrite the neighboring entries even
 		// though they were carved out of a single []string allocation.
@@ -77,7 +90,7 @@ func Test_copyResponseHeaders(t *testing.T) {
 		src.SetNoDefaultContentType(true)
 
 		dst := make(http.Header)
-		copyResponseHeaders(dst, &src)
+		copyResponseHeaders(dst, &src, 2)
 
 		require.Empty(t, dst)
 	})
@@ -89,14 +102,14 @@ func Test_copyResponseHeaders(t *testing.T) {
 		first.Set("X-Value", strings.Repeat("a", 64))
 
 		dst := make(http.Header)
-		copyResponseHeaders(dst, &first)
+		copyResponseHeaders(dst, &first, 2)
 
 		// A second copy reuses the pooled staging buffer; the strings handed
 		// to the first destination must not change underneath it.
 		var second fasthttp.ResponseHeader
 		second.SetNoDefaultContentType(true)
 		second.Set("X-Value", strings.Repeat("b", 64))
-		copyResponseHeaders(make(http.Header), &second)
+		copyResponseHeaders(make(http.Header), &second, 2)
 
 		require.Equal(t, strings.Repeat("a", 64), dst.Get("X-Value"))
 	})
