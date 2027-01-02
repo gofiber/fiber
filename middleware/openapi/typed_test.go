@@ -2908,3 +2908,95 @@ func Test_OpenAPI_TypedJSONBodyDocumentsNoFile(t *testing.T) {
 	content = omMap(t, spec, "paths", "/form", "post", "requestBody", "content")
 	require.Contains(t, properties(omMap(t, content, fiber.MIMEMultipartForm, "schema")), "files")
 }
+
+// Structs that lead back to themselves by value, embedded, through a pointer, a list or a map, with and without a
+// required field behind the way back.
+type (
+	loopByPointer struct {
+		Next *loopByPointer `form:"next"`
+		Key  string         `form:"key,required"`
+	}
+	loopByPointerOptional struct {
+		Next *loopByPointerOptional `form:"next"`
+		Name string                 `form:"name"`
+	}
+	LoopEmbedded struct {
+		*LoopEmbedded
+		Key string `form:"key,required"`
+	}
+	LoopEmbeddedNamed struct {
+		*LoopEmbeddedNamed `form:"parent"`
+		Name               string `form:"name"`
+	}
+	LoopValue struct {
+		Child LoopValueChild `form:"child"`
+		Other LoopValueChild `form:"other"`
+	}
+	LoopValueChild struct {
+		*LoopValue
+		Name string `form:"name"`
+	}
+	LoopDeep struct {
+		A LoopDeepA `form:"a"`
+	}
+	LoopDeepA struct{ LoopDeepB }
+	LoopDeepB struct {
+		C LoopDeepC `form:"c"`
+	}
+	LoopDeepC struct {
+		*LoopDeep
+		*LoopDeepA
+		Map  map[string]LoopDeep `form:"map"`
+		Key  string              `form:"key,required"`
+		List []LoopDeep          `form:"list"`
+	}
+	LoopBehindPointer struct {
+		Next *LoopDeepC             `form:"next"`
+		Back LoopBehindPointerChild `form:"back"`
+		List []LoopDeepC            `form:"list"`
+	}
+	LoopBehindPointerChild struct {
+		*LoopBehindPointer
+		Name string `form:"name"`
+	}
+)
+
+// A typed form route refuses an empty body and JSON if the form binder refuses a form without a field of the request.
+func Test_OpenAPI_TypedFormRequiresWhatTheBinderDoesInALoop(t *testing.T) {
+	t.Parallel()
+	for name, register := range map[string]func(*fiber.App){
+		"pointer":              registerLoop[loopByPointer],
+		"optional":             registerLoop[loopByPointerOptional],
+		"embedded":             registerLoop[LoopEmbedded],
+		"embedded and named":   registerLoop[LoopEmbeddedNamed],
+		"value":                registerLoop[LoopValue],
+		"value child":          registerLoop[LoopValueChild],
+		"deep":                 registerLoop[LoopDeep],
+		"deep a":               registerLoop[LoopDeepA],
+		"deep b":               registerLoop[LoopDeepB],
+		"deep c":               registerLoop[LoopDeepC],
+		"behind pointer":       registerLoop[LoopBehindPointer],
+		"behind pointer child": registerLoop[LoopBehindPointerChild],
+		"form parent":          registerLoop[FormParent],
+		"form child":           registerLoop[FormChild],
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			register(app)
+			empty, asJSON := fiber.StatusNoContent, fiber.StatusNoContent
+			if apptest.Do(t, app, strictPost("/binder", fiber.MIMEApplicationForm, "unrelated=1")).StatusCode != fiber.StatusOK {
+				empty, asJSON = fiber.StatusBadRequest, fiber.StatusUnsupportedMediaType
+			}
+			apptest.Expect(t, app, strictPost("/typed", "", ""), empty)
+			apptest.Expect(t, app, strictPost("/typed", fiber.MIMEApplicationJSON, "{}"), asJSON)
+			app.Use(New())
+			fetchJSON(t, app)
+		})
+	}
+}
+
+func registerLoop[T any](app *fiber.App) {
+	app.Post("/binder", func(c fiber.Ctx) error { return c.Bind().Form(new(T)) })
+	Typed(app, fiber.MethodPost, "/typed", func(_ fiber.Ctx, _ *T) (*Empty, error) { return &Empty{}, nil })
+}
