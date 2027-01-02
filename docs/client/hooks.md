@@ -15,6 +15,8 @@ Hooks let you intercept and modify the request or response flow of the Fiber cli
 
 :::caution
 A client is shared by every request it sends, and hooks run once per request, possibly in several goroutines at the same time. Change the `Request` or `Response` that a hook receives, not the `Client`: a change to the client alters the configuration that other in-flight requests read.
+
+A hook only borrows its `Request` and `Response`: both belong to the call that runs the hook, so the hook neither releases nor closes them. When a hook sends the `Request` again, the only thing it closes is the `Response` returned by its own `Send`.
 :::
 
 There are two kinds of hooks:
