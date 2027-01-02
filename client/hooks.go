@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"crypto/rand"
 	"fmt"
 	"io"
@@ -488,13 +489,13 @@ func parserRequestHeader(c *Client, req *Request) error {
 	case formBody:
 		contentType = applicationForm
 	case filesBody:
-		// If boundary is default, append a random string to it.
-		if req.boundary == boundary {
+		// Generated anew for every send: whoever received the last one knows its boundary.
+		if req.boundary == boundary || req.boundaryGenerated {
 			randStr, err := unsafeRandString(16)
 			if err != nil {
 				return fmt.Errorf("boundary generation: %w", err)
 			}
-			req.boundary += randStr
+			req.boundary, req.boundaryGenerated = boundary+randStr, true
 		}
 		// fasthttp writes a boundary that is not a token as a quoted-string (RFC 9110 Section 5.6.6).
 		req.RawRequest.Header.SetMultipartFormBoundary(req.boundary)
@@ -644,7 +645,19 @@ func parserRequestBodyFile(req *Request) error {
 		return fmt.Errorf("failed to close multipart writer: %w", err)
 	}
 
+	if !req.boundaryGenerated && boundaryInContent(req) {
+		return ErrBoundaryInContent
+	}
 	return nil
+}
+
+// boundaryInContent reports whether a line of a form field or file starts with the delimiter, which would end
+// its part there (RFC 2046 Section 5.1.1). Some receivers take a lone CR or LF for a line break as well.
+func boundaryInContent(req *Request) bool {
+	body, delimiter := req.RawRequest.Body(), "--"+req.boundary
+	// The writer starts a line with it once per part, or once when there is no part.
+	written := max(req.formData.Len()+len(req.files), 1)
+	return bytes.Count(body, []byte("\n"+delimiter)) > written || bytes.Contains(body, []byte("\r"+delimiter))
 }
 
 // writeMultipartBody writes the form fields and files of req to mw.
