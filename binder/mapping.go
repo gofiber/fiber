@@ -423,7 +423,7 @@ func checkKeyDepth(key string) error {
 // Parse data into the struct with gofiber/schema
 func parseToStruct(aliasTag string, out any, data map[string][]string, files ...map[string][]*multipart.FileHeader) error {
 	// Only a file part fills a *multipart.FileHeader, see fileHeaders.
-	if g := guardFileHeaders(out, files); g != nil {
+	if g := guardFileHeaders(aliasTag, out, files); g != nil {
 		defer g.restore(out)
 	}
 
@@ -476,7 +476,7 @@ func formKeys(keys []string, data map[string][]string, files []map[string][]*mul
 // parseValuesToStruct is parseToStruct for key/value pairs: values[i] is a
 // value of keys[i].
 func parseValuesToStruct(aliasTag string, out any, keys, values []string, files ...map[string][]*multipart.FileHeader) error {
-	if g := guardFileHeaders(out, files); g != nil {
+	if g := guardFileHeaders(aliasTag, out, files); g != nil {
 		defer g.restore(out)
 	}
 

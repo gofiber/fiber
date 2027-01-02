@@ -48,15 +48,18 @@ func (c *typeCache[V]) get(t reflect.Type, build func(reflect.Type) V) V {
 	return e.v
 }
 
-// fileHeaderTypes caches, per destination type, whether it holds a *multipart.FileHeader anywhere.
-var fileHeaderTypes typeCache[bool]
+// fileHeaderTypes caches, per alias tag and destination type, whether a *multipart.FileHeader can be reached.
+var fileHeaderTypes [len(tags)]typeCache[bool]
 
-// holdsFileHeader reports whether a value of type t can hold a *multipart.FileHeader.
-func holdsFileHeader(t reflect.Type) bool {
-	return fileHeaderTypes.get(t, func(t reflect.Type) bool { return containsFileHeader(t, map[reflect.Type]struct{}{}) })
+// holdsFileHeader reports whether schema can reach a *multipart.FileHeader in a value of type t.
+func holdsFileHeader(t reflect.Type, aliasTag string) bool {
+	return fileHeaderTypes[tagIndex(aliasTag)].get(t, func(t reflect.Type) bool {
+		return containsFileHeader(t, aliasTag, map[reflect.Type]struct{}{})
+	})
 }
 
-func containsFileHeader(t reflect.Type, seen map[reflect.Type]struct{}) bool {
+// containsFileHeader leaves out maps: schema decodes an entry from text into a new value and reads none the map holds.
+func containsFileHeader(t reflect.Type, aliasTag string, seen map[reflect.Type]struct{}) bool {
 	if t == fileHeaderType {
 		return true
 	}
@@ -65,11 +68,11 @@ func containsFileHeader(t reflect.Type, seen map[reflect.Type]struct{}) bool {
 	}
 	seen[t] = struct{}{}
 	switch t.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
-		return containsFileHeader(t.Elem(), seen)
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return containsFileHeader(t.Elem(), aliasTag, seen)
 	case reflect.Struct:
 		for i := range t.NumField() {
-			if f := t.Field(i); reachable(&f) && containsFileHeader(f.Type, seen) {
+			if f := t.Field(i); reachable(&f, aliasTag) && containsFileHeader(f.Type, aliasTag, seen) {
 				return true
 			}
 		}
@@ -79,21 +82,22 @@ func containsFileHeader(t reflect.Type, seen map[reflect.Type]struct{}) bool {
 }
 
 // reachable reports whether schema can fill something through the field f: an exported field, or an embedded
-// struct, whose exported fields are promoted even when the name of its type is not exported.
-func reachable(f *reflect.StructField) bool {
-	return f.IsExported() || f.Anonymous
+// struct, whose exported fields are promoted even when the name of its type is not exported. One tagged "-" is the
+// application's own, which other goroutines may be writing to.
+func reachable(f *reflect.StructField, aliasTag string) bool {
+	return (f.IsExported() || f.Anonymous) && fieldAlias(f, aliasTag) != "-"
 }
 
-// fileHeaderFields caches, per struct type, the indexes of the fields a walk has to visit.
-var fileHeaderFields typeCache[[]int]
+// fileHeaderFields caches, per alias tag and struct type, the indexes of the fields a walk has to visit.
+var fileHeaderFields [len(tags)]typeCache[[]int]
 
 // headerFields returns the indexes of the fields of the struct type t that schema can fill and through which a
 // *multipart.FileHeader can be reached. A walk visits those and skips the rest, which is most of the fields.
-func headerFields(t reflect.Type) []int {
-	return fileHeaderFields.get(t, func(t reflect.Type) []int {
+func headerFields(t reflect.Type, aliasTag string) []int {
+	return fileHeaderFields[tagIndex(aliasTag)].get(t, func(t reflect.Type) []int {
 		var fields []int
 		for i := range t.NumField() {
-			if f := t.Field(i); reachable(&f) && holdsFileHeader(f.Type) {
+			if f := t.Field(i); reachable(&f, aliasTag) && holdsFileHeader(f.Type, aliasTag) {
 				fields = append(fields, i)
 			}
 		}
@@ -109,17 +113,18 @@ func headerFields(t reflect.Type) []int {
 // The JSON, XML, CBOR and MsgPack decoders are not guarded: they fill the exported fields of a header from a
 // body like those of any struct, so bind a *multipart.FileHeader field from a form only.
 type fileHeaders struct {
-	saved map[*multipart.FileHeader]multipart.FileHeader // nil until a header is saved
+	saved    map[*multipart.FileHeader]multipart.FileHeader // nil until a header is saved
+	aliasTag string
 }
 
 // guardFileHeaders records the headers out already holds and those of files, the file parts about to be bound.
 // It returns nil when out cannot hold one, which is nearly always.
-func guardFileHeaders(out any, files []map[string][]*multipart.FileHeader) *fileHeaders {
+func guardFileHeaders(aliasTag string, out any, files []map[string][]*multipart.FileHeader) *fileHeaders {
 	v := reflect.ValueOf(out)
-	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() || !holdsFileHeader(v.Type()) {
+	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() || !holdsFileHeader(v.Type(), aliasTag) {
 		return nil
 	}
-	g := &fileHeaders{}
+	g := &fileHeaders{aliasTag: aliasTag}
 	n := 0
 	for _, byKey := range files {
 		for _, headers := range byKey {
@@ -177,12 +182,12 @@ func (g *fileHeaders) walk(v reflect.Value, phase guardPhase) {
 	g.visit(v, phase, map[seenPointer]struct{}{})
 }
 
-// seenPointer identifies a pointer, slice or map already walked. The address alone would not: a pointer to a struct
+// seenPointer identifies a pointer or slice already walked. The address alone would not: a pointer to a struct
 // and a pointer to its first field share one, and two slices of one array differ in their length.
 type seenPointer struct {
 	typ reflect.Type
 	ptr uintptr
-	n   int // the length of a slice, zero for the rest
+	n   int // the length of a slice, zero for a pointer
 }
 
 // first reports whether the walk meets the value identified by key for the first time, and remembers it.
@@ -194,18 +199,14 @@ func first(seen map[seenPointer]struct{}, key seenPointer) bool {
 	return true
 }
 
-// walked reports whether the walk is done with the slice or map v: one that cannot be read as an interface belongs
+// walked reports whether the walk is done with the slice v: one that cannot be read as an interface belongs
 // to an unexported embedded field and holds no header the walk can reach, and one already met has been walked. Only
-// a value that can be read is remembered, since an exported field may hold the same slice or map as an unexported one.
+// a value that can be read is remembered, since an exported field may hold the same slice as an unexported one.
 func walked(v reflect.Value, seen map[seenPointer]struct{}) bool {
 	if !v.CanInterface() {
 		return true
 	}
-	key := seenPointer{typ: v.Type(), ptr: v.Pointer()}
-	if v.Kind() == reflect.Slice {
-		key.n = v.Len()
-	}
-	return !first(seen, key)
+	return !first(seen, seenPointer{typ: v.Type(), ptr: v.Pointer(), n: v.Len()})
 }
 
 func (g *fileHeaders) visit(v reflect.Value, phase guardPhase, seen map[seenPointer]struct{}) {
@@ -215,7 +216,7 @@ func (g *fileHeaders) visit(v reflect.Value, phase guardPhase, seen map[seenPoin
 			return
 		}
 		if v.Type() == fileHeaderPtrType {
-			// An element of an unexported embedded slice or map cannot be read as an interface, and schema cannot set it either.
+			// An element of an unexported embedded slice cannot be read as an interface, and schema cannot set it either.
 			if v.CanInterface() {
 				if fh, ok := reflect.TypeAssert[*multipart.FileHeader](v); ok {
 					g.take(fh, phase)
@@ -227,7 +228,7 @@ func (g *fileHeaders) visit(v reflect.Value, phase guardPhase, seen map[seenPoin
 			g.visit(v.Elem(), phase, seen)
 		}
 	case reflect.Struct:
-		for _, i := range headerFields(v.Type()) {
+		for _, i := range headerFields(v.Type(), g.aliasTag) {
 			field := v.Field(i)
 			g.visit(field, phase, seen)
 			if phase == restoring && field.Type() == fileHeaderPtrType && field.CanSet() && !field.IsNil() {
@@ -249,13 +250,6 @@ func (g *fileHeaders) visit(v reflect.Value, phase guardPhase, seen map[seenPoin
 					elem.SetZero()
 				}
 			}
-		}
-	case reflect.Map:
-		if v.Type().Elem() != fileHeaderPtrType && walked(v, seen) {
-			return
-		}
-		for _, key := range v.MapKeys() {
-			g.visit(v.MapIndex(key), phase, seen)
 		}
 	default:
 	}
