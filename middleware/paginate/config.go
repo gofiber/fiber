@@ -19,9 +19,10 @@ type Config struct {
 	// LinkPrefix returns an absolute URL that the Link header and
 	// PageInfo.RequestLinks put before the request's path and query, for
 	// clients that do not resolve relative references: "https://api.example.com",
-	// or "https://example.com/api" behind a proxy that strips /api from the
-	// path. Return a URL you trust, not one built from the request's Host
-	// header. A trailing slash is ignored.
+	// or "https://example.com/api" behind a proxy or an http.StripPrefix that
+	// takes /api off the path, where "/api" alone will do as well. Return a URL
+	// you trust, not one built from the request's Host header. A trailing slash
+	// is ignored.
 	//
 	// Optional. Default: nil, which makes the targets references relative to
 	// the request's URL (RFC 8288 Section 3.1).

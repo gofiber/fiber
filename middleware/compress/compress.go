@@ -13,11 +13,14 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bodyhold"
 	"github.com/gofiber/fiber/v3/internal/byterange"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
+	"github.com/gofiber/fiber/v3/internal/filestream"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
 	"github.com/gofiber/fiber/v3/internal/precondition"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/requestwatch"
+	"github.com/gofiber/fiber/v3/internal/sizedstream"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -140,6 +143,12 @@ func New(config ...Config) fiber.Handler {
 		// opened for it, and read by middleware behind this one that reads the stream of a GET.
 		if c.Method() == fiber.MethodHead && wouldEncodeRequest(c) {
 			precondition.SendForHead(c.RequestCtx())
+		}
+
+		// A request that names no coding gets its answer as without the middleware.
+		if c.AcceptEncoding() != "" {
+			netHTTPWhole.Ask(c.RequestCtx())
+			filestream.Watch(c.RequestCtx())
 		}
 
 		before := answer.Before(c.RequestCtx())
@@ -419,15 +428,51 @@ func encodesBuffer(resp *fasthttp.Response) bool {
 	return !resp.IsBodyStream() && len(resp.Body()) >= minEncodedLen && encodesType(resp.Header.ContentType())
 }
 
+// maxReadStream is the longest file that is read into memory to be encoded.
+const maxReadStream = 1 << 20
+
+// netHTTPWhole asks for the response of a net/http handler as a whole, up to the same length and unless the handler flushes
+// it. One that declares its length, as http.FileServer does, would be streamed from 64 KB on.
+var netHTTPWhole = requesthold.Whole(maxReadStream)
+
+// isShortFile reports whether the response is streamed from a file of that length, as most are, and of a type fasthttp
+// encodes. What another stream comes from can be slow, or wait for the client to have read the start. Of a file that
+// answers a HEAD nothing is read.
+func isShortFile(ctx *fasthttp.RequestCtx) bool {
+	length := ctx.Response.Header.ContentLength()
+	return filestream.IsFile(ctx) && !ctx.IsHead() &&
+		length >= minEncodedLen && length <= maxReadStream && encodesType(ctx.Response.Header.ContentType())
+}
+
+// hasLeft reports whether the client has given up the request, see requesthold.ClientLeft.
+func hasLeft(ctx *fasthttp.RequestCtx) bool {
+	select {
+	case <-requesthold.ClientLeft(ctx):
+		return true
+	default:
+		return false
+	}
+}
+
 // compressBody runs compressor, which is fasthttp's. That one puts the buffer of a body it encodes into a pool at once,
 // while a handler may still hold what c.Response().Body() returned from it. So the body moves to another buffer first,
 // and the one it was in is reused once the request has ended.
+//
+// A short file is read and encoded at once, which fasthttp does on one goroutine per CPU. Otherwise it would keep an
+// encoder of its own, 9 MB for brotli and 18 MB for zstd, until the client has read it, and over HTTP/2 a browser asks for
+// all files of a page at the same time. For the middleware in front it stays a stream without a length.
 //
 // Once the request has timed out, the compressor does nothing, as the handler may still run. If the handler is done,
 // the body is encoded on a fresh RequestCtx instead, for a middleware in front to store. A stream is left as it is: an
 // encoded one has no length, so it would not be stored.
 func compressBody(ctx *fasthttp.RequestCtx, compressor fasthttp.RequestHandler, encoding string) {
 	resp := &ctx.Response
+	if ctx.LastTimeoutErrorResponse() == nil && isShortFile(ctx) && !hasLeft(ctx) && sizedstream.Read(ctx, resp.Header.ContentLength()) {
+		coding, encoded := encodeApart(resp.Body(), compressor, encoding)
+		resp.SetBodyStream(bytes.NewReader(encoded), -1)
+		resp.Header.SetContentEncodingBytes(coding)
+		return
+	}
 	encodes := encodesBuffer(resp)
 	var old *spare
 	if encodes {
@@ -435,18 +480,23 @@ func compressBody(ctx *fasthttp.RequestCtx, compressor fasthttp.RequestHandler, 
 	}
 	compressor(ctx)
 	if encodes && len(resp.Header.ContentEncoding()) == 0 && finishedLate(ctx) {
-		fresh := new(fasthttp.RequestCtx)
-		fresh.Request.Header.Set(fiber.HeaderAcceptEncoding, encoding)
-		fresh.Response.SetBodyRaw(resp.Body())
-		compressor(fresh)
-		if coding := fresh.Response.Header.ContentEncoding(); len(coding) > 0 {
+		if coding, encoded := encodeApart(resp.Body(), compressor, encoding); len(coding) > 0 {
 			resp.Header.SetContentEncodingBytes(coding)
-			resp.SetBodyRaw(fresh.Response.Body())
+			resp.SetBodyRaw(encoded)
 		}
 	}
 	if old != nil {
 		bodyhold.Keep(ctx, spareKey{}, old)
 	}
+}
+
+// encodeApart encodes body with compressor on a fresh RequestCtx, and returns it with its coding.
+func encodeApart(body []byte, compressor fasthttp.RequestHandler, encoding string) (coding, encoded []byte) { //nolint:nonamedreturns // gocritic unnamedResult prefers naming the two
+	fresh := new(fasthttp.RequestCtx)
+	fresh.Request.Header.Set(fiber.HeaderAcceptEncoding, encoding)
+	fresh.Response.SetBodyRaw(body)
+	compressor(fresh)
+	return fresh.Response.Header.ContentEncoding(), fresh.Response.Body()
 }
 
 // finishedLate reports whether the request has timed out but its response is finished: a timeout.New in front answered.

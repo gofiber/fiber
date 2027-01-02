@@ -411,10 +411,10 @@ func Test_Any_Answer(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, writer.Close()) })
 	// The context is abandoned when the group closes the body stream of abandons. The answer has lost its body by then.
 	abandons := func(c fiber.Ctx) error {
-		c.Locals("closer", closer(func() {}))
+		c.Locals("closer", apptest.Closer(func() {}))
 		c.Status(fiber.StatusUnauthorized).Response().SetBodyStream(struct {
 			io.Reader
-			closer
+			apptest.Closer
 		}{strings.NewReader("refused"), c.Abandon}, -1)
 		return nil
 	}
@@ -474,21 +474,13 @@ func Test_Any_Answer(t *testing.T) {
 	require.Empty(t, head.Get(fiber.HeaderContentLength), "the length of a body that a GET does not get")
 }
 
-// closer is called when it is closed.
-type closer func()
-
-func (c closer) Close() error {
-	c()
-	return nil
-}
-
 // fasthttp closes the Locals that are an io.Closer once the response was sent. If Any takes one off the request, it is
 // still closed at that point, and no earlier. If it had replaced another one, only the one that is put back is closed,
 // since closing it may close the one it replaced too, as with the list of session IDs that the session stores keep.
 func Test_Any_ClosesLocals(t *testing.T) {
 	t.Parallel()
 	var closed []string
-	logs := func(names ...string) closer { return func() { closed = append(closed, names...) } }
+	logs := func(names ...string) apptest.Closer { return func() { closed = append(closed, names...) } }
 	shared := logs("shared") // one that every method stores
 	// store returns a method that stores closers in place of another one and of a string, and under two new keys, nil
 	// and key. The latter cannot be looked up again, so that closer stays on the request. The method answers with a
@@ -504,7 +496,7 @@ func Test_Any_ClosesLocals(t *testing.T) {
 			}
 			c.Response().SetBodyStream(struct {
 				io.Reader
-				closer
+				apptest.Closer
 			}{strings.NewReader(name), func() { c.RequestCtx().SetUserValue("late", logs(name+" late")) }}, -1)
 			return err
 		}
@@ -850,4 +842,19 @@ func Test_Allocations(t *testing.T) {
 		// Each group allocates the context that its handlers get.
 		require.InDelta(t, want, apptest.FewestAllocs(200, 1, serve), 0, name)
 	})
+}
+
+// The streamed answer of a failure is kept for a request with a streamed upload as for any other.
+func Test_Any_KeepsStreamedFailureWithStreamedUpload(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	app.Post("/", combine.Any(
+		func(c fiber.Ctx) error {
+			return c.Status(fiber.StatusBadGateway).SendStream(strings.NewReader("no key server"), 13)
+		},
+		func(fiber.Ctx) error { return fiber.ErrUnauthorized },
+	))
+	req := apptest.Req(fiber.MethodPost, "/")
+	req.Body = io.NopCloser(strings.NewReader("upload"))
+	apptest.ExpectBody(t, app, req, fiber.StatusBadGateway, "no key server")
 }

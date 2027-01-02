@@ -724,6 +724,25 @@ app.Get("/teapot", func(c fiber.Ctx) error {
 })
 ```
 
+### Refusal
+
+Returns the error the server refused the request with while reading it, such as `fiber.ErrRequestEntityTooLarge` for a body over [`BodyLimit`](./fiber.md#bodylimit), or `nil` for any other request. Fiber runs the middleware for most refused requests, but never a route handler. Unless the middleware times out, the [`ErrorHandler`](./fiber.md#errorhandler) then gets this error and writes the response. See [Errors Before a Handler Runs](../guide/error-handling.md#errors-before-a-handler-runs).
+
+```go title="Signature"
+func (c fiber.Ctx) Refusal() error
+```
+
+```go title="Example"
+app.Use(func(c fiber.Ctx) error {
+  if refusal, ok := errors.AsType[*fiber.Error](c.Refusal()); ok {
+    log.Infof("refused with %d", refusal.Code) // refused with 413
+    return c.Next()
+  }
+
+  // ...
+})
+```
+
 ### RemoteAddr
 
 Returns the address of the immediate peer, which is the proxy rather than the client when the app sits behind one. Use [`IP`](#ip) or [`IPs`](#ips) for the client address a trusted proxy forwarded.
@@ -1333,7 +1352,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 ### Body
 
-As per the header `Content-Encoding`, this method will try to decompress the body bytes. It decodes `gzip`, `deflate`, `br` and `zstd`, and several codings are undone in reverse order, up to five: a longer list, `identity` members included, is answered `415 Unsupported Media Type` before anything is decoded. In case no `Content-Encoding` header is sent (or when it is set to `identity`), it will perform as [BodyRaw](#bodyraw). If an unknown or unsupported encoding is encountered, the response status will be `415 Unsupported Media Type` or `501 Not Implemented`, and the response carries `Accept-Encoding: gzip, deflate, br, zstd`, the codings that would have been accepted, so the client can tell that the coding was refused and not the media type ([RFC 9110 §12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)). Decompression is bounded by the app [DecompressedBodyLimit](./fiber.md#decompressedbodylimit), which is the [BodyLimit](./fiber.md#bodylimit) unless you set it: a body that decompresses to more than that, or a streamed body larger than `BodyLimit` under [`StreamRequestBody`](./fiber.md#streamrequestbody), sets `413 Request Entity Too Large`. With a negative `DecompressedBodyLimit` no body is decompressed, and one with any of these codings is answered `415 Unsupported Media Type` with `Accept-Encoding: identity`. These statuses are set only while the response has no body; a response already written, or streamed, is left as it is. Whenever reading or decoding fails, the returned slice holds the error message instead of request data.
+As per the header `Content-Encoding`, this method will try to decompress the body bytes. It decodes `gzip`, `deflate`, `br` and `zstd`, one per body: a list that names more than one coding, not counting `identity`, is answered `415 Unsupported Media Type` before anything is decoded. In case no `Content-Encoding` header is sent (or when it is set to `identity`), it will perform as [BodyRaw](#bodyraw). If an unknown or unsupported encoding is encountered, the response status will be `415 Unsupported Media Type` or `501 Not Implemented`, and the response carries `Accept-Encoding: gzip, deflate, br, zstd`, the codings that would have been accepted, so the client can tell that the coding was refused and not the media type ([RFC 9110 §12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3)). Decompression is bounded by the app [DecompressedBodyLimit](./fiber.md#decompressedbodylimit), which is the [BodyLimit](./fiber.md#bodylimit) unless you set it: a body that decompresses to more than that, or a streamed body larger than `BodyLimit` under [`StreamRequestBody`](./fiber.md#streamrequestbody), sets `413 Request Entity Too Large`. With a negative `DecompressedBodyLimit` no body is decompressed, and one with any of these codings is answered `415 Unsupported Media Type` with `Accept-Encoding: identity`. These statuses are set only while the response has no body; a response already written, or streamed, is left as it is. Whenever reading or decoding fails, the returned slice holds the error message instead of request data.
 
 ```go title="Signature"
 func (c fiber.Ctx) Body() []byte
@@ -1384,6 +1403,8 @@ Returns the request body as a stream. It is only non-`nil` when [`StreamRequestB
 :::caution
 Reading from the returned reader consumes the body, so a later [`Body`](#body) call will not see it.
 :::
+
+The reader works for as long as the request does. Once the request is over, for example because the client has left, a read by the callback of [`SendStreamWriter`](#sendstreamwriter) or by a goroutine that the handler started returns an error that wraps `io.ErrUnexpectedEOF`, or `io.EOF` if the body was read to its end before. If a goroutine is still reading when the handler returns without a streamed response, its read is interrupted, and the connection is closed after the response.
 
 ```go title="Signature"
 func (c fiber.Ctx) BodyStream() io.Reader
@@ -1591,7 +1612,7 @@ app.Post("/", func(c fiber.Ctx) error {
 
 Form values can be retrieved by name, the **first** value for the given key is returned. The query string is searched first, then the urlencoded body, then the multipart form, so a query parameter hides a form field of the same name. A multipart form is parsed within the app [BodyLimit](./fiber.md#bodylimit), or within [DecompressedBodyLimit](./fiber.md#decompressedbodylimit) if it is sent with `gzip`, and yields no values past it. A streamed urlencoded body, under [`StreamRequestBody`](./fiber.md#streamrequestbody), is held to `BodyLimit` as well, and past it also sets `413 Request Entity Too Large` while no response body was written.
 
-A form is read only where the form parser reads the bytes [`Body`](#body) returns: a urlencoded form without a `Content-Encoding` or with only `identity`, and a multipart form without one or with `gzip` (or `x-gzip`) alone on the first `Content-Encoding` line and only `identity` on further ones. As for `Body`, the list has at most five members, `identity` included. Under any other `Content-Encoding`, `FormValue` finds query parameters only, and [`FormFile`](#formfile) and [`MultipartForm`](#multipartform) return `fiber.ErrUnsupportedMediaType`, so a handler never checks one body and reads the fields of another. Decode such a form from `Body` yourself.
+A form is read only where the form parser reads the bytes [`Body`](#body) returns: a urlencoded form without a `Content-Encoding` or with only `identity`, and a multipart form without one or with `gzip` (or `x-gzip`) alone on the first `Content-Encoding` line and only `identity` on further ones. Under any other `Content-Encoding`, `FormValue` finds query parameters only, and [`FormFile`](#formfile) and [`MultipartForm`](#multipartform) return `fiber.ErrUnsupportedMediaType`, so a handler never checks one body and reads the fields of another. Parse such a form from `Body` yourself, or decode one with more than one coding from [`BodyRaw`](#bodyraw).
 
 :::caution
 
@@ -2965,7 +2986,7 @@ Appends the given value to the response header field as a **new field line**, le
 This differs from [`Append`](#append), which folds values into a single comma-separated line: headers whose values may themselves contain commas, such as `WWW-Authenticate` and `Link`, have to be sent as separate lines to stay unambiguous (RFC 9110, Section 5.3).
 
 :::caution
-`Add` does not append for most of the headers fasthttp stores in a slot of their own: `Content-Type`, `Content-Encoding`, `Content-Length`, `Connection`, `Server` and `Date` are **replaced**, and `Transfer-Encoding` is **ignored** because fasthttp writes it itself. Use [`Set`](#set) for those. A `Date` you set can be read back, but Fiber's server sends its own in its place unless [`DisableDefaultDate`](./fiber.md#disabledefaultdate) is set. `Set-Cookie` is slotted too but does repeat, so `Add` appends a line; prefer [`Cookie`](#cookie), which builds the field value for you. `Trailer` accumulates as well: each `Add` extends the set of announced trailer fields.
+`Add` does not append for most of the headers fasthttp stores in a slot of their own: `Content-Type`, `Content-Encoding`, `Content-Length`, `Connection`, `Server` and `Date` are **replaced**, and `Transfer-Encoding` is **ignored** because fasthttp writes it itself. Use [`Set`](#set) for those. A `Date` you set can be read back, but over HTTP/1.1 Fiber's server sends its own in its place unless [`DisableDefaultDate`](./fiber.md#disabledefaultdate) is set. `Set-Cookie` is slotted too but does repeat, so `Add` appends a line; prefer [`Cookie`](#cookie), which builds the field value for you. `Trailer` accumulates as well: each `Add` extends the set of announced trailer fields.
 :::
 
 ```go title="Signature"
@@ -3481,7 +3502,7 @@ app.Get("/", func(c fiber.Ctx) error {
 
 End immediately flushes the current response and closes the underlying connection. The response carries `Connection: close`, and the answer to a `HEAD` request ends after its header block. `End` writes straight to the connection, so it is not for a client that pipelines requests: the responses the server still holds for the earlier requests on the connection are lost.
 
-Over [HTTP/2](./fiber.md#http2), the connection stays open for the client's other requests. The response goes out at once and nothing can change it any more, but the client sees its end only when the handlers return.
+Over [HTTP/2](./fiber.md#http2), the connection stays open for the client's other requests. There, and behind [`adaptor.FiberApp`](../middleware/adaptor.md), the response goes out at once and nothing can change it any more, but the client sees its end only when the handlers return.
 
 ```go title="Signature"
 func (c fiber.Ctx) End() error
@@ -4244,6 +4265,10 @@ The response is chunked, even for a request older than HTTP/1.1, for the reasons
 
 :::note
 `w.Flush()` will return an error if the client disconnects before `streamWriter` finishes writing a response.
+:::
+
+:::note
+`streamWriter` can read the upload from a [`BodyStream`](#bodystream) that the handler got before the call. Once the client has disconnected, such a read returns an error. Do not call `c.Body()` or a binder inside `streamWriter`: they use `c`.
 :::
 
 ```go title="Example"

@@ -221,10 +221,10 @@ func New(config ...Config) fiber.Handler {
 			specURL := urlnorm.RootedPath(uiURLPath(c, targets.spec))
 			redirectURL := ""
 			if oauthOn {
-				// The redirect page sits beside the UI under the same mount prefix. The prefix comes from the
-				// target just resolved: resolving again against the OAuth path would lose an optional or greedy
-				// mount's prefix, since the request ends in the UI path, not the OAuth path.
-				redirectURL = urlnorm.RootedPath(uiURLPath(c, targets.ui[:len(targets.ui)-len(uiPath)]+oauthPath))
+				// The redirect page sits under the same mount base as the spec: resolving again against the OAuth path
+				// would lose an optional or greedy mount's prefix, and trimming uiPath from targets.ui would drop the
+				// mount segment when the prefix itself ends in uiPath.
+				redirectURL = urlnorm.RootedPath(uiURLPath(c, targets.base+oauthPath))
 			}
 			body, err := uiBytes(c.App(), specURL, redirectURL)
 			if err != nil {
@@ -275,6 +275,7 @@ func hasSuffix(s, suffix string, equal segmentEqual) bool {
 type specTargets struct {
 	spec   string
 	ui     string
+	base   string
 	specOK bool
 	uiOK   bool
 }
@@ -295,10 +296,10 @@ func resolveTargets(c fiber.Ctx, specPath, uiPath string, equal segmentEqual) sp
 		switch {
 		case specPath != "" && hasSuffix(path, specPath, equal):
 			base := path[:len(path)-len(specPath)]
-			return specTargets{spec: path, ui: base + uiPath, specOK: true, uiOK: uiPath != ""}
+			return specTargets{spec: path, ui: base + uiPath, base: base, specOK: true, uiOK: uiPath != ""}
 		case uiPath != "" && hasSuffix(path, uiPath, equal):
 			base := path[:len(path)-len(uiPath)]
-			return specTargets{spec: base + specPath, ui: path, specOK: true, uiOK: true}
+			return specTargets{spec: base + specPath, ui: path, base: base, specOK: true, uiOK: true}
 		case len(route.Params) == 0:
 			return specTargets{spec: path, specOK: true}
 		default:
@@ -314,11 +315,11 @@ func resolveTargets(c fiber.Ctx, specPath, uiPath string, equal segmentEqual) sp
 	switch {
 	case specPath != "" && hasSuffix(prefix, specPath, equal):
 		base := prefix[:len(prefix)-len(specPath)]
-		return specTargets{spec: prefix, ui: base + uiPath, specOK: true, uiOK: uiPath != ""}
+		return specTargets{spec: prefix, ui: base + uiPath, base: base, specOK: true, uiOK: uiPath != ""}
 	case uiPath != "" && hasSuffix(prefix, uiPath, equal):
-		return specTargets{spec: prefix + specPath, ui: prefix, specOK: true, uiOK: true}
+		return specTargets{spec: prefix + specPath, ui: prefix, base: prefix, specOK: true, uiOK: true}
 	default:
-		return specTargets{spec: prefix + specPath, ui: prefix + uiPath, specOK: true, uiOK: true}
+		return specTargets{spec: prefix + specPath, ui: prefix + uiPath, base: prefix, specOK: true, uiOK: true}
 	}
 }
 

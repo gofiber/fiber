@@ -59,6 +59,10 @@ app.Get("/healthz", healthcheck.New())
 
 This readiness probe fails as soon as the app begins to shut down, which tells a load balancer to stop sending requests. Set `ShutdownDelay` to give it time to notice; see [Shutdown behind a load balancer](../api/fiber.md#shutdown-behind-a-load-balancer). Leave `IsShuttingDown` out of the liveness probe. If that one fails, an orchestrator may kill the app before its requests have finished.
 
+Give a probe that can block, such as a database ping, a deadline of its own. A check that its client gave up on goes on running, and over [HTTP/2](../api/fiber.md#http2) it counts for the [requests of that connection](../api/fiber.md#maxconcurrentstreams) until it returns.
+
+Behind [`adaptor.FiberApp`](./adaptor.md), neither `IsShuttingDown` nor `ShutdownDelay` applies. Have the probe read a flag of your own, set it, wait until the load balancer has noticed, and then call `Shutdown` on the `http.Server`. That waits for open [event streams](./sse.md#stream), which only `app.Shutdown()` ends, so have the server call it with `RegisterOnShutdown`.
+
 The middleware responds to GET and HEAD, where HEAD returns the same status code without a body. Use `app.All` to expose a probe on every method; other methods fall through to the next handler:
 
 ```go

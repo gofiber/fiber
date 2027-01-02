@@ -853,6 +853,36 @@ func Test_Route_Match_Middleware_ParamBeforeConst(t *testing.T) {
 			guarded: []string{"/p/123/2/x", "/p/1232/x", "/p/1232/2/x", "/p/123/a2/x"},
 			open:    []string{"/p/123/x", "/p/12/x", "/p/222/2/x"},
 		},
+		{
+			prefix:  "/t/:team<minLen(2)>-s",
+			below:   "/t/:team<minLen(2)>-s/settings",
+			guarded: []string{"/t/ab-s/settings", "/t/a-s-s/settings", "/t/-s-s-s/settings"},
+			open:    []string{"/t/a-s/settings", "/t/ab-sx/settings"},
+		},
+		{
+			prefix:  "/t/:team<regex(^[a-z.]+$)>.x",
+			below:   "/t/:team<regex(^[a-z.]+$)>.x/settings",
+			guarded: []string{"/t/a.x/settings", "/t/a.x.x/settings"},
+			open:    []string{"/t/1.x.x/settings"},
+		},
+		{
+			prefix:  "/t/:team?-s",
+			below:   "/t/:team?-s/settings",
+			guarded: []string{"/t/-s/settings", "/t/a-s/settings", "/t/a-s-s/settings"},
+			open:    []string{"/t/a-sx/settings"},
+		},
+		{
+			prefix:  "/t/:a-:b<minLen(1)>-s",
+			below:   "/t/:a-:b<minLen(1)>-s/settings",
+			guarded: []string{"/t/x-y-s/settings", "/t/x-y-s-s/settings"},
+			open:    []string{"/t/x-s/settings"},
+		},
+		{
+			prefix:  "/t/:a?:b-s",
+			below:   "/t/:a?:b-s/settings",
+			guarded: []string{"/t/x-s/settings", "/t/xy-s-s/settings"},
+			open:    []string{"/t/xy-sx/settings"},
+		},
 	}
 	for name, guard := range guards {
 		for _, strict := range []bool{false, true} {
@@ -924,6 +954,36 @@ func Test_Route_Match_Guard_ParamBeforeConstAndParam(t *testing.T) {
 			guarded: []string{"/admin/a./x/y", "/admin/a.b./x/y"},
 			open:    []string{"/admin/a.b/x/y", "/admin/./x/y"},
 		},
+		{
+			prefix:  "/t/:team<minLen(2)>-s",
+			below:   "/t/:team<minLen(2)>-s/x/y",
+			guarded: []string{"/t/ab-s/x/y", "/t/a-s-s/x/y", "/t/-s-s-s/x/y"},
+			open:    []string{"/t/a-s/x/y", "/t/ab-sx/x/y"},
+		},
+		{
+			prefix:  "/t/:team<regex(^[a-z.]+$)>.x",
+			below:   "/t/:team<regex(^[a-z.]+$)>.x/x/y",
+			guarded: []string{"/t/a.x/x/y", "/t/a.x.x/x/y"},
+			open:    []string{"/t/1.x.x/x/y"},
+		},
+		{
+			prefix:  "/t/:team?-s",
+			below:   "/t/:team?-s/x/y",
+			guarded: []string{"/t/-s/x/y", "/t/a-s/x/y", "/t/a-s-s/x/y"},
+			open:    []string{"/t/a-sx/x/y"},
+		},
+		{
+			prefix:  "/t/:a-:b<minLen(1)>-s",
+			below:   "/t/:a-:b<minLen(1)>-s/x/y",
+			guarded: []string{"/t/x-y-s/x/y", "/t/x-y-s-s/x/y"},
+			open:    []string{"/t/x-s/x/y"},
+		},
+		{
+			prefix:  "/t/:a?:b-s",
+			below:   "/t/:a?:b-s/x/y",
+			guarded: []string{"/t/x-s/x/y", "/t/xy-s-s/x/y"},
+			open:    []string{"/t/xy-sx/x/y"},
+		},
 	}
 	for name, guard := range guards {
 		for _, strict := range []bool{false, true} {
@@ -954,8 +1014,7 @@ func Test_Route_Match_Guard_ParamBeforeConstAndParam(t *testing.T) {
 		apptest.Expect(t, app, "/files/a.JSON.json/raw", StatusOK)
 	})
 
-	// A constrained parameter keeps the first match, as in a prefix. A custom constraint with an
-	// upper-case name is only found in the pattern as written, which adoptConstraints reads.
+	// A custom constraint with an upper-case name is only found in the pattern as written, which adoptConstraints reads.
 	t.Run("custom constraint", func(t *testing.T) {
 		t.Parallel()
 		app := New()
@@ -963,7 +1022,8 @@ func Test_Route_Match_Guard_ParamBeforeConstAndParam(t *testing.T) {
 		app.Get("/files/:name<customTest>.json/*", deny)
 		app.Get("/*", ok)
 
-		apptest.Expect(t, app, "/files/a.json.json/raw", StatusOK)
+		apptest.Expect(t, app, "/files/a.json.json/raw", StatusUnauthorized)
+		apptest.Expect(t, app, "/files/a.json/raw", StatusOK)
 	})
 }
 

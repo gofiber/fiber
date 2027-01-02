@@ -2,11 +2,15 @@ package expvar
 
 import (
 	"bytes"
+	"fmt"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 // expvarTestApp returns an app that serves "escaped" at / behind the middleware.
@@ -43,6 +47,43 @@ func Test_Expvar_Vars(t *testing.T) {
 			require.Equal(t, tc.memstat, bytes.Contains(b, []byte("memstat")))
 		})
 	}
+}
+
+// Mounted with Use, the middleware gets requests with every method.
+func Test_Expvar_Methods(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		method, target, allow string
+		status                int
+	}{
+		{method: fiber.MethodGet, target: "/debug/vars", status: fiber.StatusOK},
+		{method: fiber.MethodHead, target: "/debug/vars", status: fiber.StatusOK},
+		{method: fiber.MethodGet, target: "/debug/vars?r=(", status: fiber.StatusBadRequest},
+		{method: fiber.MethodPost, target: "/debug/vars", status: fiber.StatusMethodNotAllowed, allow: "GET, HEAD"},
+		{method: fiber.MethodDelete, target: "/debug/vars/303", status: fiber.StatusMethodNotAllowed, allow: "GET, HEAD"},
+	} {
+		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
+			t.Parallel()
+			resp := apptest.Expect(t, expvarTestApp(), apptest.Req(tc.method, tc.target), tc.status)
+			require.Equal(t, tc.allow, resp.Header.Get(fiber.HeaderAllow))
+			require.Equal(t, "no-store", resp.Header.Get(fiber.HeaderCacheControl))
+		})
+	}
+}
+
+// Fiber runs the middleware for a request the server refused, and sends the headers it sets with the refusal.
+func Test_Expvar_RefusedRequest(t *testing.T) {
+	t.Parallel()
+	var headers string
+	app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+		headers = fmt.Sprint(c.GetRespHeaders())
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	app.Use(New())
+
+	_, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/debug/vars", strings.NewReader("too large")))
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	require.Equal(t, "map[Content-Type:[text/plain; charset=utf-8]]", headers)
 }
 
 func Test_Expvar_Other_Path(t *testing.T) {

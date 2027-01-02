@@ -62,7 +62,7 @@ type routeSegment struct {
 	IsLast           bool // shows if the segment is the last one for the route
 	HasOptionalSlash bool // segment has the possibility of an optional slash
 	GreedyTail       bool // a prefix's only greedy parameter, right before its last constant; see findGreedyTailLen
-	ParamTail        bool // a plain parameter that ends where the constant after it ends the segment; see markTail, markParamTails
+	ParamTail        bool // a named parameter that ends where the constant after it ends the segment; see markTail, markParamTails
 	BeforeWildcard   bool // a required parameter directly before a wildcard, as in "/:id<int>*"; it never leaves its path segment
 }
 
@@ -312,7 +312,7 @@ func (parser *routeParser) adoptConstraints(raw *routeParser) {
 		return
 	}
 	parser.constraints = raw.constraints
-	// A constraint rules out ParamTail and constParam alike, so both are decided again.
+	// ParamTail and constParam depend on the constraints, so both are decided again.
 	parser.markParamTails()
 	parser.constParam = parser.isConstParamShape()
 }
@@ -828,29 +828,46 @@ func (parser *routeParser) parseRoutePattern(pattern string, parseConstraints bo
 	parser.constParam = parser.isConstParamShape()
 }
 
-// markParamTails ends a plain parameter followed by text, '/' and a parameter, as in "/files/:name.json/*", where
+// markParamTails ends a named parameter followed by text, '/' and a parameter, as in "/files/:name.json/*", where
 // the text ends its segment, as in "/files/:name.json/raw": addParameterMetaInfo trims that '/' from the compare part.
+// A wildcard before the last segment ends where findGreedyParamLen guesses, in a prefix elsewhere than in the routes
+// below it, so such a route gains no path a guard could miss: it keeps the first match unless keepsTail holds.
 func (parser *routeParser) markParamTails() {
+	guesses := slices.ContainsFunc(parser.segs, func(seg routeSegment) bool { return seg.IsGreedy && !seg.IsLast })
 	param := 0 // the number of the parameter p
 	for i := range parser.segs {
 		p := &parser.segs[i]
 		if !p.IsParam {
 			continue
 		}
-		p.ParamTail = i > 0 && i+1 < len(parser.segs) && !p.IsGreedy && !p.IsOptional &&
-			isParamTail(&parser.segs[i-1], &parser.segs[i+1], parser.constraintsOf(param))
+		p.ParamTail = false
+		if i > 0 && i+2 < len(parser.segs) {
+			c, text := &parser.segs[i-1], &parser.segs[i+1]
+			p.ParamTail = endsAtTail(p, text) && (!guesses || keepsTail(c, p, parser.constraintsOf(param), text.Const))
+		}
 		param++
 	}
 }
 
-// isParamTail reports whether a parameter with these constraints, between c and text, may end where text ends the path
-// segment, with a '/' behind it.
-func isParamTail(c, text *routeSegment, constraints []*Constraint) bool {
-	if text.IsParam || text.IsLast {
+// endsAtTail reports whether p is a named parameter and text, the constant after it, ends the path segment. Ending p
+// there only adds matches: where p ends at the first copy of the text and the rest matches, that copy is the last.
+func endsAtTail(p, text *routeSegment) bool {
+	tail := utils.TrimRight(text.Const, slashDelimiter)
+	return p.IsParam && !p.IsGreedy && tail != "" && strings.IndexByte(tail, slashDelimiter) == -1 &&
+		(text.IsLast || tail != text.Const)
+}
+
+// keepsTail reports whether p, between c and text, ends where text ends the segment on a route with a guessing
+// wildcard too: a required parameter without a constraint that starts its segment, or one with a constraint and text
+// that needs no delimiter, as in "/:id<int>s".
+func keepsTail(c, p *routeSegment, constraints []*Constraint, text string) bool {
+	if p.IsOptional {
 		return false
 	}
-	tail := utils.TrimRight(text.Const, slashDelimiter)
-	return tail != "" && tail != text.Const && strings.IndexByte(tail, slashDelimiter) == -1 && endsAtTail(c, constraints, tail)
+	if len(constraints) == 0 {
+		return strings.IndexByte(c.Const, slashDelimiter) != -1
+	}
+	return !parameterEndChars[text[0]]
 }
 
 // isConstParamShape reports whether the route is of the "/const/:param" shape that
@@ -1594,25 +1611,11 @@ func (parser *routeParser) markTail() {
 	if g := parser.greedyTail(); g != nil {
 		g.GreedyTail = true
 	}
-	n := len(parser.segs)
-	if n < 3 || parser.wildCardCount+parser.plusCount != 0 {
-		return
+	for i := 1; i < len(parser.segs); i++ {
+		if p := &parser.segs[i-1]; endsAtTail(p, &parser.segs[i]) {
+			p.ParamTail = true
+		}
 	}
-	c, p, last := &parser.segs[n-3], &parser.segs[n-2], &parser.segs[n-1]
-	if p.IsParam && !p.IsOptional && !last.IsParam && last.Const != "" && strings.IndexByte(last.Const, slashDelimiter) == -1 &&
-		endsAtTail(c, parser.constraintsOf(len(parser.params)-1), last.Const) {
-		p.ParamTail = true
-	}
-}
-
-// endsAtTail reports whether a parameter with these constraints, which follows c, may end where the text after it ends
-// the path segment: one without any that starts its segment, or one that has some and text that needs no delimiter, as
-// in "/:id<int>s".
-func endsAtTail(c *routeSegment, constraints []*Constraint, text string) bool {
-	if len(constraints) == 0 {
-		return !c.IsParam && strings.IndexByte(c.Const, slashDelimiter) != -1
-	}
-	return !parameterEndChars[text[0]]
 }
 
 // keepsSlash reports whether a StrictRouting prefix keeps its trailing '/', as in v3.6.1: a

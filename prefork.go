@@ -81,6 +81,8 @@ func (app *App) prefork(addr string, tlsConfig *tls.Config, cfg *ListenConfig) e
 
 	// all children spawned → startup message & OnListen hooks
 	err := run.master.run(func(childPIDs []int) {
+		// The master serves nothing, but the handler count and the route table need the mounted and HEAD routes.
+		app.startupProcess()
 		listenData := app.prepareListenData(addr, tlsConfig != nil, cfg, childPIDs)
 		app.runOnListenHooks(listenData)
 		app.printMessages(cfg, listenData)

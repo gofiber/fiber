@@ -97,6 +97,8 @@ Changes to the Fiber app include:
   failed read of a streamed body is an error for `Body()` and the body binders also when the body declared its
   length, and a multipart body that failed to parse is not read again: `MultipartForm`, `FormFile` and `Bind().Form()`
   return the same error on every later call. A `fasthttp.RequestHandler` route still reads the stream unbounded.
+  `c.Request().Body()` is empty once a handler has read the stream or sent `c.Request()` with a fasthttp client of its
+  own, now also for a body of up to 8 KiB.
 - **Request bodies**: The memory a request body takes grows with the data that has arrived. It used to be the whole
   length the client declared, up to `BodyLimit`, before any of it was there. Handlers find the body in memory as before.
   [`StartTime`](./api/ctx.md#starttime) is now taken before the body is read, unless that is a multipart form, so
@@ -106,7 +108,10 @@ Changes to the Fiber app include:
 - **BodyLimit**: A client that is still sending a body over the limit now gets the `413 Request Entity Too Large`. The
   server used to close the connection right after the response, which resets it, and browsers and other clients reported
   a network error instead. It now drops the rest of the body for up to 30 seconds, or `ReadTimeout` if that is shorter.
-  Nothing changes with `StreamRequestBody`, where the handler reads the body.
+  With `StreamRequestBody`, it does the same after a handler that has not read all the body, so the client also gets a
+  `401` that a handler sends while the upload still runs. This does not reach a streamed response that says
+  `Connection: close`, where the server cannot tell whether the response still reads the body, so that early answer can
+  be lost, as before.
 - **Buffer sizes**: The default `ReadBufferSize` and `WriteBufferSize` are now `8192` bytes (they were `4096` in v2). The read buffer also limits the size of the request headers, so requests with larger headers or cookies are accepted by default. Set either field to keep a different size.
 - **CompressedFileSuffixes**: `New` now fills missing or empty `gzip`, `br` and `zstd` entries from Fiber's defaults and validates the configured ones instead of passing the map to fasthttp unchanged. A config that repeats a suffix case-insensitively (`.gz` and `.GZ` name the same file on Windows and macOS), sets an unknown key such as `brotli`, or uses a suffix that is only whitespace or contains a path separator or `..` now panics at startup. Filling the missing entries fixes a silent no-op: fasthttp used to discard a whole map that missed an entry, left one empty or repeated a suffix exactly, and fall back to its global `.fasthttp.*` suffixes. Rejecting the other configs is a breaking validation change: fasthttp passed them through unchanged, so they could previously stay active. The suffixes only name files that you compressed ahead: the server writes no file under them, and looks for none under the defaults.
 
@@ -371,7 +376,7 @@ app.Listen(":443", fiber.ListenConfig{
 })
 ```
 
-- Added `HTTP2` to `ListenConfig`, which serves HTTP/2 next to HTTP/1.1 on the same TLS port. Go's `net/http` server reads the HTTP/2 requests, and HTTP/1.1 stays on fasthttp. See [HTTP/2](./api/fiber.md#http2).
+- Added `HTTP2` to `ListenConfig`, which serves HTTP/2 next to HTTP/1.1 on the same TLS port. Go's `net/http` server reads the HTTP/2 requests, and HTTP/1.1 stays on fasthttp. `MaxConcurrentStreams` limits the requests a client can run at once on a connection. See [HTTP/2](./api/fiber.md#http2).
 
 - Added `ShutdownDelay` to `ListenConfig` and `app.IsShuttingDown()`, for deploys that drop no requests. After a shutdown begins, the readiness check can fail while the server keeps serving for the length of the delay, so a load balancer stops sending requests before the server stops accepting them. The delay is off by default and does not count toward `ShutdownTimeout`. See [Shutdown behind a load balancer](./api/fiber.md#shutdown-behind-a-load-balancer).
 
@@ -490,9 +495,9 @@ Sub-apps mounted on the [same path](./api/app.md#mounting) each keep their own `
 
 A `Use`, `Group` or mount prefix whose only wildcard is followed only by literal text, such as `app.Use("/api/*/admin", mw)`, now covers every path in which that text ends a path segment, such as `/api/acme/admin/admins`, which it skipped before while `/api/:tenant/admin/:page` answered it; other greedy shapes in a prefix keep the v3.6.1 behavior, including the trailing slash with `StrictRouting`, so use a named parameter in the prefix and in the routes below it, as in `/api/:tenant/admin/:id`.
 
-Likewise, a prefix without wildcards whose last segment ends in a named parameter followed by literal text, such as `app.Use("/files/:name.json", mw)`, now covers `/files/a.json.json/raw`, which `/files/:name.json/raw` answered with `name` set to `a.json`; the parameter still ends at the first copy of the text when it is optional, has a constraint or shares its segment with another parameter. The exception is text directly after a constraint that does not start with `-`, `.` or `:`, as in `app.Use("/t/:team<alpha>s", mw)`, which covers `/t/boss/settings`.
+Likewise, a prefix that ends in a named parameter followed by literal text, such as `app.Use("/files/:name.json", mw)`, now covers `/files/a.json.json/raw`, which `/files/:name.json/raw` answered with `name` set to `a.json`. The same goes for a parameter that has a constraint, is optional or shares its segment with other parameters: `app.Use("/t/:team<minLen(1)>-s", mw)` covers `/t/a-s-s/settings`.
 
-On every route, such a parameter ends the same way when a `/` and another parameter or wildcard follow its literal text: `app.Get("/files/:name.json/*", auth)`, `app.Use("/files/:name.json/:part", auth)` and an `auth` registered on `/*` in a `Group` or sub-app on `/files/:name.json` now cover `/files/a.json.json/raw`, which they skipped before while `/files/:name.json/raw` answered it. A route of that shape also answers such a path itself, with `name` set to `a.json`, where it answered **404** before.
+On every route, such a parameter ends the same way when a `/` and another parameter or wildcard follow its literal text: `app.Get("/files/:name.json/*", auth)`, `app.Use("/files/:name.json/:part", auth)` and an `auth` registered on `/*` in a `Group` or sub-app on `/files/:name.json` now cover `/files/a.json.json/raw`, which they skipped before while `/files/:name.json/raw` answered it. A route of that shape also answers such a path itself, with `name` set to `a.json`, where it answered **404** before or left the path to a later route, and `GetRouteURL` returns a URL for such a value instead of `ErrRouteNotRepresentable`. No path that such a route matched before gets other values, and one with a wildcard that does not end it, such as `/files/:name<minLen(2)>.json/*/raw`, matches the same paths as before. Check routes of that shape, such as `/files/:name<minLen(2)>.json/*`, that are registered before another route for the same paths.
 
 ### Use with a sub-app
 
@@ -885,6 +890,7 @@ A custom constraint named `regex` gets its pattern as written, like the built-in
 - **Matched**: Detects when the current request path matched a registered route.
 - **Endpoint**: Looks ahead to the route that will handle the request, without advancing the handler chain, so global middleware can read its `Path` or `Name` before calling `Next`. It returns `nil` when no route will run. A route registered through `Domain` is reported only for a hostname its pattern matches.
 - **IsMiddleware**: Indicates if the current handler was registered as middleware.
+- **Refusal**: Returns the error the server refused the request with while reading it, such as `fiber.ErrRequestEntityTooLarge`, or `nil`. Middleware runs for such a request without its route, and can now tell.
 - **HasBody**: Checks whether the request includes a body.
 - **OverrideParam**: Overwrites the value of an existing route parameter, or does nothing if the parameter does not exist
 - **IsWebSocket**: Reports if the request attempts a WebSocket upgrade.
@@ -1149,16 +1155,15 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   coding ought to name the ones it accepts, so the client can tell that case from an unsupported media type
   ([RFC 9110, Section 12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3) and
   [Section 15.5.16](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.16)).
-- **Body()**: A `Content-Encoding` list of more than five codings, `identity` members included, is now answered
-  `415 Unsupported Media Type` before anything is decoded, since `BodyLimit` bounds each decoding step but not their
-  number. A chain of codings is now undone without replacing the request body, so slices returned by an earlier
-  `BodyRaw()` or by `Body()` stay valid for the whole handler, also under `ReduceMemoryUsage` and behind the adaptor
-  middleware.
+- **Body()**: A body with more than one content coding, such as `Content-Encoding: gzip, gzip`, is now answered
+  `415 Unsupported Media Type` before anything is decoded, since `DecompressedBodyLimit` bounds the size of each result
+  but not the time it takes to decode it. `identity` does not count as a coding. An app that receives such bodies can
+  decode them itself from `BodyRaw()`.
 - **FormValue(), FormFile(), MultipartForm() and Bind().Form()**: A form is read only where the form parser reads the
   bytes `Body()` returns. A urlencoded form under a `Content-Encoding` other than `identity`, and a multipart form under
-  one other than a single `gzip` (or `x-gzip`), or under a list longer than the five members `Body()` undoes, is refused:
-  `FormValue` finds query parameters only, `FormFile` and `MultipartForm` return `fiber.ErrUnsupportedMediaType`, and
-  `Bind().Form()` fails with `binder.ErrFormContentEncoding`.
+  one other than a single `gzip` (or `x-gzip`), is refused: `FormValue` finds query parameters only, `FormFile` and
+  `MultipartForm` return `fiber.ErrUnsupportedMediaType`, and `Bind().Form()` fails with
+  `binder.ErrFormContentEncoding`.
 - **Render()**: The `fiber.Map` passed as `bind` is no longer modified. `ViewBind` values and, with
   `PassLocalsToViews`, the `Locals` used to be written into it, so a map kept across requests carried the first
   request's values into every later render, and a nil `fiber.Map` panicked. They are now merged into a copy, and a
@@ -1324,6 +1329,8 @@ Fiber v3 introduces a new binding mechanism that binds request data to structs f
 A key bound into a struct can have at most 64 segments (`items[0][sku]` has three). A deeper key fails the bind with `binder.ErrKeyTooDeep`; map destinations are not limited. In a struct with a slice of structs inside a slice element or below a field of its own type, an index that can grow such a slice, such as the `3` in `items[0][variants][3][sku]`, counts as its value plus one elements of the largest such slice element, and keys that add up to more than 8 MiB fail the bind with `binder.ErrTooManyElements`. [Learn more](./api/bind.md#nested-and-array-form-fields).
 
 With `EnableSplittingOnParsers`, a value whose key is longer than 1,024 bytes is not split at its commas: a slice of strings or a map of them gets it as one element.
+
+`Bind().Query` and `Bind().Form`, and with them `Bind().Body` and `Bind().All`, drop an empty `[]` only at the end of a key, where it marks a list: `colors[]` still fills `Colors`. It was dropped anywhere in a key, so `col[]ors` filled the field as well; such a key now matches nothing. [Learn more](./api/bind.md#bracket-notation).
 
 `Bind().Form`, `Bind().Body` and `Bind().All` read a `Content-Type` with a tab before its parameters, such as `multipart/form-data<TAB>; boundary=x`, as the form readers do; a multipart form sent that way used to bind nothing.
 
@@ -1932,12 +1939,12 @@ Adapted `net/http` handlers behave more as they do under a `net/http` server, wh
 
 - `r.PathValue` reads the params of their route, decoded once as `net/http`'s `ServeMux` decodes them, and `r.Pattern` is the route's path, except for `HTTPMiddleware`.
 - `r.Context()` carries `c.Locals` as they were when the handler started, the values of `c.Context()` and `http.LocalAddrContextKey`. It is no longer the `*fasthttp.RequestCtx`: code that asserted that has to take it from a Fiber middleware instead. A handler that flushed no longer races with a middleware that stores locals after `c.Next()`.
-- `r.Context()` ends when the handler returns, or before that when Fiber's own server shuts down or the handler flushed a response without a body, as to a `HEAD` request, not with `c.Context()`. In a middleware wrapped with `adaptor.HTTPMiddleware` it lasts until the Fiber handlers behind the middleware have returned. It used to end only with the server, so what a handler left waiting on it stayed until then, and could take the process down as the server shut down. Work that goes on with `r.Context()` once the handler has returned is now canceled: give it `context.WithoutCancel(r.Context())` instead, which a shutdown does not end either.
+- `r.Context()` ends when the handler returns, or before that when Fiber's own server shuts down, the client leaves over HTTP/2 or the handler flushed a response without a body, as to a `HEAD` request, not with `c.Context()`. In a middleware wrapped with `adaptor.HTTPMiddleware` it lasts until the Fiber handlers behind the middleware have returned. It used to end only with the server, so what a handler left waiting on it stayed until then, and could take the process down as the server shut down. Work that goes on with `r.Context()` once the handler has returned is now canceled: give it `context.WithoutCancel(r.Context())` instead, which a shutdown does not end either.
 - A `c.Context()` derived from `c` itself, such as `context.WithValue(c, key, value)`, hands none of its values on. Derive it from `c.Context()` instead.
 - A panic is recovered and logged with its stack, as `net/http`'s server does, and the error handler answers it: with `500 Internal Server Error` by default, or with the status of a `*fiber.Error` the handler panicked with. It used to take the process down unless the recover middleware caught it, and that middleware no longer sees it. `errors.Unwrap` returns what the handler panicked with (that error, or an error made of any other value), and the error has a `Stack() []byte` method. A handler that panics after it flushed still has its stream cut, and `http.ErrAbortHandler` still ends the exchange without a response. One that panics after it hijacked the connection has its panic logged and is left the connection, as under `net/http`: fasthttp's adaptor logged it through the request's `fasthttp.RequestCtx`, which the server could already have reused, and the next request read into it was then routed as `/`.
 - `w.Header()` starts with the response header the Fiber handlers in front set, so `Set` replaces a field and `Del` removes it. The fields of the handler used to be added to those, and one that both set, such as `Access-Control-Allow-Origin` or `Cache-Control`, was sent twice.
 - A handler that sets `Content-Encoding` or `Connection` on several lines, as `httputil.ReverseProxy` passes them on, has all of them sent, joined into one. All but the last were lost.
-- A response body over 1 MiB, or over 64 KiB if the handler declared its `Content-Length`, is sent as the handler writes it, unless the etag, idempotency or cache middleware in front needs all of it. It used to be held in memory until the handler returned, so a file `http.FileServer` sent took its whole size for every download. A handler that flushes keeps the `Content-Length` it declared.
+- A response body over 1 MiB, or over 64 KiB if the handler declared its `Content-Length`, is sent as the handler writes it, unless the etag, idempotency or cache middleware in front needs all of it, or compress up to 1 MiB. It used to be held in memory until the handler returned, so a file `http.FileServer` sent took its whole size for every download. A handler that flushes keeps the `Content-Length` it declared.
 - `http.NewResponseController(w).Flush()` fails once the client has left or the response was sent without a body, where it always returned `nil`, so a streaming handler can stop on it.
 - A status written after the first `Write` is ignored, and a response flushed ahead of its body has no `Content-Type` unless the handler sets one, as under `net/http`. A handler that wrote a part of its body and then failed with `WriteHeader(500)` used to answer `500`.
 - The `r.Body` of a request that has one fails with `http.ErrBodyReadAfterClose` once the handler has returned or hijacked the connection, as `net/http` closes it. What the handler left running used to read the body of the next request.
@@ -1946,15 +1953,23 @@ Adapted `net/http` handlers behave more as they do under a `net/http` server, wh
 Behind `FiberHandler`, `FiberHandlerFunc` and `FiberApp`:
 
 - `c.Context()` carries the values of `r.Context()`, such as a trace span a `net/http` middleware in front stored, where it was `context.Background()`. Its cancellation is not handed on: the timeout middleware would answer a request whose client left as one that timed out, and the storage calls of the limiter and the cache would fail halfway.
+- The app's `Use` middleware and its `ErrorHandler` run for a request that is refused, where the adaptor sent a plain-text answer. For a method that [`GETOnly`](./api/fiber.md#getonly) refuses, only the `ErrorHandler` does. A body that breaks off or stalls is answered with `400` or `408`, and one over the limit of an `http.MaxBytesHandler` with `413`, where each got `500`. Two `Content-Type` lines that differ are refused.
+- A `CONNECT` request over HTTP/2 is answered at once, where the adaptor waited for the end of the tunnel, and an adapted handler has `r.ProtoMajor` 3 for a request over HTTP/3, where it had 1.
+- An IPv6 address without a port in `r.RemoteAddr`, as code in front that goes by a proxy's header sets it, is read. `c.IP()` was empty for it. A name there is no longer looked up.
 - The request's `Content-Length` is that of the body that was read, whatever a handler in front left in `r.Header`.
+- The request's `Cookie` lines reach the app, and a proxy behind it, as the client sent them. A cookie whose value holds a quote or a backslash was lost.
+- `c.Request().URI()` has the scheme `https` for a request over TLS, where it was `http`.
+- `ServerHeader`, `DisableDefaultDate`, `DisableDefaultContentType` and `DisableHeaderNormalizing` hold there too, and a response without a `Content-Type` goes out without one. `net/http` guessed one from the body, `text/html` for an uploaded page, also with `X-Content-Type-Options: nosniff`.
 - `c.RequestCtx().LocalAddr()` is the address the `net/http` server took the connection on, where it was an empty address.
 - `c.Response().ImmediateHeaderFlush` is honored: the header is flushed before the stream has its first byte.
+- `c.End()` sends the response at once, where it went out once the handlers had returned, with what they changed in the meantime and without the body of `c.SendStream`, `c.SendStreamWriter` or `c.SendFile`.
+- A write deadline that a handler sets holds and takes the place of the server's `WriteTimeout`, where it had no effect. The `WriteTimeout` of the SSE middleware therefore holds too.
 - A response stream whose read fails ends the exchange with `panic(http.ErrAbortHandler)`, as Fiber's own server closes the connection, instead of being ended as a whole response.
 - The trailer fields of a response are sent after its body, as Fiber's own server sends them, where none reached the client. On HTTP/1.1 they need the chunked framing, so a body that announces trailer fields goes out without the `Content-Length` a handler set for it, while a stream of a given length keeps it and has no trailer fields there.
 - Where an adapted `net/http` handler outlives the response, as it does once the client has left, the pooled context is reset once that handler has returned. The values of such a request are closed then, where they never were, and the context is not pooled.
 - A response field that holds a single value, such as `Content-Type`, `ETag`, `Location` or `Access-Control-Allow-Origin`, replaces the one `net/http` code in front set, where both were sent ([RFC 9110, Section 5.3](https://www.rfc-editor.org/rfc/rfc9110#section-5.3)). A `Content-Type` set in front stays if the app sets none. Fields that hold a list, such as `Vary`, and fields the adaptor does not know still go out next to those set in front.
 - Every `Connection` line of a request reaches the app, so a proxy behind it removes the fields each of them names. All but the last were lost.
-- A `204 No Content` goes out without a `Content-Length` over HTTP/2 as well, and a response whose `Connection` field lists `close` next to other options closes the connection.
+- A `204 No Content` goes out without a `Content-Length` over HTTP/2 as well, and a response whose `Connection` field lists `close` next to other options closes the connection. Over HTTP/2 the app sends no such field, as it ended the connection with the client's other requests on it.
 
 A request the timeout middleware gave up on behind `FiberHandler`, `FiberHandlerFunc` or `FiberApp` is answered with its timeout response, as on Fiber's own server, and its `fasthttp.RequestCtx` no longer goes back to the pool while the timed-out handler may still run on it. The pooled context is reset as soon as its request is served, as Fiber's own server resets it, the request before the response: a request value that implements `io.Closer` is closed when its own request ends, and a context waiting in the pool holds nothing of it. The body stream of a response to a `HEAD` request is closed unread, as Fiber's own server does, so a stream writer or an SSE `Handler` does not run for it.
 
@@ -2108,6 +2123,7 @@ A host outside ASCII in `AllowOrigins` is converted to the Punycode form that an
 - `Content-Digest` and `Repr-Digest` are dropped from a response the middleware compresses, since they are digests of the unencoded bytes.
 - `Vary: Accept-Encoding` is merged into responses even when compression is skipped, preventing caches from mixing encoded and unencoded variants.
 - A `text/event-stream` response is not compressed: fasthttp holds a stream's encoder until the stream ends, megabytes for `zstd`, and an event stream ends only once the client is noticed gone.
+- A file of at most 1 MiB is encoded at once, so that it holds no encoder while the client reads it.
 - Decoding compressed request bodies now enforces the app `BodyLimit` through fasthttp `WithLimit` helpers, including when the compression middleware is active.
 - Multipart form parsing now enforces the app `BodyLimit` by using fasthttp `MultipartFormWithLimit`.
 
@@ -2228,6 +2244,10 @@ An icon is served with its own media type instead of always `image/x-icon`: the 
 
 The `ExcludeVars` field has been removed from the EnvVar middleware configuration. When upgrading, remove any references to this field and explicitly list the variables you wish to expose using `ExportVars`.
 
+### ExpVar and Pprof
+
+Both middlewares answer `GET` and `HEAD` only and refuse any other method with `405 Method Not Allowed`; they used to answer every method. `POST` still works for `/debug/pprof/symbol`, which `go tool pprof` uses. What they serve carries `Cache-Control: no-store`, so a cache in front no longer replays it, and a request the server refused while reading it, such as one over `BodyLimit`, no longer takes a profile or gets its headers.
+
 ### Filesystem
 
 The filesystem middleware was removed to reduce confusion with the static middleware.
@@ -2240,6 +2260,8 @@ The healthcheck middleware has been simplified into a single generic probe handl
 Refer to the [healthcheck middleware migration guide](./middleware/healthcheck.md) or the [general migration guide](#-migration-guide) to review the changes.
 
 ### HostAuthorization
+
+Over HTTP/2 and HTTP/3, a host that is not allowed is answered `421 Misdirected Request` by default, so that a browser which reused the connection of another host asks again on one of its own. HTTP/1.1 keeps `403 Forbidden`, and so does a request that [CORS](./middleware/cors.md) in front has let through.
 
 IPv6 hosts are compared in their RFC 5952 Section 4 form, in requests and in `AllowedHosts` alike: `[0:0:0:0:0:0:0:1]` matches `[::1]`. `AllowedHostsFunc` receives that form too, so `[64:ff9b::192.0.2.33]` arrives as `64:ff9b::c000:221`. An IPv4-mapped entry such as `[::ffff:127.0.0.1]` admits `127.0.0.1`. A request host with brackets around anything but an IPv6 address, such as `[allowed.com]`, is refused, and so is one the middleware would have to convert to match it, which `app.Domain` would not match: an IPv4-mapped address in brackets, or a byte outside ASCII, such as an IDN sent in UTF-8 rather than Punycode or a full-width letter.
 
@@ -2315,6 +2337,8 @@ func main() {
 </details>
 
 For a request the timeout middleware gave up on, `${status}`, `${bytesSent}`, `${resBody}`, `${respHeader:}` and the default format report the timeout response the client receives. Tags that read the request, such as `${cookie:}`, `${query:}`, `${reqHeader:}` or `${body}`, and behind a trusted proxy `${ip}`, log nothing, since the timed-out handler may still read or change it. The logger returns the timeout error for such a request instead of `nil`, so `cache`, `compress`, `etag` or `idempotency` registered before it no longer store or rewrite the timed-out handler's response. An error-handling middleware registered before the logger now receives that error too and should check `c.IsAbandoned()` before it writes. `${method}`, `${path}`, `${url}`, `${protocol}`, `${host}` and the default format log the request line as it reached the logger, and tags registered with `RegisterContextTag` log nothing for such a request.
+
+A request is logged once when a handler behind the logger or the `ErrorHandler` calls `c.RestartRouting()`; it used to get one more line for every restart. A handler that restarts the routing now gets the error of the restarted handlers, as it does without the logger, so `cache` behind the logger no longer stores the error page as that handler's response. A request the server refused while reading it, such as one over `BodyLimit`, is logged with the status it was refused with, whatever the middleware answered, and the logger leaves its `ErrorHandler` run to Fiber.
 
 Tags that log a request-derived value, such as `${ua}`, `${referer}`, `${path}`, `${reqHeader:}` or `${error}`, now escape `"` and `\` with a backslash, so a value cannot end a quoted field of formats like `CombinedFormat` or `JSONFormat`. A logged `\` now appears as `\\`. `${body}`, `${resBody}`, `${respHeader:}` and the default format are unchanged.
 

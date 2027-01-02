@@ -481,6 +481,28 @@ func Test_Proxy_DoRedirects_StreamedRequestBody(t *testing.T) {
 	}
 }
 
+// A small streamed upload is still the body of the request for the middleware in front once it was forwarded.
+func Test_Proxy_KeepsSmallStreamedBody(t *testing.T) {
+	t.Parallel()
+	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString("forwarded") })
+	for name, handler := range map[string]fiber.Handler{
+		"Forward": Forward("http://" + addr), "Balancer": Balancer(Config{Servers: []string{addr}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{StreamRequestBody: true})
+			app.Post("/", func(c fiber.Ctx) error {
+				if err := c.Next(); err != nil {
+					return err
+				}
+				return c.Status(fiber.StatusOK).Send(c.Request().Body())
+			}, handler)
+			req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("payload"))
+			apptest.ExpectBody(t, app, req, fiber.StatusOK, "payload")
+		})
+	}
+}
+
 func Test_Proxy_Forward(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []realIPHandler{
@@ -712,6 +734,28 @@ func Test_Proxy_ConnectionCannotRemoveForwardingHeaders(t *testing.T) {
 				"X-Forwarded-Proto=https",
 				"Forwarded=" + forwarded,
 			}, <-seen, "the forwarding fields reach the upstream; X-Gateway-Policy, which the listing may remove, does not")
+		})
+	}
+}
+
+// Test_Proxy_MarksEarlyData pins that the upstream is told of a request which an HTTP/3 server in front of FiberApp has got as
+// early data, so that it can refuse one that may be replayed (RFC 8470 Section 5.1), and that the request stays as it came.
+func Test_Proxy_MarksEarlyData(t *testing.T) {
+	t.Parallel()
+	for _, tc := range trailerHandlers() {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			addr, seen := proxyTestFieldLinesUpstream(t, "OK", fiber.HeaderEarlyData)
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				err := c.Next()
+				require.Empty(t, c.Get(fiber.HeaderEarlyData))
+				return err
+			}, tc.build(addr))
+			r := apptest.Req(fiber.MethodGet, "https://example.com/")
+			r.ProtoMajor, r.TLS = 3, new(tls.ConnectionState)
+			adaptor.FiberApp(app)(httptest.NewRecorder(), r)
+			require.Equal(t, []string{"Early-Data=1"}, apptest.Recv(t, seen, 5*time.Second, "nothing was forwarded"))
 		})
 	}
 }
@@ -3433,11 +3477,13 @@ func Test_Proxy_UnparsedFormGoesAsReceived(t *testing.T) {
 		cfg     fiber.Config
 		chunked bool
 		gzip    bool // under a name in lower case
+		behind  bool // net/http's server, which parses none
 	}{
 		"a coded body":                 {gzip: true, cfg: fiber.Config{DisableHeaderNormalizing: true}},
 		"DisablePreParseMultipartForm": {cfg: fiber.Config{DisablePreParseMultipartForm: true}},
 		"StreamRequestBody":            {cfg: fiber.Config{StreamRequestBody: true}},
 		"a body of no declared length": {chunked: true},
+		"FiberApp":                     {behind: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -3455,6 +3501,12 @@ func Test_Proxy_UnparsedFormGoesAsReceived(t *testing.T) {
 				}
 				if tc.chunked {
 					req.ContentLength, req.TransferEncoding = -1, []string{"chunked"}
+				}
+				if tc.behind {
+					rec := httptest.NewRecorder()
+					adaptor.FiberApp(app)(rec, req)
+					require.Equal(t, "v", rec.Body.String(), handler)
+					continue
 				}
 				require.Equal(t, "v", apptest.Body(t, apptest.Expect(t, app, req, fiber.StatusOK)), handler)
 			}

@@ -130,6 +130,10 @@ type Ctx interface {
 	// If status is not specified, status defaults to 303 See Other.
 	// You can use Redirect().To(), Redirect().Route() and Redirect().Back() for redirection.
 	Redirect() *Redirect
+	// Refusal returns the error the server refused this request with while reading it, such as ErrRequestEntityTooLarge for
+	// a body over BodyLimit, or nil for any other request. No route handler runs for a refused request: the handlers
+	// registered with Use run, then the ErrorHandler gets this error and answers.
+	Refusal() error
 	// ViewBind Add vars to default view var map binding to template engine.
 	// Variables are read by the Render method and may be overwritten.
 	ViewBind(vars Map) error
@@ -333,11 +337,9 @@ type Ctx interface {
 	// Returned value is only valid within the handler. Do not store any references.
 	// Make copies or use the Immutable setting instead.
 	BodyRaw() []byte
-	// tryDecodeBodyInOrder undoes the codings last-applied first and never replaces the request body.
-	tryDecodeBodyInOrder(encodings []string) ([]byte, error)
 	// decodeContentCoding undoes one content coding of src's body within DecompressedBodyLimit.
 	decodeContentCoding(src *fasthttp.Request, encoding string) ([]byte, error)
-	// decodeBody returns the body with the codings its Content-Encoding names undone, as Body returns it, or the error
+	// decodeBody returns the body with the coding its Content-Encoding names undone, as Body returns it, or the error
 	// that kept it from being read or decoded. It answers nothing.
 	decodeBody() ([]byte, error)
 	// bodyOrError returns the request body as Body does, and the error itself where Body returns the text of one. It

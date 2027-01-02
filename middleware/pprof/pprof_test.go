@@ -9,12 +9,14 @@ import (
 	"os"
 	runtimepprof "runtime/pprof"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/stretchr/testify/require"
+	"github.com/valyala/fasthttp"
 )
 
 var testConfig = fiber.TestConfig{Timeout: 5 * time.Second, FailOnTimeout: true}
@@ -92,12 +94,37 @@ func Test_Pprof_Subs(t *testing.T) {
 	}
 }
 
+// Test_Pprof_EscapedPrefix pins that a Prefix can hold an escape for a byte that net/http would write as it is.
+func Test_Pprof_EscapedPrefix(t *testing.T) {
+	t.Parallel()
+	mount := pprofTestMount{prefix: "/federated%40fiber"}
+	for _, name := range []string{"", "heap", customProfile.Name()} {
+		apptest.Expect(t, mount.app(Config{}), mount.prefix+"/debug/pprof/"+name, 200)
+	}
+}
+
+// Test_Pprof_SendsWholeProfiles pins that a profile is sent once it has ended, whatever its size: Go writes a trace while it
+// runs, and a client that stops reading would hold the tracer, which is one for the process.
+func Test_Pprof_SendsWholeProfiles(t *testing.T) {
+	t.Parallel()
+	var stacks sync.WaitGroup
+	ended := make(chan struct{})
+	for range 4000 { // each takes some 300 bytes in the profile
+		stacks.Go(func() { <-ended })
+	}
+	resp := apptest.Do(t, pprofTestMounts[0].app(Config{}), "/debug/pprof/goroutine?debug=2", testConfig)
+	close(ended)
+	stacks.Wait()
+	require.Greater(t, resp.ContentLength, int64(1<<20), "a stream has no length")
+}
+
 // The profiles below are registered once for the process: NewProfile panics
 // on a name already in use.
 var (
 	customProfile = runtimepprof.NewProfile("fiber_pprof_test_custom")
-	// escapedProfile has a name the index links escaped.
-	escapedProfile = runtimepprof.NewProfile("fiber pprof test/escaped#name")
+	// escapedProfile has a name the index links escaped, and bracketedProfile one that a URI could have as it is.
+	escapedProfile   = runtimepprof.NewProfile("fiber pprof test/escaped#name")
+	bracketedProfile = runtimepprof.NewProfile("fiber_pprof_test(custom)")
 	// shadowedProfile has the name of a handler net/http/pprof routes on its own.
 	shadowedProfile = runtimepprof.NewProfile("cmdline")
 )
@@ -107,7 +134,7 @@ var (
 // unescapes the path.
 func Test_Pprof_CustomProfile(t *testing.T) {
 	t.Parallel()
-	for _, p := range []*runtimepprof.Profile{customProfile, escapedProfile} {
+	for _, p := range []*runtimepprof.Profile{customProfile, escapedProfile, bracketedProfile} {
 		link := (&url.URL{Path: p.Name(), RawQuery: "debug=1"}).String()
 		for _, m := range pprofTestMounts {
 			for _, unescape := range []bool{false, true} {
@@ -250,6 +277,46 @@ func Test_Pprof_Sibling_Prefix_Path(t *testing.T) {
 	apptest.ExpectBody(t, app, "/debug/pprofiler", fiber.StatusOK, "app route")
 }
 
+// Mounted with Use, the middleware gets requests with every method. go tool pprof posts addresses to symbol.
+func Test_Pprof_Methods(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		method, path, allow string
+		status              int
+	}{
+		{method: fiber.MethodGet, path: "/heap", status: fiber.StatusOK},
+		{method: fiber.MethodHead, path: "/heap", status: fiber.StatusOK},
+		{method: fiber.MethodPost, path: "/heap", status: fiber.StatusMethodNotAllowed, allow: "GET, HEAD"},
+		{method: fiber.MethodPost, path: "/nope", status: fiber.StatusMethodNotAllowed, allow: "GET, HEAD"},
+		{method: fiber.MethodPost, path: "/symbol", status: fiber.StatusOK},
+		{method: fiber.MethodDelete, path: "/symbol", status: fiber.StatusMethodNotAllowed, allow: "GET, HEAD, POST"},
+	} {
+		for _, m := range pprofTestMounts {
+			t.Run(tc.method+" "+tc.path+" "+m.name, func(t *testing.T) {
+				t.Parallel()
+				resp := apptest.Expect(t, m.app(Config{}), apptest.Req(tc.method, m.prefix+"/debug/pprof"+tc.path), tc.status)
+				require.Equal(t, tc.allow, resp.Header.Get(fiber.HeaderAllow))
+				require.Equal(t, "no-store", resp.Header.Get(fiber.HeaderCacheControl))
+			})
+		}
+	}
+}
+
+// Fiber runs the middleware for a request the server refused, and sends the headers it sets with the refusal.
+func Test_Pprof_RefusedRequest(t *testing.T) {
+	t.Parallel()
+	var headers string
+	app := fiber.New(fiber.Config{BodyLimit: 1, ErrorHandler: func(c fiber.Ctx, err error) error {
+		headers = fmt.Sprint(c.GetRespHeaders())
+		return fiber.DefaultErrorHandler(c, err)
+	}})
+	app.Use(New())
+
+	_, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/debug/pprof/heap", strings.NewReader("too large")))
+	require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+	require.Equal(t, "map[Content-Type:[text/plain; charset=utf-8]]", headers)
+}
+
 // fasthttpadaptor buffers the body for the http.Request, and with StreamRequestBody the server passes on a body of any size.
 func Test_Pprof_StreamedBodyLimit(t *testing.T) {
 	t.Parallel()
@@ -257,10 +324,12 @@ func Test_Pprof_StreamedBodyLimit(t *testing.T) {
 	app := fiber.New(fiber.Config{StreamRequestBody: true, BodyLimit: limit})
 	app.Use(New())
 
-	for _, target := range []string{"/debug/pprof/", "/debug/pprof/cmdline", "/debug/pprof/symbol", "/debug/pprof/heap"} {
+	for target, method := range map[string]string{
+		"/debug/pprof/": fiber.MethodGet, "/debug/pprof/cmdline": fiber.MethodGet, "/debug/pprof/symbol": fiber.MethodPost, "/debug/pprof/heap": fiber.MethodGet,
+	} {
 		for _, chunked := range []bool{false, true} {
 			for size, status := range map[int]int{limit: fiber.StatusOK, limit + 1: fiber.StatusRequestEntityTooLarge} {
-				req := httptest.NewRequest(fiber.MethodPost, target, strings.NewReader(strings.Repeat("a", size)))
+				req := httptest.NewRequest(method, target, strings.NewReader(strings.Repeat("a", size)))
 				if chunked {
 					req.TransferEncoding = []string{"chunked"}
 				}
@@ -272,11 +341,35 @@ func Test_Pprof_StreamedBodyLimit(t *testing.T) {
 
 	// A body that fails to read is refused as well, instead of being served as far as it came.
 	conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
-	_, err := conn.Write([]byte("POST /debug/pprof/cmdline HTTP/1.1\r\nHost: app.example\r\nTransfer-Encoding: chunked\r\n" +
+	_, err := conn.Write([]byte("POST /debug/pprof/symbol HTTP/1.1\r\nHost: app.example\r\nTransfer-Encoding: chunked\r\n" +
 		"Connection: close\r\n\r\nzz\r\n"))
 	require.NoError(t, err)
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	require.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
+}
+
+// Test_Pprof_Shutdown pins that a profile ends when the server shuts down, and that its seconds do not hold that up. Go
+// registers goroutineleak from 1.27 on, which the middleware has no handler of its own for.
+func Test_Pprof_Shutdown(t *testing.T) {
+	t.Parallel()
+	for name, waitsIn := range map[string]string{"trace": "pprof.sleep(", "goroutineleak": "pprof.handler.serveDeltaProfile("} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if name != "trace" && runtimepprof.Lookup(name) == nil {
+				t.Skip("this version of Go has no such profile")
+			}
+			app := fiber.New()
+			app.Use(New())
+			target, client := apptest.ServeHTTP2(t, app, fiber.ListenConfig{HTTP2: true, DisableStartupMessage: true})
+			answered := apptest.DoAsync(t, client, fiber.MethodGet, target+"/debug/pprof/"+name+"?seconds=8", nil)
+			require.Eventually(t, func() bool {
+				var stacks strings.Builder
+				return runtimepprof.Lookup("goroutine").WriteTo(&stacks, 2) == nil && strings.Contains(stacks.String(), waitsIn)
+			}, 5*time.Second, 10*time.Millisecond, "the profile did not start")
+			require.NoError(t, app.ShutdownWithTimeout(4*time.Second))
+			require.NoError(t, apptest.Recv(t, answered, 5*time.Second, "no answer"))
+		})
+	}
 }
