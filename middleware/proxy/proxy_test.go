@@ -646,11 +646,16 @@ func Test_Proxy_RefusedRequestIsNotForwarded(t *testing.T) {
 // A helper that an ErrorHandler calls, or that runs on a copy of a request, is in no chain it could pass the request on in.
 func Test_Proxy_RefusedRequestOutsideAChain(t *testing.T) {
 	t.Parallel()
-	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString("forwarded") })
 	for _, tc := range realIPHandlers() {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			forward := tc.build(addr)
+			var executed atomic.Int32
+			upstream := fiber.New()
+			upstream.Use(func(c fiber.Ctx) error {
+				executed.Add(1)
+				return c.SendString("forwarded")
+			})
+			forward := tc.build(listenUpstream(t, upstream))
 
 			app := fiber.New(fiber.Config{
 				BodyLimit:    8,
@@ -671,6 +676,7 @@ func Test_Proxy_RefusedRequestOutsideAChain(t *testing.T) {
 			})
 			require.NotContains(t, sendRefused(t, app, raw), "forwarded")
 			require.ErrorIs(t, apptest.Recv(t, results, 5*time.Second), fiber.ErrNotFound)
+			require.Zero(t, executed.Load())
 		})
 	}
 }
