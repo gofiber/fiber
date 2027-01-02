@@ -409,8 +409,11 @@ is one user's whether or not this middleware partitions on it.
 A hit that is given this `Cache-Control` also names, in its `Vary`, the request
 headers the key tells entries apart by, after the names the stored `Vary` has:
 the headers of `KeyHeaders`, which are `Accept`, `Accept-Encoding` and
-`Accept-Language` by default, `Cookie` for `KeyCookies`, and those of
-`KeyCredentialHeaders`. Without them, a cache in front of the app that was told
+`Accept-Language` by default, `Cookie` for `KeyCookies`, those of
+`KeyCredentialHeaders` and, for a request from a [trusted proxy](../guide/reverse-proxy.md),
+`X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Forwarded-Protocol`,
+`X-Forwarded-Ssl` and `X-Url-Scheme`, which the host and the scheme in the key
+are read from. Without them, a cache in front of the app that was told
 it may store the hit would keep one copy for the URL and send it to every client,
 whichever language, format or tenant it asked for. A hit for a request whose body
 the key holds, which is one that carries a body, a `QUERY`, or one that names a

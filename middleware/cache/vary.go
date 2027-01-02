@@ -147,6 +147,12 @@ func varyHeadersChanged(names []string, lookup, live *fasthttp.RequestHeader, no
 	return !bytes.Equal(appendVaryKey(atLookup[:0], names, lookup, normalized), appendVaryKey(now[:0], names, live, normalized))
 }
 
+// forwardedVary are the headers c.Host and c.Scheme read behind a trusted proxy.
+var forwardedVary = []string{
+	fiber.HeaderXForwardedHost, fiber.HeaderXForwardedProto, fiber.HeaderXForwardedProtocol,
+	fiber.HeaderXForwardedSsl, fiber.HeaderXUrlScheme,
+}
+
 // keyVaryFields returns the request headers the key splits by, leaving out Authorization, whose entries
 // keep a Cache-Control of their own; with body, the fields appendBodyKey keys too.
 func (cfg *Config) keyVaryFields(body bool) []string { //nolint:revive // flag-parameter: the two lists differ by the key segment it names

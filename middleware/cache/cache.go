@@ -1109,6 +1109,10 @@ func New(config ...Config) fiber.Handler {
 						default:
 							extendVary(&c.Response().Header, joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical), vary, canonical)
 						}
+						// Behind a trusted proxy the host and the scheme in the key come from its headers.
+						if cfg.usesDefaultKeyGenerator && c.IsProxyTrusted() {
+							extendVary(&c.Response().Header, joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical), forwardedVary, canonical)
+						}
 					}
 
 					ageSeconds := min(entryAge, maxDeltaSeconds)

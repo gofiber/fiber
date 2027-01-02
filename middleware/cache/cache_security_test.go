@@ -439,6 +439,46 @@ func Test_Cache_Security_HitNamesTheHeadersTheKeySplitsBy(t *testing.T) {
 	}
 }
 
+// Behind a trusted proxy the key takes the host and the scheme from its headers, which a hit has to name as well.
+func Test_Cache_Security_HitNamesTheForwardedHeaders(t *testing.T) {
+	t.Parallel()
+	const forwarded = "X-Forwarded-Host, X-Forwarded-Proto, X-Forwarded-Protocol, X-Forwarded-Ssl, X-Url-Scheme"
+	for name, tc := range map[string]struct {
+		handlerCC string
+		want      string
+		cfg       Config
+		untrusted bool
+	}{
+		"trusted peer":                 {cfg: Config{KeyHeaders: []string{fiber.HeaderAccept}}, want: "Accept, " + forwarded},
+		"trusted peer, no KeyHeaders":  {cfg: Config{KeyHeaders: []string{}}, want: forwarded},
+		"other peer":                   {cfg: Config{KeyHeaders: []string{}}, untrusted: true},
+		"a KeyGenerator of its own":    {cfg: Config{KeyGenerator: pathKey}},
+		"Cache-Control of the handler": {handlerCC: "max-age=60"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			trusted := []string{"0.0.0.0"} // the peer of app.Test
+			if tc.untrusted {
+				trusted = []string{"192.0.2.1"}
+			}
+			app := fiber.New(fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: trusted}})
+			app.Use(New(tc.cfg))
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set(fiber.HeaderCacheControl, tc.handlerCC)
+				return c.SendString("page")
+			})
+
+			for _, want := range []string{cacheMiss, cacheHit} {
+				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderXForwardedHost, "a.example.com")))
+				require.Equal(t, want, resp.Header.Get("X-Cache"))
+				if want == cacheHit {
+					require.Equal(t, tc.want, resp.Header.Get(fiber.HeaderVary))
+				}
+			}
+		})
+	}
+}
+
 // No Vary names a body, so a hit for a request with one is private, unless it is a QUERY's (RFC 10008).
 func Test_Cache_Security_HitNamesTheBodyTheKeySplitsBy(t *testing.T) {
 	t.Parallel()
