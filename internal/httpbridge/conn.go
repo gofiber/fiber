@@ -62,7 +62,16 @@ func (c *answerConn) IsShared() bool { return c.request.ProtoMajor >= 2 }
 
 func (*answerConn) Read([]byte) (int, error) { return 0, io.EOF }
 
-func (*answerConn) Write(p []byte) (int, error) { return len(p), nil }
+// Write discards p. It fails once the exchange is over, which ends a handler that hijacked the connection and writes until
+// a write fails.
+func (c *answerConn) Write(p []byte) (int, error) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.writer == nil {
+		return 0, net.ErrClosed
+	}
+	return len(p), nil
+}
 
 // Close drops the request, as closing the connection does over HTTP/1.1: the client gets no response, or no more of the
 // one that is being sent. Once the exchange is over it does nothing.

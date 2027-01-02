@@ -2482,6 +2482,27 @@ func Test_FiberApp_Hijack(t *testing.T) {
 	}
 }
 
+// A handler such as that of a WebSocket server learns only from a failed write that its client is gone.
+func Test_FiberApp_HijackedWritesFail(t *testing.T) {
+	t.Parallel()
+	failed := make(chan error, 1)
+	app := fiber.New()
+	app.Get("/", HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		for err == nil && t.Context().Err() == nil {
+			time.Sleep(time.Millisecond)
+			_, err = conn.Write([]byte("tick"))
+		}
+		failed <- err
+	}))
+	for _, target := range []string{"http://example.com/", "https://example.com/"} {
+		require.PanicsWithValue(t, http.ErrAbortHandler, func() {
+			FiberApp(app).ServeHTTP(httptest.NewRecorder(), apptest.Req(http.MethodGet, target))
+		})
+		require.ErrorIs(t, apptest.Recv(t, failed, 5*time.Second, target), net.ErrClosed)
+	}
+}
+
 // Test_FiberApp_HijackIsUnsent pins that middleware sees a hijack behind FiberApp, which gets no response, as unsent.
 func Test_FiberApp_HijackIsUnsent(t *testing.T) {
 	t.Parallel()
