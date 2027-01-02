@@ -2493,6 +2493,48 @@ func Test_CSRF_SessionModeHandsOutTheKeptToken(t *testing.T) {
 	require.Equal(t, token, responseCookie(t, resp, "csrf_").Value)
 }
 
+// A login that arrives without the CSRF cookie still leaves the token of before behind.
+func Test_CSRF_DeleteToken_SessionWithoutTheCookie(t *testing.T) {
+	t.Parallel()
+	for _, withMiddleware := range []bool{false, true} {
+		t.Run(strconv.FormatBool(withMiddleware), func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			sessHandler, store := session.NewWithStore()
+			if withMiddleware {
+				app.Use(sessHandler)
+			}
+			app.Use(New(Config{Session: store}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+			app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+			app.Get("/login", func(c fiber.Ctx) error {
+				if sess := session.FromContext(c); sess != nil {
+					if err := sess.Regenerate(); err != nil {
+						return err
+					}
+				}
+				return HandlerFromContext(c).DeleteToken(c)
+			})
+			post := func(sessionID, token string, status int) {
+				apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/", apptest.WithHeader(HeaderName, token),
+					apptest.WithHeader(fiber.HeaderCookie, "session_id="+sessionID+"; csrf_="+token)), status)
+			}
+
+			resp := apptest.Expect(t, app, "/", fiber.StatusOK)
+			sessionID, token := responseCookie(t, resp, "session_id").Value, responseCookie(t, resp, "csrf_").Value
+			post(sessionID, token, fiber.StatusOK)
+
+			resp = apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/login",
+				apptest.WithHeader(fiber.HeaderCookie, "session_id="+sessionID)), fiber.StatusOK)
+			require.Empty(t, responseCookie(t, resp, "csrf_").Value)
+			if withMiddleware {
+				sessionID = responseCookie(t, resp, "session_id").Value
+			}
+			post(sessionID, token, fiber.StatusForbidden)
+		})
+	}
+}
+
 // Test_CSRF_ExpiredCookieCarriesExpires pins that the cookie the middleware sends to drop a stale token is
 // expired with CookieSessionOnly too: without Expires the browser would keep it until it closes.
 func Test_CSRF_ExpiredCookieCarriesExpires(t *testing.T) {
