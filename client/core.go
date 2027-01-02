@@ -196,6 +196,7 @@ func (c *core) execFunc() (*Response, error) {
 		// will read it, since the copy is otherwise pure cost on every request.
 		if c.client != nil && c.client.cookieJar != nil {
 			resp.setRespondedURI(reqv.URI())
+			resp.jarSitsOut = redirects != nil && redirects.jarSitsOut(reqv.URI())
 		}
 
 		// Swap the fasthttp response with the Fiber response's RawResponse field.
@@ -583,6 +584,7 @@ var (
 	ErrPathParamInHost      = errors.New("the path parameter value is not valid in a host")
 	ErrPathParamInPath      = errors.New("the path parameter value is not a single path segment")
 	ErrNotSupportSchema     = errors.New("protocol not supported; only http or https are allowed")
+	ErrBoundaryInContent    = errors.New("a line of a form field or file starts with the multipart boundary")
 	ErrFileNoName           = errors.New("the file should have a name")
 	ErrBodyType             = errors.New("the body type should be []byte")
 	ErrNotSupportSaveMethod = errors.New("only file paths and io.Writer are supported")

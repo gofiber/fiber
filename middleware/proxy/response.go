@@ -3,12 +3,15 @@ package proxy
 import (
 	"errors"
 	"io"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/bodyhold"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
@@ -21,6 +24,8 @@ import (
 // A handler may still hold the body res has by now. It keeps the buffer of that one: the client would give it to another
 // request at once where it takes a second buffer for the upstream's, as for a body that declares no length.
 func upstreamResponse(streams bool, res *fasthttp.Response) *fasthttp.Response { //nolint:revive // flag-parameter: streams is the client's setting
+	// The same goes for the header values a handler read, one it deleted since included, whose buffer does not show.
+	fieldname.DetachResponse(&res.Header)
 	if !streams && !res.StreamBody {
 		if !res.IsBodyStream() && len(res.Body()) > 0 {
 			res.SwapBody(nil)
@@ -66,6 +71,8 @@ func adoptUpstreamResponse(ctx *fasthttp.RequestCtx, upstream *fasthttp.Response
 	res := &ctx.Response
 	if err == nil {
 		err = sanitizeUpstreamResponse(upstream, connect, policy, except...)
+	} else {
+		err = hideUpstreamFields(err)
 	}
 	if upstream == res {
 		if err != nil {
@@ -101,13 +108,43 @@ func adoptUpstreamResponse(ctx *fasthttp.RequestCtx, upstream *fasthttp.Response
 	return nil
 }
 
+// unreadableFieldsMarker opens the text of fasthttp's errors for a header or trailer section, which quotes the section.
+// fasthttp has no sentinel for them, and only its own host clients have a setting that leaves the quote out.
+const unreadableFieldsMarker = "error when reading response "
+
+// unreadableFieldsError is such an error without the fields of the upstream in its text.
+type unreadableFieldsError struct {
+	cause error
+}
+
+func (e unreadableFieldsError) Error() string {
+	const text = "proxy: cannot read the header fields of the upstream response"
+	if _, ok := errors.AsType[*fasthttp.ErrSmallBuffer](e.cause); ok {
+		return text + ": small read buffer, increase ReadBufferSize"
+	}
+	return text
+}
+
+func (e unreadableFieldsError) Unwrap() error { return e.cause }
+
+// hideUpstreamFields keeps the fields of a response that was not relayed out of the text of err, which the default error
+// handler answers with.
+func hideUpstreamFields(err error) error {
+	if strings.Contains(err.Error(), unreadableFieldsMarker) {
+		return unreadableFieldsError{cause: err}
+	}
+	return err
+}
+
 // resetUpstreamResponse empties a failed upstream response, whose fields were neither stripped nor seen by
-// ModifyResponse, keeping the app's choice of no default Content-Type.
+// ModifyResponse, keeping the app's choices of no default Content-Type and of what to stream, for a further exchange.
 func resetUpstreamResponse(res *fasthttp.Response) {
 	// The option has no getter: without a Content-Type, one is reported only where the default is added.
 	res.Header.SetContentTypeBytes(nil)
 	noDefaultContentType := len(res.Header.ContentType()) == 0
+	streamBody, streamBodyIf := res.StreamBody, res.StreamBodyIf
 	res.Reset()
+	res.StreamBody, res.StreamBodyIf = streamBody, streamBodyIf
 	res.Header.SetNoDefaultContentType(noDefaultContentType)
 }
 
@@ -140,7 +177,9 @@ type upstreamBody struct {
 	err      error         // the failure of a read, a body past its limit included, which the reads after it return too
 	limit    int64
 	read     int64
+	mu       sync.Mutex  // held by a Read: an HTTP client that sends the body on reads it on a goroutine of its own
 	timedOut atomic.Bool // timer went off
+	released atomic.Bool // see Close
 }
 
 // endAfter closes the connection to the upstream when bound, the time the exchange had, has passed again and the body
@@ -176,6 +215,11 @@ func (b *upstreamBody) endWithClient(ctx *fasthttp.RequestCtx) {
 }
 
 func (b *upstreamBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.err == nil && b.released.Load() {
+		b.err = io.ErrClosedPipe // the stream may read from a buffer that is another response's by now
+	}
 	if b.err != nil {
 		return 0, b.err
 	}
@@ -195,20 +239,32 @@ func (b *upstreamBody) Read(p []byte) (int, error) {
 		if errors.Is(err, io.ErrClosedPipe) && b.timedOut.Load() {
 			err = fasthttp.ErrTimeout
 		}
-		err = hideAddresses(err)
+		err = hideAddresses(hideUpstreamFields(err)) // the trailer section is read with the end of the body
 		// Kept with or without a limit: fasthttp's Body hands the caller the error's text, not the error.
 		b.err = err
 	}
 	return n, err // fasthttp expects the reader's own io.EOF
 }
 
+// Close releases the upstream's response, once: an HTTP client that sends the body on closes it too, besides fasthttp,
+// and a response released twice would serve two requests at a time.
 func (b *upstreamBody) Close() error {
+	if b.released.Swap(true) {
+		return nil
+	}
 	if b.timer != nil {
 		b.timer.Stop()
 	}
 	if b.closed != nil {
 		close(b.closed)
 	}
+	switch b.Reader.(type) {
+	case fasthttp.ReadCloserWithError, io.Closer:
+		_ = b.upstream.CloseBodyStream() //nolint:errcheck // ends a Read that waits for the upstream, which holds mu
+	default: // a stream of a caller's transport that cannot be closed while it is read
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	fasthttp.ReleaseResponse(b.upstream)
 	return nil
 }
@@ -220,6 +276,8 @@ func (b *upstreamBody) Close() error {
 // exactly the error's text cannot be told from what Body left, so it counts as the failure: a caller that
 // wants a status of its own returns an error.
 func (b *upstreamBody) failureStands(res *fasthttp.Response) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.err == nil {
 		return false
 	}

@@ -32,7 +32,9 @@ type Response struct {
 	respondedPath []byte
 	// respondedSecure records that it was served over https, which a Secure cookie needs.
 	respondedSecure bool
-	requestOwned    bool
+	// jarSitsOut keeps the cookies of this response out of the jar, see redirectOptions.jarSitsOut.
+	jarSitsOut   bool
+	requestOwned bool
 }
 
 // setClient sets the client instance in the response. The client object is used by core functionalities.
@@ -353,6 +355,7 @@ func (r *Response) Reset() {
 	r.respondedHost = resetOriginBuf(r.respondedHost)
 	r.respondedPath = resetOriginBuf(r.respondedPath)
 	r.respondedSecure = false
+	r.jarSitsOut = false
 
 	cookies := r.cookie
 	r.cookie = r.cookie[:0]
