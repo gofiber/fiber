@@ -1122,7 +1122,7 @@ func New(config ...Config) fiber.Handler {
 						// Behind a trusted proxy the host and the scheme in the key come from its headers.
 						if cfg.usesDefaultKeyGenerator && c.IsProxyTrusted() {
 							extendVary(&c.Response().Header, joinedHeader(&c.Response().Header, fiber.HeaderVary, canonical),
-								forwardedVary(&c.Request().Header, canonical), canonical)
+								forwardedVaryOf(&c.Request().Header, canonical), canonical)
 						}
 					}
 
@@ -1696,7 +1696,8 @@ func New(config ...Config) fiber.Handler {
 			if personal.Has(key) || (connection != "" && headerlist.ContainsFold(connection, utils.UnsafeString(key))) {
 				continue
 			}
-			// Whole fields: a hit clears a stored name before appending its lines.
+			// Whole fields: a hit clears a stored name before appending its lines. One the handler set to what it already
+			// was counts as unchanged, as the middleware in front sends it on hits too.
 			if len(upstream) > 0 && !isKeptHeader(key) {
 				name := utilsstrings.ToLower(string(key))
 				if lines, ok := upstream[name]; ok && slices.Equal(lines, downstream[name]) {

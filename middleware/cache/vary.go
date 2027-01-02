@@ -147,17 +147,22 @@ func varyHeadersChanged(names []string, lookup, live *fasthttp.RequestHeader, no
 	return !bytes.Equal(appendVaryKey(atLookup[:0], names, lookup, normalized), appendVaryKey(now[:0], names, live, normalized))
 }
 
-// forwardedVary returns the headers c.Host and c.Scheme read behind a trusted proxy. The rarer ones are named only for a
-// request that carries them: nginx stores no response whose Vary is longer than 128 bytes.
-func forwardedVary(h *fasthttp.RequestHeader, normalized bool) []string { //nolint:revive // flag-parameter: normalized is a property of the header store
-	names := make([]string, 0, 5)
-	names = append(names, fiber.HeaderXForwardedHost, fiber.HeaderXForwardedProto)
-	for _, name := range [...]string{fiber.HeaderXForwardedProtocol, fiber.HeaderXForwardedSsl, fiber.HeaderXUrlScheme} {
-		if len(fieldname.Lines(h, name, normalized)) > 0 {
-			names = append(names, name)
+// forwardedVary are the headers c.Host and c.Scheme read behind a trusted proxy, those that count most first.
+var forwardedVary = []string{
+	fiber.HeaderXForwardedHost, fiber.HeaderXForwardedProto, fiber.HeaderXForwardedProtocol,
+	fiber.HeaderXForwardedSsl, fiber.HeaderXUrlScheme,
+}
+
+// forwardedVaryOf returns the ones that settle the host and the scheme of h. Any X-Forwarded-Proto that names a scheme
+// outranks the rest, and nginx stores no response whose Vary is longer than 128 bytes. Without one, a missing header counts too.
+func forwardedVaryOf(h *fasthttp.RequestHeader, normalized bool) []string { //nolint:revive // flag-parameter: normalized is a property of the header store
+	for _, line := range fieldname.Lines(h, fiber.HeaderXForwardedProto, normalized) {
+		scheme := utils.TrimSpace(headerlist.First(utils.UnsafeString(line)))
+		if utils.EqualFold(scheme, "https") || utils.EqualFold(scheme, "http") {
+			return forwardedVary[:2]
 		}
 	}
-	return names
+	return forwardedVary
 }
 
 // keyVaryFields returns the request headers the key splits by, leaving out Authorization, whose entries

@@ -433,9 +433,10 @@ the headers of `KeyHeaders`, which are `Accept`, `Accept-Encoding` and
 `Accept-Language` by default, `Cookie` for `KeyCookies`, those of
 `KeyCredentialHeaders` and, for a request from a [trusted proxy](../guide/reverse-proxy.md),
 `X-Forwarded-Host` and `X-Forwarded-Proto`, which the host and the scheme in the
-key are read from, as well as `X-Forwarded-Protocol`, `X-Forwarded-Ssl` and
-`X-Url-Scheme` if the request carries them. nginx stores no response whose `Vary`
-is longer than 128 bytes, which long `KeyHeaders` can exceed. Without these names, a cache in front of the app that was told
+key are read from. If no `X-Forwarded-Proto` names a scheme, they are followed by
+`X-Forwarded-Protocol`, `X-Forwarded-Ssl` and `X-Url-Scheme`, which are read then.
+nginx stores no response whose `Vary` is longer than 128 bytes. The default names
+exceed that only with these three, so let the proxy set `X-Forwarded-Proto`. Without these names, a cache in front of the app that was told
 it may store the hit would keep one copy for the URL and send it to every client,
 whichever language, format or tenant it asked for. A hit for a request whose body
 the key holds, which is one that carries a body, a `QUERY`, or one that names a

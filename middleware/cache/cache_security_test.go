@@ -598,19 +598,18 @@ func Test_Cache_HitBehindASessionIsPrivate(t *testing.T) {
 func Test_Cache_Security_HitNamesTheForwardedHeaders(t *testing.T) {
 	t.Parallel()
 	const forwarded = "X-Forwarded-Host, X-Forwarded-Proto"
+	const all = forwarded + ", X-Forwarded-Protocol, X-Forwarded-Ssl, X-Url-Scheme"
 	for name, tc := range map[string]struct {
 		handlerCC string
 		want      string
+		proto     string
 		cfg       Config
 		untrusted bool
-		rarer     bool // the request carries the other scheme headers
 	}{
-		"trusted peer":                {cfg: Config{KeyHeaders: []string{fiber.HeaderAccept}}, want: "Accept, " + forwarded},
-		"trusted peer, no KeyHeaders": {cfg: Config{KeyHeaders: []string{}}, want: forwarded},
-		"the other scheme headers": {
-			cfg: Config{KeyHeaders: []string{}}, rarer: true,
-			want: forwarded + ", X-Forwarded-Protocol, X-Forwarded-Ssl, X-Url-Scheme",
-		},
+		"trusted peer":                 {proto: "https", cfg: Config{KeyHeaders: []string{fiber.HeaderAccept}}, want: "Accept, " + forwarded},
+		"trusted peer, no KeyHeaders":  {proto: "HTTP , https", cfg: Config{KeyHeaders: []string{}}, want: forwarded},
+		"no X-Forwarded-Proto":         {cfg: Config{KeyHeaders: []string{}}, want: all},
+		"it names no scheme":           {proto: "ws", cfg: Config{KeyHeaders: []string{}}, want: all},
 		"other peer":                   {cfg: Config{KeyHeaders: []string{}}, untrusted: true},
 		"a KeyGenerator of its own":    {cfg: Config{KeyGenerator: pathKey}},
 		"Cache-Control of the handler": {handlerCC: "max-age=60"},
@@ -630,10 +629,8 @@ func Test_Cache_Security_HitNamesTheForwardedHeaders(t *testing.T) {
 
 			for _, want := range []string{cacheMiss, cacheHit} {
 				req := apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(fiber.HeaderXForwardedHost, "a.example.com"))
-				if tc.rarer {
-					req.Header.Set(fiber.HeaderXForwardedProtocol, "https")
-					req.Header.Set(fiber.HeaderXForwardedSsl, "on")
-					req.Header.Set(fiber.HeaderXUrlScheme, "https")
+				if tc.proto != "" {
+					req.Header.Set(fiber.HeaderXForwardedProto, tc.proto)
 				}
 				resp := apptest.Do(t, app, req)
 				require.Equal(t, want, resp.Header.Get("X-Cache"))
@@ -642,6 +639,51 @@ func Test_Cache_Security_HitNamesTheForwardedHeaders(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A cache in front keeps the page of one scheme from the requests of the other, whichever header the proxy sets.
+func Test_Cache_Security_SharedCacheKeepsSchemesApart(t *testing.T) {
+	t.Parallel()
+	plain := [2]string{"X-None", "-"}
+	for name, requests := range map[string][2][2]string{
+		"X-Forwarded-Ssl alone":   {plain, {fiber.HeaderXForwardedSsl, "on"}},
+		"X-Forwarded-Proto":       {{fiber.HeaderXForwardedProto, "http"}, {fiber.HeaderXForwardedProto, "https"}},
+		"X-Forwarded-Proto or no": {plain, {fiber.HeaderXForwardedProto, "https"}},
+		"X-Url-Scheme alone":      {plain, {fiber.HeaderXUrlScheme, "https"}},
+		"no header at all":        {plain, plain},
+	} {
+		for _, order := range [][2]int{{0, 1}, {1, 0}} {
+			t.Run(fmt.Sprint(name, order), func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New(fiber.Config{TrustProxy: true, TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0"}}})
+				app.Use(New())
+				app.Get("/", func(c fiber.Ctx) error { return c.SendString(c.Scheme()) })
+				schemeOf := func(header [2]string) (string, http.Header) {
+					resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/", apptest.WithHeader(header[0], header[1])))
+					body, err := io.ReadAll(resp.Body)
+					require.NoError(t, err)
+					return string(body), resp.Header
+				}
+				first, second := requests[order[0]], requests[order[1]]
+				schemeOf(first)
+				stored, h := schemeOf(first)
+				require.Equal(t, cacheHit, h.Get("X-Cache"))
+
+				selected := true
+				for field := range strings.SplitSeq(h.Get(fiber.HeaderVary), ", ") {
+					sent := func(header [2]string) string {
+						if header[0] == field {
+							return header[1]
+						}
+						return ""
+					}
+					selected = selected && sent(first) == sent(second)
+				}
+				want, _ := schemeOf(second)
+				require.Equal(t, want == stored, selected, "%q for a request over %s", stored, want)
+			})
+		}
 	}
 }
 
