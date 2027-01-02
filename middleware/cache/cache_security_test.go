@@ -3240,6 +3240,33 @@ func Test_Cache_ContentEncodingBehindAnEmptyLineIsNotStored(t *testing.T) {
 	require.Equal(t, cacheMiss, serve(&fasthttp.RequestCtx{}, ""))
 }
 
+// The key of a request without a body names its coding, also one behind an empty line as above: c.Body answers by it.
+func Test_Cache_KeyHoldsTheContentEncodingBehindAnEmptyLine(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.Use(New(Config{Methods: []string{fiber.MethodGet, fiber.MethodPost}}))
+	app.Post("/", func(c fiber.Ctx) error { return c.Send(c.Body()) })
+	serve := func(lines string) (string, int) {
+		fctx := &fasthttp.RequestCtx{}
+		raw := "POST / HTTP/1.1\r\nHost: example.com\r\nX-A: 1\r\nX-B: 2\r\nX-C: 3\r\n" + lines + "\r\n"
+		require.NoError(t, fctx.Request.Read(bufio.NewReader(strings.NewReader(raw))))
+		app.Handler()(fctx)
+		return cacheTestXCache(fctx), fctx.Response.StatusCode()
+	}
+	for _, step := range []struct {
+		lines, cache string
+		status       int
+	}{
+		{lines: "Content-Encoding:\r\nContent-Encoding: compress\r\n", cache: cacheMiss, status: fiber.StatusNotImplemented},
+		{cache: cacheMiss, status: fiber.StatusOK},
+		{cache: cacheHit, status: fiber.StatusOK},
+	} {
+		got, status := serve(step.lines)
+		require.Equal(t, step.cache, got, "%q", step.lines)
+		require.Equal(t, step.status, status, "%q", step.lines)
+	}
+}
+
 // A dropped or hijacked connection is sent nothing: the untouched 200 must neither be stored nor replace an entry.
 func Test_Cache_DroppedRequestIsNotStored(t *testing.T) {
 	t.Parallel()

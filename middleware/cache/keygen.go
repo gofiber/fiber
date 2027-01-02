@@ -164,7 +164,7 @@ func bodySegment(c fiber.Ctx, normalized bool) ([]byte, bool) { //nolint:revive 
 	// request's handler leaves is never stored, so a hit can serve it what its key selects.
 	method := c.Method()
 	return body, len(body) > 0 || method == fiber.MethodQuery ||
-		(method != fiber.MethodGet && method != fiber.MethodHead && namesContentEncoding(&c.Request().Header, normalized))
+		(method != fiber.MethodGet && method != fiber.MethodHead && len(keyFieldLines(&c.Request().Header, "content-encoding", normalized)) > 0)
 }
 
 // preParsedMultipart reports whether fasthttp parsed the multipart form while reading it, keeping no copy of the body.
@@ -172,13 +172,6 @@ func preParsedMultipart(c fiber.Ctx) bool {
 	req := c.Request()
 	return req.Header.ContentLength() > 0 && !req.IsBodyStream() && !c.App().Server().DisablePreParseMultipartForm &&
 		len(req.Header.MultipartFormBoundary()) > 0 && len(req.Header.ContentEncoding()) == 0
-}
-
-func namesContentEncoding(header *fasthttp.RequestHeader, normalized bool) bool { //nolint:revive // flag-parameter: normalized is a property of the header store
-	if normalized && header.ContentEncoding() == nil {
-		return false
-	}
-	return len(keyFieldLines(header, "content-encoding", normalized)) > 0
 }
 
 // appendTargetAsSent keys what the raw target, which a handler can read, holds beyond the routed path and
