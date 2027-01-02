@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/answer"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlookup"
@@ -186,8 +187,13 @@ func Balancer(config ...Config) fiber.Handler {
 		// stays one for the answer even if the hook sends the upstream another method.
 		connect := req.Header.IsConnect()
 		if cfg.ModifyRequest != nil {
+			ended := answer.Of(c.IsAbandoned(), c.RequestCtx()).Ended()
 			if err := cfg.ModifyRequest(c); err != nil {
 				return err
+			}
+			// A hook that dropped the request, or ended it with an answer of its own, has refused it.
+			if after := answer.Of(c.IsAbandoned(), c.RequestCtx()); after.Dropped() || after.Ended() != ended {
+				return nil
 			}
 		}
 		escapeTarget(req.URI())

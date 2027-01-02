@@ -226,6 +226,41 @@ func Test_Proxy_Balancer_ModifyRequestCanRetarget(t *testing.T) {
 	require.Equal(t, "/other?y=2", apptest.Body(t, resp))
 }
 
+func Test_Proxy_Balancer_ModifyRequestRefuses(t *testing.T) {
+	t.Parallel()
+	var executed atomic.Int32
+	upstream := fiber.New()
+	upstream.Use(func(c fiber.Ctx) error {
+		executed.Add(1)
+		return c.SendString("executed")
+	})
+	addr := listenUpstream(t, upstream)
+	forward := func(hook fiber.Handler) fiber.Handler {
+		return Balancer(Config{Servers: []string{addr}, ModifyRequest: hook})
+	}
+
+	app := fiber.New()
+	app.Use("/drop", forward(func(c fiber.Ctx) error { return c.Drop() }))
+	app.Use("/end", forward(func(c fiber.Ctx) error {
+		c.Status(fiber.StatusForbidden)
+		return c.End()
+	}))
+	_, err := app.Test(apptest.Req(fiber.MethodGet, "/drop"))
+	require.ErrorIs(t, err, fiber.ErrTestGotEmptyResponse)
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/end"), fiber.StatusForbidden)
+	require.Zero(t, executed.Load())
+
+	// An answer sent before the proxy ran is not the hook's.
+	app.Use("/ended", func(c fiber.Ctx) error {
+		if err := c.Status(fiber.StatusAccepted).End(); err != nil {
+			return err
+		}
+		return c.Next()
+	}, forward(func(fiber.Ctx) error { return nil }))
+	apptest.Expect(t, app, apptest.Req(fiber.MethodGet, "/ended"), fiber.StatusAccepted)
+	require.Eventually(t, func() bool { return executed.Load() == 1 }, 5*time.Second, time.Millisecond)
+}
+
 func Test_Proxy_Balancer_RestoresRequestLine(t *testing.T) {
 	t.Parallel()
 	addr := echoTarget(t)
