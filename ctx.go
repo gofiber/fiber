@@ -233,7 +233,8 @@ func (c *DefaultCtx) App() *App {
 func (c *DefaultCtx) BaseURL() string {
 	scheme, host := c.Scheme(), c.Host()
 	// A handler can change both during the request, so the URL built before is kept only while it says the same.
-	if base := c.baseURI; len(base) == len(scheme)+len("://")+len(host) && strings.HasPrefix(base, scheme) && strings.HasSuffix(base, host) {
+	if base := c.baseURI; len(base) == len(scheme)+len("://")+len(host) && strings.HasPrefix(base, scheme) &&
+		strings.HasPrefix(base[len(scheme):], "://") && strings.HasSuffix(base, host) {
 		return base
 	}
 	buf := make([]byte, 0, len(scheme)+len("://")+len(host))

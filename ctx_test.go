@@ -998,6 +998,19 @@ func Test_Ctx_BaseURL(t *testing.T) {
 	require.Equal(t, "https://a.google.org", c.BaseURL())
 }
 
+// Test_Ctx_BaseURL_MalformedHost pins that a cached URL is not taken for another one as long that begins with the same
+// scheme and ends in the same host.
+func Test_Ctx_BaseURL_MalformedHost(t *testing.T) {
+	t.Parallel()
+	app := New(Config{TrustProxy: true, TrustProxyConfig: TrustProxyConfig{Proxies: []string{"0.0.0.0"}}})
+	c := app.AcquireCtx(&fasthttp.RequestCtx{})
+	for _, tc := range [][3]string{{"https", "a", "https://a"}, {"http", "/a", "http:///a"}} {
+		c.Request().Header.Set(HeaderXForwardedProto, tc[0])
+		c.Request().Header.Set(HeaderXForwardedHost, tc[1])
+		require.Equal(t, tc[2], c.BaseURL())
+	}
+}
+
 func Benchmark_Ctx_BaseURL(b *testing.B) {
 	c := apptest.CtxAs[*DefaultCtx](b, New())
 
