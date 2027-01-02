@@ -2132,8 +2132,11 @@ Fields marked 3.1+ or 3.2 are left out of older documents, as are `Server.Name`
 `app.Group("/v1").Use(openapi.New())` serves `/v1/openapi.json` and `/v1/swagger`,
 while a global `app.Use(openapi.New())` answers only `/openapi.json` and
 `/swagger`. A prefix may have parameters: `app.Use("/:tenant?", openapi.New())`
-serves `/acme/openapi.json` and `/openapi.json`. A trailing slash (`/swagger/`)
-also matches, except under `StrictRouting`.
+serves `/acme/openapi.json` and `/openapi.json`. The pages are where the router
+matches the prefix followed by their path, so a value sent for a required
+parameter is never one: `app.Use("/tenants/:tenant", openapi.New())` answers
+`/tenants/acme/openapi.json` and not `/tenants/openapi.json`. A trailing slash
+(`/swagger/`) also matches, except under `StrictRouting`.
 
 Pinned to one route, such as `app.Get("/openapi.json", openapi.New())`, the
 middleware serves only the document, so the UI page needs its own registration.

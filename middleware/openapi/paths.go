@@ -353,85 +353,128 @@ func routeTokens(seg string) string {
 	return b.String()
 }
 
-// resolveDynamicMountPrefix picks the shortest mount prefix of an optional/greedy pattern whose remainder is a target.
-func resolveDynamicMountPrefix(pattern, requestPath, specPath, uiPath string, equal segmentEqual) (string, bool) {
-	minSegments, maxSegments, dynamic := prefixSegmentBounds(pattern)
-	if !dynamic {
-		return "", false
+// dynamicTargets returns the targets of a route whose pattern has parameters. A page is served only where the router
+// matches the pattern followed by the page, as a guard registered there does: what a client sends for a parameter never
+// counts as the page.
+func dynamicTargets(route *fiber.Route, request, specPath, uiPath string, cfg *fiber.Config, equal segmentEqual) specTargets {
+	pattern := withoutConstraints(utils.TrimRight(route.Path, '/')) // the router has checked them
+	serves := func(page string) bool {
+		return servesBelow(pattern, request, page, cfg) ||
+			(!route.IsMiddleware() && (pinnedAt(pattern, request, page, cfg, equal) || standsFor(pattern, request, page, cfg)))
+	}
+	best, found := "", false
+	for _, page := range [...]string{specPath, uiPath} {
+		if !hasSuffix(request, page, equal) {
+			continue
+		}
+		base := request[:len(request)-len(page)]
+		if page != "" && strings.HasSuffix(base, "/") {
+			continue // the router keeps the empty segment in front of the page
+		}
+		if (!found || len(base) < len(best)) && serves(page) {
+			best, found = base, true
+		}
+	}
+	if !route.IsMiddleware() {
+		return specTargets{spec: best + specPath, ui: best + uiPath, base: best, specOK: found, uiOK: found}
 	}
 
-	// Each target fixes its split; the shortest valid prefix wins, the spec target on a tie.
-	best, found := "", false
-	for _, target := range [...]string{specPath, uiPath} {
-		if target == "" || !hasSuffix(requestPath, target, equal) {
-			continue
+	onSpec, onUI := endsIn(pattern, specPath, equal), endsIn(pattern, uiPath, equal)
+	if !found {
+		if !pinnedAt(pattern, request, specPath, cfg, equal) && !pinnedAt(pattern, request, uiPath, cfg, equal) {
+			return specTargets{}
 		}
-		candidate := requestPath[:len(requestPath)-len(target)]
-		n := strings.Count(candidate, "/")
-		if n < minSegments || (maxSegments >= 0 && n > maxSegments) || !mountPatternMatches(pattern, candidate, equal) {
-			continue
-		}
-		if !found || len(candidate) < len(best) {
-			best, found = candidate, true
-		}
+		best = request
 	}
-	return best, found
+	return targetsOfMount(best, specPath, uiPath, onSpec && hasSuffix(best, specPath, equal), onUI && hasSuffix(best, uiPath, equal))
 }
 
-// mountPatternMatches reports whether a request path prefix matches a mount pattern segment by segment: a literal
-// segment equally, a parameter any one segment, an optional parameter none or one, and a greedy wildcard any number
-// (at least one for "+"). A segment mixing literal text and a parameter matches any one segment, as its text is not
-// checked here.
-func mountPatternMatches(pattern, path string, equal segmentEqual) bool {
-	patternSegs := strings.Split(strings.Trim(pattern, "/"), "/")
-	if strings.Trim(pattern, "/") == "" {
-		patternSegs = nil
-	}
-	pathSegs := strings.Split(strings.Trim(path, "/"), "/")
-	if strings.Trim(path, "/") == "" {
-		pathSegs = nil
-	}
-	var matchSegment func(i, j int) bool
-	// Each (pattern segment, path segment) state is tried once: a state that failed fails again, and the
-	// optional and greedy branches would otherwise retry it for every combination of the segments before.
-	width := len(pathSegs) + 1
-	failed := make([]bool, (len(patternSegs)+1)*width)
-	match := func(i, j int) bool {
-		if failed[i*width+j] {
-			return false
-		}
-		if matchSegment(i, j) {
+// servesBelow reports whether request is page below a pattern, whose optional parameters and wildcards at the end can be
+// left out. An empty page is the mount itself, without them.
+func servesBelow(pattern, request, page string, cfg *fiber.Config) bool {
+	for more := true; more; pattern, more = withoutOptionalEnd(pattern) {
+		if page != "" && fiber.RoutePatternMatch(request, pattern+literalPattern.Replace(page), *cfg) {
 			return true
 		}
-		failed[i*width+j] = true
+	}
+	return page == "" && fiber.RoutePatternMatch(request, pattern, *cfg)
+}
+
+// pinnedAt reports whether request is the page that the pattern itself ends in.
+func pinnedAt(pattern, request, page string, cfg *fiber.Config, equal segmentEqual) bool {
+	for more := page != ""; more; pattern, more = withoutOptionalEnd(pattern) {
+		if hasSuffix(fiber.RemoveEscapeChar(pattern), page, equal) && fiber.RoutePatternMatch(request, pattern, *cfg) {
+			return true
+		}
+	}
+	return false
+}
+
+// standsFor reports whether the last segments of an endpoint's pattern stand for page, as those of "/docs/:page" do for
+// "/docs/openapi.json". A wildcard behind a parameter does not: the endpoint serves the page below the parameter.
+func standsFor(pattern, request, page string, cfg *fiber.Config) bool {
+	segments := strings.Split(pattern, "/")
+	rest := len(segments) - strings.Count(page, "/")
+	if page == "" || rest <= 0 {
 		return false
 	}
-	matchSegment = func(i, j int) bool {
-		if i == len(patternSegs) {
-			return j == len(pathSegs)
-		}
-		kind, tokens := classifySegment(patternSegs[i])
-		switch kind {
-		case segmentGreedy:
-			least := 0
-			if strings.Contains(tokens, "+") {
-				least = 1
-			}
-			for k := j + least; k <= len(pathSegs); k++ {
-				if match(i+1, k) {
-					return true
-				}
-			}
-			return false
-		case segmentOptional:
-			return match(i+1, j) || (j < len(pathSegs) && match(i+1, j+1))
-		case segmentParam:
-			return j < len(pathSegs) && pathSegs[j] != "" && match(i+1, j+1)
-		default:
-			return j < len(pathSegs) && equal(pathSegs[j], strings.ReplaceAll(patternSegs[i], `\`, "")) && match(i+1, j+1)
+	required, optional := false, false
+	for _, segment := range segments[rest:] {
+		kind, _ := classifySegment(segment)
+		required = required || kind == segmentParam
+		optional = optional || kind == segmentOptional || kind == segmentGreedy
+	}
+	return (!required || !optional) && fiber.RoutePatternMatch(request, strings.Join(segments[:rest], "/")+literalPattern.Replace(page), *cfg)
+}
+
+// endsIn reports whether a mount pattern itself ends in page, as "/:tenant/swagger/*" does in "/swagger".
+func endsIn(pattern, page string, equal segmentEqual) bool {
+	for more := page != ""; more; pattern, more = withoutOptionalEnd(pattern) {
+		if hasSuffix(fiber.RemoveEscapeChar(pattern), page, equal) {
+			return true
 		}
 	}
-	return match(0, 0)
+	return false
+}
+
+// withoutOptionalEnd returns a pattern without its last segment when that is an optional parameter or a wildcard alone.
+func withoutOptionalEnd(pattern string) (string, bool) {
+	slash := strings.LastIndexByte(pattern, '/')
+	last := pattern[slash+1:]
+	kind, _ := classifySegment(last)
+	if slash >= 0 && (last == "*" || last == "+" || (kind == segmentOptional && last[0] == ':' && strings.Count(last, ":") == 1)) {
+		return pattern[:slash], true
+	}
+	return pattern, false
+}
+
+// literalPattern escapes the bytes of a configured path that a pattern reads as parameters.
+var literalPattern = strings.NewReplacer(`\`, `\\`, ":", `\:`, "*", `\*`, "+", `\+`)
+
+// withoutConstraints returns a pattern without the "<...>" of its parameters, which can hold a slash.
+func withoutConstraints(pattern string) string {
+	var b strings.Builder
+	inName := false
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		switch {
+		case ch == constraintEscapeChar && i+1 < len(pattern):
+			inName = false
+			_, _ = b.WriteString(pattern[i : i+2]) //nolint:errcheck // strings.Builder.WriteString never returns an error
+			i++
+			continue
+		case inName && ch == constraintSpanStart:
+			_, next := scanConstraintSpan(pattern, i)
+			i = next - 1
+			continue
+		case ch == ':':
+			inName = true
+		default:
+			inName = inName && !parameterEnd[ch]
+		}
+		_ = b.WriteByte(ch) //nolint:errcheck // strings.Builder.WriteByte never returns an error
+	}
+	return b.String()
 }
 
 type segmentKind uint8

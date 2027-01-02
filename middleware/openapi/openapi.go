@@ -291,32 +291,36 @@ func resolveTargets(c fiber.Ctx, specPath, uiPath string, equal segmentEqual) sp
 		return specTargets{spec: specPath, ui: uiPath, specOK: true, uiOK: true}
 	}
 
+	request := utils.TrimRight(c.Path(), '/')
+	if len(route.Params) > 0 {
+		cfg := c.App().Config()
+		return dynamicTargets(route, request, specPath, uiPath, &cfg, equal)
+	}
+
 	if !route.IsMiddleware() {
-		path := utils.TrimRight(c.Path(), '/')
 		switch {
-		case specPath != "" && hasSuffix(path, specPath, equal):
-			base := path[:len(path)-len(specPath)]
-			return specTargets{spec: path, ui: base + uiPath, base: base, specOK: true, uiOK: uiPath != ""}
-		case uiPath != "" && hasSuffix(path, uiPath, equal):
-			base := path[:len(path)-len(uiPath)]
-			return specTargets{spec: base + specPath, ui: path, base: base, specOK: true, uiOK: true}
-		case len(route.Params) == 0:
-			return specTargets{spec: path, specOK: true}
+		case specPath != "" && hasSuffix(request, specPath, equal):
+			base := request[:len(request)-len(specPath)]
+			return specTargets{spec: request, ui: base + uiPath, base: base, specOK: true, uiOK: uiPath != ""}
+		case uiPath != "" && hasSuffix(request, uiPath, equal):
+			base := request[:len(request)-len(uiPath)]
+			return specTargets{spec: base + specPath, ui: request, base: base, specOK: true, uiOK: true}
 		default:
-			return specTargets{}
+			return specTargets{spec: request, specOK: true}
 		}
 	}
 
-	prefix := routePrefix(route.Path, c.Path())
-	// Optional or greedy segments consume a varying number of segments, so routePrefix cannot tell where the mount ends.
-	if resolved, ok := resolveDynamicMountPrefix(route.Path, utils.TrimRight(c.Path(), '/'), specPath, uiPath, equal); ok {
-		prefix = resolved
-	}
+	prefix := utils.TrimRight(fiber.RemoveEscapeChar(route.Path), '/')
+	return targetsOfMount(prefix, specPath, uiPath, hasSuffix(prefix, specPath, equal), hasSuffix(prefix, uiPath, equal))
+}
+
+// targetsOfMount returns the targets of a middleware mounted at prefix, or on one of its own pages (onSpec, onUI).
+func targetsOfMount(prefix, specPath, uiPath string, onSpec, onUI bool) specTargets {
 	switch {
-	case specPath != "" && hasSuffix(prefix, specPath, equal):
+	case specPath != "" && onSpec:
 		base := prefix[:len(prefix)-len(specPath)]
 		return specTargets{spec: prefix, ui: base + uiPath, base: base, specOK: true, uiOK: uiPath != ""}
-	case uiPath != "" && hasSuffix(prefix, uiPath, equal):
+	case uiPath != "" && onUI:
 		return specTargets{spec: prefix + specPath, ui: prefix, base: prefix, specOK: true, uiOK: true}
 	default:
 		return specTargets{spec: prefix + specPath, ui: prefix + uiPath, base: prefix, specOK: true, uiOK: true}
@@ -328,93 +332,6 @@ func normalizedPath(cfgPath string) string {
 		return "/" + cfgPath
 	}
 	return cfgPath
-}
-
-func prefixSegmentBounds(pattern string) (minSegments, maxSegments int, dynamic bool) { //nolint:nonamedreturns // three ints and a bool read better named
-	pattern = utils.TrimRight(pattern, '/')
-	if pattern == "" {
-		return 0, 0, false
-	}
-
-	greedy := false
-	for seg := range strings.SplitSeq(strings.TrimPrefix(pattern, "/"), "/") {
-		kind, tokens := classifySegment(seg)
-		switch kind {
-		case segmentGreedy:
-			if strings.Contains(tokens, "+") {
-				minSegments++
-			}
-			greedy = true
-			dynamic = true
-		case segmentOptional:
-			maxSegments++
-			dynamic = true
-		case segmentParam:
-			dynamic = true
-			minSegments++
-			maxSegments++
-		default:
-			minSegments++
-			maxSegments++
-		}
-	}
-
-	if greedy {
-		return minSegments, -1, true
-	}
-	return minSegments, maxSegments, dynamic
-}
-
-func pathPrefixSegments(requestPath string, n int) (string, bool) {
-	if n <= 0 {
-		return "", true
-	}
-
-	idx := 0
-	for range n {
-		if idx+1 > len(requestPath) {
-			return "", false
-		}
-		next := strings.IndexByte(requestPath[idx+1:], '/')
-		if next < 0 {
-			return "", false
-		}
-		idx += 1 + next
-	}
-	return requestPath[:idx], true
-}
-
-func routePrefix(pattern, requestPath string) string {
-	pattern = utils.TrimRight(pattern, '/')
-	if pattern == "" {
-		return ""
-	}
-
-	parameterized := false
-	segments := 0
-	counting := true
-	for seg := range strings.SplitSeq(strings.TrimPrefix(pattern, "/"), "/") {
-		kind, _ := classifySegment(seg)
-		if kind != segmentLiteral {
-			parameterized = true
-		}
-		if counting && (seg == "" || kind == segmentGreedy || kind == segmentOptional) {
-			counting = false
-		}
-		if counting {
-			segments++
-		}
-	}
-	if !parameterized {
-		return utils.TrimRight(fiber.RemoveEscapeChar(pattern), '/')
-	}
-	if segments == 0 {
-		return ""
-	}
-	if prefix, ok := pathPrefixSegments(requestPath, segments); ok {
-		return prefix
-	}
-	return requestPath
 }
 
 // buildDocument generates the document of app under cfg, with what was learned for its routes, and encodes it with
