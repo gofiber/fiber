@@ -2140,8 +2140,11 @@ while a global `app.Use(openapi.New())` answers only `/openapi.json` and
 serves `/acme/openapi.json` and `/openapi.json`. The pages are where the router
 matches the prefix followed by their path, so a value sent for a required
 parameter is never one: `app.Use("/tenants/:tenant", openapi.New())` answers
-`/tenants/acme/openapi.json` and not `/tenants/openapi.json`. A trailing slash
-(`/swagger/`) also matches, except under `StrictRouting`.
+`/tenants/acme/openapi.json` and not `/tenants/openapi.json`. For this match,
+[`RoutePatternMatch`](../guide/utils.md#routepatternmatch) reads the built-in
+constraints of the prefix, but not those of `RegisterCustomConstraint`, which
+only the router checks. A trailing slash (`/swagger/`) also matches, except under
+`StrictRouting`.
 
 Pinned to one route, such as `app.Get("/openapi.json", openapi.New())`, the
 middleware serves only the document, so the UI page needs its own registration.
