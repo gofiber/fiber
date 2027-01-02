@@ -643,7 +643,7 @@ type Ctx interface {
 	// IsFromUnixSocket returns true if the request arrived over a Unix domain socket.
 	IsFromUnixSocket() bool
 	// rawBody is getBody for a caller that takes the error of a streamed body, one past BodyLimit or one whose read
-	// failed, where getBody returns its text. It answers nothing.
+	// failed, or of a multipart form that cannot be written back, where getBody returns its text. It answers nothing.
 	rawBody() ([]byte, error)
 	getBody() []byte
 	// streamedBody returns a body that came as a stream, which buffer reads first if nobody has. Goroutines of a handler may

@@ -4089,6 +4089,35 @@ func Test_Bind_BodyBytes(t *testing.T) {
 	}
 }
 
+// Test_Bind_BodyBytes_ParsedForm pins that BodyBytes fails for a multipart form fasthttp has parsed and cannot write back,
+// whose fields the form readers still return.
+func Test_Bind_BodyBytes_ParsedForm(t *testing.T) {
+	t.Parallel()
+	const form = "--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n%s\r\n--B--\r\n"
+	for name, config := range map[string]Config{"parsed by the server": {}, "parsed from the stream": {StreamRequestBody: true}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New(config)
+			app.Post("/", func(c Ctx) error {
+				note := c.FormValue("note")
+				body, err := c.Bind().BodyBytes()
+				if err != nil {
+					require.Nil(t, body)
+					require.Error(t, c.Bind().JSON(new(any)))
+					return c.Status(StatusBadRequest).SendString(note)
+				}
+				require.Equal(t, fmt.Sprintf(form, note), string(body))
+				return c.SendString(note)
+			})
+			for note, status := range map[string]int{"hello": StatusOK, "--Bx": StatusBadRequest} {
+				req := httptest.NewRequest(MethodPost, "/", strings.NewReader(fmt.Sprintf(form, note)))
+				req.Header.Set(HeaderContentType, MIMEMultipartForm+"; boundary=B")
+				apptest.ExpectBody(t, app, req, status, note)
+			}
+		})
+	}
+}
+
 // A context that replaces Body is read through it, also for a coding the Body of DefaultCtx refuses.
 func Test_Bind_BodyBytes_CustomCtx(t *testing.T) {
 	t.Parallel()

@@ -1213,7 +1213,7 @@ To decode a body yourself, as a middleware may, read it the way the body binders
 
 ### BodyBytes
 
-`BodyBytes` returns the request body with its content codings undone and a streamed body held to `BodyLimit`. It fails as the body binders fail, whatever the response already holds: `ErrUnsupportedMediaType` for a `Content-Encoding` the body cannot be decoded from, `ErrNotImplemented` for one that is not implemented (both setting `Accept-Encoding` to the accepted codings), `ErrRequestEntityTooLarge` past `BodyLimit` or `DecompressedBodyLimit`, and a bind error for any other read failure. Unlike `c.Body()`, it never returns the text of an error in the body's place.
+`BodyBytes` returns the request body with its content codings undone and a streamed body held to `BodyLimit`. It fails as the body binders fail, whatever the response already holds: `ErrUnsupportedMediaType` for a `Content-Encoding` the body cannot be decoded from, `ErrNotImplemented` for one that is not implemented (both setting `Accept-Encoding` to the accepted codings), `ErrRequestEntityTooLarge` past `BodyLimit` or `DecompressedBodyLimit`, and a bind error for any other read failure. That includes a multipart form which the server has parsed already and which cannot be written back, because a line of a part starts with the form's delimiter. Unlike `c.Body()`, it never returns the text of an error in the body's place.
 
 ```go title="Signature"
 func (b *Bind) BodyBytes() ([]byte, error)
