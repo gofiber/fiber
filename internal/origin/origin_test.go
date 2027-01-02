@@ -223,6 +223,17 @@ func Test_ParsePattern(t *testing.T) {
 		{"non-web scheme rejected", "app://example.com", Pattern{}, WebSchemesOnly, false},
 		{"non-web wildcard rejected", "app://*.example.com", Pattern{Wildcard: true}, WebSchemesOnly, false},
 		{"invalid plain", "http://", Pattern{}, AnyScheme, false},
+		{"port without a host", "https://:8443", Pattern{}, AnyScheme, false},
+		{"host that IDNA maps to nothing", "https://\u00ad", Pattern{}, AnyScheme, false},
+		{"wildcard with a port without a host", "https://*.:8443", Pattern{Wildcard: true}, AnyScheme, false},
+		{"wildcard over a host that IDNA maps to nothing", "https://*.\u00ad:8443", Pattern{Wildcard: true}, AnyScheme, false},
+		{"wildcard over dots", "https://*..", Pattern{Wildcard: true}, AnyScheme, false},
+		{"wildcard over dots with a port", "https://*..:8443", Pattern{Wildcard: true}, AnyScheme, false},
+		{
+			"wildcard over a name with a final dot", "https://*.example.com.",
+			Pattern{Subdomain: Subdomain{Prefix: "https://", Suffix: "example.com."}, Wildcard: true},
+			AnyScheme, true,
+		},
 		{"wildcard with path", "https://*.example.com/p", Pattern{Wildcard: true}, AnyScheme, false},
 		// "://*." never appears here, because the userinfo sits between, so this
 		// is read as a plain origin and rejected for the "*" in its host.

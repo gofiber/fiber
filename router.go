@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/bits"
 	"reflect"
 	"slices"
@@ -141,6 +142,8 @@ var (
 // an unsynchronized store, however, so this does not make RebuildTree safe for
 // concurrent use; RebuildTree's own doc states the contract.
 type routeTree struct {
+	// owners holds the mounts each route came through, of the app's own routes none
+	owners map[*Route]*mountedApp
 	// slots is an open-addressed table of the tree paths, a power of two of
 	// them, at most half in use; nil when no route has a tree path
 	slots []treeSlot
@@ -171,9 +174,10 @@ type methodMasks struct {
 // methodTree is the part of a routeTree that belongs to a method.
 type methodTree struct {
 	// positions maps each route of routes to its index, and ids each registration id
-	// to its first route there that is no automatic HEAD route; built on first use
+	// to those of its routes there that are no automatic HEAD routes, one for each time
+	// the app that made the registration is mounted; built on first use
 	positions map[*Route]int
-	ids       map[uint64]int
+	ids       map[uint64][]int
 	// buckets is indexed by the number of a tree path. Bucket 0 has the global
 	// routes, those without a tree path, and also serves the numbers past the end.
 	buckets []routeBucket
@@ -1504,37 +1508,6 @@ func (app *App) autoHeadTwinLocked(headIndex int, get *Route) *Route {
 	return nil
 }
 
-// explicitHeadPositionLocked returns where route goes in the stack of method index m; an explicit HEAD
-// goes before the first generated twin of the same pattern left by another domain of its own app; the twin
-// of another app's GET route keeps its place, as pruneAutoHeadRouteLocked keeps it. It never goes ahead of a
-// route registered explicitly after that twin, such as a later Use: it would then run before middleware that
-// was registered before it. The caller must hold app.mutex.
-func (app *App) explicitHeadPositionLocked(m int, route *Route) int {
-	stack := app.stack[m]
-	// Without an automatic HEAD route in the stack there is none to go ahead of (see holdsAutoHead).
-	if !app.holdsAutoHead || route.Method != MethodHead || route.mount || route.use {
-		return len(stack)
-	}
-	key := app.autoHeadKey(route)
-	owner := app.routeOwner(route)
-	for i, head := range stack {
-		if !head.autoHead || head.path != key.path || head.routeParser.patternKey() != key.pattern {
-			continue
-		}
-		if app.routeOwner(head) != owner {
-			continue
-		}
-		// Only generated routes may be overtaken: an explicit route behind the twin was registered before route.
-		for j := len(stack) - 1; j > i; j-- {
-			if !stack[j].autoHead {
-				return j + 1
-			}
-		}
-		return i
-	}
-	return len(stack)
-}
-
 // routeIDs hands out the ids shared by the per-method copies of a registration.
 var routeIDs atomic.Uint64
 
@@ -1584,7 +1557,7 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 	// Merge in every stack the registration files a copy in, or in none, so the copies
 	// keep one layout for routeIndexInTree and the automatic HEAD routes.
 	stacks := app.registrationStacks(methods)
-	merge := app.mergesInEveryStack(&Route{Path: pathRaw, use: use, mount: isMount, hosts: hosts}, stacks)
+	routes := make([]*Route, 0, len(stacks)) // the copy for each of stacks
 
 	for _, method := range methods {
 		method = app.routeMethod(method)
@@ -1630,24 +1603,41 @@ func (app *App) registerChain(methods []string, pathRaw string, group *Group, ho
 			for _, m := range app.config.RequestMethods {
 				// Create a route copy to avoid duplicates during compression
 				r := route
-				app.addRoute(m, &r, merge)
+				r.Method = m
+				routes = append(routes, &r)
 			}
 		} else {
 			// Add route to stack; as a copy, so that only what a stack keeps is allocated
 			r := route
-			app.addRoute(method, &r, merge)
+			routes = append(routes, &r)
+		}
+	}
+
+	// The hooks run once the route is in the stack of every method: one that changes the routes, or another goroutine
+	// that registers some, would otherwise get between the copies.
+	for _, hookRoute := range app.insertRoutes(routes, stacks) {
+		if err := app.hooks.executeOnRouteHooks(hookRoute); err != nil {
+			panic(err)
 		}
 	}
 
 	return routeID
 }
 
-func (app *App) addRoute(method string, route *Route, merge bool) { //nolint:revive // flag-parameter: register decides it once for every method of a Use
-	if hookRoute := app.insertRoute(method, route, merge); hookRoute != nil {
-		if err := app.hooks.executeOnRouteHooks(hookRoute); err != nil {
-			panic(err)
+// insertRoutes adds the copies of one registration to their stacks under one router lock, and returns the snapshots the
+// OnRoute hooks receive, if any.
+func (app *App) insertRoutes(routes []*Route, stacks []int) []*Route {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	var hookRoutes []*Route
+	merge := app.mergesInEveryStackLocked(routes, stacks)
+	for i, route := range routes {
+		if hookRoute := app.insertRouteLocked(stacks[i], route, merge); hookRoute != nil {
+			hookRoutes = append(hookRoutes, hookRoute)
 		}
 	}
+	return hookRoutes
 }
 
 // registrationStacks returns the indexes of the method stacks register files a copy in.
@@ -1708,15 +1698,13 @@ func (app *App) headOrderSplitsLocked(m int, last *Route) bool {
 	}
 }
 
-// mergesInEveryStack reports whether a registration filing route in stacks merges
+// mergesInEveryStackLocked reports whether a registration filing routes in stacks merges
 // into the last route of each: the copies of one registration made for as many stacks.
-func (app *App) mergesInEveryStack(route *Route, stacks []int) bool {
-	app.mutex.Lock()
-	defer app.mutex.Unlock()
-
+// The caller holds app.mutex.
+func (app *App) mergesInEveryStackLocked(routes []*Route, stacks []int) bool {
 	var last *Route
-	for _, m := range stacks {
-		if !app.mergesIntoLastLocked(m, route) {
+	for i, m := range stacks {
+		if !app.mergesIntoLastLocked(m, routes[i]) {
 			return false
 		}
 		prev := last
@@ -1729,17 +1717,12 @@ func (app *App) mergesInEveryStack(route *Route, stacks []int) bool {
 	return last != nil && last.copies == len(stacks)
 }
 
-// insertRoute adds the route under the router lock and returns the snapshot the OnRoute hooks receive, if any.
-func (app *App) insertRoute(method string, route *Route, merge bool) *Route { //nolint:revive // flag-parameter: register decides it once for every method of a Use
-	app.mutex.Lock()
-	defer app.mutex.Unlock()
-
+// insertRouteLocked adds the route to stack m and returns the snapshot the OnRoute hooks receive, if any. The caller
+// holds app.mutex.
+func (app *App) insertRouteLocked(m int, route *Route, merge bool) *Route { //nolint:revive // flag-parameter: insertRoutes decides it once for every method of a Use
 	route.captureGroupLocked()
 
-	// Get unique HTTP method identifier
-	m := app.methodInt(method)
-
-	if method == MethodHead && !route.mount && !route.use {
+	if route.Method == MethodHead && !route.mount && !route.use {
 		app.pruneAutoHeadRouteLocked(route)
 	}
 
@@ -1756,8 +1739,7 @@ func (app *App) insertRoute(method string, route *Route, merge bool) *Route { //
 		preRoute.captureGroupLocked()
 		liveRoute = preRoute
 	} else {
-		route.Method = method
-		app.stack[m] = slices.Insert(app.stack[m], app.explicitHeadPositionLocked(m, route), route)
+		app.stack[m] = append(app.stack[m], route)
 		app.routesChanged()
 		if route.mount {
 			// A mount for the next start to take in, also if the app was started before.
@@ -2004,7 +1986,7 @@ func (app *App) routeIndexInTree(c *DefaultCtx) int {
 	// automatic HEAD copy shares the id but is left to routesAhead.
 	pos, ok := method.positions[route]
 	if !ok {
-		pos, ok = method.ids[route.id]
+		pos, ok = app.copyPosition(method, route)
 	}
 	if !ok {
 		ahead, found := app.routesAhead(route)
@@ -2012,7 +1994,7 @@ func (app *App) routeIndexInTree(c *DefaultCtx) int {
 			// Resume early: rerunning a route is safer than skipping a guard.
 			return -1
 		}
-		pos = lastCopyIndex(method.routes, ahead)
+		pos = app.lastCopyIndex(method, ahead)
 	}
 
 	// Every bucket is a subsequence of method.routes, so its routes up to pos lead it. The
@@ -2073,14 +2055,30 @@ func (c *DefaultCtx) resumeAt(p *chainPosition, wasAbandoned bool) { //nolint:re
 func (t *methodTree) indexPositions() {
 	t.positionsOnce.Do(func() {
 		t.positions = make(map[*Route]int, len(t.routes))
-		t.ids = make(map[uint64]int, len(t.routes))
+		t.ids = make(map[uint64][]int, len(t.routes))
 		for i, route := range t.routes {
 			t.positions[route] = i
-			if _, ok := t.ids[route.id]; !ok && !route.autoHead {
-				t.ids[route.id] = i
+			if !route.autoHead {
+				t.ids[route.id] = append(t.ids[route.id], i)
 			}
 		}
 	})
+}
+
+// copyPosition returns the index in method of the copy of route, which another method or the GET route of an automatic
+// HEAD route has. An app mounted more than once has one for each mount, and that of route is the one.
+func (app *App) copyPosition(method *methodTree, route *Route) (int, bool) {
+	for _, i := range method.ids[route.id] {
+		if app.tree.isCopy(method.routes[i], route) {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// isCopy reports whether a and b come from one registration, through the same mounts.
+func (t *routeTree) isCopy(a, b *Route) bool {
+	return a.id == b.id && t.owners[a].isSameMount(t.owners[b])
 }
 
 // routesAhead returns route's own method stack up to and including route. An
@@ -2097,7 +2095,7 @@ func (app *App) routesAhead(route *Route) ([]*Route, bool) {
 	tree.indexPositions()
 	end, ok := tree.positions[route]
 	if !ok && route.autoHead {
-		end, ok = tree.ids[route.id]
+		end, ok = app.copyPosition(tree, route)
 	}
 	if !ok {
 		return nil, false
@@ -2105,21 +2103,14 @@ func (app *App) routesAhead(route *Route) ([]*Route, bool) {
 	return tree.routes[:end+1], true
 }
 
-// lastCopyIndex returns the index of the last route in routes that copies one in
-// ahead, or -1. Routes only the other method holds stay behind it, unordered.
-func lastCopyIndex(routes, ahead []*Route) int {
-	// Counted, not collected: an app mounted twice repeats its ids.
-	counts := make(map[uint64]int, len(ahead))
-	for _, route := range ahead {
-		counts[route.id]++
-	}
+// lastCopyIndex returns the index in method of the last route that copies one in
+// ahead, or -1. Routes only method holds stay behind it, unordered.
+func (app *App) lastCopyIndex(method *methodTree, ahead []*Route) int {
 	last := -1
-	for i, route := range routes {
-		if route.autoHead || counts[route.id] == 0 {
-			continue
+	for _, route := range ahead {
+		if pos, ok := app.copyPosition(method, route); ok {
+			last = max(last, pos)
 		}
-		counts[route.id]--
-		last = i
 	}
 	return last
 }
@@ -2136,6 +2127,7 @@ func (app *App) buildTree() *App { //nolint:unparam // main's signature, kept so
 	}
 
 	app.tree = buildRouteTree(app.stack)
+	app.tree.owners = maps.Clone(app.mountFields.routeOwners) // requests read it, and a later mount writes to the other
 	app.buildSkipIndexes()
 	app.indexRouteNames()
 

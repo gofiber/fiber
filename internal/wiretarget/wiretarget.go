@@ -739,8 +739,8 @@ func SetTarget[App any](c Ctx[App], target string) {
 //
 // What fasthttp parsed is looked at, not predicted from the Host header (see ParsesAsPath): a request built
 // before its Host header was set, as adaptor.FiberApp builds one, was parsed without it, and the authority
-// was taken out of a "//" target that holds no "://" as well. Whenever it took one, the path it kept is
-// shorter than the path of the target.
+// was taken out of a "//" target that holds no "://" as well. A URI that is not what fasthttp makes of the target
+// holds what a handler changed in it since, for an app that the request is handed on to, and is left alone.
 func ReadAsOriginForm(fctx *fasthttp.RequestCtx, target []byte) {
 	req := &fctx.Request
 	host := req.Header.Host()
@@ -770,6 +770,9 @@ func ReadAsOriginForm(fctx *fasthttp.RequestCtx, target []byte) {
 		}
 		return
 	}
+	if !isParsedFrom(uri, host, target) && !isParsedFrom(uri, nil, target) {
+		return
+	}
 	if hostErr != nil {
 		if err := scratch.Parse(nil, []byte{'/'}); err != nil {
 			return
@@ -784,6 +787,15 @@ func ReadAsOriginForm(fctx *fasthttp.RequestCtx, target []byte) {
 	uri.SetHashBytes(hash)
 	uri.SetQueryStringBytes(query)
 	uri.SetPathBytes(path)
+}
+
+// isParsedFrom reports whether uri has the path that fasthttp reads from target with the Host header host.
+func isParsedFrom(uri *fasthttp.URI, host, target []byte) bool {
+	parsed := fasthttp.AcquireURI()
+	defer fasthttp.ReleaseURI(parsed)
+	// What it makes of a target it rejects is compared as well.
+	_ = parsed.Parse(host, target) //nolint:errcheck // see above
+	return bytes.Equal(uri.PathOriginal(), parsed.PathOriginal())
 }
 
 // SaveURI returns a pooled copy of the URI of fctx's request, with what handlers changed in it, for RestoreURI.

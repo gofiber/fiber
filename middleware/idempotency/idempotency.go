@@ -320,16 +320,16 @@ func New(config ...Config) fiber.Handler {
 		}
 
 		// Don't execute middleware if the request carries no idempotency key
-		if !found {
-			// A request the server refused while reading it keeps that refusal.
-			if cfg.RequireKey && !errorreplay.Active(c.RequestCtx()) {
-				return ErrMissingIdempotencyKey
-			}
+		if !found && !cfg.RequireKey {
 			return c.Next()
 		}
-		// A refused request runs no handler, so there is nothing to store for its retry.
+		// A request the server refused while reading it keeps that refusal and goes no further: a handler registered with
+		// Use would run for it without its key having been checked.
 		if errorreplay.Active(c.RequestCtx()) {
-			return c.Next()
+			return nil
+		}
+		if !found {
+			return ErrMissingIdempotencyKey
 		}
 		if keyErr != nil {
 			return keyErr

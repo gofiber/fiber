@@ -760,7 +760,7 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route
 						mounted = make(map[*Group][][]*Route)
 					}
 					mounted[group] = d.domainRoutes(dst, group.app, &domainClone{
-						owner:        (&mountedApp{app: group.app, path: source.route.Path}).in(walk.owner),
+						owner:        (&mountedApp{app: group.app, path: source.route.Path, id: source.route.id}).in(walk.owner),
 						chain:        append(walk.chain, src),
 						constraints:  slices.Concat(walk.constraints, source.route.routeParser.paramConstraints()),
 						customs:      enclosing,

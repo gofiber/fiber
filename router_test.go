@@ -6415,55 +6415,51 @@ func Test_LockIsFreeAfterStartupAndRebuild(t *testing.T) {
 	apptest.Bounded(t, boundedTimeout, "GetRoutes after startup and rebuild", func() { _ = app.GetRoutes() })
 }
 
-func Test_ExplicitHead_WinsOverTwinOfAnotherDomain(t *testing.T) {
+// Test_ExplicitHead_KeepsRouteOrderAcrossDomains pins that the generated HEAD route of a GET route registered first runs
+// ahead of a HEAD route on another Domain pattern, whether or not the app was started between the two.
+func Test_ExplicitHead_KeepsRouteOrderAcrossDomains(t *testing.T) {
 	t.Parallel()
-	head := func(t *testing.T, app *App, host string) string {
-		t.Helper()
-		resp := apptest.Do(t, app, apptest.Req(MethodHead, "/a", apptest.WithHost(host)))
-		return resp.Header.Get("X-Handler")
-	}
-	handler := func(name string) Handler {
-		return func(c Ctx) error {
-			c.Set("X-Handler", name)
-			return c.SendStatus(StatusOK)
+	guard := func(c Ctx) error { return c.SendStatus(StatusUnauthorized) }
+	open := func(c Ctx) error { return c.SendStatus(StatusNoContent) }
+
+	for name, tc := range map[string]struct {
+		first, second func(app *App)
+		other         int // the status on a host that only one of the two may answer
+	}{
+		"Head on a domain": {
+			first:  func(app *App) { app.Get("/a/*", guard) },
+			second: func(app *App) { app.Domain("x.com").Head("/a/*", open) },
+			other:  StatusUnauthorized,
+		},
+		"Add on a domain": {
+			first:  func(app *App) { app.Get("/a/*", guard) },
+			second: func(app *App) { app.Domain("x.com").Add([]string{MethodGet, MethodHead}, "/a/*", open) },
+			other:  StatusUnauthorized,
+		},
+		"Head behind a domain": {
+			first:  func(app *App) { app.Domain("x.com").Get("/a/*", guard) },
+			second: func(app *App) { app.Head("/a/*", open) },
+			other:  StatusNoContent,
+		},
+	} {
+		for _, started := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, started %t", name, started), func(t *testing.T) {
+				t.Parallel()
+				app := New()
+				tc.first(app)
+				if started {
+					app.RebuildTree()
+				}
+				tc.second(app)
+				handler := app.Handler()
+				for host, want := range map[string]int{"x.com": StatusUnauthorized, "other.com": tc.other} {
+					fctx := routerTestRequestCtx(MethodHead, "http://"+host+"/a/b")
+					handler(fctx)
+					require.Equal(t, want, fctx.Response.StatusCode(), host)
+				}
+			})
 		}
 	}
-
-	t.Run("domain HEAD registered after a host-agnostic twin exists", func(t *testing.T) {
-		t.Parallel()
-		app := New()
-		app.Get("/a", handler("get"))
-		app.RebuildTree()
-		app.Domain("x.com").Head("/a", handler("explicit"))
-
-		require.Equal(t, "explicit", head(t, app, "x.com"))
-		require.Equal(t, "get", head(t, app, "other.com"), "other hosts keep the generated twin")
-	})
-
-	t.Run("host-agnostic HEAD registered after a domain twin exists", func(t *testing.T) {
-		t.Parallel()
-		app := New()
-		app.Domain("x.com").Get("/a", handler("get"))
-		app.RebuildTree()
-		app.Head("/a", handler("explicit"))
-
-		require.Equal(t, "explicit", head(t, app, "x.com"))
-		require.Equal(t, "explicit", head(t, app, "other.com"))
-	})
-
-	t.Run("middleware registered after the twin still runs before the explicit HEAD", func(t *testing.T) {
-		t.Parallel()
-		app := New()
-		app.Domain("x.com").Get("/a", handler("get"))
-		app.RebuildTree()
-		app.Use(func(c Ctx) error { return c.SendStatus(StatusUnauthorized) })
-		app.Head("/a", handler("explicit"))
-
-		resp := apptest.Do(t, app, apptest.Req(MethodHead, "/a", apptest.WithHost("other.com")))
-		require.Equal(t, StatusUnauthorized, resp.StatusCode)
-		// The twin was registered before the middleware and keeps answering its own host ahead of both.
-		require.Equal(t, "get", head(t, app, "x.com"))
-	})
 }
 
 func Test_AutoHead_TwinsOfRepeatedPath(t *testing.T) {
@@ -6525,6 +6521,42 @@ func Test_RemoveRoute_HandlerCountPerUseRegistration(t *testing.T) {
 	require.Equal(t, uint32(1), app.HandlersCount())
 }
 
+// Test_App_HandOn_KeepsChangedPath pins that an app routes the path that the app in front set before it handed the
+// request on, also for a request line that fasthttp takes the host from, which each of them reads as a path.
+func Test_App_HandOn_KeepsChangedPath(t *testing.T) {
+	t.Parallel()
+	inner := New()
+	inner.Use(func(c Ctx) error { return c.SendString(c.Host() + " " + c.Path() + " " + c.Query("q")) })
+	const host = " HTTP/1.1\r\nHost: a\r\n\r\n"
+	const noHost = " HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+
+	for name, tc := range map[string]struct {
+		change     func(c Ctx)
+		line, want string
+	}{
+		"path":              {line: "//../admin" + host, want: "a /public/admin ", change: func(c Ctx) { c.Path("/public/admin") }},
+		"path, no host":     {line: "//x/admin" + noHost, want: " /public/admin ", change: func(c Ctx) { c.Path("/public/admin") }},
+		"path, scheme":      {line: "//x/admin?q=://" + host, want: "a /public/admin ://", change: func(c Ctx) { c.Path("/public/admin") }},
+		"query":             {line: "//x/admin?q=://" + host, want: "a //x/admin 2", change: func(c Ctx) { c.RequestCtx().URI().SetQueryString("q=2") }},
+		"nothing":           {line: "//x/admin" + noHost, want: " //x/admin ", change: func(Ctx) {}},
+		"nothing, scheme":   {line: "//x/admin?q=://" + host, want: "a //x/admin ://", change: func(Ctx) {}},
+		"the line, no host": {line: "//x/admin" + noHost, want: " //x/admin ", change: func(c Ctx) { c.Request().SetRequestURI("//x/admin") }},
+		"another line":      {line: "/x" + noHost, want: " //y/admin ", change: func(c Ctx) { c.Request().SetRequestURI("//y/admin") }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Use(func(c Ctx) error {
+				tc.change(c)
+				inner.Handler()(c.RequestCtx())
+				return nil
+			})
+			responses, _ := rawExchange(t, startRawServer(t, app), "GET "+tc.line, 1)
+			require.Equal(t, tc.want, responses[0].body)
+		})
+	}
+}
+
 // matchConstraint is a custom constraint that takes what its pattern matches.
 type matchConstraint struct{}
 
@@ -6561,5 +6593,48 @@ func Test_App_Mount_AutoHeadUnresolvedConstraint(t *testing.T) {
 				require.Equal(t, want, fctx.Response.StatusCode(), path)
 			}
 		})
+	}
+}
+
+// Test_Ctx_Method_ResumesBehindAutoHead pins that a generated HEAD route counts as the GET route it stands for when a
+// later HEAD route changes the method: the GET handler ran already.
+func Test_Ctx_Method_ResumesBehindAutoHead(t *testing.T) {
+	t.Parallel()
+	app := New()
+	var ran []string
+	app.Get("/:any", func(c Ctx) error {
+		ran = append(ran, "get")
+		return c.Next()
+	})
+	app.Head("/item", func(c Ctx) error {
+		ran = append(ran, "head")
+		c.Method(MethodGet)
+		return c.Next()
+	})
+	app.Get("/item", func(Ctx) error {
+		ran = append(ran, "item")
+		return nil
+	})
+	app.Handler()(routerTestRequestCtx(MethodHead, "/item"))
+	require.Equal(t, []string{"get", "head", "item"}, ran)
+}
+
+// Benchmark_Ctx_Method_Next measures a handler of one method, behind many routes, that hands the request on as another.
+func Benchmark_Ctx_Method_Next(b *testing.B) {
+	app := New()
+	for i := range 100 {
+		app.All("/r"+strconv.Itoa(i), testSimpleHandler)
+	}
+	app.Post("/item", func(c Ctx) error {
+		c.Method(MethodGet)
+		return c.Next()
+	})
+	app.Get("/item", testSimpleHandler)
+	handler := app.Handler()
+	fctx := routerTestRequestCtx(MethodPost, "/item")
+	b.ReportAllocs()
+	for b.Loop() {
+		handler(fctx)
+		fctx.Request.Header.SetMethod(MethodPost)
 	}
 }
