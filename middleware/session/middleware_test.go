@@ -3961,6 +3961,40 @@ func Test_Session_Middleware_CopyCtx(t *testing.T) {
 	sess.Release()
 }
 
+// OnTimeout finds the new session that a handler in front got for a visitor, in a list of IDs of its own.
+func Test_Store_Get_OnTimeout(t *testing.T) {
+	t.Parallel()
+	store := NewStore()
+	id := func(c fiber.Ctx) string {
+		sess, err := store.Get(c)
+		if err != nil {
+			return err.Error()
+		}
+		defer sess.Release()
+		if err := sess.Save(); err != nil {
+			return err.Error()
+		}
+		return sess.ID()
+	}
+	var answered atomic.Bool
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		c.Set("X-Front", id(c))
+		return c.Next()
+	})
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		for !answered.Load() {
+			cacheNewID(c.RequestCtx(), store, &sessionIdentity{id: "the handler's"})
+		}
+		return nil
+	}, timeout.Config{Timeout: 5 * time.Millisecond, OnTimeout: func(c fiber.Ctx) error {
+		defer answered.Store(true)
+		return c.SendString(id(c))
+	}}))
+	resp := apptest.Do(t, app, "/")
+	require.Equal(t, resp.Header.Get("X-Front"), apptest.Body(t, resp))
+}
+
 // Test_Store_Get_CopyCtx pins that Store.Get on a Ctx built of a fiber.CtxCopy does not read the IDs its request
 // cached: they go back to a pool when the request ends, and would name the next request's session.
 func Test_Store_Get_CopyCtx(t *testing.T) {
@@ -4153,4 +4187,37 @@ func Test_Middleware_ResetAndRegenerateAfterDestroy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A fasthttp.TimeoutHandler can give its handler up while a timeout.New in front is answering: the handler keeps its session.
+func Test_Session_Middleware_GivenUpDuringOnTimeout(t *testing.T) {
+	t.Parallel()
+	onTimeout, answer, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	held := make(chan *Middleware, 1)
+	left := make(chan struct{})
+	app := fiber.New()
+	app.Get("/", timeout.New(func(c fiber.Ctx) error {
+		defer close(left)
+		return c.Next()
+	}, timeout.Config{Timeout: time.Millisecond, OnTimeout: func(fiber.Ctx) error {
+		close(onTimeout)
+		<-answer
+		return fiber.ErrRequestTimeout
+	}}), New(), func(c fiber.Ctx) error {
+		<-onTimeout
+		return c.Next()
+	}, fasthttp.TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+		held <- FromContext(ctx)
+		<-release
+	}, 50*time.Millisecond, "late"))
+	go func() {
+		<-left
+		close(answer)
+	}()
+	apptest.Expect(t, app, "/", fiber.StatusRequestTimeout)
+	m := <-held
+	require.NotNil(t, m.Session)
+	m.Set("user", "the handler's own")
+	require.Equal(t, "the handler's own", m.Get("user"))
+	close(release)
 }

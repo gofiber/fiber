@@ -544,10 +544,10 @@ func (w *watchedWriter) SetWriteDeadline(deadline time.Time) error {
 }
 
 // Rebind points the hold on ctx, if any, at resp, the response that took over its body stream, so that the stream
-// is closed by resp alone.
+// is closed by resp alone. A hold that a hijack emptied stays so: the handler's end, which closes it, has no stream to end.
 func Rebind(ctx *fasthttp.RequestCtx, resp *fasthttp.Response) {
 	if hd, ok := ctx.UserValue(holdKey{}).(*hold); ok {
-		hd.resp.Store(resp)
+		hd.resp.CompareAndSwap(&ctx.Response, resp)
 	}
 }
 
