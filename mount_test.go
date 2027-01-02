@@ -2332,3 +2332,145 @@ func Test_App_Mount_PrefixWithoutLeadingSlash(t *testing.T) {
 		})
 	}
 }
+
+// Test_Mount_TwiceResumesInItsOwnCopy pins that Next goes on behind the handler that changed the method in the mount that
+// serves the request, not behind its copy in another mount of the same app.
+func Test_Mount_TwiceResumesInItsOwnCopy(t *testing.T) {
+	t.Parallel()
+	var ran []string
+	api := New()
+	api.Use(func(c Ctx) error {
+		ran = append(ran, "override")
+		if c.Query("as") != "" {
+			c.Method(c.Query("as"))
+		}
+		return c.Next()
+	})
+	api.Use("/item", func(c Ctx) error {
+		ran = append(ran, "guard")
+		return c.Next()
+	})
+	api.Get("/item", func(c Ctx) error { return c.SendString("get") })
+	api.Delete("/item", func(c Ctx) error { return c.SendString("delete") })
+	app := New()
+	app.Use([]string{"/v1", "/v2"}, api)
+	app.Domain("example.com").Use("/v3", api)
+	handler := app.Handler()
+
+	for _, prefix := range []string{"/v1", "/v2", "/v3"} {
+		for _, methods := range [][2]string{{MethodGet, MethodDelete}, {MethodPost, MethodDelete}, {MethodHead, MethodDelete}, {MethodPost, MethodGet}} {
+			fctx := routerTestRequestCtx(methods[0], "http://example.com"+prefix+"/item?as="+methods[1])
+			ran = nil
+			handler(fctx)
+			require.Equal(t, []string{"override", "guard"}, ran, "%s %v", prefix, methods)
+			require.Equal(t, strings.ToLower(methods[1]), string(fctx.Response.Body()), "%s %v", prefix, methods)
+		}
+	}
+}
+
+// Test_Mount_TwiceAutoHeadResumes pins the same for an automatic HEAD route, whose place is that of its GET route.
+func Test_Mount_TwiceAutoHeadResumes(t *testing.T) {
+	t.Parallel()
+	var ran []string
+	api := New()
+	api.Get("/item", func(c Ctx) error {
+		ran = append(ran, "override")
+		c.Method(MethodGet)
+		return c.Next()
+	})
+	api.Get("/item/", func(c Ctx) error {
+		ran = append(ran, "next")
+		return c.SendStatus(StatusAccepted)
+	})
+	api.Get("/:id", func(c Ctx) error { return c.SendStatus(StatusAccepted) })
+	app := New()
+	app.Use([]string{"/v1", "/v2"}, api)
+	handler := app.Handler()
+	for _, path := range []string{"/v1/item", "/v2/item"} {
+		fctx := routerTestRequestCtx(MethodHead, path)
+		ran = nil
+		handler(fctx)
+		require.Equal(t, StatusAccepted, fctx.Response.StatusCode(), path)
+		require.Equal(t, []string{"override", "next"}, ran, path)
+	}
+}
+
+// Test_Mount_SharedResumesAsSeparate pins that changing the method in an app mounted several times goes on as in a copy
+// of the app of its own at each place, also if the stacks of two methods do not hold the same mounts.
+func Test_Mount_SharedResumesAsSeparate(t *testing.T) {
+	t.Parallel()
+	newAPI := func(ran *[]string) *App {
+		note := func(name string) Handler {
+			return func(c Ctx) error {
+				*ran = append(*ran, c.Method()+" "+name)
+				if to := c.Query("as"); to != "" && name == "override" {
+					c.Method(to)
+				}
+				return c.Next()
+			}
+		}
+		api := New()
+		api.Use(note("first"))
+		api.Post("/*", note("override"))
+		api.Use(note("override"))
+		api.Get("/item", note("get guard"))
+		api.Use("/item", note("guard"))
+		api.Get("/item", func(c Ctx) error { return c.SendString("get") })
+		api.Delete("/item", func(c Ctx) error { return c.SendString("delete") })
+		return api
+	}
+	prefixes := []string{"/a", "/b", "/mid/c", "/d", "/host"}
+
+	remove := func(prefix, method string) func(app *App) {
+		return func(app *App) {
+			count := len(app.stack[app.methodInt(method)])
+			app.RemoveRouteFunc(func(route *Route) bool { return strings.HasPrefix(route.Path+"/", prefix+"/") }, method)
+			require.Less(t, len(app.stack[app.methodInt(method)]), count)
+		}
+	}
+
+	for name, change := range map[string]func(app *App){
+		"as mounted":                   func(*App) {},
+		"GET removed at the first":     remove("/a", MethodGet),
+		"DELETE removed at the second": remove("/b", MethodDelete),
+		"POST removed at the first":    remove("/a", MethodPost),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var ran []string
+			build := func(next func() *App) fasthttp.RequestHandler {
+				app := New()
+				app.Use("/a", next())
+				app.Use("/b", next())
+				// An app that serves no DELETE takes that stack's copies away from this mount.
+				mid := New(Config{RequestMethods: []string{MethodGet, MethodHead, MethodPost}})
+				mid.Use("/c", next())
+				app.Use("/mid", mid)
+				app.Use("/d", next())
+				app.Domain("example.com").Use("/host", next())
+				app.Handler()
+				change(app)
+				app.RebuildTree()
+				return app.Handler()
+			}
+			api := newAPI(&ran)
+			shared := build(func() *App { return api })
+			separate := build(func() *App { return newAPI(&ran) })
+
+			serve := func(handler fasthttp.RequestHandler, method, target string) string {
+				ran = nil
+				fctx := routerTestRequestCtx(method, "http://example.com"+target)
+				handler(fctx)
+				return fmt.Sprint(fctx.Response.StatusCode(), " ", ran, " ", string(fctx.Response.Body()))
+			}
+			for _, prefix := range prefixes {
+				for _, method := range []string{MethodGet, MethodHead, MethodPost, MethodDelete} {
+					for _, to := range []string{"", MethodGet, MethodHead, MethodPost, MethodDelete} {
+						target := prefix + "/item?as=" + to
+						require.Equal(t, serve(separate, method, target), serve(shared, method, target), "%s %s", method, target)
+					}
+				}
+			}
+		})
+	}
+}

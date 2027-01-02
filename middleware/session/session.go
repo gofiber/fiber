@@ -11,6 +11,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
 	internalcookie "github.com/gofiber/fiber/v3/internal/cookie"
+	"github.com/gofiber/fiber/v3/internal/freshness"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -781,7 +782,11 @@ func (s *Session) setSession(ttl time.Duration) {
 			// Under valuesMu, as the mark of markPersonal: a session may run on a goroutine of its own.
 			valuesMu.Lock()
 			personalheader.Mark(s.rctx, s.config.places().headers)
+			isCached := personalheader.IsCached(s.rctx)
 			valuesMu.Unlock()
+			if !isCached { // a cache outside of the app knows nothing of the mark
+				freshness.Private(&resp.Header)
+			}
 		case extractors.SourceCookie:
 			fcookie := fasthttp.AcquireCookie()
 

@@ -725,3 +725,42 @@ func Test_IPFilter_CustomIP_FromFiber(t *testing.T) {
 		})
 	}
 }
+
+// unnamedPeer is a connection that reports no peer, which fasthttp reads as a TCP peer at 0.0.0.0.
+type unnamedPeer struct{ *apptest.SlowConn }
+
+func (unnamedPeer) RemoteAddr() net.Addr { return nil }
+
+// A deny list cannot judge a peer that has no address, so its request is refused and not taken for one from 0.0.0.0.
+func Test_ConnectionWithoutPeer(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		config fiber.Config
+		remote bool
+	}{
+		"client address": {},
+		"UseRemoteIP":    {remote: true},
+		"proxy trusted by 0.0.0.0": {config: fiber.Config{
+			TrustProxy: true, ProxyHeader: "X-Real-IP", TrustProxyConfig: fiber.TrustProxyConfig{Proxies: []string{"0.0.0.0/0"}},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(tc.config)
+			app.Use(func(c fiber.Ctx) error {
+				k := fiber.CopyCtx(c)
+				defer k.Release()
+				copied, done := k.Ctx()
+				defer done()
+				require.False(t, copied.IsProxyTrusted())
+				return c.Next()
+			})
+			app.Use(New(Config{DeniedIPs: []string{"198.51.100.1"}, UseRemoteIP: tc.remote}))
+			app.Get("/", func(c fiber.Ctx) error { return c.SendString("page") })
+			app.Handler() // builds the routes
+			conn := unnamedPeer{apptest.NewSlowConn("GET / HTTP/1.1\r\nHost: example.com\r\nX-Real-IP: 203.0.113.9\r\nConnection: close\r\n\r\n")}
+			require.NoError(t, app.Server().ServeConn(conn))
+			require.Contains(t, conn.Written(), "HTTP/1.1 403 ")
+		})
+	}
+}

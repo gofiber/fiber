@@ -1691,11 +1691,103 @@ func Test_Session_Middleware_HeaderIDIsNotReplayedByTheCache(t *testing.T) {
 			first := apptest.Do(t, app, "/public") // a client without a session: it gets one
 			require.Equal(t, "miss", first.Header.Get("X-Cache"))
 			require.NotEmpty(t, first.Header.Get(header), "the client that caused the miss is given its session")
+			require.Equal(t, "private", first.Header.Get(fiber.HeaderCacheControl), "a cache outside of the app would store it")
 
 			second := apptest.Do(t, app, "/public")
 			require.Equal(t, "hit", second.Header.Get("X-Cache"), "the page is cached")
 			require.Empty(t, second.Header.Get(header), "the cache handed the session of the first client to the second")
 		})
+	}
+}
+
+// A cache outside of the app does not know the header the session ID is written to, so the response says "private",
+// unless the app shares it. Set-Cookie needs no such word.
+func Test_Session_Middleware_HeaderIDIsPrivate(t *testing.T) {
+	t.Parallel()
+	header, cookie := extractors.FromHeader("X-Session-ID"), extractors.FromCookie("session_id")
+	for name, tc := range map[string]struct {
+		sent      string
+		want      string
+		front     []any
+		extractor extractors.Extractor
+	}{
+		"nothing said":      {extractor: header, want: "private"},
+		"max-age":           {extractor: header, sent: "max-age=60", want: "private, max-age=60"},
+		"no-store":          {extractor: header, sent: "no-store", want: "no-store"},
+		"public":            {extractor: header, sent: "public, max-age=60", want: "public, max-age=60"},
+		"header and cookie": {extractor: extractors.Chain(cookie, header), want: "private"},
+		"cookie":            {extractor: cookie, want: ""},
+		"two caches":        {extractor: header, front: []any{cache.New(), cache.New()}, sent: "max-age=60", want: "private, max-age=60"},
+		"cache passed over": {
+			extractor: header, want: "private",
+			front: []any{cache.New(cache.Config{Next: func(fiber.Ctx) bool { return true }})},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			for _, handler := range tc.front {
+				app.Use(handler)
+			}
+			app.Use(New(Config{Extractor: tc.extractor}))
+			app.Get("/", func(c fiber.Ctx) error {
+				if tc.sent != "" {
+					c.Set(fiber.HeaderCacheControl, tc.sent)
+				}
+				return c.SendString("page")
+			})
+			resp := apptest.Do(t, app, "/")
+			require.Equal(t, tc.want, strings.Join(resp.Header.Values(fiber.HeaderCacheControl), ", "))
+			if len(tc.front) > 1 {
+				require.Equal(t, "hit", apptest.Do(t, app, "/").Header.Get("X-Cache"), "each cache stores what the app said")
+			}
+		})
+	}
+}
+
+// A session in front of the cache writes its ID to what the cache answers, a miss or a hit. The "public" the cache adds to
+// a hit gives way to "private", one of the app does not.
+func Test_Session_HeaderIDIsPrivateInFrontOfTheCache(t *testing.T) {
+	t.Parallel()
+	config := Config{Extractor: extractors.FromHeader("X-Session-ID")}
+	store := NewStore(config)
+	for name, front := range map[string]fiber.Handler{
+		"middleware": New(config),
+		"store": func(c fiber.Ctx) error {
+			sess, err := store.Get(c)
+			if err != nil {
+				return err
+			}
+			defer sess.Release()
+			if err := c.Next(); err != nil {
+				return err
+			}
+			return sess.Save()
+		},
+	} {
+		for sent, want := range map[string][2]string{
+			"":                   {"private", "private, max-age=300"},
+			"max-age=60":         {"private, max-age=60", "private, max-age=60"},
+			"public, max-age=60": {"public, max-age=60", "public, max-age=60"},
+		} {
+			t.Run(name+" "+sent, func(t *testing.T) {
+				t.Parallel()
+				app := fiber.New()
+				app.Use(front, cache.New())
+				app.Get("/", func(c fiber.Ctx) error {
+					if sent != "" {
+						c.Set(fiber.HeaderCacheControl, sent)
+					}
+					return c.SendString("page")
+				})
+				for i, answered := range []string{"miss", "hit"} {
+					resp := apptest.Do(t, app, "/")
+					require.Equal(t, answered, resp.Header.Get("X-Cache"))
+					require.NotEmpty(t, resp.Header.Get("X-Session-ID"))
+					require.Equal(t, want[i], resp.Header.Get(fiber.HeaderCacheControl), answered)
+				}
+			})
+		}
 	}
 }
 
