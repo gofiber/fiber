@@ -10,10 +10,12 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -2439,4 +2441,37 @@ func Test_OpenAPI_TypedEmbeddedParameterIsNotFilledFromTheBody(t *testing.T) {
 
 	app.Use(New())
 	require.NotContains(t, string(fetchSpecBody(t, app)), `"Role":`, "the document has the embed as header parameters only")
+}
+
+type floatKeyedNode struct {
+	Kids   map[float64]floatKeyedNode
+	Name   string
+	Page   int  `query:"page"`
+	Secret bool `json:"-"`
+}
+
+func Test_OpenAPI_TypedClearsTheValuesOfNaNKeys(t *testing.T) {
+	t.Parallel()
+	app := fiber.New(fiber.Config{CBORDecoder: cbor.Unmarshal, MsgPackDecoder: msgpack.Unmarshal})
+	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *floatKeyedNode) (*userResponse, error) {
+		echo := make([]string, 0, len(req.Kids))
+		for _, kid := range req.Kids {
+			echo = append(echo, fmt.Sprintf("%s %d %t", kid.Name, kid.Page, kid.Secret))
+		}
+		slices.Sort(echo)
+		return &userResponse{Echo: strings.Join(echo, "|")}, nil
+	})
+	const want = `{"echo":"a 0 false|b 0 false|c 0 false"}`
+	// The MessagePack encoder looks the values up by key, which finds none for NaN, so the body is written by hand.
+	kid := "\x83\xa4Name\xa1%s\xa4Page\x07\xa6Secret\xc3"
+	nan := "\xcb\x7f\xf8\x00\x00\x00\x00\x00\x01"
+	packed := "\x81\xa4Kids\x83" + nan + fmt.Sprintf(kid, "a") + nan + fmt.Sprintf(kid, "b") + "\x01" + fmt.Sprintf(kid, "c")
+	apptest.ExpectBody(t, app, strictPost("/", fiber.MIMEApplicationMsgPack, packed), fiber.StatusOK, want)
+	body, err := cbor.Marshal(map[string]any{"Kids": map[float64]any{
+		math.NaN(): map[string]any{"Name": "a", "Page": 7},
+		math.NaN(): map[string]any{"Name": "b", "Page": 7},
+		1:          map[string]any{"Name": "c", "Page": 7},
+	}})
+	require.NoError(t, err)
+	apptest.ExpectBody(t, app, strictPost("/", fiber.MIMEApplicationCBOR, string(body)), fiber.StatusOK, want)
 }

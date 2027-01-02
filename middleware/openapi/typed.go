@@ -1731,13 +1731,7 @@ func (h hiddenJSONTypes) clearValue(v reflect.Value, mediaType string, visited m
 			h.clearValue(v.Index(i), mediaType, visited)
 		}
 	case reflect.Map:
-		iter := v.MapRange()
-		for iter.Next() {
-			elem := reflect.New(t.Elem()).Elem()
-			elem.Set(iter.Value())
-			h.clearValue(elem, mediaType, visited)
-			v.SetMapIndex(iter.Key(), elem)
-		}
+		rewriteMap(v, func(elem reflect.Value) { h.clearValue(elem, mediaType, visited) })
 	case reflect.Struct:
 		h.clearFields(v, mediaType, visited)
 	default:
@@ -1756,6 +1750,25 @@ func (h hiddenJSONTypes) clearFields(v reflect.Value, mediaType string, visited 
 	}
 	for _, i := range plan.walkFields {
 		h.clearValue(v.Field(i), mediaType, visited)
+	}
+}
+
+// rewriteMap runs rewrite on a settable copy of each value of m and writes the copies back. It empties m in between, as
+// writing a NaN key adds an entry instead of replacing the one it was read from.
+func rewriteMap(m reflect.Value, rewrite func(elem reflect.Value)) {
+	keys := make([]reflect.Value, 0, m.Len())
+	elems := make([]reflect.Value, 0, m.Len())
+	for iter := m.MapRange(); iter.Next(); {
+		elem := reflect.New(m.Type().Elem()).Elem()
+		elem.Set(iter.Value())
+		keys, elems = append(keys, iter.Key()), append(elems, elem)
+	}
+	for _, elem := range elems {
+		rewrite(elem)
+	}
+	m.Clear()
+	for i, key := range keys {
+		m.SetMapIndex(key, elems[i])
 	}
 }
 
@@ -1882,13 +1895,7 @@ func (p paramOnlyTypes) clearValue(v reflect.Value, entered int, visited map[uin
 			p.clearValue(v.Index(i), entered, visited)
 		}
 	case reflect.Map:
-		iter := v.MapRange()
-		for iter.Next() {
-			elem := reflect.New(t.Elem()).Elem()
-			elem.Set(iter.Value())
-			p.clearValue(elem, entered, visited)
-			v.SetMapIndex(iter.Key(), elem)
-		}
+		rewriteMap(v, func(elem reflect.Value) { p.clearValue(elem, entered, visited) })
 	case reflect.Struct:
 		for i := range t.NumField() {
 			field := t.Field(i)
