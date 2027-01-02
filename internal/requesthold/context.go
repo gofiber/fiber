@@ -431,9 +431,8 @@ func (e *panicError) Stack() []byte {
 // connection into it, which then skipped parsing its target and was routed as "/".
 //
 // Any other panic is recorded and panicked again. fasthttpadaptor then cuts the stream of a handler that flushed, which
-// it does not let hijack the connection after, and logs the panic only while the server has not closed that stream. It
-// takes the panic of one that did not flush to the goroutine that ran the adaptor, which still waits for the handler,
-// where contain answers for it. Either way the RequestCtx is still the request's when fasthttpadaptor reads it.
+// it does not let hijack the connection after. It takes the panic of one that did not flush to the goroutine that ran
+// the adaptor, which still waits for the handler, where contain answers for it.
 func (c *Context) recordPanic(rec any) {
 	if rec == nil {
 		return
@@ -457,6 +456,11 @@ func (c *Context) recordPanic(rec any) {
 			cause = fmt.Errorf("%v", rec)
 		}
 		c.panicked = &panicError{cause: cause, stack: stack}
+	}
+	if c.writer.carried.flushed {
+		// The one value fasthttpadaptor does not log. Its log builds the URL in the buffers of the request's URI, which
+		// the Fiber handlers in front go on to use.
+		rec = http.ErrAbortHandler
 	}
 	panic(rec)
 }

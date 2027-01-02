@@ -14,6 +14,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/ctxcopy"
 	"github.com/gofiber/fiber/v3/internal/loggertest"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -166,10 +167,29 @@ func Test_NewFastHTTPHandler_HijackedHandlerPanics(t *testing.T) {
 		"fasthttpadaptor logged the panic through the RequestCtx the hold no longer kept")
 }
 
+// fasthttpadaptor logs a panic through the RequestCtx, which writes to the URI the Fiber handlers in front may be using.
+func Test_NewFastHTTPHandler_FlushedHandlerPanics(t *testing.T) {
+	t.Parallel()
+	var logged atomic.Int32
+	ctx := new(fasthttp.RequestCtx)
+	ctx.Init(new(fasthttp.Request), nil, loggertest.PrintfFunc(func(string, ...any) { logged.Add(1) }))
+	ctx.Request.SetRequestURI("/stream")
+	ctx.Request.Header.SetHost("example.com")
+
+	serve(ctx, func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, http.NewResponseController(w).Flush())
+		panic("boom")
+	})
+	require.Equal(t, "http://example.com/stream", ctx.URI().String())
+
+	_, err := io.ReadAll(ctx.Response.BodyStream()) // ends once the panic was dealt with
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Zero(t, logged.Load())
+}
+
 // Test_NewFastHTTPHandler_FlushedHandlerCannotHijack pins that a handler that flushed is refused the connection, with
 // http.ErrNotSupported, as fasthttpadaptor's writer refuses it once the server took the response stream over, and has
-// its stream cut when it panics after, as one that only flushed has: fasthttpadaptor reads the RequestCtx for the panic
-// only while the server has not closed that stream.
+// its stream cut when it panics after, as one that only flushed has.
 func Test_NewFastHTTPHandler_FlushedHandlerCannotHijack(t *testing.T) {
 	t.Parallel()
 	server, client := net.Pipe()
