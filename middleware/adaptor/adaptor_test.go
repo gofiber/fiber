@@ -1593,7 +1593,7 @@ func TestUnixSocketAdaptor(t *testing.T) {
 }
 
 // Test_FiberApp_ProxyHeaderLinesKeepReceivedOrder checks that a removed header line cannot move the line a
-// front proxy appended in front of the client's: fasthttp moves the store's last line into the removed slot.
+// front proxy appended in front of the client's.
 func Test_FiberApp_ProxyHeaderLinesKeepReceivedOrder(t *testing.T) {
 	t.Parallel()
 	app := fiber.New(fiber.Config{
@@ -3613,7 +3613,7 @@ func Test_FiberApp_GETOnly(t *testing.T) {
 }
 
 // Test_HTTP_RepeatedHeaderLinesKeepReceivedOrder pins that a net/http handler reads the lines of a repeated header in
-// the order they were received, as c.IP() does, after fasthttp moved the store's last line into a removed one's slot.
+// the order they were received, as c.IP() does, after another line was removed.
 func Test_HTTP_RepeatedHeaderLinesKeepReceivedOrder(t *testing.T) {
 	t.Parallel()
 	const (
