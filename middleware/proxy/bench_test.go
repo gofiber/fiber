@@ -506,8 +506,8 @@ func (noopRoundTripper) RoundTrip(_ *fasthttp.HostClient, _ *fasthttp.Request, r
 	return false, nil
 }
 
-// BenchmarkForward_UpstreamHeaders forwards a response with a usual number of header lines. Only a response that holds
-// header lines already needs buffers of its own for them.
+// BenchmarkForward_UpstreamHeaders forwards a response with a usual number of header lines, each of which gets a buffer
+// of its own, as a handler may still hold what it read from the response before.
 func BenchmarkForward_UpstreamHeaders(b *testing.B) {
 	policy := normalizePolicy(proxyTestAllowPrivatePolicy())
 	cli := &fasthttp.Client{Transport: roundTripperFunc(func(_ *fasthttp.Request, res *fasthttp.Response) error {
@@ -522,27 +522,18 @@ func BenchmarkForward_UpstreamHeaders(b *testing.B) {
 	send := func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
 		return cli.Do(req, res)
 	}
-	for _, preset := range []bool{false, true} {
-		b.Run(fmt.Sprintf("HeaderSetBefore=%t", preset), func(b *testing.B) {
-			app := fiber.New()
-			app.Get("/", func(c fiber.Ctx) error {
-				if preset {
-					c.Set("X-First", "first")
-				}
-				return doActionWithPolicy(c, "http://203.0.113.5/", policy, nil, send, cli)
-			})
-			handler := app.Handler()
-			var ctx fasthttp.RequestCtx
-			ctx.Request.Header.SetMethod(fiber.MethodGet)
-			ctx.Request.SetRequestURI("/")
-			b.ReportAllocs()
-			for b.Loop() {
-				ctx.Response.Reset()
-				handler(&ctx)
-			}
-			if ctx.Response.StatusCode() != fiber.StatusOK || len(ctx.Response.Header.Peek("X-Runtime")) == 0 {
-				b.Fatalf("unexpected response: %s", ctx.Response.String())
-			}
-		})
+	app := fiber.New()
+	app.Get("/", func(c fiber.Ctx) error { return doActionWithPolicy(c, "http://203.0.113.5/", policy, nil, send, cli) })
+	handler := app.Handler()
+	var ctx fasthttp.RequestCtx
+	ctx.Request.Header.SetMethod(fiber.MethodGet)
+	ctx.Request.SetRequestURI("/")
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx.Response.Reset()
+		handler(&ctx)
+	}
+	if ctx.Response.StatusCode() != fiber.StatusOK || len(ctx.Response.Header.Peek("X-Runtime")) == 0 {
+		b.Fatalf("unexpected response: %s", ctx.Response.String())
 	}
 }

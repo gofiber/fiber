@@ -854,6 +854,13 @@ func Test_Proxy_Balancer_FailedStreamLeavesNoHeaders(t *testing.T) {
 			},
 			status: fiber.StatusBadGateway, body: "public, max-age=60",
 		},
+		"answered after a reset": {
+			answer: func(c fiber.Ctx) error {
+				c.Response().Reset()
+				return c.Status(fiber.StatusBadGateway).SendString("fallback")
+			},
+			status: fiber.StatusBadGateway, body: "fallback",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -999,12 +1006,13 @@ func Test_Proxy_ResponseHeaderReadBefore(t *testing.T) {
 			})
 		}
 	}
-	t.Run("default client", func(t *testing.T) {
+	t.Run("default client, field deleted since", func(t *testing.T) {
 		t.Parallel()
 		app := fiber.New()
 		app.Get("/", func(c fiber.Ctx) error {
 			c.Set("X-First", "first")
 			first := c.GetRespHeader("X-First")
+			c.Response().Header.Del("X-First")
 			err := doActionWithPolicy(c, upstream.URL, normalizePolicy(proxyTestAllowPrivatePolicy()), nil,
 				func(cli *fasthttp.Client, req *fasthttp.Request, res *fasthttp.Response, _ *url.URL) error {
 					return cli.Do(req, res)
@@ -1014,31 +1022,6 @@ func Test_Proxy_ResponseHeaderReadBefore(t *testing.T) {
 		})
 		apptest.Expect(t, app, "/", fiber.StatusOK)
 	})
-}
-
-// A response with nothing a handler can have read keeps its buffers.
-func Test_holdsFields(t *testing.T) {
-	t.Parallel()
-	for name, tc := range map[string]struct {
-		set  func(h *fasthttp.ResponseHeader)
-		want bool
-	}{
-		"nothing set":              {set: func(*fasthttp.ResponseHeader) {}},
-		"no default Content-Type":  {set: func(h *fasthttp.ResponseHeader) { h.SetNoDefaultContentType(true) }},
-		"status":                   {set: func(h *fasthttp.ResponseHeader) { h.SetStatusCode(fiber.StatusTeapot) }},
-		"Content-Type":             {set: func(h *fasthttp.ResponseHeader) { h.SetContentType("text/html") }, want: true},
-		"Content-Type, as default": {set: func(h *fasthttp.ResponseHeader) { h.SetContentType(string(defaultContentType)) }, want: true},
-		"Content-Length":           {set: func(h *fasthttp.ResponseHeader) { h.SetContentLength(5) }, want: true},
-		"cookie":                   {set: func(h *fasthttp.ResponseHeader) { h.Set(fiber.HeaderSetCookie, "a=b") }, want: true},
-		"another field":            {set: func(h *fasthttp.ResponseHeader) { h.Set("X-First", "1") }, want: true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			var h fasthttp.ResponseHeader
-			tc.set(&h)
-			require.Equal(t, tc.want, holdsFields(&h))
-		})
-	}
 }
 
 // A failed exchange leaves the response empty whichever response the client filled, as fasthttp does for its own.
