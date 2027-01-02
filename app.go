@@ -30,6 +30,7 @@ import (
 
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/finish"
 	"github.com/gofiber/fiber/v3/internal/iprange"
 	"github.com/gofiber/fiber/v3/internal/memconn"
@@ -1128,7 +1129,6 @@ func (app *App) SetTLSHandler(tlsHandler *TLSHandler) {
 	app.mutex.Unlock()
 }
 
-// Name Assign name to specific route.
 // listenTLSHandler returns the handler of the app, set up if there is none. The listeners of an app share it: the
 // records of one that another replaced would be found by no request and dropped at no close.
 func (app *App) listenTLSHandler() *TLSHandler {
@@ -1140,6 +1140,7 @@ func (app *App) listenTLSHandler() *TLSHandler {
 	return app.tlsHandler
 }
 
+// Name Assign name to specific route.
 func (app *App) Name(name string) Router {
 	app.mutex.Lock()
 	named := app.nameRegistrationLocked(app.latestRegID, name)
@@ -2326,7 +2327,7 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	// A method GETOnly refuses is not replayed: a Use handler that ends the chain would carry it out.
 	methodRefused := app.getOnlyRefuses(fctx)
 	// The trailers are dropped as the request handlers drop them, or the chain reads no header under their names.
-	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
+	if !methodRefused && !lostProxyHeaders(c) && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
 		_, nextErr := app.next(c.defaultCtx())
 		if nextErr != nil && !errors.Is(nextErr, ErrNotFound) && !errors.Is(nextErr, ErrMethodNotAllowed) {
 			log.Errorf("serverErrorHandler: middleware traversal failed: %v", nextErr)
@@ -2356,6 +2357,12 @@ func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	if !c.IsAbandoned() && finish.Needed(fctx.Response.StatusCode(), connect) {
 		finish.Response(fctx, connect)
 	}
+}
+
+// lostProxyHeaders reports whether c stands for a request of a trusted proxy without its header fields, as fasthttp drops
+// them all with a header section it cannot read. Middleware would take the proxy for the client.
+func lostProxyHeaders(c Ctx) bool {
+	return len(fieldname.Received(c.Request())) == 0 && c.IsProxyTrusted()
 }
 
 // hasMessagePrefix reports whether an error in err's chain starts with prefix.

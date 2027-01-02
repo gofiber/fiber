@@ -1209,6 +1209,37 @@ func Test_App_RefusedRequest_ChainTimesOut(t *testing.T) {
 	}
 }
 
+// Without the fields that name the client, middleware would take a trusted proxy for it.
+func Test_App_RefusedRequest_LostProxyHeaders(t *testing.T) {
+	t.Parallel()
+	const head = "POST / HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 203.0.113.9\r\n"
+	for _, tc := range []struct {
+		name  string
+		raw   string
+		proxy string
+		ran   string
+		want  int
+	}{
+		{name: "header not readable", raw: head + "no field\r\n\r\n", proxy: "127.0.0.1", want: StatusBadRequest},
+		{name: "header not readable, no proxy", raw: head + "no field\r\n\r\n", proxy: "192.0.2.1", want: StatusBadRequest, ran: "for 127.0.0.1"},
+		{name: "body over the limit", raw: head + "Content-Length: 99\r\n\r\n", proxy: "127.0.0.1", want: StatusRequestEntityTooLarge, ran: "for 203.0.113.9"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := New(Config{
+				BodyLimit: 8, TrustProxy: true, ProxyHeader: HeaderXForwardedFor,
+				TrustProxyConfig: TrustProxyConfig{Proxies: []string{tc.proxy}},
+			})
+			app.Use(func(c Ctx) error {
+				c.Set("X-Ran", "for "+c.IP())
+				return c.Next()
+			})
+			resp := rawExpectStatus(t, loopbackDialer{ln: startRawServer(t, app)}, tc.raw, tc.want)
+			require.Equal(t, tc.ran, resp.header.Get("X-Ran"))
+		})
+	}
+}
+
 // Route handlers stay skipped for a refused request when the ErrorHandler restarts routing, also without a Use chain.
 func Test_App_RefusedRequest_RestartSkipsRoutes(t *testing.T) {
 	t.Parallel()
