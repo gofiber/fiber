@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -1567,4 +1568,36 @@ func Test_Adapter_FastHTTP_FlushedHandlerKeepsPathViews(t *testing.T) {
 			require.Equal(t, "lobby", apptest.Recv(t, read, 5*time.Second))
 		})
 	}
+}
+
+// The app that calls the Handler of another one learns that a handler was given up on there, without any timeout.New. Other
+// tests here call that, so this one runs in a process of its own.
+func Test_Adapter_TimeoutHandler_TellsTheAppInFront(t *testing.T) {
+	t.Parallel()
+	const child = "FIBER_TEST_ONLY_TIMEOUT_HANDLER"
+	if os.Getenv(child) == "" {
+		exe, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return
+	}
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	inner := New()
+	inner.Get("/", fasthttp.TimeoutHandler(func(*fasthttp.RequestCtx) { <-release }, time.Millisecond, "late"))
+	handler := inner.Handler()
+	told := make(chan error, 1)
+	app := New()
+	app.Use(func(c Ctx) error {
+		err := c.Next()
+		require.True(t, c.IsAbandoned())
+		told <- err
+		return err
+	})
+	app.Get("/", func(c Ctx) error { handler(c.RequestCtx()); return nil })
+	apptest.ExpectBody(t, app, "/", StatusRequestTimeout, "late")
+	require.Equal(t, NewError(StatusRequestTimeout), <-told)
 }

@@ -290,7 +290,8 @@ func (*TimeoutWatch) CtxCopyOmits() bool { return true }
 // usesTimeouts is set once the process uses timeouts. Any other one is spared the watches.
 var usesTimeouts atomic.Bool
 
-// UseTimeouts has WatchTimeouts watch. timeout.New calls it, and ScheduleReclaim, for a timeout of the caller's own.
+// UseTimeouts has WatchTimeouts watch. timeout.New calls it, the registration of a fasthttp handler, which may be a
+// fasthttp.TimeoutHandler, and ScheduleReclaim, for a timeout of the caller's own.
 func UseTimeouts() { usesTimeouts.Store(true) }
 
 // UsesTimeouts reports whether UseTimeouts was called. A handler can go on beside the middleware in front of its timeout.New then,

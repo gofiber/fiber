@@ -238,6 +238,7 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 		if h == nil {
 			return nil, false
 		}
+		wiretarget.UseTimeouts() // h may be a fasthttp.TimeoutHandler
 		return func(c Ctx) error {
 			front := wiretarget.TimeoutInFrontOf(c.RequestCtx())
 			// Like a net/http handler, it reads the path the router matched, not the request line as it arrived.
@@ -251,6 +252,7 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 		if h == nil {
 			return nil, false
 		}
+		wiretarget.UseTimeouts()
 		return func(c Ctx) error {
 			var err error
 			front := wiretarget.TimeoutInFrontOf(c.RequestCtx())
@@ -304,7 +306,7 @@ func abandonTimedOut(c Ctx, front wiretarget.TimeoutInFront) error {
 	// Nothing tells when the handler is done, so c is left to the garbage collector, as fasthttp leaves the RequestCtx.
 	c.Abandon()
 	front.Run.GiveUp()
-	c.timeoutWatch().GiveUp(resp.StatusCode()) // there is none in a process without a timeout.New
+	c.timeoutWatch().GiveUp(resp.StatusCode())
 	return NewError(resp.StatusCode())
 }
 
