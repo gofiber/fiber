@@ -19,7 +19,7 @@ handler to finish. It does this through Fiber's Abandon mechanism:
 4. A background cleanup goroutine waits for the handler to finish, releases the context and closes what the request left open (a response body stream, multipart temp files), and removes its `Locals`, closing those that implement `io.Closer`
 
 Handlers can detect the timeout by listening on `c.Context().Done()` and return early.
-This is the recommended pattern for cooperative cancellation. For a body stream that the handler returned in time, the context goes on until the response was sent, or until the deadline. Read a longer one with `context.WithoutCancel(c.Context())`. The stream of the [SSE middleware](./sse.md) has a context of its own, which has no deadline.
+This is the recommended pattern for cooperative cancellation. For a body stream that the handler returned in time, the context goes on until the response was sent, or until the deadline. Read a longer one with `context.WithoutCancel(c.Context())`. The stream of the [SSE middleware](./sse.md) has a context of its own, which does not get the deadline of this middleware, but still has one that the application has set in front of it.
 
 The timeout response has the header fields that the middleware in front has set, such as those of [cors](./cors.md) or the ID of [requestid](./requestid.md), and none of the handler's. To a `HEAD` request it carries no body.
 

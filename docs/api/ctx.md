@@ -3523,7 +3523,7 @@ Calling `c.End()` will disallow further writes to the underlying connection.
 :::
 
 :::warning
-`c.End()` sends the body of `SendStream`, `SendStreamWriter` or `SendFile` to its end before it returns. In the function given to `SendStreamWriter` or `Hijack`, which runs once the handler has returned, it does nothing and returns `nil`.
+`c.End()` sends the body of `SendStream`, `SendStreamWriter` or `SendFile` to its end before it returns. Do not call it in the function given to `SendStreamWriter` or `Hijack`, which must not use `c`.
 
 In the handler of the [SSE middleware](../middleware/sse.md) it returns `net.ErrClosed`, and the stream goes on. Return from the handler to end it. It returns `net.ErrClosed` and sends nothing as well once the response was sent, a [timeout](../middleware/timeout.md) has answered, or [`c.Drop()`](#drop) has closed the connection. A timeout that ends while `c.End()` sends a body stream closes the connection.
 

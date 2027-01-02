@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/gofiber/utils/v2"
 	utilsstrings "github.com/gofiber/utils/v2/strings"
@@ -42,14 +43,12 @@ func (p *domainParams) CtxCopyClone() any {
 // over. A type of its own tells them from the params another route of the request left behind.
 type enclosingParams domainParams
 
-// domainCheckResult caches a domain match result for a single request.
-// It stores the matched domain params (if any) alongside the match status
-// to avoid allocating a new domainParams struct for every handler invocation.
+// domainCheckResult caches a domain match for a single request, to avoid
+// allocating a new domainParams struct for every handler invocation.
 type domainCheckResult struct {
-	params    *domainParams // pre-built params (nil if no params or no match)
-	outer     *domainParams // enclosing params that joined was built with
-	joined    *domainParams // params followed by outer
-	isMatched bool
+	params *domainParams // pre-built params (nil if the pattern has none)
+	outer  *domainParams // enclosing params that joined was built with
+	joined *domainParams // params followed by outer
 }
 
 // join returns the params of the result followed by outer.
@@ -69,6 +68,23 @@ func (r *domainCheckResult) join(outer *domainParams) *domainParams {
 
 // CtxCopyOmits leaves the result out of a copy of the request, for its params point into the request's memory.
 func (*domainCheckResult) CtxCopyOmits() bool { return true }
+
+// declinedDomains tells which of 64 domain routers declined a request, one bit
+// each. An app can have a router for each of its customers and a request asks
+// them one by one, while Locals is a list: an entry in it for each of them made
+// a request cost the square of their number.
+//
+// It is stored by value. A middleware that hands the Locals on, as timeout does
+// for its OnTimeout, passes the answers up to then and none of the later ones.
+type declinedDomains uint64
+
+// declinedDomainsKey is the Locals key of a declinedDomains, by its address. Its
+// 64 routers share one, as pointers are the fastest keys to compare. The byte
+// gives each key an address of its own.
+type declinedDomainsKey struct{ _ byte }
+
+// CtxCopyOmits leaves the answers out of a copy of the request, like those of the routers that matched.
+func (declinedDomains) CtxCopyOmits() bool { return true }
 
 // domainMatcher holds the parsed domain pattern for matching against request hostnames.
 type domainMatcher struct {
@@ -301,12 +317,71 @@ func DomainParam(c Ctx, key string, defaultValue ...string) string {
 type domainRouter struct {
 	docTarget[Router]
 
-	group   *Group // non-nil when created from a Group
-	matcher domainMatcher
+	declinedKey *declinedDomainsKey
+	group       *Group // non-nil when created from a Group
+	matcher     domainMatcher
+	declinedBit declinedDomains // the bit of the router in the declinedDomains there
+}
+
+// lastDeclined is what the domain router created last got from nextDeclined.
+// Mounting brings the routers of several apps together, so all apps share it.
+var lastDeclined struct {
+	key *declinedDomainsKey
+	bit declinedDomains
+	mu  sync.Mutex
+}
+
+// nextDeclined returns the key and the bit in which a new domain router keeps that it declined a request.
+func nextDeclined() (*declinedDomainsKey, declinedDomains) {
+	lastDeclined.mu.Lock()
+	defer lastDeclined.mu.Unlock()
+
+	lastDeclined.bit <<= 1
+	if lastDeclined.bit == 0 {
+		lastDeclined.key, lastDeclined.bit = new(declinedDomainsKey), 1
+	}
+	return lastDeclined.key, lastDeclined.bit
 }
 
 // Verify domainRouter implements Router at compile time.
 var _ Router = (*domainRouter)(nil)
+
+// check returns the match of the request's hostname, nil if d does not serve it.
+// The answer to the first call of a request holds for the rest of it.
+//
+// anyMatched says that a domain router matched the request before, maybe d.
+func (d *domainRouter) check(c Ctx, anyMatched bool) *domainCheckResult { //nolint:revive // flag-parameter: saves the search for a match where there is none
+	if anyMatched {
+		// The domainRouter pointer is the Locals key of a match, which avoids
+		// cross-matcher collisions.
+		if matched, ok := c.Locals(d).(*domainCheckResult); ok {
+			return matched
+		}
+	}
+	declined, ok := c.Locals(d.declinedKey).(declinedDomains)
+	if ok && declined&d.declinedBit != 0 {
+		return nil
+	}
+
+	isMatched, values := d.matcher.match(c.Hostname())
+	if !isMatched {
+		setLocal(c, d.declinedKey, declined|d.declinedBit)
+		return nil
+	}
+
+	check := &domainCheckResult{}
+	if len(values) > 0 {
+		// Store values directly — match() returns a fresh slice each time.
+		// Build domainParams once and cache it with the match so subsequent
+		// handlers reuse the same struct.
+		check.params = &domainParams{
+			names:  d.matcher.paramNames,
+			values: values,
+		}
+	}
+	setLocal(c, d, check)
+	return check
+}
 
 // wrapHandlers wraps every handler in the slice with domain checking.
 // The hostname match is computed once per request per domain-router and cached
@@ -314,7 +389,7 @@ var _ Router = (*domainRouter)(nil)
 // Each handler independently checks the cached result, ensuring that Fiber's
 // route-merging behavior (combining handlers from multiple registrations into
 // one route) cannot cause a non-domain handler to be skipped.
-// domainCheckResult objects are cached per-request in c.Locals() to avoid redundant hostname parsing.
+// See check for how the answer is kept.
 //
 // encloses says that the handlers are wrapped by another domain router already.
 func (d *domainRouter) wrapHandlers(handlers []Handler, encloses bool) []Handler { //nolint:revive // flag-parameter: only domainRoutes wraps wrapped handlers
@@ -322,37 +397,16 @@ func (d *domainRouter) wrapHandlers(handlers []Handler, encloses bool) []Handler
 		return handlers
 	}
 
-	// Use the domainRouter pointer as cache key to avoid cross-matcher collisions.
-	// Each domainRouter instance gets its own cache slot.
-	cacheKey := d
-
 	result := make([]Handler, len(handlers))
 	for i, h := range handlers {
 		origHandler := h
 		result[i] = func(c Ctx) error {
-			enclosing, isEnclosed := c.Locals(domainLocalsKey).(*enclosingParams)
+			stored := c.Locals(domainLocalsKey)
+			enclosing, isEnclosed := stored.(*enclosingParams)
 
-			// Check if we already matched this domain on this request.
-			var check *domainCheckResult
-			if cached, ok := c.Locals(cacheKey).(*domainCheckResult); ok {
-				check = cached
-			} else {
-				hostname := c.Hostname()
-				isMatched, values := d.matcher.match(hostname)
-				check = &domainCheckResult{isMatched: isMatched}
-				if isMatched && len(values) > 0 {
-					// Store values directly — match() returns a fresh slice each time.
-					// Build domainParams once and cache it alongside the match result
-					// so subsequent handlers reuse the same struct.
-					check.params = &domainParams{
-						names:  d.matcher.paramNames,
-						values: values,
-					}
-				}
-				setLocal(c, cacheKey, check)
-			}
-
-			if !check.isMatched {
+			// A router that matches always stores params, if only a nil pointer.
+			check := d.check(c, stored != nil)
+			if check == nil {
 				if isEnclosed {
 					setLocal(c, domainLocalsKey, (*domainParams)(enclosing))
 				}
