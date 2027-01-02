@@ -1781,6 +1781,15 @@ func (r *DefaultRes) SendFile(file string, config ...SendFile) error {
 		return ErrNotFound
 	}
 
+	// The file server has written no body, so the one there is from before the call.
+	if fsStatus == StatusNotFound {
+		response.ResetBody()
+		response.Header.SetContentType("")
+		filestream.DropBodyFields(&response.Header)
+		fieldname.DelSet(&response.Header, droppedFields)
+		freshness.Withhold(&response.Header)
+	}
+
 	// A file that goes out compressed to the clients that take it is selected by Accept-Encoding whatever this one
 	// got. The file server says so only on a compressed body: not on the file as stored, and not on a part of it,
 	// which it cuts from the stored file alone, though a 206 has to carry the Vary that the 200 to the same request

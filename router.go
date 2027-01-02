@@ -1037,7 +1037,7 @@ func (app *App) defaultRequestHandler(rctx *fasthttp.RequestCtx) {
 		err = ctx.leaveTimedOut(err)
 	}
 	if err != nil {
-		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
+		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil && rctx.LastTimeoutErrorResponse() == nil {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 		}
 	}
@@ -1114,7 +1114,7 @@ func (app *App) customRequestHandler(rctx *fasthttp.RequestCtx) {
 	_, err := app.next(ctx.defaultCtx())
 	err = ctx.leaveTimedOut(err)
 	if err != nil {
-		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil {
+		if catch := ctx.App().ErrorHandler(ctx, err); catch != nil && rctx.LastTimeoutErrorResponse() == nil {
 			_ = ctx.SendStatus(StatusInternalServerError) //nolint:errcheck // Always return nil
 		}
 	}
