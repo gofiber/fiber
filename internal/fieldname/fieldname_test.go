@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/textproto"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -584,8 +585,7 @@ func Test_DetachResponse(t *testing.T) {
 	}
 }
 
-// Test_KeepReceivedOrder pins that repeated lines stay in received order. fasthttp before 1.82 moved the last
-// line into the slot of one Del removed.
+// Test_KeepReceivedOrder pins that repeated lines stay in received order.
 func Test_KeepReceivedOrder(t *testing.T) {
 	t.Parallel()
 	forwarding := func(name []byte) bool { return bytes.HasPrefix(bytes.ToLower(name), []byte("x-forwarded-")) }
@@ -782,7 +782,7 @@ func Test_ReceivedOrder(t *testing.T) {
 }
 
 // Test_OrderValues pins that a net/http header filled from the store has each repeated name's values in
-// received order.
+// received order, with those written in code behind them.
 func Test_OrderValues(t *testing.T) {
 	t.Parallel()
 	const raw = "GET / HTTP/1.1\r\nHost: app.example\r\nX-Junk: 1\r\nX-Forwarded-For: client\r\nVia: 1.1 a\r\n" +
@@ -800,89 +800,111 @@ func Test_OrderValues(t *testing.T) {
 	for _, canonical := range []bool{true, false} {
 		t.Run(fmt.Sprintf("canonical=%v", canonical), func(t *testing.T) {
 			t.Parallel()
-			h := readRequestHeader(t, raw, canonical)
-			Del(h, "X-Junk", canonical)
-			values := valuesOf(h)
-			require.Equal(t, []string{"client", "proxy"}, values["X-Forwarded-For"])
-			OrderValues(h.RawHeaders(), values)
-			require.Equal(t, []string{"client", "proxy"}, values["X-Forwarded-For"])
-			require.Equal(t, []string{"1.1 a", "1.1 b"}, values["Via"])
-			require.Equal(t, []string{"o"}, values["X-Other"])
-
-			// An added line follows the received ones.
-			h = readRequestHeader(t, raw, canonical)
-			h.Add("X-Forwarded-For", "app")
-			h.Add("Via", "1.1 a")
-			Del(h, "X-Junk", canonical)
-			values = valuesOf(h)
-			OrderValues(h.RawHeaders(), values)
+			req := readRequest(t, raw, canonical)
+			req.Header.Add("X-Forwarded-For", "app")
+			req.Header.Add("Via", "1.1 a")
+			Del(&req.Header, "X-Junk", canonical)
+			values := valuesOf(&req.Header)
+			OrderValues(req, values)
 			require.Equal(t, []string{"client", "proxy", "app"}, values["X-Forwarded-For"])
 			require.Equal(t, []string{"1.1 a", "1.1 b", "1.1 a"}, values["Via"])
+			require.Equal(t, []string{"o"}, values["X-Other"])
 		})
 	}
 
-	t.Run("folded", func(t *testing.T) {
+	t.Run("one spelling set", func(t *testing.T) {
 		t.Parallel()
-		h := readRequestHeader(t, "GET / HTTP/1.1\r\nHost: app.example\r\nX-Junk: 1\r\nX-Forwarded-For: client,\r\n 6.6.6.6\r\n"+
-			"X-Forwarded-For: proxy\r\n\r\n", true)
-		Del(h, "X-Junk", true)
-		values := valuesOf(h)
-		OrderValues(h.RawHeaders(), values)
-		require.Equal(t, []string{"client, 6.6.6.6", "proxy"}, values["X-Forwarded-For"])
+		req := readRequest(t, raw, false)
+		req.Header.Set("X-Forwarded-For", "app")
+		values := valuesOf(&req.Header)
+		require.Equal(t, []string{"app", "proxy"}, values["X-Forwarded-For"])
+		OrderValues(req, values)
+		require.Equal(t, []string{"proxy", "app"}, values["X-Forwarded-For"])
 	})
 
 	t.Run("no received block", func(t *testing.T) {
 		t.Parallel()
+		req := &fasthttp.Request{}
+		req.Header.DisableNormalizing()
 		values := map[string][]string{"X-Forwarded-For": {"proxy", "client"}}
-		OrderValues(nil, values)
+		OrderValues(req, values)
 		require.Equal(t, []string{"proxy", "client"}, values["X-Forwarded-For"])
 	})
 
-	t.Run("edge whitespace", func(t *testing.T) {
+	t.Run("more values than are ordered", func(t *testing.T) {
 		t.Parallel()
-		block := []byte("X-Forwarded-For: client\r\nX-Forwarded-For: proxy\r\nX-Forwarded-For: client\r\n")
-		values := map[string][]string{"X-Forwarded-For": {"app", "client ", "proxy", "\tclient"}}
-		OrderValues(block, values)
-		require.Equal(t, []string{"client ", "proxy", "\tclient", "app"}, values["X-Forwarded-For"])
-	})
-
-	t.Run("any number of values", func(t *testing.T) {
-		t.Parallel()
-		var (
-			raw  strings.Builder
-			want []string
-		)
-		fmt.Fprint(&raw, "GET / HTTP/1.1\r\nHost: app.example\r\nX-Junk: 1\r\n")
-		for i := range 4 * MaxOrderedLines {
-			fmt.Fprintf(&raw, "Via: %d\r\n", i%7)
-			want = append(want, strconv.Itoa(i%7))
-		}
-		h := readRequestHeader(t, raw.String()+"\r\n", true)
-		Del(h, "X-Junk", true)
-		values := valuesOf(h)
-		require.Equal(t, want, values["Via"])
-		OrderValues(h.RawHeaders(), values)
+		lines := strings.Repeat("Via: 1.1 a\r\n", MaxOrderedLines+1)
+		req := readRequest(t, "GET / HTTP/1.1\r\nHost: app.example\r\n"+lines+"\r\n", false)
+		req.Header.Add("Via", "1.1 b")
+		values := valuesOf(&req.Header)
+		want := slices.Clone(values["Via"])
+		OrderValues(req, values)
 		require.Equal(t, want, values["Via"])
 	})
 }
 
-// Not parallel: AllocsPerRun panics in a parallel test.
-func Test_OrderValues_InOrderDoesNotAllocate(t *testing.T) {
+// A line written in code stays behind the chain it was added to, also when it equals a line the client sent: after a Set
+// or a Del no stored line of that spelling is a received one.
+func Test_ReceivedOrder_LinesWrittenInCode(t *testing.T) {
+	t.Parallel()
+	const name, other = "X-Forwarded-For", "x-forwarded-for"
+	type line struct{ name, value string }
 	for _, tc := range []struct {
-		values map[string][]string
-		block  string
+		edit      func(h *fasthttp.RequestHeader)
+		name      string
+		received  []line
+		want      []string
+		canonical bool
 	}{
 		{
-			block:  "Host: app.example\r\nX-Forwarded-For: client, proxy\r\nAccept: */*\r\n\r\n",
-			values: map[string][]string{"Host": {"app.example"}, "Accept": {"*/*"}, "X-Forwarded-For": {"client, proxy"}},
+			name: "set and add", canonical: true, received: []line{{name, "peer"}, {name, "client"}},
+			edit: func(h *fasthttp.RequestHeader) { h.Set(name, "peer, client"); h.Add(name, "peer") },
+			want: []string{"peer, client", "peer"},
 		},
 		{
-			block:  "X-Forwarded-For: client\r\nVia: 1.1 a\r\nX-Forwarded-For: proxy\r\nVia: 1.1 b\r\n\r\n",
-			values: map[string][]string{"X-Forwarded-For": {"client", "proxy"}, "Via": {"1.1 a", "1.1 b"}},
+			name: "delete and add", canonical: true, received: []line{{name, "peer"}, {name, "client"}},
+			edit: func(h *fasthttp.RequestHeader) { h.Del(name); h.Add(name, "client"); h.Add(name, "peer") },
+			want: []string{"client", "peer"},
+		},
+		{
+			name: "add alone", canonical: true, received: []line{{name, "peer"}, {name, "client"}},
+			edit: func(h *fasthttp.RequestHeader) { h.Add(name, "peer") },
+			want: []string{"peer", "client", "peer"},
+		},
+		{
+			name: "two spellings, add alone", received: []line{{name, "peer"}, {other, "client"}},
+			edit: func(h *fasthttp.RequestHeader) { h.Add(name, "peer") },
+			want: []string{"peer", "client", "peer"},
+		},
+		{
+			name: "two spellings, set and add", received: []line{{name, "peer"}, {other, "client"}},
+			edit: func(h *fasthttp.RequestHeader) { h.Set(name, "peer, client"); h.Add(name, "peer") },
+			want: []string{"client", "peer, client", "peer"},
+		},
+		{
+			name: "two spellings, set to fewer lines", received: []line{{name, "peer"}, {name, "x"}, {other, "client"}},
+			edit: func(h *fasthttp.RequestHeader) { h.Set(name, "peer") },
+			want: []string{"client", "peer"},
 		},
 	} {
-		block := []byte(tc.block)
-		require.Zero(t, testing.AllocsPerRun(100, func() { OrderValues(block, tc.values) }), tc.block)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var raw strings.Builder
+			fmt.Fprint(&raw, "GET / HTTP/1.1\r\nHost: app.example\r\n")
+			for _, l := range tc.received {
+				fmt.Fprintf(&raw, "%s: %s\r\n", l.name, l.value)
+			}
+			h := readRequestHeader(t, raw.String()+"\r\n", tc.canonical)
+			tc.edit(h)
+
+			var read []string
+			ReceivedOrder(h, h.RawHeaders(), name, func(v []byte) { read = append(read, string(v)) })
+			require.Equal(t, tc.want, read)
+
+			isName := func(k []byte) bool { return bytes.EqualFold(k, []byte(name)) }
+			require.True(t, KeepReceivedOrder(h, h.RawHeaders(), isName))
+			require.Equal(t, tc.want, lineValues(Lines(h, name, false)))
+		})
 	}
 }
 

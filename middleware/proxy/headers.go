@@ -376,9 +376,8 @@ func answerOptions(c fiber.Ctx) {
 	c.Append(fiber.HeaderAllow, c.App().Config().RequestMethods...)
 }
 
-// keepForwardingOrder puts the forwarding fields sent on several lines back in the order they were received,
-// as the last header step before a request goes out: fasthttp moves the last line into the slot of each one
-// it removes. It reports false for more forwarding lines than fieldname.MaxOrderedLines.
+// keepForwardingOrder puts the forwarding fields sent on several lines in the order they were received, those
+// written in code last, as the last header step before a request goes out. It reports false for more forwarding lines than fieldname.MaxOrderedLines.
 func keepForwardingOrder(req *fasthttp.Request) bool {
 	return fieldname.KeepReceivedOrder(&req.Header, fieldname.Received(req), isOrderedForwardingHeader)
 }

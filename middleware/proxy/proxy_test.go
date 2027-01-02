@@ -1708,9 +1708,8 @@ func Test_Proxy_StreamedBodyTrailerSection(t *testing.T) {
 
 // Test_Proxy_ForwardingLinesKeepReceivedOrder checks that a client's forwarding line and the one a front
 // proxy appended reach the upstream in the order received: after fasthttp removed a line in front of them,
-// after the application added a forwarding line before the proxy, or removed a line in ModifyRequest
-// (fasthttp moves the last line into a removed one's slot). A request with more forwarding lines than the
-// order is kept for is refused rather than forwarded with them in whatever order fasthttp left.
+// after the application added a forwarding line before the proxy, or removed a line in ModifyRequest. A
+// request with more forwarding lines than the order is kept for is refused.
 func Test_Proxy_ForwardingLinesKeepReceivedOrder(t *testing.T) {
 	t.Parallel()
 	_, addr := createProxyTestServerIPv4(t, func(c fiber.Ctx) error { return c.SendString(forwardingLinesByName(c)) })
@@ -1748,6 +1747,18 @@ func Test_Proxy_ForwardingLinesKeepReceivedOrder(t *testing.T) {
 			for _, h := range heads[:2] {
 				require.Equal(t, added, sendRaw(t, app, rawGet+h.head), h.name)
 			}
+		})
+
+		t.Run("rewritten before "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(func(c fiber.Ctx) error {
+				c.Request().Header.Set(fiber.HeaderXForwardedFor, "127.0.0.9, 6.6.6.6")
+				c.Request().Header.Add(fiber.HeaderXForwardedFor, "127.0.0.9")
+				return c.Next()
+			}, tc.build(addr))
+			require.Equal(t, "X-Forwarded-For=127.0.0.9, 6.6.6.6,X-Forwarded-For=127.0.0.9",
+				sendRaw(t, app, rawGet+"X-Forwarded-For: 127.0.0.9\r\nX-Forwarded-For: 6.6.6.6\r\n\r\n"))
 		})
 
 		t.Run("too many lines "+tc.name, func(t *testing.T) {
