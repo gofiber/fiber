@@ -977,6 +977,50 @@ func Test_App_RefusedRequest_Middleware_Status(t *testing.T) {
 	require.Equal(t, StatusRequestEntityTooLarge, <-observed, "Status code seen by middleware")
 }
 
+// Middleware and the ErrorHandler see the error the server refused a request with, and nil for any other request.
+func Test_App_RefusedRequest_Refusal(t *testing.T) {
+	t.Parallel()
+	const head = " / HTTP/1.1\r\nHost: example.com\r\n"
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		seen    []error // by the middleware, then by the ErrorHandler
+		want    int
+		getOnly bool
+	}{
+		{name: "failed in its handler", raw: "GET" + head + "\r\n", want: StatusConflict, seen: []error{nil, nil}},
+		{
+			name: "body over the limit", raw: "POST" + head + "Content-Length: 99\r\n\r\n", want: StatusRequestEntityTooLarge,
+			seen: []error{ErrRequestEntityTooLarge, ErrRequestEntityTooLarge},
+		},
+		{
+			name: "malformed", raw: "GET" + head + "no field\r\n\r\n", want: StatusBadRequest,
+			seen: []error{ErrBadRequest, ErrBadRequest},
+		},
+		{
+			name: "method GETOnly refuses", getOnly: true, raw: "DELETE" + head + "\r\n", want: StatusMethodNotAllowed,
+			seen: []error{ErrMethodNotAllowed}, // no middleware runs
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var seen []error
+			app := New(Config{BodyLimit: 8, GETOnly: tc.getOnly, ErrorHandler: func(c Ctx, err error) error {
+				seen = append(seen, c.Refusal())
+				return DefaultErrorHandler(c, err)
+			}})
+			app.Use(func(c Ctx) error {
+				seen = append(seen, c.Refusal())
+				return c.Status(StatusTeapot).Next() // the status does not change the refusal
+			})
+			app.All("/", func(Ctx) error { return ErrConflict })
+
+			rawExpectStatus(t, startRawServer(t, app), tc.raw, tc.want)
+			require.Equal(t, tc.seen, seen)
+		})
+	}
+}
+
 // The replay would run a Use handler that ends the chain with the method GETOnly refused.
 func Test_App_GETOnly_RefusedMethodIsNotReplayed(t *testing.T) {
 	t.Parallel()

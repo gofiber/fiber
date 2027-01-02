@@ -357,6 +357,12 @@ For a request the timeout middleware gave up on, `${status}`, `${bytesSent}`, `$
 :::
 
 :::note
+A request is logged once, also when a handler behind the logger or the [`ErrorHandler`](../guide/error-handling.md) restarts the routing with [`c.RestartRouting()`](../api/ctx.md#restartrouting). When a middleware in front of the logger does so after its `c.Next()`, the line is already written, and the new run gets one of its own.
+
+A request that the server refused while reading it, such as one with a body over [`BodyLimit`](../api/fiber.md#bodylimit), is logged with the status of [`c.Refusal()`](../api/ctx.md#refusal). The `ErrorHandler` answers it after the logger has run, so `${resBody}` is empty and `${bytesSent}` is `0`.
+:::
+
+:::note
 A request closed with `c.Drop()` or a net/http handler behind the [adaptor](./adaptor.md) that aborts with `http.ErrAbortHandler` logs the non-standard NGINX `444` status in `${status}` and in the default status column, since the client gets no response at all. A hijacked connection logs the status set on the response, because its handler usually writes the answer itself, as a WebSocket upgrade does. Over [HTTP/2](../api/fiber.md#http2) and behind `adaptor.FiberApp` that handler never runs and the client gets nothing, so it logs `444`, as an interim status over HTTP/2 does. `Skip`, `CustomTags` and a custom `LoggerFunc` read `c.Response().StatusCode()`, which for a dropped request is still the status the handler set, `200` by default. Timeout responses keep their timeout status.
 :::
 

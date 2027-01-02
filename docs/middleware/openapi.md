@@ -846,8 +846,9 @@ openapi.Typed(app, fiber.MethodGet, "/users", listUsers, openapi.WithStrict())
 
 Query names match as the binder matches them: case-insensitively, by the name
 before a `[` or `.`, so `ids[]=1` and `filter[name]=x` reach the fields `ids`
-and `filter`. The binder's bracket rules apply: an empty `[]` is dropped
-(`limit[]=2` and `li[]mit=2` are `limit=2`), a key with unmatched brackets
+and `filter`. The binder's bracket rules apply: an empty `[]` is dropped at the
+end of a key (`limit[]=2` is `limit=2`) and matches nothing elsewhere
+(`li[]mit=2`), a key with unmatched brackets
 (`limit[=2`) is rejected as unknown, and what follows the name must suit its
 field, so a nested key (`filter[name]`, `filter.name`, `items[0]`) needs a map,
 a struct or a list of them, and `q.typo` for a plain string is rejected, as the
