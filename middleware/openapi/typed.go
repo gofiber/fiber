@@ -1876,9 +1876,20 @@ func (h hiddenJSONTypes) clearFields(v reflect.Value, mediaType string, visited 
 	}
 }
 
-// rewriteMap runs rewrite on a settable copy of each value of m and writes the copies back. It empties m in between, as
-// writing a NaN key adds an entry instead of replacing the one it was read from.
+// rewriteMap runs rewrite on a settable copy of each value of m and writes the copies back. If a key can be a NaN, it
+// empties m in between, as writing such a key adds an entry instead of replacing the one it was read from.
 func rewriteMap(m reflect.Value, rewrite func(elem reflect.Value)) {
+	switch kind := m.Type().Key().Kind(); {
+	case kind == reflect.String || kind == reflect.Bool || (kind >= reflect.Int && kind <= reflect.Uintptr):
+		for iter := m.MapRange(); iter.Next(); {
+			elem := reflect.New(m.Type().Elem()).Elem()
+			elem.Set(iter.Value())
+			rewrite(elem)
+			m.SetMapIndex(iter.Key(), elem)
+		}
+		return
+	default:
+	}
 	keys := make([]reflect.Value, 0, m.Len())
 	elems := make([]reflect.Value, 0, m.Len())
 	for iter := m.MapRange(); iter.Next(); {
@@ -1960,10 +1971,7 @@ func (p clearedTypes) reach(t reflect.Type) bool {
 		case reflect.Struct:
 			for i := range t.NumField() {
 				field := t.Field(i)
-				if !field.IsExported() {
-					if promotedEmbed(&field) {
-						walk(field.Type)
-					}
+				if !field.IsExported() && !promotedEmbed(&field) {
 					continue
 				}
 				if p.clears(&field) {
@@ -2034,8 +2042,12 @@ func (p clearedTypes) clearValue(v reflect.Value, entered int, visited map[uintp
 		for i := range t.NumField() {
 			field := t.Field(i)
 			if !field.IsExported() {
-				if promotedEmbed(&field) {
-					// The embed itself cannot be set, but the exported fields it promotes can, as the decoder sets them.
+				// The embed itself cannot be set, but the exported fields it promotes can, as the decoder sets them.
+				switch {
+				case !promotedEmbed(&field):
+				case entered > 0 && p.clears(&field):
+					zeroExportedFields(v.Field(i))
+				default:
 					p.clearValue(v.Field(i), entered, visited)
 				}
 				continue

@@ -10,6 +10,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"mime/multipart"
 	"net/http"
@@ -2821,4 +2822,58 @@ func Test_OpenAPI_TypedFormRequiresWhatItHoldsByValue(t *testing.T) {
 	app.Use(New(Config{Defaults: []Defaults{{Responses: map[int]RouteResponse{415: {Description: "Send a form"}}}}}))
 	responses := omMap(t, fetchJSON(t, app), "paths", "/nested", "post", "responses", "415")
 	require.Equal(t, "Send a form", responses["description"])
+}
+
+type hiddenPaging struct {
+	Page int
+}
+
+func Test_OpenAPI_TypedClearsAnEmbeddedParameterInABodyField(t *testing.T) {
+	t.Parallel()
+	type order struct {
+		Name         string `json:"name"`
+		hiddenPaging `query:"paging"`
+	}
+	type request struct {
+		Order order `json:"order"`
+	}
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/", func(_ fiber.Ctx, req *request) (*userResponse, error) {
+		return &userResponse{Echo: fmt.Sprintf("%s %d", req.Order.Name, req.Order.Page)}, nil
+	})
+	apptest.ExpectBody(t, app, rfJSONPost("/", `{"order":{"name":"a","Page":7}}`), fiber.StatusOK, `{"echo":"a 0"}`)
+}
+
+func Test_OpenAPI_TypedJSONBodyDocumentsNoFile(t *testing.T) {
+	t.Parallel()
+	type attachment struct {
+		File *multipart.FileHeader `json:"file" form:"file"`
+		Note string                `json:"note" form:"note"`
+	}
+	type request struct {
+		attachment
+		Parts []attachment            `json:"parts"`
+		Files []*multipart.FileHeader `json:"files" form:"files"`
+	}
+	type upload struct {
+		Files []*multipart.FileHeader `form:"files"`
+	}
+	app := fiber.New()
+	Typed(app, fiber.MethodPost, "/json", func(_ fiber.Ctx, _ *request) (*Empty, error) { return &Empty{}, nil })
+	Typed(app, fiber.MethodPost, "/form", func(_ fiber.Ctx, _ *upload) (*Empty, error) { return &Empty{}, nil })
+	app.Use(New())
+	spec := fetchJSON(t, app)
+	properties := func(schema map[string]any) map[string]any {
+		if ref, ok := schema["$ref"].(string); ok {
+			schema = omMap(t, spec, "components", "schemas", ref[strings.LastIndexByte(ref, '/')+1:])
+		}
+		return omMap(t, schema, "properties")
+	}
+	content := omMap(t, spec, "paths", "/json", "post", "requestBody", "content")
+	body := properties(omMap(t, content, fiber.MIMEApplicationJSON, "schema"))
+	require.ElementsMatch(t, []string{"note", "parts"}, slices.Collect(maps.Keys(body)))
+	part := properties(omMap(t, body, "parts", "items"))
+	require.Equal(t, []string{"note"}, slices.Collect(maps.Keys(part)))
+	content = omMap(t, spec, "paths", "/form", "post", "requestBody", "content")
+	require.Contains(t, properties(omMap(t, content, fiber.MIMEMultipartForm, "schema")), "files")
 }

@@ -183,10 +183,11 @@ func (reg *schemaRegistry) ref(t reflect.Type) map[string]any {
 	})
 }
 
-// hidesFields reports whether t reaches a json:"-" field that the body of a typed route never fills, but the binder does
-// elsewhere.
+// hidesFields reports whether t reaches a field that the body of a typed route never fills, but the binder does
+// elsewhere: one with json:"-", or a file.
 func (reg *schemaRegistry) hidesFields(t reflect.Type) bool {
-	return reg.request && reg.typedBody != nil && reg.tagKey() != tagJSON && newHiddenJSONTypes(t).reaches[t]
+	return reg.request && reg.typedBody != nil && ((reg.tagKey() != tagJSON && newHiddenJSONTypes(t).reaches[t]) ||
+		(reg.tagKey() != tagForm && newClearedTypes(isFileField, t).reaches[t]))
 }
 
 // component returns a reference to the component of key. The first reference calls describe for the schema.
@@ -495,10 +496,10 @@ func contentEntryFor(mediaType string, mt *RouteMediaType, reg *schemaRegistry) 
 	return entry
 }
 
-// outsideBody reports whether a request body is being described that field is no part of: a parameter, or a field
-// json:"-" hides from a typed route.
+// outsideBody reports whether a request body is being described that field is no part of: a parameter, or on a typed
+// route a field json:"-" hides, or a file if the body is no form.
 func (reg *schemaRegistry) outsideBody(field *reflect.StructField) bool {
-	return reg != nil && reg.request && ((reg.typedBody != nil && !isBodyField(field)) ||
+	return reg != nil && reg.request && ((reg.typedBody != nil && (!isBodyField(field) || (reg.tagKey() != tagForm && isFileField(field)))) ||
 		(!reg.parameter && !taggedForBody(field, reg.tagKey()) && taggedForAnotherLocation(field, reg.tagKey())))
 }
 
