@@ -142,6 +142,8 @@ func (c *core) execFunc() (*Response, error) {
 				defer fasthttp.ReleaseRequest(sent)
 			}
 			streamed := reqv.IsBodyStream()
+			// Every attempt sends reqv, and a PipelineClient takes the body of a request that does not keep it.
+			reqv.KeepBodyBuffer = true
 			// Retry stops early only on nil, so an attempt nobody waits for any more ends it that way.
 			var attemptErr error
 			err = retry.NewExponentialBackoff(*cfg).Retry(func() error {

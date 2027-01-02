@@ -1548,6 +1548,43 @@ func Test_LBClient_TakesBackBodyStream(t *testing.T) {
 	}
 }
 
+func Test_LBClient_SendsBufferedBodyAgain(t *testing.T) {
+	t.Parallel()
+	redirect := func(ctx *fasthttp.RequestCtx) { ctx.Redirect("/next", fasthttp.StatusTemporaryRedirect) }
+	hangUp := func(ctx *fasthttp.RequestCtx) {
+		ctx.HijackSetNoResponse(true)
+		ctx.Hijack(func(net.Conn) {})
+	}
+	for _, tc := range []struct {
+		first     func(ctx *fasthttp.RequestCtx)
+		name      string
+		redirects int
+	}{
+		{name: "after a 307", first: redirect, redirects: 3},
+		{name: "on a retry", first: hangUp},
+		{name: "on a retry that may redirect", first: hangUp, redirects: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			client := pipelineLBClient(clientTestCServe(t, func(ctx *fasthttp.RequestCtx) {
+				if requests.Add(1) == 1 {
+					tc.first(ctx)
+					return
+				}
+				ctx.SetBody(ctx.PostBody())
+			}), time.Second).SetRetryConfig(&RetryConfig{InitialInterval: time.Millisecond, MaxRetryCount: 3})
+
+			resp, err := clientTestBRequest(t).SetClient(client).SetMaxRedirects(tc.redirects).
+				SetRawBody([]byte("payload")).Query("http://example.com/")
+			require.NoError(t, err)
+			defer resp.Close()
+			require.Equal(t, "payload", resp.String())
+			require.Equal(t, int32(2), requests.Load())
+		})
+	}
+}
+
 // readingConn signals the first Read, which then blocks until the connection is closed.
 type readingConn struct {
 	net.Conn
