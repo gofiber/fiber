@@ -154,10 +154,12 @@ func cachedHeadersSetCookie(headers []cachedHeader) bool {
 	return ok
 }
 
-// personalizedInFront reports whether middleware in front of the cache wrote this client's cookie or header on a hit.
+// personalizedInFront reports whether middleware in front of the cache wrote this client's cookie or header on a hit, or
+// may still do so.
 func personalizedInFront(c fiber.Ctx, normalized bool) bool {
 	return responseSetsCookie(&c.Response().Header, normalized) ||
-		personalheader.ResponseMarked(c.RequestCtx()) || personalheader.Marked(c.RequestCtx()) != nil
+		personalheader.ResponseMarked(c.RequestCtx()) || personalheader.Marked(c.RequestCtx()) != nil ||
+		personalheader.Expected(c.RequestCtx())
 }
 
 // responseSetsCookie reports whether the response hands a cookie to the client

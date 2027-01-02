@@ -23,12 +23,14 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/extractors"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/clocktest"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/internal/storagetest"
 	"github.com/gofiber/fiber/v3/middleware/adaptor"
 	"github.com/gofiber/fiber/v3/middleware/helmet"
+	"github.com/gofiber/fiber/v3/middleware/session"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -434,6 +436,41 @@ func Test_Cache_Security_HitNamesTheHeadersTheKeySplitsBy(t *testing.T) {
 				require.Empty(t, hit.Header.Values(fiber.HeaderVary))
 			} else {
 				require.Equal(t, []string{tc.wantVary}, hit.Header.Values(fiber.HeaderVary))
+			}
+		})
+	}
+}
+
+// The session middleware in front of the cache sends its ID once the hit is written, so the hit has to be private before.
+func Test_Cache_HitBehindASessionIsPrivate(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		sentIn       string
+		cacheControl string // the handler's own
+		want         string
+		extractor    extractors.Extractor
+	}{
+		"cookie":                         {extractor: extractors.FromCookie("sid"), sentIn: fiber.HeaderSetCookie, want: "private, max-age="},
+		"header":                         {extractor: extractors.FromHeader("X-Session"), sentIn: "X-Session", want: "private, max-age="},
+		"Cache-Control of the handler's": {extractor: extractors.FromCookie("sid"), sentIn: fiber.HeaderSetCookie, cacheControl: "public, max-age=60", want: "public, max-age=60"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New()
+			app.Use(session.New(session.Config{Extractor: tc.extractor}), New())
+			app.Get("/", func(c fiber.Ctx) error {
+				if tc.cacheControl != "" {
+					c.Set(fiber.HeaderCacheControl, tc.cacheControl)
+				}
+				return c.SendString("page")
+			})
+			for _, want := range []string{cacheMiss, cacheHit} {
+				resp := apptest.Do(t, app, apptest.Req(fiber.MethodGet, "/"))
+				require.Equal(t, want, resp.Header.Get("X-Cache"))
+				require.NotEmpty(t, resp.Header.Get(tc.sentIn))
+				if want == cacheHit {
+					require.True(t, strings.HasPrefix(resp.Header.Get(fiber.HeaderCacheControl), tc.want), "Cache-Control %q", resp.Header.Get(fiber.HeaderCacheControl))
+				}
 			}
 		})
 	}

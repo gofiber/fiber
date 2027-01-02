@@ -398,8 +398,10 @@ entry keyed by a cookie or credential holds one user's response, so such a hit
 is sent with `Cache-Control: private, max-age=<remaining>` instead: a shared
 cache in front of the app does not store it, while the user's own browser still
 may. So is a hit for a request that carries a body, `QUERY` aside, as described
-below, and one that middleware in front of this one set a cookie on or otherwise
-marked as this client's, as the session middleware does. The entry counts as keyed by a credential when the response's `Vary` lists
+below, and one that middleware in front of this one set a cookie on before it
+called `c.Next()`. Behind the [session](./session.md) middleware, which sends the
+session ID afterwards, every such hit is `private`; other middleware that writes
+a cookie after `c.Next()` has to set `Cache-Control` itself. The entry counts as keyed by a credential when the response's `Vary` lists
 `Authorization`, `Cookie`, `Proxy-Authorization`, `X-API-Key`, `X-Auth-Token`,
 `X-Access-Token` or a header named in `KeyCredentialHeaders`, when `KeyCookies` or
 `KeyCredentialHeaders` is set, or when `KeyHeaders` names one of those headers.
