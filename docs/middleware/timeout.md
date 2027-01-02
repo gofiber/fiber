@@ -19,11 +19,11 @@ handler to finish. It does this through Fiber's Abandon mechanism:
 4. A background cleanup goroutine waits for the handler to finish, returns the context to the pool and closes what the request left open (a response body stream, multipart temp files), and removes its `Locals`, closing those that implement `io.Closer`
 
 Handlers can detect the timeout by listening on `c.Context().Done()` and return early.
-This is the recommended pattern for cooperative cancellation.
+This is the recommended pattern for cooperative cancellation. For a body stream that the handler returned in time, the context goes on until the response was sent, or until the deadline. Read a longer one with `context.WithoutCancel(c.Context())`. The stream of the [SSE middleware](./sse.md) has a context of its own, which has no deadline.
 
-The timeout response to a `HEAD` request carries no body, on the default path and the `OnTimeout` path alike.
+The timeout response has the header fields that the middleware in front has set, such as those of [cors](./cors.md) or the ID of [requestid](./requestid.md), and none of the handler's. To a `HEAD` request it carries no body.
 
-The timeout response is sent with `Connection: close`, and the connection is closed after it: the timed-out handler still holds the connection and may write to it, as `c.End()` or a hijacking `net/http` handler does, which must not answer the next request on it. Behind `adaptor.FiberHandler`, `FiberHandlerFunc` or `FiberApp`, `net/http` closes it. An HTTP/2 connection stays open, as the client's other requests share it and nothing that the handler still writes reaches it.
+The timeout response is sent with `Connection: close`, and the connection is closed after it: the timed-out handler still holds the connection and may write to it, as `c.End()` or a hijacking `net/http` handler does, which must not answer the next request on it. A body stream that `c.End()` is still sending when the deadline passes breaks off. A response without one arrives whole, as the handler has finished it in time, and only the [`WriteTimeout`](../api/fiber.md#writetimeout) of the app limits how long the client takes to read it. Behind `adaptor.FiberHandler`, `FiberHandlerFunc` or `FiberApp`, `net/http` closes the connection. An HTTP/2 connection stays open, as the client's other requests share it and nothing that the handler still writes reaches it.
 
 If a handler panics, the middleware catches it and returns `500 Internal Server Error`. So does a panic in `OnTimeout` once the deadline has passed.
 

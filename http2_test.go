@@ -480,6 +480,55 @@ func Test_Listen_HTTP2_UploadEnds(t *testing.T) {
 	}
 }
 
+// Test_Listen_HTTP2_UploadBreaksOff pins that a read of an upload fails with io.ErrUnexpectedEOF if the client breaks it off, and once the
+// request is over, also of what the server had read before the handler ran. So it does over HTTP/1.1.
+func Test_Listen_HTTP2_UploadBreaksOff(t *testing.T) {
+	t.Parallel()
+	for name, isOver := range map[string]bool{"the client breaks it off": false, "the request is over": true} {
+		for _, http2 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, HTTP/2: %t", name, http2), func(t *testing.T) {
+				t.Parallel()
+				app, read := New(Config{StreamRequestBody: true}), make(chan error, 1)
+				app.Post("/", func(c Ctx) error {
+					upload := c.BodyStream()
+					if isOver {
+						c.Locals("upload", atEnd(func() { _, err := upload.Read(make([]byte, 1)); read <- err }))
+						return nil
+					}
+					_, err := io.Copy(io.Discard, upload)
+					read <- err
+					return nil
+				})
+				body, upload := io.Pipe()
+				req, err := http.NewRequestWithContext(t.Context(), MethodPost, listenHTTP2(t, app), body)
+				require.NoError(t, err)
+				req.ContentLength = 20_000
+				var wg sync.WaitGroup
+				defer wg.Wait()
+				wg.Go(func() {
+					if resp, doErr := protocolClient(t, http2).Do(req); doErr == nil {
+						assert.NoError(t, resp.Body.Close())
+					}
+				})
+				_, err = upload.Write(make([]byte, 10_000)) // more than the server reads before the handler runs
+				require.NoError(t, err)
+				if !isOver {
+					require.NoError(t, upload.CloseWithError(errors.New("broken off")))
+				}
+				require.ErrorIs(t, apptest.Recv(t, read, 5*time.Second), io.ErrUnexpectedEOF)
+			})
+		}
+	}
+}
+
+// atEnd is a local that is called once the request is over.
+type atEnd func()
+
+func (f atEnd) Close() error {
+	f()
+	return nil
+}
+
 // Test_Listen_HTTP2_NetHTTP pins what a net/http handler can rely on, as with net/http's server: a response without a body
 // goes out when the handler flushes it, and the handler is told that it cannot have the connection.
 func Test_Listen_HTTP2_NetHTTP(t *testing.T) {
@@ -525,6 +574,34 @@ func Test_Listen_HTTP2_End(t *testing.T) {
 	time.Sleep(writeTimeout + 200*time.Millisecond) // the server writes nothing meanwhile
 	close(received)
 	require.Empty(t, apptest.Body(t, resp))
+}
+
+// Test_Listen_EndAfterDrop pins that c.End does nothing once the connection is closed, and does not wait for a body stream then.
+func Test_Listen_EndAfterDrop(t *testing.T) {
+	t.Parallel()
+	drop := func(c Ctx) error { return c.Drop() }
+	for name, tc := range map[string]struct {
+		drop  func(c Ctx) error
+		http2 bool
+	}{
+		"c.Drop over HTTP/1.1": {drop: drop},
+		"c.Drop over HTTP/2":   {drop: drop, http2: true},
+		"Close over HTTP/2":    {drop: func(c Ctx) error { return c.RequestCtx().Conn().Close() }, http2: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			body, w := io.Pipe()
+			app, ended := New(), make(chan error, 1)
+			app.Get("/", func(c Ctx) error {
+				err := errors.Join(c.SendStream(body), tc.drop(c))
+				ended <- errors.Join(err, c.End())
+				return nil
+			})
+			require.Equal(t, "no response", exchange(t, protocolClient(t, tc.http2), MethodGet, listenHTTP2(t, app), nil, nil))
+			require.ErrorIs(t, apptest.Recv(t, ended, 5*time.Second, "End waits for the stream"), net.ErrClosed)
+			require.NoError(t, w.Close()) // since the server waits for it over HTTP/1.1
+		})
+	}
 }
 
 // Test_Listen_HTTP2_WriteTimeout pins what cuts off a client that does not read.

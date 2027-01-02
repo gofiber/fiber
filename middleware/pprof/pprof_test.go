@@ -1,8 +1,8 @@
 package pprof
 
 import (
-	"bufio"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -340,14 +341,16 @@ func Test_Pprof_StreamedBodyLimit(t *testing.T) {
 	}
 
 	// A body that fails to read is refused as well, instead of being served as far as it came.
-	conn := apptest.Dial(t, apptest.Serve(t, app, fiber.ListenConfig{DisableStartupMessage: true}))
-	_, err := conn.Write([]byte("POST /debug/pprof/symbol HTTP/1.1\r\nHost: app.example\r\nTransfer-Encoding: chunked\r\n" +
-		"Connection: close\r\n\r\nzz\r\n"))
-	require.NoError(t, err)
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
-	require.Equal(t, fiber.StatusBadRequest, resp.StatusCode)
+	for err, status := range map[error]int{
+		io.ErrUnexpectedEOF: fiber.StatusBadRequest, os.ErrDeadlineExceeded: fiber.StatusRequestTimeout, fiber.ErrTeapot: fiber.StatusTeapot,
+	} {
+		fctx := new(fasthttp.RequestCtx)
+		fctx.Request.Header.SetMethod(fiber.MethodPost)
+		fctx.Request.SetRequestURI("/debug/pprof/symbol")
+		fctx.Request.SetBodyStream(iotest.ErrReader(err), -1)
+		app.Handler()(fctx)
+		require.Equal(t, status, fctx.Response.StatusCode(), "%v", err)
+	}
 }
 
 // Test_Pprof_Shutdown pins that a profile ends when the server shuts down, and that its seconds do not hold that up. Go

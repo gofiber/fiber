@@ -2206,6 +2206,7 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	}
 	// Only fctx is reset, which closes the request's io.Closer values and waits for a flushed handler.
 	rctx.VisitUserValuesAll(fctx.SetUserValue)
+	requesthold.Follow(fctx)
 }
 
 // refusedStream is the body stream of a refused request's answer, moved off the RequestCtx the chain ran on. An adapted

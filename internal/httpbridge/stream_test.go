@@ -25,8 +25,11 @@ type recorder struct{ *httptest.ResponseRecorder }
 
 func (recorder) SetWriteDeadline(time.Time) error { return nil }
 
-// inTime tells End that no timeout has answered.
-func inTime() bool { return true }
+// end calls End, for which no timeout has answered.
+func end(c *StreamConn, resp *fasthttp.Response) error {
+	_, err := c.End(resp, func() bool { return true })
+	return err
+}
 
 // beginStream begins a request over HTTP/2 on x, and returns what the response is written to.
 func beginStream(t *testing.T, x *Exchange) *httptest.ResponseRecorder {
@@ -178,7 +181,7 @@ func Test_Answer_LateEnd(t *testing.T) {
 		body, resp := waitingReader{make(chan struct{}, 1), make(chan struct{})}, new(fasthttp.Response)
 		resp.SetBodyStream(body, -1)
 		x.Ctx.TimeoutErrorWithCode("timeout", fasthttp.StatusServiceUnavailable)
-		go func() { ended <- late.End(resp, inTime) }()
+		go func() { ended <- end(late, resp) }()
 		if i%2 == 0 { // otherwise either comes first
 			apptest.Recv(t, body.isRead, 5*time.Second)
 		}
@@ -231,7 +234,7 @@ func Test_Answer_EndToStalledClient(t *testing.T) {
 			if stream != nil {
 				resp.SetBodyStream(stream, -1)
 			}
-			go func() { ended <- x.stream.End(resp, inTime) }()
+			go func() { ended <- end(x.stream, resp) }()
 			apptest.Recv(t, w.flushing, 5*time.Second)
 			x.Ctx.TimeoutErrorWithCode("timeout", fasthttp.StatusServiceUnavailable)
 			if stream != nil {
@@ -259,7 +262,7 @@ func Test_StreamConn_Kept(t *testing.T) {
 
 	x.Answer()
 	require.ErrorIs(t, kept.EarlyHints([][]byte{[]byte("</a.css>")}), fasthttp.ErrTimeout)
-	require.ErrorIs(t, kept.End(&x.Ctx.Response, inTime), net.ErrClosed)
+	require.ErrorIs(t, end(kept, &x.Ctx.Response), net.ErrClosed)
 	kept.detach()
 	require.ErrorIs(t, kept.SetDeadline(time.Now()), net.ErrClosed)
 	x.reset()
@@ -290,7 +293,7 @@ func Test_Answer_Interim(t *testing.T) {
 			r.Proto = tc.proto
 			r.ProtoMajor, r.ProtoMinor, _ = http.ParseHTTPVersion(tc.proto)
 			if tc.ends {
-				require.ErrorIs(t, x.stream.End(&x.Ctx.Response, inTime), net.ErrClosed)
+				require.ErrorIs(t, end(x.stream, &x.Ctx.Response), net.ErrClosed)
 			}
 			require.PanicsWithValue(t, http.ErrAbortHandler, x.Answer)
 			require.Equal(t, http.StatusOK, w.Code, "it was sent")

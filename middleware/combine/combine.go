@@ -26,8 +26,9 @@ import (
 // request, lets the request through too.
 //
 // When a handler refuses the request, Any undoes its changes to the response, the Locals, the context, and the settings
-// of ViewBind, Redirect and Bind before the next one runs. It does not undo changes to the request itself, to the
-// inside of a value that was stored before the group, or to the fields that a custom Ctx adds.
+// of ViewBind, Redirect and Bind before the next one runs, and puts back the cookies that encryptcookie decrypted. It
+// does not undo other changes to the request itself, to the inside of a value that was stored before the group, or to
+// the fields that a custom Ctx adds.
 //
 // When every handler refuses, the client gets the answer of the last one, with the WWW-Authenticate and
 // Proxy-Authenticate challenges of all of them. If a handler answered with a 5xx, or returned an error that is not a

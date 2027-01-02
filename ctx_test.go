@@ -40,6 +40,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"testing/iotest"
 	"text/template"
 	"time"
 	"unsafe"
@@ -55,6 +56,7 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/gofiber/fiber/v3/internal/apptest"
+	"github.com/gofiber/fiber/v3/internal/cookielayer/cookielayertest"
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/log"
@@ -12962,6 +12964,130 @@ func Test_Ctx_End_WriteDeadlineError(t *testing.T) {
 	fctx := &fasthttp.RequestCtx{}
 	fctx.Init2(deadlineRefusingConn{err: refused}, nil, true)
 	require.ErrorIs(t, apptest.CtxFor(t, app, fctx).End(), refused)
+}
+
+// Test_Ctx_End_EncryptsCookies pins that End sends the cookies encrypted by the middleware in front, as encryptcookie does on
+// the way back, and takes that back for the way there. The connection still counts as closed, or the server would go on to
+// the next request on it. If a cookie cannot be encrypted, End sends nothing, so that the ErrorHandler answers.
+func Test_Ctx_End_EncryptsCookies(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		err    error
+		cookie string
+		body   string
+		status int
+	}{
+		"encrypts": {cookie: "id=encrypted", body: "sent", status: StatusOK},
+		"fails":    {err: NewError(StatusTeapot, "failed"), cookie: "id=", body: "failed", status: StatusTeapot},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			var isClosing bool
+			app.Use(func(c Ctx) error {
+				cookielayertest.Codec("encrypted", tc.err).Enter(c.RequestCtx())
+				err := c.Next()
+				assert.Equal(t, "id=", c.GetRespHeader(HeaderSetCookie))
+				isClosing = c.Response().ConnectionClose()
+				return err
+			})
+			app.Get("/", func(c Ctx) error {
+				c.Set(HeaderSetCookie, "id=")
+				if err := c.SendString("sent"); err != nil {
+					return err
+				}
+				return c.End()
+			})
+			resp := apptest.ExpectBody(t, app, "/", tc.status, tc.body)
+			require.Equal(t, tc.cookie, resp.Header.Get(HeaderSetCookie))
+			require.Equal(t, tc.err == nil, isClosing)
+		})
+	}
+}
+
+// Test_Ctx_RestartRouting_Abandoned pins that a restart leaves the locals as they are once a timeout has given up on the
+// request, before or during the restart: the handler may still write them.
+func Test_Ctx_RestartRouting_Abandoned(t *testing.T) {
+	t.Parallel()
+	locals := func(c Ctx) []any {
+		var values []any
+		c.RequestCtx().VisitUserValuesAll(func(_, value any) { values = append(values, value) })
+		return values
+	}
+	for name, isBefore := range map[string]bool{"before the restart": true, "during the restart": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			var before, during, after []any
+			app.Get("/", func(c Ctx) error {
+				cookielayertest.Codec("", nil).Enter(c.RequestCtx())
+				if isBefore {
+					c.Abandon()
+				}
+				before = locals(c)
+				c.Path("/restarted")
+				err := c.RestartRouting()
+				after = locals(c)
+				return err
+			})
+			app.Get("/restarted", func(c Ctx) error { c.Abandon(); during = locals(c); return nil })
+			fctx := new(fasthttp.RequestCtx)
+			fctx.Request.SetRequestURI("/")
+			app.Handler()(fctx)
+			require.Equal(t, isBefore, slices.Equal(before, during))
+			require.True(t, slices.Equal(during, after))
+		})
+	}
+}
+
+// Test_Ctx_End_BreaksOff pins that nothing follows a response that End could send only in part: the client would take an
+// error page for the rest of its body. If the body fails before any of it was sent, the client gets the error page. A panic of what
+// it is read from is an error of End as well.
+func Test_Ctx_End_BreaksOff(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		fails io.Reader
+		want  string
+		sent  int // of the body, before it fails
+	}{
+		"in part":         {fails: iotest.ErrReader(ErrTeapot), sent: 9000, want: "HTTP/1.1 200 OK\r\n"},
+		"before anything": {fails: iotest.ErrReader(ErrTeapot), sent: 100, want: "HTTP/1.1 418 I'm a teapot\r\n"},
+		"with a panic":    {fails: io.LimitReader(nil, 1), sent: 9000, want: "HTTP/1.1 200 OK\r\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := New()
+			app.Get("/", func(c Ctx) error {
+				body := io.MultiReader(strings.NewReader(strings.Repeat("a", tc.sent)), tc.fails)
+				return errors.Join(c.SendStream(body, 9100), c.End())
+			})
+			conn := apptest.Dial(t, apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true}))
+			_, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: app.example\r\n\r\n"))
+			require.NoError(t, err)
+			sent, err := io.ReadAll(conn)
+			require.NoError(t, err)
+			require.True(t, bytes.HasPrefix(sent, []byte(tc.want)), "%.99s", sent)
+			require.Equal(t, 1, bytes.Count(sent, []byte("HTTP/1.1")), "another response follows")
+		})
+	}
+}
+
+// Test_Ctx_End_Pipelined pins that End sends its response after those that the server holds back while it has the next request, as
+// the client would take it for the first of them.
+func Test_Ctx_End_Pipelined(t *testing.T) {
+	t.Parallel()
+	app := New()
+	app.Get("/first", func(c Ctx) error { return c.SendString("first") })
+	app.Get("/second", func(c Ctx) error { return errors.Join(c.SendString("second"), c.End()) })
+	conn := apptest.Dial(t, apptest.Serve(t, app, ListenConfig{DisableStartupMessage: true}))
+	_, err := io.WriteString(conn, "GET /first HTTP/1.1\r\nHost: app.example\r\n\r\nGET /second HTTP/1.1\r\nHost: app.example\r\n\r\n")
+	require.NoError(t, err)
+	reader := bufio.NewReader(conn)
+	for _, want := range []string{"first", "second"} {
+		resp, err := http.ReadResponse(reader, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, apptest.Body(t, resp))
+	}
 }
 
 // endingBody is a response body that calls End when it is read.

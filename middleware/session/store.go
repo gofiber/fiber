@@ -9,17 +9,19 @@ import (
 	"fmt"
 	"hash/maphash"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
-	"github.com/gofiber/fiber/v3/internal/ctxlocal"
+	"github.com/gofiber/fiber/v3/internal/cookielayer"
 	"github.com/gofiber/fiber/v3/internal/personalheader"
 	"github.com/gofiber/fiber/v3/internal/storage/memory"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/utils/v2"
+	"github.com/valyala/fasthttp"
 )
 
 // ErrEmptySessionID is an error that occurs when the session ID is empty.
@@ -37,8 +39,10 @@ var (
 const keyNamespace = "session:"
 
 // idLockShards is a power of two so the shard index is a mask. Shared by every
-// Store, since two stores on one Storage address the same entries.
-const idLockShards = 64
+// Store, since two stores on one Storage address the same entries. A save that
+// changes its session holds up the other sessions of the shard for as long as the
+// Storage takes, so there are enough that they are few: it is 128 KB.
+const idLockShards = 4096
 
 // idLock keeps a request that loaded a session from writing it back after
 // another request deleted or changed it: fiber.Storage has no conditional write.
@@ -250,14 +254,19 @@ func (s *Store) Get(c fiber.Ctx) (*Session, error) {
 	}
 
 	sess, err := s.loadSession(c, nil)
-	if err == nil && sess.isFresh {
+	if err != nil {
+		return nil, err
+	}
+	rctx := c.RequestCtx()
+	tellOfEnd(rctx, sess)
+	if sess.isFresh {
 		// Nothing the request carries names the ID that was just issued: say so, for
 		// the next store that is asked, which could not find it there, and which record
 		// the session took the place of, for the next session of this store.
 		ident := sess.identityLocked()
-		cacheNewID(c, s, &ident)
+		cacheNewID(rctx, s, &ident)
 	}
-	return sess, err
+	return sess, nil
 }
 
 // FromContext returns the Middleware that this store's session middleware
@@ -290,14 +299,15 @@ func (s *Store) Get(c fiber.Ctx) (*Session, error) {
 //   - *Middleware: The store's middleware if it is running for the request;
 //     otherwise, nil.
 func (s *Store) FromContext(ctx any) *Middleware {
-	return FromContext(ctx).find(func(m *Middleware) bool {
-		return m.store == s
-	})
+	return FromContext(ctx).find(s.installed)
 }
+
+// installed reports whether m is a middleware of the store.
+func (s *Store) installed(m *Middleware) bool { return m.store == s }
 
 // loadSession retrieves a session based on the context. The session is the one saved
 // under an ID that a store sharing a source with s cached on the request, the newest
-// first, or else the one the request names; a new one if there is neither.
+// first, or else the one the request names, or the response; a new one if there is none.
 //
 // Parameters:
 //   - c: The Fiber context.
@@ -315,7 +325,7 @@ func (s *Store) FromContext(ctx any) *Middleware {
 //	}
 func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
 	var found storedSession
-	cached := requestIDs(c)
+	cached := requestIDs(c.RequestCtx())
 	if outer != nil || cached != nil {
 		if err := s.cachedSession(c, outer, cached, &found); err != nil {
 			return nil, err
@@ -348,7 +358,15 @@ func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
 		}
 	}
 
-	// A new session if none is stored: nothing that was cached or named is ours.
+	if found.raw == nil {
+		if id := s.sentID(c); id != "" {
+			if _, err := s.readSession(c, id, &found); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// A new session if none is stored: nothing that was cached, named or sent is ours.
 	isFresh := found.raw == nil
 	id := found.id
 	if isFresh {
@@ -361,6 +379,9 @@ func (s *Store) loadSession(c fiber.Ctx, outer *Middleware) (*Session, error) {
 	sess.mu.Lock()
 
 	sess.ctx = c
+	sess.reqMu.Lock()
+	sess.setRequest(c.RequestCtx())
+	sess.reqMu.Unlock()
 	sess.bind(s)
 	sess.id = id
 	sess.key = found.key
@@ -426,6 +447,26 @@ func (s *Store) lookedUnder(cached *cachedID, id string) bool {
 		}
 	}
 	return false
+}
+
+// sentID returns the ID on the response, "" if there is none. A session middleware that has
+// finished leaves that of a new session there, which c.RestartRouting can lead the request
+// to again. To cache it, as Store.Get does, would cost every new visitor.
+func (s *Store) sentID(c fiber.Ctx) string {
+	header := &c.Response().Header
+	for _, sink := range s.places().sinks {
+		var id string
+		if sink.Source == extractors.SourceHeader {
+			id = string(header.Peek(sink.Key))
+		} else if line := header.PeekCookie(sink.Key); line != nil { // with the name and the attributes, and encrypted by now
+			_, id, _ = strings.Cut(cookielayer.AsSet(c.RequestCtx(), string(line)), "=")
+			id, _, _ = strings.Cut(id, ";")
+		}
+		if id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // cachedSession reads the session that was saved under the newest ID which s, or a
@@ -821,7 +862,51 @@ const (
 	sessionIDContextKey sessionIDKey = iota
 	// cachedIDsContextKey stores the IDs that Store.Get cached on the request, see cachedID.
 	cachedIDsContextKey
+	// requestEndContextKey stores the sessions that Store.Get loaded in the request, see requestEnd.
+	requestEndContextKey
 )
+
+// requestEnd tells the sessions that Store.Get loaded in the request of rctx that it is over: fasthttp closes it, as a
+// value of the request, when it resets that, before it serves another one there. A session that a handler released is on
+// the list until then, and one of a session middleware is not, as that tells it.
+type requestEnd struct {
+	rctx     *fasthttp.RequestCtx
+	sessions []*Session
+}
+
+// requestEndPool has no New: tellOfEnd makes one when it is empty.
+var requestEndPool sync.Pool
+
+// Close tells the sessions, and gives e back to the pool. fasthttp calls it, and nothing else should.
+func (e *requestEnd) Close() error {
+	for _, sess := range e.sessions {
+		sess.endRequest(e.rctx)
+	}
+	clear(e.sessions)
+	e.rctx, e.sessions = nil, e.sessions[:0]
+	requestEndPool.Put(e)
+	return nil
+}
+
+// CtxCopyOmits leaves e out of a copy of the request (see fiber.CopyCtx): it goes back to the pool as the request ends.
+func (*requestEnd) CtxCopyOmits() bool { return true }
+
+// tellOfEnd has sess, which Store.Get loaded in the request of rctx, told when that is over.
+func tellOfEnd(rctx *fasthttp.RequestCtx, sess *Session) {
+	valuesMu.Lock()
+	defer valuesMu.Unlock()
+	end, ok := rctx.UserValue(requestEndContextKey).(*requestEnd)
+	if !ok || end.rctx != rctx { // a timeout.New hands the values of its request to the one OnTimeout runs on
+		if end, ok = requestEndPool.Get().(*requestEnd); !ok {
+			end = new(requestEnd)
+		}
+		end.rctx = rctx
+		rctx.SetUserValue(requestEndContextKey, end)
+	}
+	if !slices.Contains(end.sessions, sess) { // the request may have released it, and got it from the pool again
+		end.sessions = append(end.sessions, sess)
+	}
+}
 
 // sessionIdentity is the ID of a session with the provenance of the ID the request
 // named when the session was loaded, if any, which says where the ID is written back
@@ -893,8 +978,8 @@ func (head *cachedID) of(s *Store) *cachedID {
 
 // requestIDs returns the head of the IDs that Store.Get cached on the request, newest
 // first, nil if it cached none.
-func requestIDs(c fiber.Ctx) *cachedID {
-	head, ok := c.Locals(cachedIDsContextKey).(*cachedID)
+func requestIDs(rctx *fasthttp.RequestCtx) *cachedID {
+	head, ok := rctx.UserValue(cachedIDsContextKey).(*cachedID)
 	if !ok {
 		return nil
 	}
@@ -907,8 +992,8 @@ func requestIDs(c fiber.Ctx) *cachedID {
 // The entry s had is reused as the new head, so that the list, which fasthttp reclaims
 // from its head, stays in one piece: overwriting the local with an entry that does not
 // lead to the old ones would strand them outside the pool. The caller holds valuesMu.
-func cacheID(c fiber.Ctx, s *Store, ident *sessionIdentity) {
-	head := requestIDs(c)
+func cacheID(rctx *fasthttp.RequestCtx, s *Store, ident *sessionIdentity) {
+	head := requestIDs(rctx)
 	var entry *cachedID
 	for link := &head; *link != nil; link = &(*link).next {
 		if (*link).store == s {
@@ -924,26 +1009,26 @@ func cacheID(c fiber.Ctx, s *Store, ident *sessionIdentity) {
 	}
 	entry.next, entry.store, entry.sessionIdentity = head, s, *ident
 	entry.res.Value = utils.CopyString(entry.res.Value)
-	ctxlocal.Set(c, cachedIDsContextKey, entry)
-	ctxlocal.Set(c, sessionIDContextKey, ident.id)
+	rctx.SetUserValue(cachedIDsContextKey, entry)
+	rctx.SetUserValue(sessionIDContextKey, ident.id)
 }
 
 // cacheNewID is cacheID for a caller that does not hold valuesMu, as Store.Get does not.
-func cacheNewID(c fiber.Ctx, s *Store, ident *sessionIdentity) {
+func cacheNewID(rctx *fasthttp.RequestCtx, s *Store, ident *sessionIdentity) {
 	valuesMu.Lock()
 	defer valuesMu.Unlock()
-	cacheID(c, s, ident)
+	cacheID(rctx, s, ident)
 }
 
 // recacheID records that the session of s that had the ID old has the identity ident
 // now, which Regenerate and Reset give it, unless s has cached the ID of another session
 // since: a session of the store that was never saved must not hide one that was. The
 // caller holds valuesMu.
-func recacheID(c fiber.Ctx, s *Store, old string, ident *sessionIdentity) {
-	if entry := requestIDs(c).of(s); entry != nil && entry.id != old {
+func recacheID(rctx *fasthttp.RequestCtx, s *Store, old string, ident *sessionIdentity) {
+	if entry := requestIDs(rctx).of(s); entry != nil && entry.id != old {
 		return
 	}
-	cacheID(c, s, ident)
+	cacheID(rctx, s, ident)
 }
 
 // extractorRoot identifies an extractor well enough to notice that the Extractor of

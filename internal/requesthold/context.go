@@ -71,6 +71,7 @@ type Context struct {
 	readsLocals bool                     // user ends in the user values of the request, which Value reads the copy of instead
 	ends        bool                     // a handler was given the context, which ends with it; any other never ends
 	contained   bool                     // panicked was answered for on the goroutine that ran the adaptor (see Failure)
+	stopped     bool                     // the handler returned, and had asked for the context, which the shutdown ended (see Stopped)
 }
 
 // canceler is a context of the context package and what cancels it.
@@ -158,6 +159,38 @@ func (c *Context) Share() {
 	c.holders.Store(2)
 }
 
+// Middleware tells a net/http middleware from others: an app can run in that of another app.
+type Middleware struct{ _ byte } // without a size, two could have the same address
+
+type nextKey struct{ of *Middleware }
+
+// SetNext leaves next, what mw calls for the request of c, for Next.
+func (c *Context) SetNext(mw *Middleware, next http.Handler) {
+	c.writer.next, c.writer.nextOf = next, mw
+}
+
+// Next returns what SetNext has left for the request that mw calls the handler behind it with, or nil if both w and the context of r
+// are of its own. A w that wraps the one it was given has an Unwrap method, as http.ResponseController needs.
+func Next(mw *Middleware, w http.ResponseWriter, r *http.Request) http.Handler {
+	for {
+		switch writer := w.(type) {
+		case *watchedWriter:
+			if writer.nextOf == mw {
+				return writer.next
+			}
+			w = nil
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = writer.Unwrap()
+		default:
+			next, ok := r.Context().Value(nextKey{mw}).(http.Handler)
+			if !ok {
+				return nil
+			}
+			return next
+		}
+	}
+}
+
 // Release ends c, or leaves that to the other one who holds it (see Share).
 func (c *Context) Release() {
 	if c.holders.Add(-1) <= 0 {
@@ -203,6 +236,9 @@ func (c *Context) Value(key any) any {
 		if c.locals[i].key == lookup {
 			return c.locals[i].value
 		}
+	}
+	if next, ok := key.(nextKey); ok && next.of == c.writer.nextOf {
+		return c.writer.next
 	}
 	if c.user != nil && !c.readsLocals {
 		if value := c.user.Value(key); value != nil {

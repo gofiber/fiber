@@ -31,6 +31,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/static"
 	"github.com/gofiber/fiber/v3/middleware/timeout"
 	"github.com/gofiber/utils/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 )
@@ -264,6 +265,27 @@ func Test_Compress_Vary(t *testing.T) {
 			} else {
 				require.Equal(t, tc.wantVary, resp.Header.Get(fiber.HeaderVary))
 			}
+		})
+	}
+}
+
+// Test_Compress_Vary_AnySpelling pins that a Vary stays which the handler wrote in lower case under
+// DisableHeaderNormalizing: without it, a shared cache hands the response of one tenant to all of them.
+func Test_Compress_Vary_AnySpelling(t *testing.T) {
+	t.Parallel()
+	for name, send := range map[string]fiber.Handler{
+		"compressed": compressTestSendReadme,
+		"too short":  func(c fiber.Ctx) error { return c.SendString("short") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := fiber.New(fiber.Config{DisableHeaderNormalizing: true})
+			app.Use(New())
+			app.Get("/", func(c fiber.Ctx) error {
+				c.Set("vary", "x-tenant")
+				return send(c)
+			})
+			require.Equal(t, []string{"x-tenant, Accept-Encoding"}, compressTestGet(t, app, "gzip").Header.Values(fiber.HeaderVary))
 		})
 	}
 }
@@ -1416,6 +1438,22 @@ func Test_Compress_BrokenStream(t *testing.T) {
 				require.ErrorIs(t, resp.Body.Close(), io.ErrUnexpectedEOF)
 			})
 		}
+	}
+}
+
+// A long response of a net/http handler is streamed to a GET and encoded part by part, so the length that it has encoded at
+// once is not the one the GET gets (RFC 9110 Section 8.6).
+func Test_Compress_HeadOfAStreamNamesNoLength(t *testing.T) {
+	t.Parallel()
+	app := fiber.New()
+	app.All("/", New(), adaptor.HTTPHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, err := w.Write(bytes.Repeat(filedata, 1+2<<20/len(filedata)))
+		assert.NoError(t, err)
+	}))
+	for _, method := range []string{fiber.MethodGet, fiber.MethodHead} {
+		resp := apptest.Do(t, app, apptest.Req(method, "/", acceptGzip), testConfig)
+		require.Equal(t, "gzip", resp.Header.Get(fiber.HeaderContentEncoding), method)
+		require.Equal(t, int64(-1), resp.ContentLength, method)
 	}
 }
 

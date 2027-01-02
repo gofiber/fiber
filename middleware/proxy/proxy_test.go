@@ -481,6 +481,75 @@ func Test_Proxy_DoRedirects_StreamedRequestBody(t *testing.T) {
 	}
 }
 
+// Test_Proxy_StreamedRequestBodyIsSentWholeOrNot pins what a handler that tries another upstream sends of a body which the
+// server streams (StreamRequestBody): all of it if the server had read it ahead, or nothing, and not the part of it that
+// the first upstream left behind.
+func Test_Proxy_StreamedRequestBodyIsSentWholeOrNot(t *testing.T) {
+	t.Parallel()
+	failing := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) //nolint:errcheck // it fails in any case
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(failing.Close)
+	upstream := fiber.New()
+	upstream.Use(func(c fiber.Ctx) error { return c.SendString(strconv.Itoa(len(c.Body()))) })
+	working := listenUpstream(t, upstream)
+	small, large := strings.Repeat("a", 100), strings.Repeat("a", 50_000)
+	for name, tc := range map[string]struct {
+		change func(c fiber.Ctx)
+		body   string
+		want   string
+		status int
+		chunks bool
+	}{
+		"small":    {body: small, want: "100", status: fiber.StatusOK},
+		"large":    {body: large, want: errUploadSent.Error(), status: fiber.StatusInternalServerError},
+		"chunked":  {body: small, chunks: true, want: errUploadSent.Error(), status: fiber.StatusInternalServerError},
+		"replaced": {body: large, want: "3", status: fiber.StatusOK, change: func(c fiber.Ctx) { c.Request().SetBodyString("new") }},
+	} {
+		for helper, send := range map[string]func(addr string) fiber.Handler{
+			"Do":       func(addr string) fiber.Handler { return func(c fiber.Ctx) error { return Do(c, "http://"+addr) } },
+			"Balancer": func(addr string) fiber.Handler { return Balancer(Config{Servers: []string{addr}}) },
+		} {
+			t.Run(name+"/"+helper, func(t *testing.T) {
+				t.Parallel()
+				first, second := send(failing.Listener.Addr().String()), send(working)
+				app := fiber.New(fiber.Config{StreamRequestBody: true})
+				app.Post("/", func(c fiber.Ctx) error {
+					require.Error(t, first(c))
+					if tc.change != nil {
+						tc.change(c)
+					}
+					return second(c)
+				})
+				req := httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(tc.body))
+				if tc.chunks {
+					req.ContentLength, req.TransferEncoding = -1, []string{"chunked"}
+				}
+				resp := apptest.Do(t, app, req, fiber.TestConfig{Timeout: 5 * time.Second, FailOnTimeout: true})
+				require.Equal(t, tc.want, apptest.Body(t, resp))
+				require.Equal(t, tc.status, resp.StatusCode)
+			})
+		}
+	}
+}
+
+// Test_Proxy_ModifyResponseSetsTheNextRequestBody pins that another exchange sends the body that ModifyResponse has set on
+// the request, although the first one has read the streamed body.
+func Test_Proxy_ModifyResponseSetsTheNextRequestBody(t *testing.T) {
+	t.Parallel()
+	upstream := fiber.New()
+	upstream.Use(func(c fiber.Ctx) error { return c.SendString(strconv.Itoa(len(c.Body()))) })
+	addr := listenUpstream(t, upstream)
+	app := fiber.New(fiber.Config{StreamRequestBody: true})
+	first := Balancer(Config{Servers: []string{addr}, ModifyResponse: func(c fiber.Ctx) error {
+		c.Request().SetBodyString("new")
+		return nil
+	}})
+	app.Post("/", func(c fiber.Ctx) error { return errors.Join(first(c), Do(c, "http://"+addr)) })
+	apptest.ExpectBody(t, app, httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader(strings.Repeat("a", 50_000))), fiber.StatusOK, "3")
+}
+
 // A small streamed upload is still the body of the request for the middleware in front once it was forwarded.
 func Test_Proxy_KeepsSmallStreamedBody(t *testing.T) {
 	t.Parallel()

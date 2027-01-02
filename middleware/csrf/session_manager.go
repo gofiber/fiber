@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/internal/sessionvalue"
 	"github.com/gofiber/fiber/v3/log"
 	"github.com/gofiber/fiber/v3/middleware/session"
 )
@@ -22,6 +23,9 @@ type sessionKeyType int
 const (
 	sessionKey sessionKeyType = 0
 )
+
+// KeptInSession has a save of the session leave the token as it is stored, see sessionvalue.
+func (sessionKeyType) KeptInSession() {}
 
 func newSessionManager(s *session.Store) *sessionManager {
 	// Create new storage handler
@@ -81,86 +85,77 @@ func save(sess *session.Session) error {
 	return nil
 }
 
-// get token from session
-func (m *sessionManager) getRaw(c fiber.Ctx, key string, raw []byte) ([]byte, error) {
-	sess := m.middleware(c)
+// hold returns the token of the session for the request, and when it expires. A session without a valid one is given one,
+// and one with less than half of its lifetime left is renewed. The token is stored at once and on its own: requests that
+// run at the same time are given the same one, and store nothing else that they have loaded with it.
+//
+// sent is the token that an unsafe request sent, or "" for a safe one. If the session does not have it, "" is returned. With
+// SingleUseToken it is replaced.
+func (m *sessionManager) hold(c fiber.Ctx, sent string, cfg *Config, singleUse *singleUse) (string, time.Time, error) {
+	expires := time.Now().Add(cfg.IdleTimeout)
+	var sess *session.Session
+	managed := m.middleware(c)
+	if managed != nil {
+		sess = managed.Session
+	} else {
+		var err error
+		if sess, err = m.load(c); err != nil {
+			return "", time.Time{}, fmt.Errorf("csrf: failed to fetch token from storage: %w", err)
+		}
+		if sess == nil { // no session can hold the token
+			if sent != "" {
+				return "", time.Time{}, nil
+			}
+			return cfg.KeyGenerator(), expires, nil
+		}
+		defer sess.Release()
+	}
+
+	replaces := sent != "" && cfg.SingleUseToken
 	var token Token
-	var ok bool
-
-	if sess != nil {
-		token, ok = sess.Get(sessionKey).(Token)
-	} else {
-		// Try to get the session from the store
-		storeSess, err := m.load(c)
-		if storeSess == nil {
-			return nil, err
+	next := ""
+	err := sessionvalue.Update(c, sess, sessionKey, func(value any) (any, bool) {
+		var ok bool
+		token, ok = value.(Token)
+		valid := ok && !token.Expiration.Before(time.Now()) && compareTokens(dummyValue, token.Raw) &&
+			(!cfg.SingleUseToken || !singleUse.takenMeanwhile(token.Key))
+		switch {
+		case sent != "" && (!valid || !compareStrings(sent, token.Key)):
+			token = Token{}
+			return nil, false
+		case !valid || replaces:
+			if next == "" {
+				next = cfg.KeyGenerator()
+			}
+			token = Token{Key: next, Raw: dummyValue, Expiration: expires}
+		case time.Until(token.Expiration) > cfg.IdleTimeout/2:
+			return nil, false
+		default:
+			token.Expiration = expires
 		}
-		// token.Raw stays valid after Release only because session Reset() does
-		// not scrub values; copy it before Release if that ever changes.
-		defer storeSess.Release()
-		token, ok = storeSess.Get(sessionKey).(Token)
+		return token, true
+	})
+	if err == nil && token.Key == "" {
+		return "", time.Time{}, nil
 	}
-
-	if ok {
-		if token.Expiration.Before(time.Now()) || key != token.Key || !compareTokens(raw, token.Raw) {
-			return nil, nil
-		}
-		return token.Raw, nil
+	if err == nil && managed == nil {
+		err = save(sess) // slides the idle timeout of the session and sends its cookie
 	}
-
-	return nil, nil
-}
-
-// setRaw stores the token in the session, or renews it, and returns when it expires.
-func (m *sessionManager) setRaw(c fiber.Ctx, key string, raw []byte, exp time.Duration) (time.Time, error) {
-	expires := time.Now().Add(exp)
-	sess := m.middleware(c)
-	if sess != nil {
-		// A token still stored with more than half its lifetime left is left as it is: a Set
-		// would make this request a writer of the session, whose save then stands in for a
-		// change another request stored while it ran, such as a role taken away. The cookie
-		// expires with the token, so the browser does not keep sending one that is gone.
-		if token, ok := sess.Get(sessionKey).(Token); ok && token.Key == key && token.kept(raw, exp) {
-			return token.Expiration, nil
-		}
-		// the key is crucial in crsf and sometimes a reference to another value which can be reused later(pool/unsafe values concept), so a copy is made here
-		sess.Set(sessionKey, Token{Key: key, Raw: raw, Expiration: expires})
-	} else {
-		// Try to get the session from the store
-		storeSess, err := m.load(c)
-		if storeSess == nil {
-			return expires, err
-		}
-		defer storeSess.Release()
-		storeSess.Set(sessionKey, Token{Key: key, Raw: raw, Expiration: expires})
-		if err := save(storeSess); err != nil {
-			return time.Time{}, err
-		}
+	switch {
+	case err == nil:
+		return token.Key, token.Expiration, nil
+	case replaces:
+		return "", time.Time{}, fmt.Errorf("csrf: failed to delete token from storage: %w", err)
+	default:
+		return "", time.Time{}, fmt.Errorf("csrf: failed to store token in storage: %w", err)
 	}
-	return expires, nil
-}
-
-// keptKey returns the key of the token the session middleware holds when setRaw would leave it as it is, or "".
-func (m *sessionManager) keptKey(c fiber.Ctx, raw []byte, exp time.Duration) string {
-	if sess := m.middleware(c); sess != nil {
-		if token, ok := sess.Get(sessionKey).(Token); ok && token.kept(raw, exp) {
-			return token.Key
-		}
-	}
-	return ""
-}
-
-// kept reports whether setRaw leaves the token as it is: it has more than half its lifetime left.
-func (t *Token) kept(raw []byte, exp time.Duration) bool {
-	return compareTokens(raw, t.Raw) && time.Until(t.Expiration) > exp/2
 }
 
 // delete token from session
 func (m *sessionManager) delRaw(c fiber.Ctx) error {
-	sess := m.middleware(c)
-	if sess != nil {
-		sess.Delete(sessionKey)
-		return nil
+	remove := func(value any) (any, bool) { return nil, value != nil }
+	if sess := m.middleware(c); sess != nil {
+		return sessionvalue.Update(c, sess.Session, sessionKey, remove)
 	}
 	// Try to get the session from the store
 	storeSess, err := m.load(c)
@@ -168,6 +163,8 @@ func (m *sessionManager) delRaw(c fiber.Ctx) error {
 		return err
 	}
 	defer storeSess.Release()
-	storeSess.Delete(sessionKey)
+	if err := sessionvalue.Update(c, storeSess, sessionKey, remove); err != nil {
+		return err
+	}
 	return save(storeSess)
 }

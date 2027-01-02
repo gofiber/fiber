@@ -180,9 +180,17 @@ func NewWithStore(config ...Config) (fiber.Handler, *Store) {
 			return c.Next()
 		}
 
+		// The request has its session already when c.RestartRouting leads it here again, or when the middleware is
+		// registered twice for its route: a second one would be saved apart from that. One that a handler destroyed, or
+		// whose middleware a panic unwound, is not saved any more, so what comes now starts another.
+		outer := currentMiddleware(c)
+		if m := outer.find(cfg.Store.installed); m != nil && !m.is(lifeDestroyed) && !m.is(lifeUnwound) {
+			return c.Next()
+		}
+
 		// Acquire session middleware
 		m := acquireMiddleware()
-		if err := m.initialize(c, &cfg); err != nil {
+		if err := m.initialize(c, &cfg, outer); err != nil {
 			releaseMiddleware(m)
 			handleSessionError(c, cfg.ErrorHandler, err)
 			// The session the request named could not be loaded, and the response, the
@@ -288,7 +296,7 @@ func storeMiddlewareContext(c fiber.Ctx, session *Session, m *Middleware) bool {
 // clearMiddlewareLocals clears the session ID and the middleware from the Fiber
 // locals. A Store.Get after the middleware ended finds neither: it looks at the IDs
 // that Store.Get cached, and then reads the session ID from the request, as for a
-// request the middleware did not serve.
+// request the middleware did not serve, and from the response, see sentID.
 func clearMiddlewareLocals(c fiber.Ctx) {
 	valuesMu.Lock()
 	defer valuesMu.Unlock()
@@ -299,13 +307,13 @@ func clearMiddlewareLocals(c fiber.Ctx) {
 // initialize sets up middleware for the request. It returns an error when the
 // session cannot be loaded from the store (e.g. the backing storage is down)
 // so the request can fail gracefully instead of crashing the server.
-func (m *Middleware) initialize(c fiber.Ctx, cfg *Config) error {
+//
+// outer is the middleware still current in this request, nil if there is none: the one
+// this runs inside, which storeMiddlewareContext is about to replace.
+func (m *Middleware) initialize(c fiber.Ctx, cfg *Config, outer *Middleware) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// The middleware still current in this request, if any, is the one this runs
-	// inside; storeMiddlewareContext is about to replace it.
-	outer := currentMiddleware(c)
 	session, err := cfg.Store.loadSession(c, outer)
 	if err != nil {
 		return err

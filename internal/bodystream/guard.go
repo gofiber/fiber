@@ -15,8 +15,8 @@ import (
 	"github.com/gofiber/fiber/v3/internal/requesthold"
 )
 
-// errEnded is what a read gets once the request is over.
-var errEnded = fmt.Errorf("bodystream: request body read after the request ended: %w", io.ErrUnexpectedEOF)
+// ErrEnded is what a read gets once the request is over.
+var ErrEnded = fmt.Errorf("bodystream: request body read after the request ended: %w", io.ErrUnexpectedEOF)
 
 // Guard stands in for the body stream of fasthttp's server on a request. The server takes its stream back when it is
 // done with the request, and no read may reach it from then on. The callback of SendStreamWriter, or a goroutine that a
@@ -73,7 +73,7 @@ func (g *Guard) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	if g.ended.Load() {
-		return 0, errEnded
+		return 0, ErrEnded
 	}
 	n, err := g.stream.Read(p)
 	g.eof = errors.Is(err, io.EOF)

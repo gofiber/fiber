@@ -17,6 +17,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/extractors"
+	"github.com/gofiber/fiber/v3/internal/answer/answertest"
 	"github.com/gofiber/fiber/v3/internal/apptest"
 	"github.com/gofiber/fiber/v3/internal/loggertest"
 	"github.com/gofiber/fiber/v3/internal/redact"
@@ -436,7 +437,15 @@ func Test_Challenge(t *testing.T) {
 	answerStatus := func(status int, text string) fiber.ErrorHandler {
 		return func(c fiber.Ctx, _ error) error { return c.Status(status).SendString(text) }
 	}
+	// answerChallenge refuses every request with a 401 that has the given challenge.
+	answerChallenge := func(challenge string) fiber.ErrorHandler {
+		return func(c fiber.Ctx, _ error) error {
+			c.Set(fiber.HeaderWWWAuthenticate, challenge)
+			return fiber.ErrUnauthorized
+		}
+	}
 	const bearer, apiKey = `Bearer realm="Restricted"`, `ApiKey realm="Restricted"`
+	const digestAndAPIKey = `Digest realm="b", qop="auth, auth-int", ` + apiKey
 	const invalidToken, scopeRead = `, error="invalid_token"`, `, error="insufficient_scope", scope="read"`
 	// forbidden and badRequest answer a refused request with the status RFC 6750 section 3.1 pairs with
 	// insufficient_scope and with invalid_request.
@@ -457,7 +466,7 @@ func Test_Challenge(t *testing.T) {
 		name          string
 		target        string // the request target, "/" when empty
 		authorization string
-		www           string // the WWW-Authenticate header of the answer, "" for none
+		www           string // the lines of the WWW-Authenticate header of the answer, "" for none
 		proxy         string // the Proxy-Authenticate header of the answer, "" for none
 		config        Config
 		status        int
@@ -663,6 +672,44 @@ func Test_Challenge(t *testing.T) {
 			name: "returned proxy auth required error", status: fiber.StatusProxyAuthRequired, proxy: bearer,
 			config: Config{Validator: rejectAllKeys, ErrorHandler: answerWith(fiber.ErrProxyAuthRequired)},
 		},
+		// What an ErrorHandler has set stays, or a handler it goes on to: a 401 names every scheme that opens the resource.
+		{
+			name: "next to the challenge of another scheme", status: fiber.StatusUnauthorized,
+			config: Config{Validator: rejectAllKeys, ErrorHandler: answerChallenge(`Basic realm="a, Bearer b"`)},
+			www:    `Basic realm="a, Bearer b"` + "\n" + bearer,
+		},
+		{
+			name: "own challenge of the same scheme", status: fiber.StatusUnauthorized, www: `Basic realm="a", bearer realm="b"`,
+			config: Config{Validator: rejectAllKeys, ErrorHandler: answerChallenge(`Basic realm="a", bearer realm="b"`)},
+		},
+		{
+			name: "own challenge of one scheme of a chain", status: fiber.StatusUnauthorized,
+			config: Config{Validator: rejectAllKeys, Extractor: twoSchemes, ErrorHandler: answerChallenge(`ApiKey realm="a"`)},
+			www:    `ApiKey realm="a"` + "\n" + bearer + ", " + apiKey,
+		},
+		{
+			name: "own challenge of another scheme than Challenge", status: fiber.StatusUnauthorized,
+			config: Config{Validator: rejectAllKeys, Extractor: queryThenCookie, Challenge: apiKey, ErrorHandler: answerChallenge(`Basic realm="a"`)},
+			www:    `Basic realm="a"` + "\n" + apiKey,
+		},
+		{
+			name: "own challenge of the scheme of Challenge", status: fiber.StatusUnauthorized, www: `apikey realm="a"`,
+			config: Config{Validator: rejectAllKeys, Extractor: queryThenCookie, Challenge: apiKey, ErrorHandler: answerChallenge(`apikey realm="a"`)},
+		},
+		{
+			name: "own challenge of one of the schemes of Challenge", status: fiber.StatusUnauthorized,
+			config: Config{Validator: rejectAllKeys, Extractor: queryThenCookie, Challenge: digestAndAPIKey, ErrorHandler: answerChallenge(`Digest realm="a"`)},
+			www:    `Digest realm="a"` + "\n" + digestAndAPIKey,
+		},
+		{
+			name: "own challenges of both schemes of Challenge", status: fiber.StatusUnauthorized, www: `ApiKey, Digest realm="a"`,
+			config: Config{Validator: rejectAllKeys, Extractor: queryThenCookie, Challenge: digestAndAPIKey, ErrorHandler: answerChallenge(`ApiKey, Digest realm="a"`)},
+		},
+		{
+			name: "own parameters that are named like the scheme", status: fiber.StatusUnauthorized,
+			config: Config{Validator: rejectAllKeys, ErrorHandler: answerChallenge(`Basic realm="a", Bearer="b", Bearer = "b"`)},
+			www:    `Basic realm="a", Bearer="b", Bearer = "b"` + "\n" + bearer,
+		},
 		// Both default challenges use HTTP quoted-string escaping rather than Go syntax.
 		{
 			name: "default ApiKey challenge escaping", status: http.StatusUnauthorized,
@@ -704,10 +751,22 @@ func Test_Challenge(t *testing.T) {
 			authorization := apptest.WithHeaderIf(fiber.HeaderAuthorization, tc.authorization)
 			req := apptest.Req(fiber.MethodGet, cmp.Or(tc.target, "/"), authorization)
 			resp := apptest.Expect(t, app, req, tc.status)
-			require.Equal(t, tc.www, resp.Header.Get(fiber.HeaderWWWAuthenticate), fiber.HeaderWWWAuthenticate)
+			require.Equal(t, tc.www, strings.Join(resp.Header.Values(fiber.HeaderWWWAuthenticate), "\n"), fiber.HeaderWWWAuthenticate)
 			require.Equal(t, tc.proxy, resp.Header.Get(fiber.HeaderProxyAuthenticate), fiber.HeaderProxyAuthenticate)
 		})
 	}
+}
+
+// With an ErrorHandler that goes on without a key, a handler that was given up on may still write the response.
+func Test_Challenge_TimedOutResponse(t *testing.T) {
+	t.Parallel()
+	answertest.Run(t, &answertest.Case{
+		New: func() fiber.Handler {
+			return New(Config{Validator: rejectAllKeys, ErrorHandler: func(c fiber.Ctx, _ error) error { return c.Next() }})
+		},
+		Handler: func(c fiber.Ctx) { c.Status(fiber.StatusUnauthorized) },
+		Changes: "Www-Authenticate",
+	})
 }
 
 // Test_New_InvalidConfig covers the configurations New refuses with a panic.

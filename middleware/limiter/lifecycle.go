@@ -97,6 +97,8 @@ func (l lifecycle[H]) New() fiber.Handler {
 		check = &keyCheck{}
 	}
 
+	inside := new(visits)
+
 	mediaType := fiber.MIMETextPlainCharsetUTF8
 	if cfg.customLimitReached {
 		mediaType = ""
@@ -127,6 +129,22 @@ func (l lifecycle[H]) New() fiber.Handler {
 			key = cfg.KeyGenerator(c)
 		}
 
+		visit := newVisit(c.RequestCtx(), key, maxRequests)
+		if !inside.enter(visit) {
+			return c.Next() // c.RestartRouting has led here once more
+		}
+		var hit H
+		var counted tally
+		running := false // whether the handlers behind the limiter run
+		// One function for both: with a second defer, the many returns here would keep the compiler from inlining them.
+		defer func() {
+			inside.leave(visit)
+			// A panic of the handlers goes on, to the recover middleware in front, which answers it with a 500.
+			if running && cfg.skipsHit(c, fiber.ErrInternalServerError) {
+				_, _ = ctr.giveBack(hit, counted, maxRequests) //nolint:errcheck // the panic is what the client is told of
+			}
+		}()
+
 		hit, counted, err := ctr.count(c, key, maxRequests, windowSec, refusal)
 		if err != nil {
 			return err
@@ -145,6 +163,8 @@ func (l lifecycle[H]) New() fiber.Handler {
 			return err
 		}
 
+		running = true
+
 		// Continue stack for reaching c.Res().StatusCode()
 		// Store err for returning
 		if cfg.SkipSuccessfulRequests || cfg.SkipFailedRequests {
@@ -152,6 +172,7 @@ func (l lifecycle[H]) New() fiber.Handler {
 		}
 		err = c.Next()
 
+		running = false
 		after := counted
 		var countErr error
 		if cfg.skipsHit(c, err) {
