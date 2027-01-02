@@ -43,7 +43,8 @@ A capture cannot add a `.` or `..` segment either. `{From: "/@*", To: "/users/$1
 cuts `../admin` out of `/@../admin`, a path with no dot segment for the router to
 resolve, so a rewritten path holding more dot segments than `To` itself is not
 used: the next rule is tried and the path stays as it was. `%2e` counts as a dot
-there, and a backslash, `%2f` and `%5c` as a slash.
+there, and a backslash, `%2f` and `%5c` as a slash, and parameters after a `;`,
+which servlet containers drop, do not hide a segment: `..;x` counts as `..`.
 
 ## Rule order
 

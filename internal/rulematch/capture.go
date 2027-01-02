@@ -83,11 +83,13 @@ func (c *Captures) Replace(target string) string {
 }
 
 // DotSegments counts the "." and ".." segments of s as some reader may: "%2e" is a dot, "\", "%2f"
-// and "%5c" are slashes, and "?" and "#" end a segment, not the count, so a capture cannot hide one.
+// and "%5c" are slashes, and "?" and "#" end a segment, not the count, so a capture cannot hide one. Nor can the
+// parameters a servlet container drops from a segment before it resolves it: "..;x" is "..".
 func DotSegments(s string) int {
 	count := 0
 	// dots in the current segment, -1 once it holds anything else
 	dots := 0
+	inParams := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == '%' && i+2 < len(s) {
@@ -96,6 +98,8 @@ func DotSegments(s string) int {
 				c, i = '.', i+2
 			case hi == '2' && lo == 'f', hi == '5' && lo == 'c':
 				c, i = '/', i+2
+			case hi == '3' && lo == 'b':
+				c, i = ';', i+2
 			}
 		}
 		switch {
@@ -103,7 +107,10 @@ func DotSegments(s string) int {
 			if dots == 1 || dots == 2 {
 				count++
 			}
-			dots = 0
+			dots, inParams = 0, false
+		case inParams:
+		case c == ';':
+			inParams = true
 		case c == '.' && dots >= 0:
 			dots++
 		default:
