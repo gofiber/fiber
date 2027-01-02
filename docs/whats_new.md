@@ -888,6 +888,7 @@ A custom constraint named `regex` gets its pattern as written, like the built-in
 - **Matched**: Detects when the current request path matched a registered route.
 - **Endpoint**: Looks ahead to the route that will handle the request, without advancing the handler chain, so global middleware can read its `Path` or `Name` before calling `Next`. It returns `nil` when no route will run. A route registered through `Domain` is reported only for a hostname its pattern matches.
 - **IsMiddleware**: Indicates if the current handler was registered as middleware.
+- **Refusal**: Returns the error the server refused the request with while reading it, such as `fiber.ErrRequestEntityTooLarge`, or `nil`. Middleware runs for such a request without its route, and can now tell.
 - **HasBody**: Checks whether the request includes a body.
 - **OverrideParam**: Overwrites the value of an existing route parameter, or does nothing if the parameter does not exist
 - **IsWebSocket**: Reports if the request attempts a WebSocket upgrade.
@@ -1152,16 +1153,15 @@ resolve to the **request**; use `c.Res().Get()`, `c.Res().GetHeaders()`, `c.Res(
   coding ought to name the ones it accepts, so the client can tell that case from an unsupported media type
   ([RFC 9110, Section 12.5.3](https://www.rfc-editor.org/rfc/rfc9110#section-12.5.3) and
   [Section 15.5.16](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.16)).
-- **Body()**: A `Content-Encoding` list of more than five codings, `identity` members included, is now answered
-  `415 Unsupported Media Type` before anything is decoded, since `BodyLimit` bounds each decoding step but not their
-  number. A chain of codings is now undone without replacing the request body, so slices returned by an earlier
-  `BodyRaw()` or by `Body()` stay valid for the whole handler, also under `ReduceMemoryUsage` and behind the adaptor
-  middleware.
+- **Body()**: A body with more than one content coding, such as `Content-Encoding: gzip, gzip`, is now answered
+  `415 Unsupported Media Type` before anything is decoded, since `DecompressedBodyLimit` bounds the size of each result
+  but not the time it takes to decode it. `identity` does not count as a coding. An app that receives such bodies can
+  decode them itself from `BodyRaw()`.
 - **FormValue(), FormFile(), MultipartForm() and Bind().Form()**: A form is read only where the form parser reads the
   bytes `Body()` returns. A urlencoded form under a `Content-Encoding` other than `identity`, and a multipart form under
-  one other than a single `gzip` (or `x-gzip`), or under a list longer than the five members `Body()` undoes, is refused:
-  `FormValue` finds query parameters only, `FormFile` and `MultipartForm` return `fiber.ErrUnsupportedMediaType`, and
-  `Bind().Form()` fails with `binder.ErrFormContentEncoding`.
+  one other than a single `gzip` (or `x-gzip`), is refused: `FormValue` finds query parameters only, `FormFile` and
+  `MultipartForm` return `fiber.ErrUnsupportedMediaType`, and `Bind().Form()` fails with
+  `binder.ErrFormContentEncoding`.
 - **Render()**: The `fiber.Map` passed as `bind` is no longer modified. `ViewBind` values and, with
   `PassLocalsToViews`, the `Locals` used to be written into it, so a map kept across requests carried the first
   request's values into every later render, and a nil `fiber.Map` panicked. They are now merged into a copy, and a
@@ -1327,6 +1327,8 @@ Fiber v3 introduces a new binding mechanism that binds request data to structs f
 A key bound into a struct can have at most 64 segments (`items[0][sku]` has three). A deeper key fails the bind with `binder.ErrKeyTooDeep`; map destinations are not limited. In a struct with a slice of structs inside a slice element or below a field of its own type, an index that can grow such a slice, such as the `3` in `items[0][variants][3][sku]`, counts as its value plus one elements of the largest such slice element, and keys that add up to more than 8 MiB fail the bind with `binder.ErrTooManyElements`. [Learn more](./api/bind.md#nested-and-array-form-fields).
 
 With `EnableSplittingOnParsers`, a value whose key is longer than 1,024 bytes is not split at its commas: a slice of strings or a map of them gets it as one element.
+
+`Bind().Query` and `Bind().Form`, and with them `Bind().Body` and `Bind().All`, drop an empty `[]` only at the end of a key, where it marks a list: `colors[]` still fills `Colors`. It was dropped anywhere in a key, so `col[]ors` filled the field as well; such a key now matches nothing. [Learn more](./api/bind.md#bracket-notation).
 
 `Bind().Form`, `Bind().Body` and `Bind().All` read a `Content-Type` with a tab before its parameters, such as `multipart/form-data<TAB>; boundary=x`, as the form readers do; a multipart form sent that way used to bind nothing.
 
@@ -2231,6 +2233,10 @@ An icon is served with its own media type instead of always `image/x-icon`: the 
 
 The `ExcludeVars` field has been removed from the EnvVar middleware configuration. When upgrading, remove any references to this field and explicitly list the variables you wish to expose using `ExportVars`.
 
+### ExpVar and Pprof
+
+Both middlewares answer `GET` and `HEAD` only and refuse any other method with `405 Method Not Allowed`; they used to answer every method. `POST` still works for `/debug/pprof/symbol`, which `go tool pprof` uses. What they serve carries `Cache-Control: no-store`, so a cache in front no longer replays it, and a request the server refused while reading it, such as one over `BodyLimit`, no longer takes a profile or gets its headers.
+
 ### Filesystem
 
 The filesystem middleware was removed to reduce confusion with the static middleware.
@@ -2318,6 +2324,8 @@ func main() {
 </details>
 
 For a request the timeout middleware gave up on, `${status}`, `${bytesSent}`, `${resBody}`, `${respHeader:}` and the default format report the timeout response the client receives. Tags that read the request, such as `${cookie:}`, `${query:}`, `${reqHeader:}` or `${body}`, and behind a trusted proxy `${ip}`, log nothing, since the timed-out handler may still read or change it. The logger returns the timeout error for such a request instead of `nil`, so `cache`, `compress`, `etag` or `idempotency` registered before it no longer store or rewrite the timed-out handler's response. An error-handling middleware registered before the logger now receives that error too and should check `c.IsAbandoned()` before it writes. `${method}`, `${path}`, `${url}`, `${protocol}`, `${host}` and the default format log the request line as it reached the logger, and tags registered with `RegisterContextTag` log nothing for such a request.
+
+A request is logged once when a handler behind the logger or the `ErrorHandler` calls `c.RestartRouting()`; it used to get one more line for every restart. A handler that restarts the routing now gets the error of the restarted handlers, as it does without the logger, so `cache` behind the logger no longer stores the error page as that handler's response. A request the server refused while reading it, such as one over `BodyLimit`, is logged with the status it was refused with, whatever the middleware answered, and the logger leaves its `ErrorHandler` run to Fiber.
 
 Tags that log a request-derived value, such as `${ua}`, `${referer}`, `${path}`, `${reqHeader:}` or `${error}`, now escape `"` and `\` with a backslash, so a value cannot end a quoted field of formats like `CombinedFormat` or `JSONFormat`. A logged `\` now appears as `\\`. `${body}`, `${resBody}`, `${respHeader:}` and the default format are unchanged.
 

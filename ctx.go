@@ -18,7 +18,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/underway"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
@@ -65,6 +67,7 @@ type DefaultCtx struct {
 	watched                *watchState                  // What the request keeps for the watcher of its app; nil without one
 	viewBindMap            Map                          // Default view map to bind template engine
 	resume                 *chainPosition               // Handler that Next goes on behind after its RestartRouting; nil for the one of route
+	underway               underway.Notes               // What middlewares that run noted, to know it after a RestartRouting
 	values                 [maxParams]string            // Route parameter values
 	baseURI                string                       // HTTP base uri
 	pathOriginal           string                       // Original HTTP path
@@ -540,6 +543,13 @@ func (c *DefaultCtx) Redirect() *Redirect {
 	}
 
 	return c.redirect
+}
+
+// Refusal returns the error the server refused this request with while reading it, such as ErrRequestEntityTooLarge for
+// a body over BodyLimit, or nil for any other request. No route handler runs for a refused request: the handlers
+// registered with Use run, then the ErrorHandler gets this error and answers.
+func (c *DefaultCtx) Refusal() error {
+	return errorreplay.Err(c.fasthttp)
 }
 
 // ViewBind Add vars to default view var map binding to template engine.
@@ -1020,6 +1030,7 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	c.indexRoute = -1
 	c.indexHandler = 0
 	c.resume = nil
+	c.underway.Clear()
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false

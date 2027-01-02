@@ -2095,7 +2095,7 @@ func Test_Logger_SharedByApps_ErrorHandler(t *testing.T) {
 }
 
 // The logger runs the ErrorHandler itself, so one that restarts the routing gets back to it. That has to end, but not
-// before a handler has tried a second page.
+// before a handler has tried a second page. Each logger writes one line for the request.
 func Test_Logger_ErrorHandlerRestartsRouting(t *testing.T) {
 	t.Parallel()
 	restartTo := func(path string) fiber.ErrorHandler {
@@ -2118,20 +2118,19 @@ func Test_Logger_ErrorHandlerRestartsRouting(t *testing.T) {
 		target  string
 		body    string
 		status  int
-		lines   int // one for each pass through the logger
 	}{
-		{name: "to a page", handler: restartTo("/error"), method: fiber.MethodGet, target: "/fail", status: fiber.StatusOK, body: "sorry", lines: 2},
-		{name: "to a second page", handler: secondPage, method: fiber.MethodPost, target: "/fail", status: fiber.StatusServiceUnavailable, body: "fallback", lines: 3},
-		{name: "without end", handler: restartTo("/error"), method: fiber.MethodPost, target: "/fail", status: fiber.StatusInternalServerError, body: "Internal Server Error", lines: 11},
-		{name: "without end after Abandon", handler: restartTo("/error"), method: fiber.MethodPost, target: "/abandon", status: fiber.StatusInternalServerError, body: "Internal Server Error", lines: 11},
-		{name: "without end in a mounted app", handler: restartTo("/sub/error"), method: fiber.MethodPost, target: "/sub/fail", status: fiber.StatusInternalServerError, body: "Internal Server Error", lines: 11},
+		{name: "to a page", handler: restartTo("/error"), method: fiber.MethodGet, target: "/fail", status: fiber.StatusOK, body: "sorry"},
+		{name: "to a second page", handler: secondPage, method: fiber.MethodPost, target: "/fail", status: fiber.StatusServiceUnavailable, body: "fallback"},
+		{name: "without end", handler: restartTo("/error"), method: fiber.MethodPost, target: "/fail", status: fiber.StatusInternalServerError, body: "Internal Server Error"},
+		{name: "without end after Abandon", handler: restartTo("/error"), method: fiber.MethodPost, target: "/abandon", status: fiber.StatusInternalServerError, body: "Internal Server Error"},
+		{name: "without end in a mounted app", handler: restartTo("/sub/error"), method: fiber.MethodPost, target: "/sub/fail", status: fiber.StatusInternalServerError, body: "Internal Server Error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			fail := func(fiber.Ctx) error { return errors.New("failed") }
-			var logged bytes.Buffer
+			var logged, second bytes.Buffer
 			app, sub := fiber.New(fiber.Config{ErrorHandler: tc.handler}), fiber.New(fiber.Config{ErrorHandler: tc.handler})
-			app.Use(New(Config{Stream: &logged, Format: "${status}\n"}))
+			app.Use(New(Config{Stream: &logged, Format: "${status}\n"}), New(Config{Stream: &second, Format: "${status}\n"}))
 			app.All("/fail", fail)
 			app.All("/abandon", func(c fiber.Ctx) error { c.Abandon(); return fail(c) })
 			app.Get("/error", func(c fiber.Ctx) error { return c.SendString("sorry") })
@@ -2139,7 +2138,151 @@ func Test_Logger_ErrorHandlerRestartsRouting(t *testing.T) {
 			app.Use("/sub", sub)
 
 			apptest.ExpectBody(t, app, apptest.Req(tc.method, tc.target), tc.status, tc.body)
-			require.Equal(t, strings.Repeat(strconv.Itoa(tc.status)+"\n", tc.lines), logged.String())
+			require.Equal(t, strconv.Itoa(tc.status)+"\n", logged.String())
+			require.Equal(t, logged.String(), second.String())
+		})
+	}
+}
+
+// A handler that restarts the routing gets the error of the restarted handlers, as it does without the logger, so that
+// a middleware in between, such as cache, does not take the error page for the handler's response.
+func Test_Logger_HandlerRestartsRouting(t *testing.T) {
+	t.Parallel()
+	app, logged := loggerTestApp(t, &Config{Format: "${status} ${path} ${error}\n"})
+	var seen []error
+	app.Use(func(c fiber.Ctx) error {
+		err := c.Next()
+		seen = append(seen, err)
+		return err
+	})
+	app.Get("/moved", func(c fiber.Ctx) error { c.Path("/new"); return c.RestartRouting() })
+	app.Get("/new", func(c fiber.Ctx) error { return c.SendString("new") })
+	app.Get("/gone", func(c fiber.Ctx) error { c.Path("/fail"); return c.RestartRouting() })
+	app.Get("/fail", func(fiber.Ctx) error { return fiber.ErrGone })
+
+	apptest.ExpectBody(t, app, "/moved", fiber.StatusOK, "new")
+	apptest.ExpectBody(t, app, "/gone", fiber.StatusGone, "Gone")
+	require.Equal(t, "200 /new -\n410 /fail Gone\n", logged.String())
+	require.Equal(t, []error{nil, nil, fiber.ErrGone, fiber.ErrGone}, seen)
+}
+
+// Once the line is written, a restart by a middleware in front of the logger gets another one, also after a handler that
+// kept the context, as that of sse does. A restart by a handler that has timed out gets none.
+func Test_Logger_RestartAfterTheLine(t *testing.T) {
+	t.Parallel()
+	var logged bytes.Buffer
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		if err := c.Next(); err != nil || c.Path() == "/new" {
+			return err
+		}
+		c.Path("/new")
+		return c.RestartRouting()
+	}, New(Config{Stream: &logged, Format: "${path}\n"}))
+	app.Get("/old", func(fiber.Ctx) error { return nil })
+	app.Get("/new", func(fiber.Ctx) error { return nil })
+	app.Get("/kept", func(c fiber.Ctx) error { c.Abandon(); return nil })
+	answered, done := make(chan struct{}), make(chan struct{})
+	app.Get("/late", timeout.New(func(c fiber.Ctx) error {
+		defer close(done)
+		<-answered
+		c.Path("/new")
+		return c.RestartRouting()
+	}, timeout.Config{Timeout: 20 * time.Millisecond}))
+
+	apptest.Expect(t, app, "/old", fiber.StatusOK)
+	apptest.Expect(t, app, "/kept", fiber.StatusOK)
+	apptest.Expect(t, app, "/late", fiber.StatusServiceUnavailable)
+	close(answered)
+	apptest.Recv(t, done, 5*time.Second, "the handler that timed out did not finish")
+	require.Equal(t, "/old\n/new\n/kept\n/new\n/late\n", logged.String())
+}
+
+// Fiber answers a request the server refused with the ErrorHandler, after the middleware has run without the route.
+func Test_Logger_RefusedRequest(t *testing.T) {
+	t.Parallel()
+	restart := func(c fiber.Ctx, err error) error {
+		return errors.Join(c.RestartRouting(), fiber.DefaultErrorHandler(c, err))
+	}
+	for _, tc := range []struct {
+		handler      fiber.Handler // the last one registered with Use
+		errorHandler fiber.ErrorHandler
+		name         string
+		err          string
+	}{
+		{name: "passes", handler: func(c fiber.Ctx) error { return c.Next() }, err: "-"},
+		{name: "fails", handler: func(fiber.Ctx) error { return fiber.ErrUnauthorized }, err: "Unauthorized"},
+		{name: "answers", handler: func(c fiber.Ctx) error { return c.Status(fiber.StatusNotFound).SendString("no page") }, err: "-"},
+		{name: "runs again", handler: func(c fiber.Ctx) error { return c.Next() }, errorHandler: restart, err: "-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				logged  bytes.Buffer
+				handled []error
+			)
+			app := fiber.New(fiber.Config{BodyLimit: 4, ErrorHandler: func(c fiber.Ctx, err error) error {
+				handled = append(handled, err)
+				if tc.errorHandler != nil {
+					return tc.errorHandler(c, err)
+				}
+				return fiber.DefaultErrorHandler(c, err)
+			}})
+			app.Use(New(Config{Stream: &logged, Format: "${status} ${error} [${resBody}] ${bytesSent}\n"}), tc.handler)
+			app.Post("/", func(c fiber.Ctx) error { return c.SendString("ok") })
+
+			_, err := app.Test(httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("too large")))
+			require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+			require.Equal(t, "413 "+tc.err+" [] 0\n", logged.String())
+			require.Equal(t, []error{fiber.ErrRequestEntityTooLarge}, handled)
+		})
+	}
+}
+
+// The logger reuses its data, which must not keep the refusal of an earlier request.
+func Test_Logger_AfterRefusedRequest(t *testing.T) {
+	t.Parallel()
+	var logged bytes.Buffer
+	app := fiber.New(fiber.Config{BodyLimit: 4})
+	app.Use(New(Config{Stream: &logged, Format: "${status}\n"}))
+	app.Post("/", func(fiber.Ctx) error { return nil })
+
+	for range 10 {
+		_, err := app.Test(httptest.NewRequest(fiber.MethodPost, "/", strings.NewReader("too large")))
+		require.ErrorIs(t, err, fasthttp.ErrBodyTooLarge)
+		apptest.Expect(t, app, apptest.Req(fiber.MethodPost, "/"), fiber.StatusOK)
+	}
+	require.Equal(t, strings.Repeat("413\n200\n", 10), logged.String())
+}
+
+// The handler of an error page that timed out may still write the response. The error is that of the timeout, whatever the
+// ErrorHandler returns.
+func Test_Logger_ErrorPageTimesOut(t *testing.T) {
+	t.Parallel()
+	for name, returns := range map[string]func(pageErr error) error{
+		"the error of the page": func(pageErr error) error { return pageErr },
+		"no error":              func(error) error { return nil },
+		"another error":         func(error) error { return fiber.ErrNotFound },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var logged bytes.Buffer
+			app := fiber.New(fiber.Config{ErrorHandler: func(c fiber.Ctx, _ error) error {
+				c.Path("/error")
+				return returns(c.RestartRouting())
+			}})
+			cfg := Config{Stream: &logged, Format: "${status} ${error}\n"}
+			app.Use(New(cfg), New(cfg)) // the first one logs the error the second one returns
+			written := make(chan struct{})
+			app.Get("/error", timeout.New(func(c fiber.Ctx) error {
+				defer close(written)
+				<-c.Context().Done()
+				return c.SendString("late")
+			}, timeout.Config{Timeout: 20 * time.Millisecond}))
+
+			apptest.Expect(t, app, "/missing", fiber.StatusServiceUnavailable)
+			apptest.Recv(t, written, 5*time.Second, "the handler of the error page did not finish")
+			require.Equal(t, strings.Repeat("503 Service Unavailable\n", 2), logged.String())
 		})
 	}
 }

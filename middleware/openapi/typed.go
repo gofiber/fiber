@@ -2169,21 +2169,25 @@ func (s querySuffixes) allow(suffix string) bool {
 }
 
 // bracketKey reads a query key as the binder does (parseParamSquareBrackets): a bracketed part is a dotted one, and
-// an empty pair of brackets is dropped, so ids[] is ids, pa[]ge is page and filter[name] is filter.name. It is false
-// for a key whose brackets do not match, such as limit[, which the binder rejects; a key without "[" is read as is.
+// an empty pair of brackets is dropped at the end, so ids[] is ids and filter[name] is filter.name. It is false for
+// a key whose brackets do not match, such as limit[, which the binder rejects; a key without "[" is read as is.
 func bracketKey(key string) (string, bool) {
 	if strings.IndexByte(key, '[') < 0 {
 		return key, true
 	}
+	key = strings.TrimSuffix(key, "[]")
 	out := make([]byte, 0, len(key))
 	open := 0
 	for i := 0; i < len(key); i++ {
 		switch key[i] {
 		case '[':
-			open++
-			if i+1 < len(key) && key[i+1] != ']' {
-				out = append(out, '.')
+			if i+1 < len(key) && key[i+1] == ']' {
+				out = append(out, "[]"...)
+				i++
+				continue
 			}
+			open++
+			out = append(out, '.')
 		case ']':
 			open--
 			if open < 0 {
