@@ -1147,7 +1147,7 @@ func (c *DefaultCtx) release() {
 }
 
 // reclaimLatch coordinates the safe, automatic reclamation of an abandoned
-// context back into the pool. It is armed only via ScheduleReclaim (currently by
+// context. It is armed only via ScheduleReclaim (currently by
 // the timeout middleware) and stays nil on the common request path, so requests
 // that are not abandoned pay no additional cost.
 type reclaimLatch struct {
@@ -1196,14 +1196,7 @@ func (c *DefaultCtx) ForceRelease() {
 }
 
 func (c *DefaultCtx) releaseAbandoned() {
-	c.isReleased.Store(false)
-	if c.timeouts != nil {
-		c.timeouts.Leave(nil)
-		c.timeouts = nil
-	}
-	// The request may be over and its RequestCtx serve another one, so nothing asks it whether a handler still runs: the
-	// path is left to one in any case, as in release.
-	c.fasthttp, c.path, c.pathSpare = nil, nil, nil
+	leaveRequest(c)
 	// Promoted to a custom ctx, c is only its embedded DefaultCtx: pool the ctx the app built.
 	if c.handlerCtx != nil {
 		c.app.ReleaseCtx(c.handlerCtx)
@@ -1212,8 +1205,21 @@ func (c *DefaultCtx) releaseAbandoned() {
 	c.app.ReleaseCtx(c)
 }
 
-// ScheduleReclaim arms automatic reclamation of an abandoned context, returning
-// it to the pool once it is safe to do so.
+// leaveRequest takes the request off an abandoned context that is about to be released.
+func leaveRequest(c *DefaultCtx) {
+	c.isReleased.Store(false)
+	if c.timeouts != nil {
+		c.timeouts.Leave(nil)
+		c.timeouts = nil
+	}
+	// The request may be over and its RequestCtx serve another one, so nothing asks it whether a handler still runs: the
+	// path is left to one in any case, as in release.
+	c.fasthttp, c.path, c.pathSpare = nil, nil, nil
+}
+
+// ScheduleReclaim arms automatic reclamation of an abandoned context, releasing
+// it once it is safe to do so. It is left to the garbage collector then, not pooled:
+// a ForceRelease that comes late cannot reach another request.
 //
 // handlerDone must be closed once the goroutine that still uses this context
 // (for the timeout middleware, the handler goroutine) has completely finished.
@@ -1246,8 +1252,10 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 		<-latch.releasedCh
 		if latch.owners.Add(-1) == 0 {
 			latch.timeouts.Done(func() {
+				// Not pooled: a ForceRelease that the application calls late would release the next request that has c.
 				c.isAbandoned.Store(false)
-				c.releaseAbandoned()
+				leaveRequest(c)
+				c.release()
 			})
 		}
 	}()

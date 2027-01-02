@@ -16,7 +16,7 @@ handler to finish. It does this through Fiber's Abandon mechanism:
 1. The handler runs in a goroutine with a timeout context
 2. On timeout, the middleware marks the context as "abandoned" and returns `503` immediately
 3. The handler goroutine can continue safely (e.g., for cleanup) without blocking the response
-4. A background cleanup goroutine waits for the handler to finish, returns the context to the pool and closes what the request left open (a response body stream, multipart temp files), and removes its `Locals`, closing those that implement `io.Closer`
+4. A background cleanup goroutine waits for the handler to finish, releases the context and closes what the request left open (a response body stream, multipart temp files), and removes its `Locals`, closing those that implement `io.Closer`
 
 Handlers can detect the timeout by listening on `c.Context().Done()` and return early.
 This is the recommended pattern for cooperative cancellation. For a body stream that the handler returned in time, the context goes on until the response was sent, or until the deadline. Read a longer one with `context.WithoutCancel(c.Context())`. The stream of the [SSE middleware](./sse.md) has a context of its own, which has no deadline.
@@ -61,9 +61,9 @@ timeout.Config{
 - Timed-out requests abandon their `fiber.Ctx` to avoid data races with the core
   request handler. The context, a custom `Ctx` implementation included, is
   reclaimed once both the timed-out handler has finished and Fiber has released
-  the context, so it does return to the pool. Calling `ForceRelease` yourself on
-  such a context does nothing, so an application that released timed-out
-  contexts itself does not release them a second time. `ForceRelease` is for a
+  the context. It does not go back to the pool, so calling `ForceRelease`
+  yourself on such a context does nothing, however late: no later request has
+  that context. Each timed-out request allocates one anew. `ForceRelease` is for a
   context you abandoned yourself, once you can guarantee that no goroutine
   (including Fiber internals) will touch it anymore.
 
@@ -72,8 +72,8 @@ timeout.Config{
   run on the request. If it answers first, `OnTimeout` included, the client
   receives its response and the middleware returns a `*fiber.Error` with its
   status. The request is closed once a handler that a `fasthttp.TimeoutHandler`
-  gave up on is done too, and the context goes back to the pool then if the
-  middleware timed out as well. Nothing tells when a handler that called
+  gave up on is done too, and the context is released then if the middleware
+  timed out as well. Nothing tells when a handler that called
   `ctx.TimeoutError` is done, so the middleware leaves both to the garbage
   collector then, as fasthttp leaves the request: no `io.Closer` in `Locals` is
   closed and no temp file of an upload is removed. Give such a handler a shorter

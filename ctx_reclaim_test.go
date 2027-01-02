@@ -430,6 +430,32 @@ func TestDefaultCtx_ScheduleReclaim_ClosesTimedOutRequest(t *testing.T) {
 	}
 }
 
+// An application can still call ForceRelease for a request that timed out after the reclaim. That must not release a later request,
+// so the ctx serves none.
+func TestDefaultCtx_ForceRelease_AfterReclaim(t *testing.T) {
+	t.Parallel()
+	for name, newApp := range map[string]func(...Config) *App{"default": New, "custom ctx": ctxTestACustomApp} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			app := newApp()
+			handlerDone := make(chan struct{})
+			close(handlerDone)
+			reclaimed := make(map[CustomCtx]bool)
+			for range 20 {
+				c := app.AcquireCtx(&fasthttp.RequestCtx{})
+				c.ScheduleReclaim(handlerDone, nil)
+				app.ReleaseCtx(c)
+				require.Eventually(t, func() bool { return !c.IsAbandoned() }, time.Second, time.Millisecond)
+				reclaimed[c] = true
+			}
+			for range 20 {
+				c := app.AcquireCtx(&fasthttp.RequestCtx{})
+				require.False(t, reclaimed[c])
+			}
+		})
+	}
+}
+
 // Nothing else recovers a panic on the goroutine that closes what a timed-out request left open.
 func TestDefaultCtx_ScheduleReclaim_ClosePanics(t *testing.T) {
 	t.Parallel()
