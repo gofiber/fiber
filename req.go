@@ -1924,7 +1924,7 @@ func (r *DefaultReq) IsProxyTrusted() bool {
 	}
 	// The 16-byte form of an IPv4 peer is matched as IPv4: Contains unmaps it.
 	addr, ok := netip.AddrFromSlice(ip)
-	return ok && proxies.Contains(addr) && (!ip.IsUnspecified() || clientip.RemoteAddr(r.c.fasthttp) != nil)
+	return ok && proxies.Contains(addr) && (!addr.Unmap().IsUnspecified() || !clientip.ReportsNone(r.c.fasthttp))
 }
 
 // IsFromLocal will return true if request came from a loopback IP.

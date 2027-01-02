@@ -45,12 +45,16 @@ func PeerIP(addr net.Addr) (net.IP, Transport) {
 // may. fasthttp reads that as a TCP peer at 0.0.0.0, which a check of the address would take for the peer's own.
 func RemoteAddr(fctx *fasthttp.RequestCtx) net.Addr {
 	addr := fctx.RemoteAddr()
-	if peer, ok := addr.(*net.TCPAddr); ok && peer.IP.IsUnspecified() {
-		if conn := fctx.Conn(); conn != nil && conn.RemoteAddr() == nil {
-			return nil
-		}
+	if peer, ok := addr.(*net.TCPAddr); ok && peer.IP.IsUnspecified() && ReportsNone(fctx) {
+		return nil
 	}
 	return addr
+}
+
+// ReportsNone reports whether the connection of fctx has no address of its peer.
+func ReportsNone(fctx *fasthttp.RequestCtx) bool {
+	conn := fctx.Conn()
+	return conn != nil && conn.RemoteAddr() == nil
 }
 
 // PeerString returns the address of a peer, which PeerIP read as ip on transport, in the form c.IP() answers with: ""
