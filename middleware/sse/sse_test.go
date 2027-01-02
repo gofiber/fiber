@@ -2069,7 +2069,7 @@ func Test_SSE_KeepsAnEarlierCacheControl(t *testing.T) {
 		c.Set(fiber.HeaderCacheControl, "private")
 		return c.Next()
 	}, New(Config{Handler: func(fiber.Ctx, *Stream) error { return nil }}))
-	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/events", http.NoBody))
-	require.NoError(t, err)
+	resp := apptest.Expect(t, app, "/events", fiber.StatusOK)
+	require.Equal(t, fiber.MIMETextEventStream, resp.Header.Get(fiber.HeaderContentType))
 	require.Equal(t, []string{"private, no-cache"}, resp.Header.Values(fiber.HeaderCacheControl))
 }

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"math"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -189,8 +188,7 @@ func Test_Favicon_KeepsAnEarlierCacheControl(t *testing.T) {
 		c.Set(fiber.HeaderCacheControl, "private")
 		return c.Next()
 	}, New(Config{Data: []byte("icon")}))
-	resp, err := app.Test(httptest.NewRequest(fiber.MethodGet, "/favicon.ico", http.NoBody))
-	require.NoError(t, err)
+	resp := apptest.ExpectBody(t, app, "/favicon.ico", fiber.StatusOK, "icon")
 	require.Equal(t, []string{"private"}, resp.Header.Values(fiber.HeaderCacheControl))
 }
 
