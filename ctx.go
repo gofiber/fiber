@@ -734,7 +734,7 @@ func (c *DefaultCtx) OverrideParam(name, value string) {
 	if c.app.config.CaseSensitive {
 		for i, param := range c.route.Params {
 			if param == name {
-				c.values[i] = value
+				c.setParam(i, value)
 				return
 			}
 		}
@@ -744,9 +744,17 @@ func (c *DefaultCtx) OverrideParam(name, value string) {
 	nameBytes := utils.UnsafeBytes(name)
 	for i, param := range c.route.Params {
 		if utils.EqualFold(utils.UnsafeBytes(param), nameBytes) {
-			c.values[i] = value
+			c.setParam(i, value)
 			return
 		}
+	}
+}
+
+func (c *DefaultCtx) setParam(i int, value string) {
+	c.values[i] = value
+	// Next restores the parameters a handler had before it restarted the routing.
+	if c.resume != nil && c.resume.route == c.route {
+		c.resume.params[i] = value
 	}
 }
 
